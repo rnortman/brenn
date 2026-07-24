@@ -752,7 +752,15 @@ pub(crate) async fn build_messaging(
 
     // Sync DB state with config: upsert channels, rebuild subscriptions, then
     // fold the durable dynamic subscriptions back into the directory.
-    //
+
+    // Snapshot the durable subscription keys before `rebuild_subscriptions`
+    // truncates the table; the durable-priming pass below reads them to tell a
+    // surviving queue from a brand-new one.
+    let prior_subscription_keys = {
+        let conn = db.lock().await;
+        messaging::db::load_subscription_keys(&conn)
+    };
+
     // `dynamic_mqtt_ingress` collects the surviving dynamic `mqtt:` subscriptions
     // whose filter has no static ingress channel, so the caller can rebuild their
     // broker SUBSCRIBE + `IngressRoute` (boot re-activation gap — see
@@ -1022,6 +1030,59 @@ pub(crate) async fn build_messaging(
                 messaging::store::ring::Priming::Retained,
             );
         }
+    }
+
+    // Durable priming: a newly-created durable WASM queue seeds pending pushes
+    // from the retained tail (capped by push_depth) so the consumer wakes on it
+    // as NEW. Must match the ring priming above.
+    //
+    // TODO(substrate-priming-atomic-marker): the new-queue marker (the
+    // `rebuild_subscriptions` row above) and this seed commit in separate
+    // autocommit scopes with reachable panics between them; a crash in the window
+    // makes the next boot skip priming (silent delivery gap). Make marker + seed
+    // atomic in the durable-priming refactor.
+    let mut primed_any = false;
+    {
+        let conn = messenger.db().lock().await;
+        for c in &resolved_wasm_consumers {
+            let subscriber = brenn_lib::messaging::ParticipantId::for_wasm(&c.slug);
+            for inp in &c.inputs {
+                if nondurable_uuids.contains(&inp.sub.channel_uuid) {
+                    continue;
+                }
+                // TODO(substrate-priming-kind-qualified-key): the snapshot key is
+                // kind-blind (`app_slug` is the bare slug for both App- and
+                // Wasm-kind rows), so a prior boot's App subscriber sharing this
+                // slug on this channel aliases here and suppresses priming of a
+                // genuinely new WASM queue. Key on a kind-qualified subscriber
+                // identity in the durable-priming refactor.
+                if prior_subscription_keys.contains(&(inp.sub.channel_uuid, c.slug.clone())) {
+                    continue;
+                }
+                let cap = messaging::config::Depth::Bounded(
+                    inp.sub
+                        .push_depth
+                        .clamped_to(brenn_lib::messaging::WASM_WINDOW_MAX_NEW),
+                );
+                let tail =
+                    messaging::db::load_channel_retained_tail(&conn, inp.sub.channel_uuid, cap);
+                if tail.is_empty() {
+                    continue;
+                }
+                let message_ids: Vec<i64> = tail.iter().map(|(id, _)| *id).collect();
+                messaging::db::seed_pending_pushes_for_messages(
+                    &conn,
+                    &message_ids,
+                    &subscriber,
+                    &c.slug,
+                );
+                primed_any = true;
+            }
+        }
+    }
+    // Kick so primed consumers drain immediately rather than at the next poll.
+    if primed_any {
+        messenger.dispatch_kick();
     }
 
     MessagingResult {

@@ -3,8 +3,9 @@ use std::time::Duration;
 use brenn_lib::messaging::MessagingDirectory;
 use brenn_lib::messaging::config::{
     ActivationPacing, DEFAULT_WASM_INPUT_AMPLIFICATION, DEFAULT_WASM_PUBLISH_CAPACITY,
-    DEFAULT_WASM_PUBLISH_PER_ACTIVATION, Depth, ResolvedSubscription, ResolvedWasmConsumer,
-    WasmConsumerConfigRaw, WasmGrant, WasmInputPort, WasmOutputPort, WasmSinkBudget,
+    DEFAULT_WASM_PUBLISH_PER_ACTIVATION, Depth, NoiseLevel, ResolvedSubscription,
+    ResolvedWasmConsumer, WasmConsumerConfigRaw, WasmGrant, WasmInputPort, WasmOutputPort,
+    WasmSinkBudget,
 };
 use indexmap::IndexMap;
 
@@ -219,9 +220,11 @@ pub(crate) fn resolve_wasm_consumers(
         // Resolve input ports.
         let mut inputs = Vec::with_capacity(consumer.subscriptions.len());
         let mut seen_addresses: HashSet<String> = HashSet::new();
-        // Ring delivery has no runtime ACL gate — ephemeral_subscribe coverage
-        // must be asserted at boot (below) or the input is silently dead.
+        // Ring delivery has no runtime ACL gate — ephemeral_subscribe /
+        // local_subscribe coverage must be asserted at boot (below) or the input
+        // is silently dead.
         let mut ephemeral_inputs: Vec<String> = Vec::new();
+        let mut local_inputs: Vec<String> = Vec::new();
 
         for sub in &consumer.subscriptions {
             validate_port_name(&sub.port, "subscription");
@@ -236,21 +239,19 @@ pub(crate) fn resolve_wasm_consumers(
                 )
             });
 
-            // local: has no subscribe authorization vocabulary yet; reject it.
+            // Non-durable inputs are ring-backed and carry no runtime delivery
+            // ACL gate; their authorization is asserted at boot (below), keyed by
+            // scheme.
             use brenn_lib::messaging::ChannelScheme;
             match ChannelScheme::of(&entry.address) {
-                // TODO(substrate-wasm-local-input): local: consumption needs a
-                // local_subscribe ACL vocabulary before it can be authorized.
-                Some(ChannelScheme::Local) => panic!(
-                    "[[wasm_consumer]] {slug:?}: subscription.channel {:?} is a backend local: \
-                     channel — WASM consumption from confined local: channels is not yet wired \
-                     (no local subscribe authorization vocabulary); use an ephemeral: or brenn: \
-                     input",
-                    entry.address,
-                ),
                 Some(ChannelScheme::Ephemeral) => {
                     if let Some((_, bare)) = ChannelScheme::split(&entry.address) {
                         ephemeral_inputs.push(bare.to_string());
+                    }
+                }
+                Some(ChannelScheme::Local) => {
+                    if let Some((_, bare)) = ChannelScheme::split(&entry.address) {
+                        local_inputs.push(bare.to_string());
                     }
                 }
                 _ => {}
@@ -286,6 +287,19 @@ pub(crate) fn resolve_wasm_consumers(
                 );
             }
             let noise = sub.noise.unwrap_or(ch.noise);
+
+            // `fatal` is the surface-only kill rung; the backend overflow path
+            // has no kill wire, so any subscription resolving to `fatal` is
+            // rejected at boot. The app/mqtt/webhook path rejects `fatal`
+            // separately; the two sites must stay in step.
+            if noise == NoiseLevel::Fatal {
+                panic!(
+                    "[[wasm_consumer]] {slug:?}: subscription on channel {:?} resolves to \
+                     noise = fatal, but fatal is surface-only (the backend overflow path has \
+                     no kill) — set a backend-valid noise level (silent/metered/alarm)",
+                    entry.address,
+                );
+            }
 
             // wake_min is meaningless on a WASM subscription: a parked WASM consumer
             // is cheap to wake, so it is always delivered eagerly (its registration
@@ -662,6 +676,7 @@ pub(crate) fn resolve_wasm_consumers(
             brenn_lib::access::raw::WasmAclsRaw {
                 subscribe: &consumer.subscribe_acl,
                 ephemeral_subscribe: &consumer.ephemeral_subscribe_acl,
+                local_subscribe: &consumer.local_subscribe_acl,
                 publish: &consumer.publish_acl,
                 ephemeral_publish: &consumer.ephemeral_publish_acl,
                 local_publish: &consumer.local_publish_acl,
@@ -688,6 +703,17 @@ pub(crate) fn resolve_wasm_consumers(
                 "[[wasm_consumer]] {slug:?}: subscription on ephemeral:{bare} is not covered by \
                  ephemeral_subscribe_acl — under deny-by-default the component could never receive \
                  from it (ring delivery is authorized only at boot); add an ephemeral_subscribe_acl \
+                 matcher covering it (e.g. {{ exact = {bare:?} }}) or remove the subscription",
+            );
+        }
+        // Same for confined local: inputs — ring delivery has no runtime gate, so
+        // an uncovered subscription would be silently dead.
+        for bare in &local_inputs {
+            assert!(
+                policy.allows_local_delivery(bare),
+                "[[wasm_consumer]] {slug:?}: subscription on local:{bare} is not covered by \
+                 local_subscribe_acl — under deny-by-default the component could never receive \
+                 from it (ring delivery is authorized only at boot); add a local_subscribe_acl \
                  matcher covering it (e.g. {{ exact = {bare:?} }}) or remove the subscription",
             );
         }

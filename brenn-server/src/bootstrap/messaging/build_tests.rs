@@ -18,6 +18,30 @@ fn empty_tool_registry() -> std::sync::Arc<crate::tool_registry::ToolRegistry> {
     std::sync::Arc::new(crate::tool_registry::ToolRegistry::new(vec![]))
 }
 
+/// Boot `build_messaging` with the standard no-op periphery. Tests that need
+/// a non-empty app map or real webhooks call `build_messaging` directly.
+async fn boot_messaging(
+    config: &brenn_lib::config::BrennConfig,
+    db: brenn_lib::db::Db,
+) -> MessagingResult {
+    let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
+    let webhooks: IndexMap<String, Arc<ResolvedWebhookEndpoint>> = IndexMap::new();
+    let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IndexMap::new());
+    build_messaging(
+        config,
+        db,
+        &apps,
+        ActiveBridges::new(),
+        alert_dispatcher,
+        Some(Arc::from("brenn://test")),
+        &webhooks,
+        &[],
+        &brenn_lib::mqtt::config::resolve_clients(&config.mqtt_clients),
+        &empty_tool_registry(),
+    )
+    .await
+}
+
 /// A webhook-only app (no `[app.messaging]` block, only
 /// `[[app.webhook_subscription]]` entries) must appear in
 /// `apps_with_messaging` with a synthesised `ResolvedMessagingConfig`
@@ -1234,6 +1258,7 @@ async fn build_messaging_panics_on_static_wasm_sub_without_covering_policy() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
@@ -1302,6 +1327,7 @@ async fn build_messaging_panics_on_wasm_mqtt_matcher_undeclared_client() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
@@ -1374,6 +1400,7 @@ async fn build_messaging_panics_on_wasm_mqtt_publish_acl_without_mqtt_grant() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
@@ -1445,6 +1472,7 @@ async fn build_messaging_panics_on_static_wasm_sub_channel_outside_subscribe_acl
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
@@ -1514,6 +1542,7 @@ async fn build_messaging_accepts_static_wasm_sub_with_covering_subscribe_acl() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
@@ -1621,6 +1650,7 @@ async fn build_messaging_panics_on_wasm_mqtt_subscribe_matcher_undeclared_client
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
@@ -1685,6 +1715,7 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
             "wasm-demo-out".to_string(),
         )],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
@@ -1773,6 +1804,7 @@ async fn build_messaging_panics_on_wasm_webhook_sub_without_covering_acl() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
@@ -1857,6 +1889,7 @@ async fn build_messaging_accepts_wasm_mqtt_sub_with_covering_acl() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
@@ -1963,6 +1996,7 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         // Empty mqtt_subscribe_acl ⇒ no MqttSubscribe grant ⇒ delivery denied.
@@ -2224,7 +2258,6 @@ async fn build_messaging_wires_wasm_ephemeral_consumer_to_a_ring_cursor() {
     use brenn_lib::messaging::config::{
         ChannelConfigRaw, Depth, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
     };
-    use indexmap::IndexMap as IM;
 
     let channel = ChannelConfigRaw {
         send_rate: None,
@@ -2261,23 +2294,8 @@ async fn build_messaging_wires_wasm_ephemeral_consumer_to_a_ring_cursor() {
 
     let db = init_db_memory();
     let db_probe = db.clone();
-    let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
-    let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
-    let webhook_endpoints: IndexMap<String, Arc<ResolvedWebhookEndpoint>> = IM::new();
 
-    let result = build_messaging(
-        &config,
-        db,
-        &apps,
-        ActiveBridges::new(),
-        alert_dispatcher,
-        Some(Arc::from("brenn://test")),
-        &webhook_endpoints,
-        &[],
-        &brenn_lib::mqtt::config::resolve_clients(&config.mqtt_clients),
-        &empty_tool_registry(),
-    )
-    .await;
+    let result = boot_messaging(&config, db).await;
 
     let messenger = result.messenger.as_ref().unwrap();
     let uuid = brenn_lib::messaging::ephemeral_channel_uuid_from_name("sensors");
@@ -2299,6 +2317,378 @@ async fn build_messaging_wires_wasm_ephemeral_consumer_to_a_ring_cursor() {
     assert_eq!(
         rows, 0,
         "a ring-backed input's registration is the in-memory cursor, not a durable row"
+    );
+}
+
+/// The confined-channel mirror of the ephemeral consumer test: a WASM consumer
+/// with a `local:` input attaches an in-memory ring cursor (no durable row), a
+/// confined publish reaches the cursor, and nothing lands in the DB.
+#[tokio::test]
+async fn build_messaging_wires_wasm_local_consumer_to_a_ring_cursor() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::ParticipantId;
+    use brenn_lib::messaging::config::{
+        ChannelConfigRaw, Depth, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
+    };
+
+    let channel = ChannelConfigRaw {
+        send_rate: None,
+        uuid: None,
+        address: "local:scratch".to_string(),
+        description: None,
+        push_depth: Some(Depth::Bounded(4)),
+        retain_depth: Some(Depth::Bounded(8)),
+        standing_retain_depth: None,
+        noise: None,
+        sink: None,
+        wake_min: None,
+    };
+    let consumer = WasmConsumerConfigRaw {
+        slug: "watcher".to_string(),
+        component_path: "/tmp/watcher.wasm".into(),
+        subscriptions: vec![WasmConsumerSubscriptionRaw {
+            channel: "local:scratch".to_string(),
+            port: "in".to_string(),
+            push_depth: None,
+            retain_depth: None,
+            noise: None,
+            wake_min: None,
+            amplification: None,
+        }],
+        local_subscribe_acl: vec![ChannelMatcherRaw::Exact("scratch".to_string())],
+        ..minimal_wasm_consumer()
+    };
+    let config = BrennConfig {
+        channels: vec![channel],
+        wasm_consumers: vec![consumer],
+        ..BrennConfig::default()
+    };
+
+    let db = init_db_memory();
+    let db_probe = db.clone();
+
+    let result = boot_messaging(&config, db).await;
+
+    let messenger = result.messenger.as_ref().unwrap();
+    let uuid = brenn_lib::messaging::local_channel_uuid_from_name("scratch");
+    let store = messenger
+        .ring_stores()
+        .get(&uuid)
+        .expect("the local channel has a ring store");
+    let subscriber = ParticipantId::for_wasm("watcher");
+    assert!(
+        store.is_attached(&subscriber),
+        "the WASM consumer's local input is registered as an in-memory ring cursor"
+    );
+
+    store.append(brenn_lib::messaging::MessageEnvelope {
+        message_id: uuid::Uuid::new_v4(),
+        source: "node".to_string(),
+        channel: "local:scratch".to_string(),
+        sender: "test-sender".to_string(),
+        publish_ts: chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        body: "ping".to_string(),
+        reply_to: None,
+        delivery_deadline: None,
+        deliver_after: None,
+        urgency: brenn_lib::messaging::Urgency::Normal,
+        envelope_type: brenn_lib::messaging::ChannelScheme::Local,
+    });
+    let take = store.take(&subscriber);
+    assert_eq!(
+        take.messages.len(),
+        1,
+        "the confined publish is delivered to the WASM consumer's ring cursor"
+    );
+    assert_eq!(take.messages[0].body, "ping");
+
+    let conn = db_probe.lock().await;
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messaging_subscriptions", [], |r| {
+            r.get(0)
+        })
+        .expect("count subscription rows");
+    assert_eq!(
+        rows, 0,
+        "a confined ring-backed input's registration is the in-memory cursor, not a durable row"
+    );
+    // A confined channel is never a message row either.
+    let msg_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messaging_messages", [], |r| r.get(0))
+        .expect("count message rows");
+    assert_eq!(
+        msg_rows, 0,
+        "a confined local: channel writes no message rows"
+    );
+}
+
+/// A `brenn:<address>` channel config carrying an explicit uuid and push_depth,
+/// plus a WASM consumer "watcher" whose durable input binds it with a covering
+/// `subscribe_acl`. The channel is present in both, so boot 1 (channel only) and
+/// boot 2 (channel + consumer) name the same durable channel.
+fn warm_brenn_priming_configs(
+    address: &str,
+    push_depth: brenn_lib::messaging::config::Depth,
+) -> (
+    brenn_lib::config::BrennConfig,
+    brenn_lib::config::BrennConfig,
+    uuid::Uuid,
+) {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::messaging::config::{
+        ChannelConfigRaw, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
+    };
+    let uuid = uuid::Uuid::new_v4();
+    let channel = ChannelConfigRaw {
+        send_rate: None,
+        uuid: Some(uuid.to_string()),
+        address: format!("brenn:{address}"),
+        description: None,
+        push_depth: Some(push_depth),
+        retain_depth: Some(brenn_lib::messaging::config::Depth::Bounded(64)),
+        standing_retain_depth: None,
+        noise: None,
+        sink: None,
+        wake_min: None,
+    };
+    let channel_only = BrennConfig {
+        channels: vec![channel.clone()],
+        ..BrennConfig::default()
+    };
+    let consumer = WasmConsumerConfigRaw {
+        slug: "watcher".to_string(),
+        component_path: "/tmp/watcher.wasm".into(),
+        subscriptions: vec![WasmConsumerSubscriptionRaw {
+            channel: format!("brenn:{address}"),
+            port: "in".to_string(),
+            push_depth: None,
+            retain_depth: None,
+            noise: None,
+            wake_min: None,
+            amplification: None,
+        }],
+        subscribe_acl: vec![ChannelMatcherRaw::Exact(address.to_string())],
+        ..minimal_wasm_consumer()
+    };
+    let with_consumer = BrennConfig {
+        channels: vec![channel],
+        wasm_consumers: vec![consumer],
+        ..BrennConfig::default()
+    };
+    (channel_only, with_consumer, uuid)
+}
+
+/// Insert `n` retained (deliver_after-free) messages onto `channel_uuid` with no
+/// pending pushes — a warm channel tail that pre-dates any subscription.
+async fn warm_channel_with_messages(db: &brenn_lib::db::Db, channel_uuid: uuid::Uuid, n: u32) {
+    let conn = db.lock().await;
+    for i in 0..n {
+        brenn_lib::messaging::db::insert_message_with_pushes(
+            &conn,
+            channel_uuid,
+            "brenn://test",
+            "test-sender",
+            &format!("body-{i}"),
+            brenn_lib::messaging::Urgency::Normal,
+            brenn_lib::messaging::ChannelScheme::Brenn,
+            None,
+            None,
+            None,
+            i as i64 + 1,
+            &[],
+        );
+    }
+}
+
+async fn count_pending_pushes_for(db: &brenn_lib::db::Db, subscriber: &str) -> i64 {
+    let conn = db.lock().await;
+    conn.query_row(
+        "SELECT COUNT(*) FROM messaging_pending_pushes WHERE target_subscriber = ?1",
+        rusqlite::params![subscriber],
+        |r| r.get(0),
+    )
+    .expect("count pending pushes")
+}
+
+/// The bodies of the pending-push rows seeded for `subscriber`, oldest first
+/// (join each push row back to its message, ordered by message id) — pins *which*
+/// messages primed and in what order, not just how many.
+async fn seeded_bodies_for(db: &brenn_lib::db::Db, subscriber: &str) -> Vec<String> {
+    let conn = db.lock().await;
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.body FROM messaging_pending_pushes p \
+             JOIN messaging_messages m ON p.message_id = m.id \
+             WHERE p.target_subscriber = ?1 ORDER BY m.id ASC",
+        )
+        .expect("prepare seeded bodies");
+    let bodies = stmt
+        .query_map(rusqlite::params![subscriber], |r| r.get::<_, String>(0))
+        .expect("query seeded bodies");
+    bodies.map(|r| r.expect("read seeded body")).collect()
+}
+
+/// A newly-created durable WASM queue primes from the channel's retained tail
+/// (attach is a delivery point): the tail, capped by push_depth, is seeded as
+/// pending pushes so the consumer wakes on it as NEW rather than only on the
+/// next publish.
+#[tokio::test]
+async fn build_messaging_primes_a_new_durable_wasm_queue_from_the_retained_tail() {
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::ParticipantId;
+    use brenn_lib::messaging::config::Depth;
+
+    let (channel_only, with_consumer, channel_uuid) =
+        warm_brenn_priming_configs("sensors", Depth::Bounded(4));
+
+    let db = init_db_memory();
+
+    // Boot 1: the channel exists (its row is written) but no consumer yet.
+    boot_messaging(&channel_only, db.clone()).await;
+
+    warm_channel_with_messages(&db, channel_uuid, 6).await;
+
+    // Boot 2: the consumer is added — a brand-new durable queue.
+    boot_messaging(&with_consumer, db.clone()).await;
+
+    let n = count_pending_pushes_for(&db, ParticipantId::for_wasm("watcher").as_str()).await;
+    assert_eq!(
+        n, 4,
+        "a new durable WASM queue primes the retained tail capped by push_depth"
+    );
+    // The tail is the *newest* push_depth messages (body-2..body-5), delivered
+    // oldest-first — not the oldest four, not reversed. A count-only assertion
+    // would pass on a tail-selection or ordering regression; this pins both.
+    let bodies = seeded_bodies_for(&db, ParticipantId::for_wasm("watcher").as_str()).await;
+    assert_eq!(
+        bodies,
+        vec!["body-2", "body-3", "body-4", "body-5"],
+        "priming seeds the newest push_depth messages of the retained tail, oldest first"
+    );
+}
+
+/// A durable WASM queue whose subscription registration survived the prior boot
+/// keeps its carried-over pending rows and does NOT re-prime — priming is a
+/// first-attach event, not a per-boot one.
+#[tokio::test]
+async fn build_messaging_does_not_reprime_a_surviving_durable_wasm_queue() {
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::ParticipantId;
+    use brenn_lib::messaging::config::Depth;
+
+    let (_channel_only, with_consumer, channel_uuid) =
+        warm_brenn_priming_configs("sensors", Depth::Bounded(4));
+
+    let db = init_db_memory();
+
+    // Boot 1: consumer present, channel cold — registration is recorded.
+    boot_messaging(&with_consumer, db.clone()).await;
+
+    // A tail arrives after the queue exists (with no pushes, e.g. it never
+    // reached the live subscriber). A surviving queue must not retroactively
+    // claim it as NEW.
+    warm_channel_with_messages(&db, channel_uuid, 3).await;
+
+    // Boot 2: the same consumer — a surviving registration.
+    boot_messaging(&with_consumer, db.clone()).await;
+
+    let n = count_pending_pushes_for(&db, ParticipantId::for_wasm("watcher").as_str()).await;
+    assert_eq!(
+        n, 0,
+        "a surviving durable WASM queue does not re-prime the retained tail"
+    );
+}
+
+/// Plant `n` retained message rows directly under `channel_uuid`, bypassing the
+/// channel-row foreign key. A non-durable channel never legitimately holds DB
+/// message rows (no `messaging_channels` row backs it), so this fabricates the
+/// only state under which the durable priming loop's non-durable skip guard is
+/// observable: were the guard removed, `load_channel_retained_tail` would find
+/// these rows and seed pushes for the ring-backed queue.
+async fn plant_orphan_message_rows(db: &brenn_lib::db::Db, channel_uuid: uuid::Uuid, n: u32) {
+    let conn = db.lock().await;
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .expect("fk off");
+    for i in 0..n {
+        conn.execute(
+            "INSERT INTO messaging_messages \
+             (uuid, channel_uuid, source, sender, body, urgency, publish_ts_ns, created_at, envelope_type) \
+             VALUES (?1, ?2, 'node', 'test-sender', ?3, 'normal', ?4, 'now', 'ephemeral')",
+            rusqlite::params![
+                uuid::Uuid::new_v4().as_bytes().to_vec(),
+                channel_uuid.as_bytes().to_vec(),
+                format!("body-{i}"),
+                i as i64 + 1,
+            ],
+        )
+        .expect("plant orphan message row");
+    }
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("fk on");
+}
+
+/// A new WASM queue on a *non-durable* channel is primed via the ring
+/// (`Priming::Retained` at attach), never by seeding durable pending-push rows:
+/// the durable priming loop skips non-durable channels. Even with retained
+/// message rows sitting under the channel's uuid — which absent the skip guard
+/// `load_channel_retained_tail` would seed — no pending pushes are written.
+#[tokio::test]
+async fn build_messaging_does_not_seed_db_pushes_for_a_nondurable_wasm_queue() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::ParticipantId;
+    use brenn_lib::messaging::config::{
+        ChannelConfigRaw, Depth, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
+    };
+
+    let channel = ChannelConfigRaw {
+        send_rate: None,
+        uuid: None,
+        address: "ephemeral:sensors".to_string(),
+        description: None,
+        push_depth: Some(Depth::Bounded(4)),
+        retain_depth: Some(Depth::Bounded(8)),
+        standing_retain_depth: None,
+        noise: None,
+        sink: None,
+        wake_min: None,
+    };
+    let consumer = WasmConsumerConfigRaw {
+        slug: "watcher".to_string(),
+        component_path: "/tmp/watcher.wasm".into(),
+        subscriptions: vec![WasmConsumerSubscriptionRaw {
+            channel: "ephemeral:sensors".to_string(),
+            port: "in".to_string(),
+            push_depth: None,
+            retain_depth: None,
+            noise: None,
+            wake_min: None,
+            amplification: None,
+        }],
+        ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact("sensors".to_string())],
+        ..minimal_wasm_consumer()
+    };
+    let config = BrennConfig {
+        channels: vec![channel],
+        wasm_consumers: vec![consumer],
+        ..BrennConfig::default()
+    };
+
+    let db = init_db_memory();
+
+    let uuid = brenn_lib::messaging::ephemeral_channel_uuid_from_name("sensors");
+    plant_orphan_message_rows(&db, uuid, 6).await;
+
+    boot_messaging(&config, db.clone()).await;
+
+    let n = count_pending_pushes_for(&db, ParticipantId::for_wasm("watcher").as_str()).await;
+    assert_eq!(
+        n, 0,
+        "a non-durable WASM queue is primed via the ring, never by durable pending-push rows"
     );
 }
 

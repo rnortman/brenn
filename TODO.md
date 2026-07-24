@@ -735,22 +735,6 @@ non-durable channel registers an in-memory subscriber and delivers.
 Code site (`TODO(substrate-nondurable-subscribe)`):
 `brenn-lib/src/messaging/subscribe.rs` (`subscribe_dynamic`, step 2b).
 
-## `substrate-wasm-local-input`
-
-A WASM consumer's `ephemeral:` input is now wired end-to-end (resolved at boot,
-ring cursor attached, dispatcher ring-wake). A backend `local:` input is not: it
-resolves in the directory but has no delivery-authorization vocabulary — there
-is no `local_subscribe` ACL analogous to `ephemeral_subscribe`, and
-`AppPolicy::allows_channel_access` denies `local:` outright. Bootstrap rejects a
-`local:` WASM input fail-fast. Done when a `local_subscribe` ACL exists (mirror
-of `ephemeral_subscribe`, WASM + LLM authorable), `allows_channel_access` (or a
-dedicated `allows_local_delivery`) authorizes it, and a `local:` WASM input
-resolves + attaches its ring cursor like the `ephemeral:` one.
-
-Code site (`TODO(substrate-wasm-local-input)`):
-`brenn-server/src/bootstrap/messaging/wasm.rs` (input resolution, the `local:`
-rejection arm).
-
 ## `substrate-deferred-view-count-shortcut`
 
 The WASM drain builds a deferred-window view per bound output port every
@@ -790,3 +774,66 @@ triggering checks and the take read the same depth source.
 Code site (`TODO(substrate-ring-push-depth-single-authority)`):
 `brenn-server/src/bootstrap/messaging/mod.rs` (the ring-subscriber attach that
 seeds the cursor push depth).
+
+## `substrate-priming-atomic-marker`
+
+Durable WASM-queue priming decides "new vs. surviving" from a `messaging_subscriptions`
+snapshot taken before `rebuild_subscriptions`, but the marker (the rebuilt
+subscription row) and the seed (the primed pending pushes) commit in separate
+autocommit statements in separate db-lock scopes, with reachable panic sites
+between them (the dynamic-mqtt merge, and any SIGKILL/OOM). A boot that dies after
+the rebuild but before the seed completes leaves the row persisted, so the next
+boot classifies the queue as surviving and never primes it — a silent, permanent
+delivery gap against "attach is a delivery point"; a crash mid-seed leaves a
+partial tail with no way to complete it. Fixing it means committing the new-queue
+marker and its seeded pushes atomically (one transaction over rebuild + mirror +
+seed, or a "primed" marker written in the seed's own transaction), which restructures
+the boot sequence — the rebuild runs before the Messenger exists, the seed after.
+This is the durable-priming trait-unification refactor's territory. Done when the
+new-queue marker and its seed cannot be split by a crash.
+
+Code site (`TODO(substrate-priming-atomic-marker)`):
+`brenn-server/src/bootstrap/messaging/mod.rs` (the durable-priming loop that seeds
+pending pushes after the Messenger is built).
+
+## `substrate-priming-kind-qualified-key`
+
+Durable WASM-queue priming compares `(channel_uuid, slug)` against a snapshot of
+`messaging_subscriptions`, which records no subscriber kind (the `app_slug` column
+holds the bare slug for both App- and Wasm-kind rows). Slug disjointness is enforced
+within one boot's config but not across boots, so a config change that removes an
+App subscriber named `worker` on channel U and adds a `[[wasm_consumer]]` `worker`
+subscribing to U leaves `(U, "worker")` in the snapshot from the app row — the
+brand-new WASM queue is misclassified as surviving and skips priming (the same
+silent delivery gap, triggered by an ordinary principal-kind swap rather than a
+crash). The fix is a kind-qualified subscription key (persist the subscriber kind,
+or key the snapshot on the `ParticipantId` string) — but `app_slug` is the join key
+`resolve_push_targets` stamps on push rows, so changing it ripples into the
+wake-recompute join. That is a persisted-subscription-model change owned by the
+durable-priming trait-unification refactor. Done when a new WASM queue cannot alias
+a prior boot's differently-kinded subscription on the same slug.
+
+Code site (`TODO(substrate-priming-kind-qualified-key)`):
+`brenn-server/src/bootstrap/messaging/mod.rs` (the `prior_subscription_keys.contains`
+check in the durable-priming loop).
+
+## `substrate-ring-noise-eviction-time`
+
+Ring overflow noise is enacted only inside `load_activation_snapshot`, from the drop
+count the cursor computes at `take`. A subscriber that never activates never takes,
+so its ring evictions are never charged to the noise ladder — with `noise = alarm`, a
+wedged/starved ring consumer (the canonical overflow producer) drops messages
+indefinitely with zero alarms and zero metering; the alarm fires only if and when it
+recovers. The durable twin enacts at publish time, so the two stores are not
+"identical" as the design requires. The fix accounts drops at eviction time — but the
+ring (`RetainedRing::append`, in `brenn-queue`) does not hold the cursors, and
+enactment needs the alarm router and per-subscriber noise level, neither of which the
+`RingStore` (brenn-lib, no router) carries. So this is a `Messenger`-level dispatcher
+sweep over each store's lagging cursors, plus carrying each ring subscriber's resolved
+noise level where the sweep can read it — new infrastructure and a design choice about
+where ring-subscriber noise config lives. Done when a never-activating ring subscriber's
+evictions are metered/alarmed without waiting for it to activate.
+
+Code site (`TODO(substrate-ring-noise-eviction-time)`):
+`brenn-lib/src/messaging/mod.rs` (the ring-port `enact_overflow_noise` call in
+`load_activation_snapshot`).

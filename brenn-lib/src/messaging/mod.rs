@@ -2092,6 +2092,46 @@ impl Messenger {
         counters.get(&key).copied().unwrap_or(0)
     }
 
+    /// Enact the noise ladder for `count` overflow drops on
+    /// `(channel, subscriber)`. Single enactment point — every overflow source
+    /// must funnel through here so escalation is store-independent.
+    ///
+    /// TODO(drop-counters-export): `drop_counters` has no production reader —
+    /// only tests query it. Export it to whatever telemetry surface we settle
+    /// on (blocked on deciding one), then reconsider the `Silent` default for
+    /// `noise` (silent-by-default loss only makes sense while the counters are
+    /// unread; the two decisions are coupled).
+    fn enact_overflow_noise(
+        &self,
+        channel: &str,
+        subscriber: &ParticipantId,
+        noise: config::NoiseLevel,
+        count: u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        match noise {
+            config::NoiseLevel::Silent => {} // no counter, no alert
+            config::NoiseLevel::Metered | config::NoiseLevel::Alarm => {
+                let key = (channel.to_string(), subscriber.as_str().to_string());
+                let mut counters = self.drop_counters.lock().expect("drop_counters poisoned");
+                *counters.entry(key).or_insert(0) += count;
+            }
+            config::NoiseLevel::Fatal => {
+                panic!(
+                    "enact_overflow_noise reached noise = fatal on channel {channel:?} \
+                     subscriber {} — fatal is surface-only and must never reach the backend \
+                     overflow path",
+                    subscriber.as_str()
+                );
+            }
+        }
+        if noise == config::NoiseLevel::Alarm {
+            self.router.alarm(channel, subscriber);
+        }
+    }
+
     /// Register a newly-created push-claim id into the in-memory push window
     /// for a bounded-`push_depth` subscriber. If the window is full, removes
     /// and returns the oldest push_id to be retired; also records the overflow
@@ -2201,38 +2241,8 @@ impl Messenger {
             // `windows` lock released here before acquiring `drop_counters`.
         };
 
-        // Increment the drop counter for metered/alarm. Lock acquired after
-        // `push_windows` is released to avoid a deadlock with any future caller
-        // that might acquire `drop_counters` first.
-        //
-        // TODO(drop-counters-export): `drop_counters` has no production reader —
-        // only tests query it. Export it to whatever telemetry surface we settle
-        // on (blocked on deciding one), then reconsider the `Silent` default for
-        // `noise` (silent-by-default loss only makes sense while the counters
-        // are unread; the two decisions are coupled).
-        match *noise {
-            config::NoiseLevel::Silent => {} // no counter, no alert
-            config::NoiseLevel::Metered | config::NoiseLevel::Alarm => {
-                let mut counters = self.drop_counters.lock().expect("drop_counters poisoned");
-                *counters.entry(key).or_insert(0) += 1;
-            }
-            config::NoiseLevel::Fatal => {
-                // Unreachable by construction: `fatal` is the surface-only kill
-                // rung, rejected on every backend subscription where its noise
-                // resolves (`resolve_subscription_params`). Reaching it here is a
-                // bug in that enforcement.
-                panic!(
-                    "record_push_and_check_overflow reached noise = fatal on channel {channel:?} \
-                     subscriber {} — fatal is surface-only and must never reach the backend \
-                     overflow path",
-                    subscriber.as_str()
-                );
-            }
-        }
-        // Fire alert for alarm level (counter already incremented above).
-        if *noise == config::NoiseLevel::Alarm {
-            self.router.alarm(channel, subscriber);
-        }
+        // `push_windows` lock is released above; safe to acquire `drop_counters`.
+        self.enact_overflow_noise(channel, subscriber, *noise, 1);
 
         Some(retired_id)
     }
@@ -2351,31 +2361,7 @@ impl Messenger {
             retired
         };
 
-        // Fire noise signals once per overflow event, after releasing push_windows.
-        let overflow_count = retired_ids.len();
-        if overflow_count > 0 {
-            match *noise {
-                config::NoiseLevel::Silent => {}
-                config::NoiseLevel::Metered | config::NoiseLevel::Alarm => {
-                    let mut counters = self.drop_counters.lock().expect("drop_counters poisoned");
-                    *counters.entry(key).or_insert(0) += overflow_count as u64;
-                }
-                config::NoiseLevel::Fatal => {
-                    // Unreachable by construction — see the twin in
-                    // `record_push_and_check_overflow`. `fatal` is surface-only.
-                    panic!(
-                        "batch overflow reached noise = fatal on channel {channel:?} subscriber \
-                         {} — fatal is surface-only and must never reach the backend overflow \
-                         path",
-                        subscriber.as_str()
-                    );
-                }
-            }
-            if *noise == config::NoiseLevel::Alarm {
-                // Fire once per batch regardless of how many overflowed.
-                self.router.alarm(channel, subscriber);
-            }
-        }
+        self.enact_overflow_noise(channel, subscriber, *noise, retired_ids.len() as u64);
 
         retired_ids
     }
@@ -2862,47 +2848,63 @@ impl Messenger {
             .lock()
             .expect("load_activation_snapshot: drop_counters poisoned");
 
-        let snapshots: Vec<PortSnapshot> = inputs
-            .iter()
-            .zip(per_port)
-            .map(|(input, pr)| {
-                let sub = &input.sub;
-                match pr {
-                    PerPort::Durable(raw_rows) => {
-                        let clamped = clamp_and_fetch_context(
-                            &conn,
-                            sub.channel_uuid,
-                            raw_rows,
-                            sub.push_depth,
-                            sub.retain_depth,
-                        );
-                        let key = (sub.channel_address.clone(), subscriber.as_str().to_string());
-                        let drop_counter_snapshot =
-                            drop_counters_guard.get(&key).copied().unwrap_or(0);
-                        PortSnapshot {
-                            port: input.port.clone(),
-                            channel_address: sub.channel_address.clone(),
-                            new_rows: clamped
-                                .new_rows
-                                .into_iter()
-                                .map(|(id, env)| (Some(id), env))
-                                .collect(),
-                            context: clamped.context,
-                            drop_counter_snapshot,
-                            clamped_leftover: clamped.clamped_leftover,
-                        }
-                    }
-                    PerPort::Ring => self.ring_port_snapshot(subscriber, input),
+        let mut snapshots: Vec<PortSnapshot> = Vec::with_capacity(inputs.len());
+        // Ring overflow noise is deferred until `drop_counters_guard` is released.
+        let mut ring_overflows: Vec<(String, config::NoiseLevel, u64)> = Vec::new();
+        for (input, pr) in inputs.iter().zip(per_port) {
+            let sub = &input.sub;
+            match pr {
+                PerPort::Durable(raw_rows) => {
+                    let clamped = clamp_and_fetch_context(
+                        &conn,
+                        sub.channel_uuid,
+                        raw_rows,
+                        sub.push_depth,
+                        sub.retain_depth,
+                    );
+                    let key = (sub.channel_address.clone(), subscriber.as_str().to_string());
+                    let drop_counter_snapshot = drop_counters_guard.get(&key).copied().unwrap_or(0);
+                    snapshots.push(PortSnapshot {
+                        port: input.port.clone(),
+                        channel_address: sub.channel_address.clone(),
+                        new_rows: clamped
+                            .new_rows
+                            .into_iter()
+                            .map(|(id, env)| (Some(id), env))
+                            .collect(),
+                        context: clamped.context,
+                        drop_counter_snapshot,
+                        clamped_leftover: clamped.clamped_leftover,
+                    });
                 }
-            })
-            .collect();
+                PerPort::Ring => {
+                    let (snap, dropped) = self.ring_port_snapshot(subscriber, input);
+                    if dropped > 0 {
+                        ring_overflows.push((sub.channel_address.clone(), sub.noise, dropped));
+                    }
+                    snapshots.push(snap);
+                }
+            }
+        }
 
         drop(drop_counters_guard);
+
+        // TODO(substrate-ring-noise-eviction-time): ring overflow is enacted here,
+        // at the subscriber's take. A subscriber that never activates never takes,
+        // so a wedged/starved ring consumer's evictions are never metered or
+        // alarmed until it recovers — unlike the durable twin, which enacts at
+        // publish. Move ring accounting to eviction time (a dispatcher sweep over
+        // lagging cursors) so an absent subscriber's drops still escalate.
+        for (channel, noise, dropped) in ring_overflows {
+            self.enact_overflow_noise(&channel, subscriber, noise, dropped);
+        }
 
         Some(snapshots)
     }
 
-    /// Assemble one ring-backed input port's [`PortSnapshot`].
+    /// Assemble one ring-backed input port's [`PortSnapshot`], returning it
+    /// alongside the number of messages the take charged as dropped this
+    /// activation.
     ///
     /// The take advances the subscriber's cursor — for a ring channel that *is*
     /// the ack, so the returned `new_rows` carry no push id. Context is the
@@ -2914,7 +2916,7 @@ impl Messenger {
         &self,
         subscriber: &ParticipantId,
         input: &WasmInputPort,
-    ) -> PortSnapshot {
+    ) -> (PortSnapshot, u64) {
         let sub = &input.sub;
         let store = self.ring_store(&sub.channel_uuid);
 
@@ -2924,6 +2926,9 @@ impl Messenger {
         } else {
             Some(store.take(subscriber))
         };
+        // Owed messages this take retired undelivered (push-depth clamp + ring
+        // eviction), since the previous take — the per-activation overflow count.
+        let dropped_this_take = take.as_ref().map(|t| t.dropped).unwrap_or(0);
         let new_rows: Vec<(Option<i64>, MessageEnvelope)> = take
             .map(|t| {
                 t.messages
@@ -2949,14 +2954,17 @@ impl Messenger {
         // owed messages remain past this take's push-depth window.
         let clamped_leftover = usize::from(store.has_deliverable(subscriber));
 
-        PortSnapshot {
-            port: input.port.clone(),
-            channel_address: sub.channel_address.clone(),
-            new_rows,
-            context,
-            drop_counter_snapshot: store.dropped_total(subscriber),
-            clamped_leftover,
-        }
+        (
+            PortSnapshot {
+                port: input.port.clone(),
+                channel_address: sub.channel_address.clone(),
+                new_rows,
+                context,
+                drop_counter_snapshot: store.dropped_total(subscriber),
+                clamped_leftover,
+            },
+            dropped_this_take,
+        )
     }
 
     /// Mark a set of pending-push rows delivered. Idempotent.
@@ -5125,6 +5133,153 @@ mod tests {
             snap[0].drop_counter_snapshot, 2,
             "two evicted-before-take messages are accountable drops"
         );
+    }
+
+    /// Counts alarm invocations for the ring-overflow noise-enactment tests.
+    #[derive(Default)]
+    struct CountingAlarmRouter {
+        alarms: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl WakeRouter for CountingAlarmRouter {
+        async fn deliver(
+            &self,
+            _key: &SubscriberEntryKind,
+            _subscriber: &ParticipantId,
+            _envelope: &MessageEnvelope,
+            _push_id: i64,
+            _seq: i64,
+        ) -> Result<bool, String> {
+            unreachable!("ring-backed WASM delivery never routes inline through deliver")
+        }
+        async fn deliver_ingress(
+            &self,
+            _key: &SubscriberEntryKind,
+            _subscriber: &ParticipantId,
+            _event: &ingress::Event,
+        ) -> Result<bool, String> {
+            unreachable!("ring-backed WASM delivery never routes through deliver_ingress")
+        }
+        fn spawn_eager_wake(&self, _key: &SubscriberEntryKind, _subscriber: &ParticipantId) {}
+        fn delivery_shape(&self, key: &SubscriberEntryKind) -> DeliveryShape {
+            crate::messaging::default_delivery_shape(key)
+        }
+        fn alarm(&self, _channel: &str, _subscriber: &ParticipantId) {
+            self.alarms
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn build_ring_wasm_messenger_with_alarm(
+        slug: &str,
+        channel: ChannelEntry,
+    ) -> (
+        Arc<Messenger>,
+        Arc<ChannelEntry>,
+        ParticipantId,
+        Arc<CountingAlarmRouter>,
+    ) {
+        let router = Arc::new(CountingAlarmRouter::default());
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
+            Arc::from("test"),
+            Arc::new(indexmap::IndexMap::new()),
+            router.clone() as Arc<dyn WakeRouter>,
+            config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+        (
+            messenger,
+            Arc::new(channel),
+            ParticipantId::for_wasm(slug),
+            router,
+        )
+    }
+
+    fn ring_input_noise(
+        channel: &ChannelEntry,
+        push_depth: Depth,
+        retain_depth: Depth,
+        noise: config::NoiseLevel,
+    ) -> WasmInputPort {
+        WasmInputPort {
+            port: "in".to_string(),
+            sub: config::ResolvedSubscription {
+                channel_uuid: channel.uuid,
+                channel_address: channel.address.clone(),
+                push_depth,
+                retain_depth,
+                noise,
+                wake_min: WakeMin::Normal,
+            },
+            amplification_mt: 1000,
+        }
+    }
+
+    /// Drive `push_depth`-1 overflow of two owed messages on a ring channel at
+    /// `noise`, returning the resolved drop counter and alarm count.
+    async fn ring_overflow_enactment(noise: config::NoiseLevel) -> (u64, u64, u64) {
+        let (messenger, channel, wasm_sub, router) = build_ring_wasm_messenger_with_alarm(
+            "ring-noise",
+            crate::messaging::testutils::ephemeral_channel_entry("ring-noise-ch", 8),
+        );
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 1, store::ring::Priming::Head);
+        let store = messenger.ring_store_for(&channel);
+        for i in 0..3 {
+            store.append(ring_envelope(
+                &channel.address,
+                ChannelScheme::Ephemeral,
+                &format!("n{i}"),
+            ));
+        }
+        let inputs = vec![ring_input_noise(
+            &channel,
+            Depth::Bounded(1),
+            Depth::Bounded(8),
+            noise,
+        )];
+        let snap = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("three owed, push_depth 1");
+        assert_eq!(snap[0].new_rows.len(), 1, "only the newest delivered");
+        (
+            messenger.drop_counter(&channel.address, &wasm_sub),
+            router.alarms.load(std::sync::atomic::Ordering::SeqCst),
+            snap[0].drop_counter_snapshot,
+        )
+    }
+
+    /// Silent ring overflow: the cursor still reports its raw drop to the guest,
+    /// but the noise ladder increments no counter and fires no alarm.
+    #[tokio::test]
+    async fn ring_overflow_silent_enacts_nothing() {
+        let (drop_counter, alarms, cursor_drops) =
+            ring_overflow_enactment(config::NoiseLevel::Silent).await;
+        assert_eq!(drop_counter, 0, "silent: no metered counter");
+        assert_eq!(alarms, 0, "silent: no alarm");
+        assert_eq!(cursor_drops, 2, "guest still sees the two raw cursor drops");
+    }
+
+    /// Metered ring overflow: the drop counter increments by the number of
+    /// dropped messages, no alarm.
+    #[tokio::test]
+    async fn ring_overflow_metered_increments_counter() {
+        let (drop_counter, alarms, _) = ring_overflow_enactment(config::NoiseLevel::Metered).await;
+        assert_eq!(drop_counter, 2, "metered: counter += dropped count");
+        assert_eq!(alarms, 0, "metered: no alarm");
+    }
+
+    /// Alarm ring overflow: the counter increments and the router alarm fires
+    /// once for the batch.
+    #[tokio::test]
+    async fn ring_overflow_alarm_increments_counter_and_fires_alarm() {
+        let (drop_counter, alarms, _) = ring_overflow_enactment(config::NoiseLevel::Alarm).await;
+        assert_eq!(drop_counter, 2, "alarm: counter += dropped count");
+        assert_eq!(alarms, 1, "alarm: one alarm fires for the overflowing take");
     }
 
     /// A mixed durable + ring inputs list: the durable port triggers on its DB

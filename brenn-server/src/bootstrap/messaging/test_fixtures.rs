@@ -95,6 +95,7 @@ pub(super) fn minimal_wasm_consumer() -> WasmConsumerConfigRaw {
         ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_subscribe_acl: vec![],
         local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],

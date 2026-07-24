@@ -199,23 +199,33 @@ impl AppPolicy {
             && Self::acl_covers(&self.acls.ephemeral_subscribe, channel)
     }
 
+    /// May this app still receive a delivery on a confined `local:` `channel`?
+    /// The `LocalSubscribe` transport grant + a covering `local_subscribe`
+    /// matcher. Same deliberate asymmetry as the ephemeral family: the gating
+    /// grant is `LocalSubscribe`, not `MessagingSubscribe`. `channel` is the
+    /// `local:`-stripped bare channel name (matcher values carry no scheme). No
+    /// dynamic-subscribe analogue.
+    pub fn allows_local_delivery(&self, channel: &str) -> bool {
+        self.grants.has(AppCapability::LocalSubscribe)
+            && Self::acl_covers(&self.acls.local_subscribe, channel)
+    }
+
     /// May this app still receive a delivery on webhook `endpoint`? The `Webhook`
-    /// transport grant + an exact `webhook` matcher, **without** `DynamicSubscribe`
-    /// (design §2.2).
+    /// transport grant + an exact `webhook` matcher, **without** `DynamicSubscribe`.
     pub fn allows_webhook_delivery(&self, endpoint: &str) -> bool {
         self.grants.has(AppCapability::Webhook) && self.webhook_acl_covers(endpoint)
     }
 
-    // --- Publish-side decisions (design §2.1): the send analogue of the
-    //     delivery family. Layer-1 grant AND a covering layer-2 matcher; an empty
-    //     matcher list is deny-by-default (`.any(...)` over an empty `Vec` is
-    //     `false`). These are publish analogues, so they deliberately do NOT carry
-    //     the `_delivery` suffix nor compose into `allows_channel_access`.
+    // --- Publish-side decisions: the send analogue of the delivery family.
+    //     Layer-1 grant AND a covering layer-2 matcher; an empty matcher list is
+    //     deny-by-default (`.any(...)` over an empty `Vec` is `false`). These are
+    //     publish analogues, so they deliberately do NOT carry the `_delivery`
+    //     suffix nor compose into `allows_channel_access`.
 
     /// May this app publish to `brenn:` `channel`? Requires the `MessagingPublish`
     /// grant **and** a covering `brenn_publish` matcher (`Exact`/`Prefix` via
     /// `ChannelMatcher::matches`). `channel` is the `brenn:`-stripped channel name,
-    /// matching how `allows_brenn_delivery` treats it (design §2.1, §2.2).
+    /// matching how `allows_brenn_delivery` treats it.
     pub fn allows_brenn_publish(&self, channel: &str) -> bool {
         self.grants.has(AppCapability::MessagingPublish)
             && Self::acl_covers(&self.acls.brenn_publish, channel)
@@ -244,7 +254,7 @@ impl AppPolicy {
     /// May this app publish to MQTT `client`? Requires the `MqttPublish` grant
     /// **and** a `mqtt_publish` matcher for the client. Client-scoped only — there
     /// is no topic dimension on the publish side (`MqttClientMatcher` carries no
-    /// topic; design §2.1, §2.4).
+    /// topic).
     pub fn allows_mqtt_publish(&self, client: &str) -> bool {
         self.grants.has(AppCapability::MqttPublish)
             && self.acls.mqtt_publish.iter().any(|m| m.client == client)
@@ -295,15 +305,9 @@ impl AppPolicy {
             // separately on the app's pwa_push config. A deliberate policy deny, not
             // a missing case.
             Some((ChannelScheme::PwaPush, _)) => false,
-            // local: is page-local — the surface kernel's router is its sole
-            // source of truth and the traffic never crosses the wire, so the
-            // server mediates no access to it and has none to grant. There is no
-            // bus history to read and nothing server-side to deliver. A
-            // deliberate policy deny, not a missing case: reaching a local:
-            // channel from outside the page takes an explicit bridge component
-            // (subscribe brenn:, republish local:), which is authorized on its
-            // brenn: side by the arm above.
-            Some((ChannelScheme::Local, _)) => false,
+            // `LocalSubscribe` is not LLM-authorable, so an LLM app's read of
+            // a `local:` address always denies.
+            Some((ChannelScheme::Local, channel)) => self.allows_local_delivery(channel),
             // Unclassifiable address — cannot classify, therefore cannot authorize.
             None => false,
         }
@@ -336,13 +340,18 @@ pub enum AppCapability {
     /// Hold a subscription to the `ephemeral:` bus. A distinct
     /// transport grant from `MessagingSubscribe`: an operator grants each
     /// delivery class explicitly. LLM-app-unauthorable in v1 (no ephemeral
-    /// delivery path to a conversation); `build_app_policy` boot-panics on it.
+    /// delivery path to a conversation).
     EphemeralSubscribe,
     /// Publish to a confined `local:` channel. A distinct transport grant from
     /// `MessagingPublish`/`EphemeralPublish`: each delivery class is gated
     /// separately. A `local:` channel is process-local and non-transportable,
     /// but a backend publisher still needs authorization to reach one.
     LocalPublish,
+    /// Hold a subscription to a confined `local:` channel. A distinct transport
+    /// grant from `MessagingSubscribe`/`EphemeralSubscribe`: each delivery class
+    /// is gated separately. LLM-app-unauthorable in v1 (no local delivery path
+    /// to a conversation).
+    LocalSubscribe,
     // external transports
     /// Publish to MQTT.
     MqttPublish,
@@ -420,6 +429,7 @@ mod tests {
         AppCapability::EphemeralPublish,
         AppCapability::EphemeralSubscribe,
         AppCapability::LocalPublish,
+        AppCapability::LocalSubscribe,
         AppCapability::MqttPublish,
         AppCapability::MqttSubscribe,
         AppCapability::Webhook,
@@ -443,6 +453,7 @@ mod tests {
             | AppCapability::EphemeralPublish
             | AppCapability::EphemeralSubscribe
             | AppCapability::LocalPublish
+            | AppCapability::LocalSubscribe
             | AppCapability::MqttPublish
             | AppCapability::MqttSubscribe
             | AppCapability::Webhook
@@ -501,10 +512,11 @@ mod tests {
         // subset). Pin every token so an accidental rename is caught.
         //
         // The WASM-host variants (`wasm_store`/`wasm_log`/`wasm_alert`/
-        // `wasm_config`), `integration`, and `ephemeral_subscribe` are
-        // deliberately *absent* from this table: they are not part of the LLM
-        // `grants` vocabulary. The WASM/integration caps and
-        // `ephemeral_subscribe` have no LLM enforcement point (no ephemeral
+        // `wasm_config`), `integration`, `ephemeral_subscribe`, and
+        // `local_subscribe` are deliberately *absent* from this table: they are
+        // not part of the LLM
+        // `grants` vocabulary. The WASM/integration caps and the two non-durable
+        // subscribe grants have no LLM enforcement point (no non-durable
         // delivery path to a conversation in v1, so the grant would be dead
         // config). They still
         // deserialize (the derive covers the whole enum); the LLM-authorable
@@ -798,6 +810,31 @@ mod tests {
         let scoped = policy(&[AppCapability::EphemeralSubscribe], acls);
         assert!(!scoped.allows_ephemeral_delivery("nope"));
         assert!(!scoped.allows_ephemeral_delivery("status.ready.extra"));
+    }
+
+    #[test]
+    fn local_delivery_requires_grant_and_matcher() {
+        let acls = AclSet {
+            local_subscribe: vec![
+                ChannelMatcher::Prefix("timer.".to_string()),
+                ChannelMatcher::Exact("tick".to_string()),
+            ],
+            ..AclSet::default()
+        };
+        let granted = policy(&[AppCapability::LocalSubscribe], acls.clone());
+        assert!(granted.allows_local_delivery("tick"));
+        assert!(granted.allows_local_delivery("timer.fire"));
+        assert!(granted.allows_channel_access("local:tick"));
+        // Deliberate asymmetry: neither the brenn nor the ephemeral subscribe
+        // grant authorizes confined delivery.
+        let wrong_grant = policy(&[AppCapability::EphemeralSubscribe], acls.clone());
+        assert!(!wrong_grant.allows_local_delivery("tick"));
+        assert!(!wrong_grant.allows_channel_access("local:tick"));
+        let no_matcher = policy(&[AppCapability::LocalSubscribe], AclSet::default());
+        assert!(!no_matcher.allows_local_delivery("tick"));
+        let scoped = policy(&[AppCapability::LocalSubscribe], acls);
+        assert!(!scoped.allows_local_delivery("nope"));
+        assert!(!scoped.allows_channel_access("local:nope"));
     }
 
     #[test]

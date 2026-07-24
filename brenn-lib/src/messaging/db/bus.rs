@@ -162,8 +162,39 @@ pub fn insert_message_with_pushes_in_tx(
     }
 }
 
+/// Seed `messaging_pending_pushes` rows for a newly-created subscriber from a
+/// set of already-retained messages, delivering the channel's retained tail as
+/// NEW when a durable queue comes into existence (attach is a delivery point).
+///
+/// Each row is `eager_wake` so the substrate wakes the subscriber on the seeded
+/// tail, and carries no deadline or release — the messages are already retained
+/// and immediately observable. `message_ids` is oldest-first (the tail order).
+///
+/// The caller is responsible for only ever calling this for a genuinely new
+/// queue (no pre-existing subscription registration): there is no
+/// `(message_id, target_subscriber)` uniqueness constraint, so a second call for
+/// the same subscriber would duplicate rows.
+pub fn seed_pending_pushes_for_messages(
+    conn: &Connection,
+    message_ids: &[i64],
+    subscriber: &ParticipantId,
+    app_slug: &str,
+) {
+    let now = format_ts_for_db(Utc::now());
+    for &message_id in message_ids {
+        conn.execute(
+            "INSERT INTO messaging_pending_pushes
+             (message_id, target_subscriber, target_app_slug, eager_wake,
+              delivery_deadline, release_after, created_at)
+             VALUES (?1, ?2, ?3, 1, NULL, NULL, ?4)",
+            rusqlite::params![message_id, subscriber.as_str(), app_slug, now],
+        )
+        .expect("messaging: seed pending push for new subscriber");
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Bus GC (design §2.5, §2.6)
+// Bus GC
 // ---------------------------------------------------------------------------
 
 /// Evict bus message bodies past the channel's reap frontier,

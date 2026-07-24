@@ -824,6 +824,7 @@ fn validate_wasm_consumer_slug_colliding_with_app_panics() {
         outputs: vec![],
         subscribe_acl: vec![],
         ephemeral_subscribe_acl: vec![],
+        local_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
         local_publish_acl: vec![],

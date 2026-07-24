@@ -133,11 +133,29 @@ fn wasm_consumer_ephemeral_input_without_acl_panics() {
     resolve(&[raw], &dir);
 }
 
-/// A backend `local:` input is not wired for WASM consumption yet (no local
-/// subscribe authorization vocabulary) → fail fast at boot.
+/// A WASM consumer subscribing to a confined `local:` channel resolves the input
+/// when `local_subscribe_acl` covers it — the mirror of the ephemeral case.
 #[test]
-#[should_panic(expected = "not yet wired")]
-fn wasm_consumer_local_input_rejected() {
+fn wasm_consumer_resolves_local_input_with_covering_acl() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    let entry = brenn_lib::messaging::testutils::local_channel_entry("scratch", 8);
+    let addr = entry.address.clone();
+    let dir = dir_of(vec![entry]);
+    let mut raw = minimal_wasm_consumer_raw("watcher", "/tmp/a.wasm", &addr);
+    raw.local_subscribe_acl = vec![ChannelMatcherRaw::Exact("scratch".to_string())];
+
+    let resolved = resolve(&[raw], &dir);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].inputs.len(), 1);
+    assert_eq!(resolved[0].inputs[0].sub.channel_address, addr);
+    assert!(resolved[0].policy.allows_local_delivery("scratch"));
+}
+
+/// A `local:` input with no covering `local_subscribe_acl` is silently-dead
+/// config — ring delivery is authorized only at boot — so it must fail fast.
+#[test]
+#[should_panic(expected = "not covered by local_subscribe_acl")]
+fn wasm_consumer_local_input_without_acl_panics() {
     let entry = brenn_lib::messaging::testutils::local_channel_entry("scratch", 8);
     let addr = entry.address.clone();
     let dir = dir_of(vec![entry]);
@@ -299,10 +317,44 @@ fn wasm_consumer_explicit_noise_on_pull_only_panics() {
     resolve(&raw, &dir);
 }
 
+/// Explicit `fatal` noise on a WASM subscription is rejected at boot — fatal is
+/// the surface-only kill rung and the backend overflow path has no kill.
+#[test]
+#[should_panic(expected = "fatal is surface-only")]
+fn wasm_consumer_explicit_fatal_noise_panics() {
+    let (dir, chan_addr) = make_dir_with_noise("brenn:fatal-explicit", NoiseLevel::Silent);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "consumer-fatal-x".to_string(),
+        component_path: "/tmp/fx.wasm".into(),
+        subscriptions: vec![WasmConsumerSubscriptionRaw {
+            push_depth: Some(Depth::Bounded(4)),
+            noise: Some(NoiseLevel::Fatal),
+            ..sub_raw(&chan_addr, "in")
+        }],
+        ..minimal_wasm_consumer()
+    }];
+    resolve(&raw, &dir);
+}
+
+/// `fatal` inherited from the channel (no per-sub override) is rejected at boot
+/// too — the resolved noise is what matters, not where it came from.
+#[test]
+#[should_panic(expected = "fatal is surface-only")]
+fn wasm_consumer_inherited_fatal_noise_panics() {
+    let (dir, chan_addr) = make_dir_with_noise("brenn:fatal-inherited", NoiseLevel::Fatal);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "consumer-fatal-i".to_string(),
+        component_path: "/tmp/fi.wasm".into(),
+        subscriptions: vec![sub_raw(&chan_addr, "in")],
+        ..minimal_wasm_consumer()
+    }];
+    resolve(&raw, &dir);
+}
+
 /// Any explicit `wake_min` on a WASM subscription is a config error, even on a
 /// push-enabled sub — WASM consumers are always delivered eagerly, so the knob
 /// does nothing; the error points at `push_depth = 0` as the honest pull-only
-/// alternative (design §5).
+/// alternative.
 #[test]
 #[should_panic(expected = "always delivered eagerly")]
 fn wasm_consumer_explicit_wake_min_panics() {

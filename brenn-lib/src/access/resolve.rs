@@ -93,6 +93,12 @@ pub fn build_app_policy(
                 "app {app_slug:?}: grant {cap:?} is not authorable on an LLM app's `grants` \
                  (no ephemeral delivery path to a conversation in v1)",
             ),
+            // No delivery path carries confined `local:` traffic to a
+            // conversation in v1, so the grant would be dead config.
+            AppCapability::LocalSubscribe => panic!(
+                "app {app_slug:?}: grant {cap:?} is not authorable on an LLM app's `grants` \
+                 (no local delivery path to a conversation in v1)",
+            ),
             AppCapability::MessagingPublish
             | AppCapability::MessagingSubscribe
             | AppCapability::DynamicSubscribe
@@ -170,6 +176,7 @@ pub fn build_app_policy(
             .iter()
             .map(|m| resolve_channel(&owner, "local_publish", m))
             .collect(),
+        local_subscribe: Vec::new(),
         webhook: acl
             .webhook
             .iter()
@@ -269,6 +276,7 @@ pub fn build_wasm_policy(
         publish: publish_acl,
         ephemeral_publish: ephemeral_publish_acl,
         local_publish: local_publish_acl,
+        local_subscribe: local_subscribe_acl,
         mqtt_publish: mqtt_publish_acl,
         mqtt_subscribe: mqtt_subscribe_acl,
         webhook: webhook_acl,
@@ -343,6 +351,11 @@ pub fn build_wasm_policy(
     if !ephemeral_subscribe_acl.is_empty() {
         grant_set.insert(AppCapability::EphemeralSubscribe);
     }
+    // No `WasmGrant` maps to `LocalSubscribe`; the non-empty ACL is the
+    // authorization signal.
+    if !local_subscribe_acl.is_empty() {
+        grant_set.insert(AppCapability::LocalSubscribe);
+    }
 
     let owner = format!("wasm consumer {slug:?}");
     let acls = AclSet {
@@ -365,6 +378,10 @@ pub fn build_wasm_policy(
         local_publish: local_publish_acl
             .iter()
             .map(|m| resolve_channel(&owner, "local_publish_acl", m))
+            .collect(),
+        local_subscribe: local_subscribe_acl
+            .iter()
+            .map(|m| resolve_channel(&owner, "local_subscribe_acl", m))
             .collect(),
         // MQTT publish ACL: the same `client`-keyed `MqttClientMatcher` the LLM
         // side resolves into. Charset-validate the client slug here; the
@@ -996,6 +1013,40 @@ mod tests {
         assert!(!policy.has_grant(AppCapability::EphemeralSubscribe));
         assert!(policy.acls.ephemeral_subscribe.is_empty());
         assert!(!policy.allows_ephemeral_delivery("sensors"));
+    }
+
+    #[test]
+    fn wasm_local_subscribe_acl_derives_grant_and_resolves() {
+        let loc_acl = [ChannelMatcherRaw::Exact("tick".to_string())];
+        let policy = build_wasm_policy(
+            "ticker",
+            [],
+            WasmAclsRaw {
+                local_subscribe: &loc_acl,
+                ..Default::default()
+            },
+        );
+        assert!(policy.has_grant(AppCapability::LocalSubscribe));
+        assert!(policy.allows_local_delivery("tick"));
+        assert!(!policy.allows_local_delivery("other"));
+        assert!(policy.allows_channel_access("local:tick"));
+        assert!(!policy.allows_channel_access("local:other"));
+    }
+
+    #[test]
+    fn wasm_empty_local_subscribe_acl_holds_no_grant() {
+        let policy = build_wasm_policy("watcher", [], WasmAclsRaw::default());
+        assert!(!policy.has_grant(AppCapability::LocalSubscribe));
+        assert!(policy.acls.local_subscribe.is_empty());
+        assert!(!policy.allows_local_delivery("tick"));
+        assert!(!policy.allows_channel_access("local:tick"));
+    }
+
+    #[test]
+    #[should_panic(expected = "not authorable on an LLM app")]
+    fn local_subscribe_grant_token_in_llm_grants_panics() {
+        let grants = vec![AppCapability::LocalSubscribe];
+        build_app_policy("home", &grants, &AppAclRaw::default(), &clients(&[]));
     }
 
     #[test]

@@ -488,6 +488,15 @@ pub struct WasmConsumerConfigRaw {
     /// reads the subscriber cursor directly and never re-runs a delivery ACL gate.
     #[serde(default)]
     pub ephemeral_subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
+    /// `local:` (confined) channels this component may hold a (static) input on.
+    /// Same flat shape as `ephemeral_subscribe_acl`, scoped to the `local:`
+    /// scheme (matchers are scheme-stripped names). Non-empty derives the
+    /// `LocalSubscribe` transport grant; empty means deny-by-default. Like the
+    /// ephemeral case, a confined input's authorization is decided here at boot —
+    /// ring delivery reads the subscriber cursor directly and never re-runs a
+    /// delivery ACL gate.
+    #[serde(default)]
+    pub local_subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Layer-2 publish ACL: channel matchers narrowing which `brenn:` channels this
     /// component's output ports may publish to. Same flat-`Vec` shape as
     /// `subscribe_acl`; deny-by-default when empty.
@@ -610,6 +619,7 @@ impl WasmConsumerConfigRaw {
             outputs: vec![],
             subscribe_acl: vec![],
             ephemeral_subscribe_acl: vec![],
+            local_subscribe_acl: vec![],
             publish_acl: vec![],
             ephemeral_publish_acl: vec![],
             local_publish_acl: vec![],
@@ -1676,6 +1686,10 @@ pub enum SubscribeError {
     /// overflow path, so a backend subscription that resolves to it — directly or
     /// by inheriting a `fatal` channel/global default — is rejected. A `fatal`
     /// channel default is legal as long as no backend subscription inherits it.
+    ///
+    /// This variant covers app/mqtt/webhook subscriptions. WASM consumer
+    /// subscriptions reject `fatal` separately at boot; the two sites enforce
+    /// the same rule and must stay in step.
     FatalNoise { channel_address: String },
 }
 
@@ -1752,7 +1766,7 @@ pub fn resolve_subscription_params(
 
     // Noise: check raw presence BEFORE collapsing into inheritance, so an
     // explicitly-set noise on a pull-only sub is an error but an inherited
-    // noise on a pull-only sub is not (design §2.2).
+    // noise on a pull-only sub is not.
     if raw.noise.is_some() && resolved_push_depth == Depth::Bounded(0) {
         return Err(SubscribeError::NoiseOnPullOnly {
             channel_address: raw.channel_address.clone(),
@@ -1761,10 +1775,9 @@ pub fn resolve_subscription_params(
     let resolved_noise = raw.noise.unwrap_or(rung.noise);
 
     // `fatal` is the surface-only kill rung; a backend subscription can never
-    // enact it (the backend overflow path has no kill). Reject it here — the one
-    // place every backend subscription's noise resolves — so a `fatal` that
-    // reaches the overflow path is impossible by construction. Directly-set or
-    // inherited both land on `resolved_noise`, so both are caught.
+    // enact it (the backend overflow path has no kill). Reject it here for
+    // app/mqtt/webhook subscriptions; WASM consumers reject `fatal` separately
+    // at boot — the two sites must stay in step.
     if resolved_noise == NoiseLevel::Fatal {
         return Err(SubscribeError::FatalNoise {
             channel_address: raw.channel_address.clone(),

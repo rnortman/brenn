@@ -26,8 +26,8 @@ pub use budget::{BudgetDecrement, decrement_send_budget, read_send_budget, reset
 
 mod bootstrap;
 pub use bootstrap::{
-    load_channels_by_uuids, mirror_dynamic_subscriptions, prune_dropped_dynamic_subscriptions,
-    rebuild_subscriptions, upsert_channels,
+    load_channels_by_uuids, load_subscription_keys, mirror_dynamic_subscriptions,
+    prune_dropped_dynamic_subscriptions, rebuild_subscriptions, upsert_channels,
 };
 
 mod dynamic;
@@ -66,8 +66,8 @@ pub use bus::{
     load_confirm_pending_pushes, load_envelope_by_uuid, load_pending_pushes_for_channel,
     load_push_window, load_pushes_by_ids, load_released_push_window_rows,
     lookup_message_for_authorship, mark_pending_pushes_delivered, pending_push_exists,
-    release_due_pushes, stamp_confirm_pending, unclaim_confirm_pending_pushes,
-    unclaim_pending_pushes, update_message_and_pending_pushes,
+    release_due_pushes, seed_pending_pushes_for_messages, stamp_confirm_pending,
+    unclaim_confirm_pending_pushes, unclaim_pending_pushes, update_message_and_pending_pushes,
 };
 
 mod deferral;
