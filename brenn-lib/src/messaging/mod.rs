@@ -33,7 +33,7 @@ pub mod testutils;
 #[cfg(test)]
 pub(super) mod test_support;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -1150,36 +1150,8 @@ pub trait WakeRouter: Send + Sync + 'static {
 // Messenger
 // ---------------------------------------------------------------------------
 
-/// Key for per-subscriber push-window tracking: `(channel_address, subscriber_id_str)`.
+/// Key for per-subscriber drop-counter tracking: `(channel_address, subscriber_id_str)`.
 type PushWindowKey = (String, String);
-
-/// Parameters common to both `record_push_and_check_overflow` and
-/// `record_push_batch_and_check_overflow`. Groups the six shared arguments
-/// to eliminate the `#[allow(clippy::too_many_arguments)]` suppressor and
-/// reduce arg-swap risk between same-typed `&str` parameters.
-pub(crate) struct PushRegistration<'a> {
-    pub(crate) channel: &'a str,
-    pub(crate) channel_uuid: uuid::Uuid,
-    pub(crate) app_slug: &'a str,
-    pub(crate) subscriber: &'a ParticipantId,
-    pub(crate) push_depth: config::Depth,
-    pub(crate) noise: config::NoiseLevel,
-}
-
-/// Per-subscriber push window: ordered deque of live push_ids (oldest first)
-/// plus a `seeded` flag that records whether the deque has been initialised
-/// from the DB on first touch after boot.
-///
-/// `seeded = false` means the key has never been touched in this process;
-/// the deque is empty regardless of what the DB holds. On first touch the
-/// DB is queried once and `seeded` is set to `true`. The seeded/empty state
-/// (`seeded = true`, `ids.is_empty()`) is distinguishable from the never-seeded
-/// state (`seeded = false`), which is necessary because the deque can be
-/// legitimately empty after seed-then-overflow.
-pub(super) struct PushWindow {
-    pub(super) seeded: bool,
-    pub(super) ids: VecDeque<i64>,
-}
 
 /// The messaging service. Owns the directory, the `WakeRouter`, and the
 /// kick channels for the deferred-delivery / deadline tasks.
@@ -1208,24 +1180,16 @@ pub struct Messenger {
     pub(crate) router: Arc<dyn WakeRouter>,
     pub(crate) defaults: MessagingGlobalConfig,
     pub(crate) dispatch_kick_notify: Arc<tokio::sync::Notify>,
-    /// In-memory push-window tracking for bounded-`push_depth` subscribers.
-    ///
-    /// Maps `(channel_address, subscriber_id_str)` → per-subscriber push window.
-    ///
-    /// Each entry holds a `PushWindow { seeded, ids }`. The deque is ordered
-    /// oldest-first; its capacity is the subscriber's `push_depth`. Unbounded
-    /// subscribers are never present. On first touch after boot the DB is
-    /// queried once to seed the deque (`PushWindow::seeded` guards the one-shot).
-    ///
-    /// Mutated only under the `Messenger` async context. The outer `Mutex` is
-    /// a sync mutex (not async) because all publish operations already hold the
-    /// SQLite mutex; the push-window update is a brief in-memory operation.
-    pub(super) push_windows: Mutex<HashMap<PushWindowKey, PushWindow>>,
     /// Monotonic per-`(channel, subscriber)` overflow drop counter, incremented
-    /// on push-depth-overflow for `metered` and `alarm` noise levels.
+    /// on push-depth-overflow for `metered` and `alarm` noise levels — the
+    /// substrate's telemetry sink, enacted in [`Messenger::enact_overflow_noise`].
     ///
-    /// Separate from `push_windows`: the deque tracks *which* push-claim ids
-    /// are live; this counter records *how many times* an overflow occurred.
+    /// Records *how many times* an overflow occurred, not *which* ids were
+    /// retired (push-window tracking lives in [`DbStore`](store::DbStore)).
+    ///
+    /// TODO(substrate-drop-counters-into-store): this map is the last piece of
+    /// per-subscriber overflow accounting still held channel-agnostically on the
+    /// `Messenger` rather than by the owning store.
     pub(crate) drop_counters: Mutex<HashMap<PushWindowKey, u64>>,
     /// Count of `load_activation_snapshot` invocations. Monotonically increasing.
     /// Used in tests to assert exactly one subscriber-wide scan per drain step
@@ -1241,10 +1205,19 @@ pub struct Messenger {
     /// UUID. Empty on a `Messenger` with no `ephemeral:`/`local:` channels; boot
     /// installs the config-resolved set via [`Messenger::with_ring_stores`].
     ///
-    /// The durable half of the same registry needs no map: a `DbStore` is a
-    /// handle over the shared connection, minted from the channel entry on
-    /// demand in [`Messenger::store_for`].
+    /// The durable half of the same registry lives in [`Messenger::db_stores`]:
+    /// a durable channel's messages sit in the database, but its store is still
+    /// constructed once per channel and reused.
     ring_stores: Arc<store::RingStores>,
+    /// Durable channels' retention stores, one per channel UUID, constructed on
+    /// first request and reused for the process lifetime.
+    ///
+    /// Per-channel in-memory delivery state a durable store comes to hold must
+    /// live on a single instance. This lazy cache gives that single-instance
+    /// guarantee without a boot build pass, so a runtime-created durable
+    /// channel (an `mqtt:` topic-filter) is covered on first access like a
+    /// config channel.
+    db_stores: Mutex<HashMap<Uuid, Arc<store::DbStore>>>,
     /// Durable send budgets for surface principals, keyed by the principal's two
     /// grains: `(slug, None)` is the surface's own kernel identity, `(slug,
     /// Some(instance))` is one declared component instance on it. Installed
@@ -1466,11 +1439,11 @@ impl Messenger {
             router,
             defaults,
             dispatch_kick_notify: Arc::new(tokio::sync::Notify::new()),
-            push_windows: Mutex::new(HashMap::<PushWindowKey, PushWindow>::new()),
             drop_counters: Mutex::new(HashMap::<PushWindowKey, u64>::new()),
             pending_bus_pushes_scan_count: AtomicU64::new(0),
             ephemeral_bus,
             ring_stores,
+            db_stores: Mutex::new(HashMap::new()),
             surface_send_budgets: HashMap::new(),
             send_rate_buckets: Mutex::new(HashMap::new()),
             publish_rate_limited: Mutex::new(HashMap::new()),
@@ -1674,8 +1647,10 @@ impl Messenger {
     /// between publish and delivery.
     ///
     /// The channel's capabilities pick the implementation, once: a durable
-    /// channel gets a `DbStore` handle over the shared connection, a non-durable
-    /// one gets the process's ring for that channel. Callers hold
+    /// channel gets its `DbStore` handle over the shared connection, a
+    /// non-durable one gets the process's ring for that channel. Each channel's
+    /// store is constructed once and reused — the durable ones cached lazily in
+    /// [`Messenger::db_stores`], the non-durable ones built at boot. Callers hold
     /// `Arc<dyn RetentionStore>` and never re-decide the class.
     ///
     /// # Panics
@@ -1685,12 +1660,7 @@ impl Messenger {
     /// means the two halves of the registry disagree about which channels exist.
     pub fn store_for(&self, entry: &ChannelEntry) -> Arc<dyn store::RetentionStore> {
         if entry.capabilities().durable {
-            return Arc::new(store::DbStore::new(
-                self.db.clone(),
-                entry.uuid,
-                entry.address.clone(),
-                entry.resolved_channel.retain_depth,
-            ));
+            return self.db_store_for(entry);
         }
         self.ring_stores
             .get(&entry.uuid)
@@ -1702,6 +1672,50 @@ impl Messenger {
                 )
             })
             .clone()
+    }
+
+    /// The concrete [`DbStore`](store::DbStore) for a durable channel,
+    /// constructed once and cached in [`Messenger::db_stores`] and reused. The
+    /// concrete type (not `Arc<dyn RetentionStore>`) is needed by callers that
+    /// reach the store's inherent push-window overflow methods, which take the
+    /// caller's held SQLite connection and so cannot be async trait methods.
+    ///
+    /// # Panics
+    ///
+    /// If `entry` is a non-durable channel — its store is a `RingStore`.
+    pub(crate) fn db_store_for(&self, entry: &ChannelEntry) -> Arc<store::DbStore> {
+        assert!(
+            entry.capabilities().durable,
+            "db_store_for called for non-durable channel {:?}",
+            entry.address
+        );
+        let mut db_stores = self.db_stores.lock().expect("db_stores poisoned");
+        db_stores
+            .entry(entry.uuid)
+            .or_insert_with(|| {
+                Arc::new(store::DbStore::new(
+                    self.db.clone(),
+                    entry.uuid,
+                    entry.address.clone(),
+                    entry.resolved_channel.retain_depth,
+                ))
+            })
+            .clone()
+    }
+
+    /// [`db_store_for`](Self::db_store_for) resolved from a channel address.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel, or resolves to a non-durable
+    /// one.
+    pub(crate) fn db_store_for_address(&self, channel_address: &str) -> Arc<store::DbStore> {
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: db store requested for channel {channel_address:?} not in the directory"
+            )
+        });
+        self.db_store_for(&entry)
     }
 
     /// One sender's parked (deferred) messages on `channel_address`, soonest
@@ -1939,11 +1953,8 @@ impl Messenger {
             )
         });
         self.store_for(&entry).detach(subscriber).await;
+        // The drop counter is the substrate's telemetry sink, cleared here.
         let key = (entry.address.clone(), subscriber.as_str().to_string());
-        self.push_windows
-            .lock()
-            .expect("push_windows poisoned")
-            .remove(&key);
         self.drop_counters
             .lock()
             .expect("drop_counters poisoned")
@@ -2175,240 +2186,6 @@ impl Messenger {
         if noise == config::NoiseLevel::Alarm {
             self.router.alarm(channel, subscriber);
         }
-    }
-
-    /// Register a newly-created push-claim id into the in-memory push window
-    /// for a bounded-`push_depth` subscriber. If the window is full, removes
-    /// and returns the oldest push_id to be retired; also records the overflow
-    /// and fires the configured noise signal. Returns the push_id to retire
-    /// (if any — `None` when the window has capacity or the subscriber is
-    /// unbounded).
-    ///
-    /// On first touch after boot the deque is seeded from the DB (lazy,
-    /// one-shot per key): pre-existing undelivered non-parked push rows are
-    /// loaded so the bound is enforced immediately rather than waiting for the
-    /// GC backstop pass (~45 min post-boot).
-    ///
-    /// For released parked rows (`register_released_pushes`), the caller may
-    /// pass an id that is already present in the freshly-seeded deque. In that
-    /// case `push_id` is skipped (the seed already counted it); no double-count.
-    ///
-    /// Must be called *after* the push row has been inserted into the DB and
-    /// its `push_id` is known. The caller is responsible for deleting the
-    /// returned push_id from `messaging_pending_pushes`.
-    ///
-    /// `conn` — the already-held SQLite connection; used for the one-shot seed
-    /// load. Must not be `None` for the first call on a given key.
-    pub(crate) fn record_push_and_check_overflow(
-        &self,
-        reg: &PushRegistration<'_>,
-        push_id: i64,
-        conn: &rusqlite::Connection,
-    ) -> Option<i64> {
-        let PushRegistration {
-            channel,
-            channel_uuid,
-            app_slug,
-            subscriber,
-            push_depth,
-            noise,
-        } = reg;
-        let channel_uuid = *channel_uuid;
-        let depth = match push_depth {
-            config::Depth::Unbounded => return None, // never tracked, never overflows
-            config::Depth::Bounded(0) => {
-                // Bounded(0) subscribers never get push rows; this code should
-                // not be reached for them — panic if it is (structural bug).
-                panic!(
-                    "record_push_and_check_overflow called for Bounded(0) subscriber \
-                     on channel {channel:?} — Bounded(0) subscribers never get push rows"
-                );
-            }
-            config::Depth::Bounded(n) => *n as usize,
-        };
-
-        let key = (channel.to_string(), subscriber.as_str().to_string());
-        let retired_id = {
-            let mut windows = self.push_windows.lock().expect("push_windows poisoned");
-            let window = windows.entry(key.clone()).or_insert(PushWindow {
-                seeded: false,
-                ids: VecDeque::new(),
-            });
-
-            // Lazy first-touch seed: load pre-existing rows from DB exactly once.
-            // Excludes `push_id` itself so the seed captures rows that existed
-            // before this publish, not the just-inserted new row.
-            if !window.seeded {
-                let existing =
-                    db::load_push_window(conn, channel_uuid, app_slug, subscriber, push_id);
-                for id in existing {
-                    window.ids.push_back(id);
-                }
-                // Truncate to push_depth in case the DB drifted past bound before
-                // this boot (backstop hadn't run). Seed is side-effect-free on the DB.
-                let discarded = window.ids.len().saturating_sub(depth);
-                if discarded > 0 {
-                    tracing::warn!(
-                        channel = channel,
-                        subscriber = subscriber.as_str(),
-                        push_depth = depth,
-                        found_in_db = window.ids.len(),
-                        discarded_from_window = discarded,
-                        "push window seed: DB has more rows than push_depth (backstop hadn't run); \
-                         oldest {discarded} ids discarded from in-memory window (GC backstop will \
-                         clean DB rows within ~1 hour)"
-                    );
-                    while window.ids.len() > depth {
-                        window.ids.pop_front();
-                    }
-                }
-                window.seeded = true;
-            }
-
-            // For released parked rows: if the id is already present (seed counted
-            // it), skip rather than double-count. The membership check is valid here
-            // because we are still under the push_windows lock and the seed just ran
-            // (or already ran), so no concurrent truncation can race this check.
-            // O(n) on `push_depth`, which is always a small bounded integer in
-            // practice — a linear scan is acceptable here.
-            if window.ids.contains(&push_id) {
-                return None; // already counted by seed
-            }
-
-            window.ids.push_back(push_id);
-
-            if window.ids.len() <= depth {
-                return None; // window has capacity — no overflow
-            }
-
-            // Window is full: retire the oldest push-claim.
-            window.ids.pop_front().expect("deque non-empty after push")
-            // `windows` lock released here before acquiring `drop_counters`.
-        };
-
-        // `push_windows` lock is released above; safe to acquire `drop_counters`.
-        self.enact_overflow_noise(channel, subscriber, *noise, 1);
-
-        Some(retired_id)
-    }
-
-    /// Register a batch of just-released parked push ids for a single
-    /// `(channel, subscriber)` key into the in-memory push window.
-    ///
-    /// Unlike calling `record_push_and_check_overflow` once per id, this
-    /// function handles the whole batch atomically under one lock acquisition:
-    /// it seeds the deque exactly once, appends only the ids not already present
-    /// in the freshly-seeded deque, then trims the front to `push_depth` in one
-    /// pass — collecting all retired ids for the caller to delete from DB.
-    ///
-    /// This is necessary because processing multiple released ids for the same
-    /// key one-at-a-time via `record_push_and_check_overflow` causes data loss:
-    /// an id evicted by overflow in iteration N is invisible to the `contains`
-    /// guard in iteration N+1, so it gets re-added and another live id is
-    /// evicted — eventually all N released ids are deleted from the DB.
-    ///
-    /// Returns `Vec<i64>` of retired ids the caller must `delete_pending_push_by_id`.
-    /// Returns empty if the subscriber is `Unbounded` (no tracking).
-    ///
-    /// `push_ids` must all belong to the same `(channel, subscriber)` key.
-    /// The noise / drop-counter / alarm are fired once per *overflow event*
-    /// (i.e. once per retired id), not once per batch.
-    pub(crate) fn record_push_batch_and_check_overflow(
-        &self,
-        reg: &PushRegistration<'_>,
-        push_ids: &[i64],
-        conn: &rusqlite::Connection,
-    ) -> Vec<i64> {
-        let PushRegistration {
-            channel,
-            channel_uuid,
-            app_slug,
-            subscriber,
-            push_depth,
-            noise,
-        } = reg;
-        let channel_uuid = *channel_uuid;
-
-        if push_ids.is_empty() {
-            return vec![];
-        }
-        let depth = match push_depth {
-            config::Depth::Unbounded => return vec![], // never tracked
-            config::Depth::Bounded(0) => panic!(
-                "record_push_batch_and_check_overflow called for Bounded(0) subscriber \
-                 on channel {channel:?} — Bounded(0) subscribers never get push rows"
-            ),
-            config::Depth::Bounded(n) => *n as usize,
-        };
-
-        let key = (channel.to_string(), subscriber.as_str().to_string());
-        let retired_ids: Vec<i64> = {
-            let mut windows = self.push_windows.lock().expect("push_windows poisoned");
-            let window = windows.entry(key.clone()).or_insert(PushWindow {
-                seeded: false,
-                ids: VecDeque::new(),
-            });
-
-            // Seed exactly once: use any id from the batch as the exclusion id.
-            // The seed query already sees all released rows (release_after IS NULL),
-            // so any of these ids would be seen by the seed; excluding one avoids
-            // double-counting that one via the contains-guard below.
-            // We exclude the first id in the batch; the rest are also excluded
-            // if already in the freshly-seeded deque by the contains check below.
-            if !window.seeded {
-                // Pass push_ids[0] as the exclude id — the seed will not include it.
-                // The remaining ids in push_ids may be returned by the seed (if they
-                // were already released before this call — possible when all were
-                // released in the same `release_due_pushes` pass and the seed query
-                // runs after).
-                let existing =
-                    db::load_push_window(conn, channel_uuid, app_slug, subscriber, push_ids[0]);
-                for id in existing {
-                    window.ids.push_back(id);
-                }
-                let discarded = window.ids.len().saturating_sub(depth);
-                if discarded > 0 {
-                    tracing::warn!(
-                        channel = channel,
-                        subscriber = subscriber.as_str(),
-                        push_depth = depth,
-                        found_in_db = window.ids.len(),
-                        discarded_from_window = discarded,
-                        "push window seed: DB has more rows than push_depth (backstop hadn't run); \
-                         oldest {discarded} ids discarded from in-memory window (GC backstop will \
-                         clean DB rows within ~1 hour)"
-                    );
-                    while window.ids.len() > depth {
-                        window.ids.pop_front();
-                    }
-                }
-                window.seeded = true;
-            }
-
-            // Append each id from the batch that is not already in the deque.
-            // After seeding (above), the deque contains the authoritative snapshot
-            // of pre-existing rows. Any batch id present was already counted by seed;
-            // any batch id absent must be added exactly once.
-            // All additions happen before any trimming so that eviction-by-trim does
-            // not cause a later id in the batch to re-add an earlier one (the
-            // correctness-1 bug: per-row calls allow evicted ids to be re-added).
-            for &id in push_ids {
-                if !window.ids.contains(&id) {
-                    window.ids.push_back(id);
-                }
-            }
-
-            // Trim to push_depth in one pass, collecting all retired ids.
-            let mut retired = Vec::new();
-            while window.ids.len() > depth {
-                retired.push(window.ids.pop_front().expect("deque non-empty during trim"));
-            }
-            retired
-        };
-
-        self.enact_overflow_noise(channel, subscriber, *noise, retired_ids.len() as u64);
-
-        retired_ids
     }
 
     /// **System-wide** directory dump — every channel in the process, NOT
@@ -3082,18 +2859,6 @@ impl Messenger {
 
         tx.commit()
             .unwrap_or_else(|e| panic!("record_wasm_activation_failure: commit tx: {e}"));
-    }
-}
-
-#[cfg(test)]
-impl Messenger {
-    /// Test-only: returns `true` if no push windows have been touched since boot.
-    /// Used to assert that unbounded subscribers never create window entries.
-    pub(crate) fn push_windows_is_empty(&self) -> bool {
-        self.push_windows
-            .lock()
-            .expect("push_windows poisoned")
-            .is_empty()
     }
 }
 
@@ -3992,6 +3757,30 @@ mod tests {
         let durable_store = messenger.store_for(&durable);
         assert!(durable_store.capabilities().durable);
         assert_eq!(durable_store.channel_uuid(), durable.uuid);
+
+        let durable_store_again = messenger.store_for(&durable);
+        assert!(
+            Arc::ptr_eq(&durable_store, &durable_store_again),
+            "a durable channel's store is cached, not re-minted per call"
+        );
+
+        // Every entry point onto a durable channel's store lands on the one
+        // instance, so the publish path (`db_store_for`) and the deliver-after
+        // release path (`db_store_for_address`) share one push window rather
+        // than each enforcing the depth bound against its own deque.
+        let by_entry = messenger.db_store_for(&durable);
+        let by_address = messenger.db_store_for_address(&durable.address);
+        assert!(
+            Arc::ptr_eq(&by_entry, &by_address),
+            "resolving a store by address must reach the same instance as by entry"
+        );
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&durable_store) as *const store::DbStore,
+                Arc::as_ptr(&by_entry),
+            ),
+            "the trait-object handle is the same instance the concrete lookups return"
+        );
 
         let ring_store = messenger.store_for(&ephemeral);
         assert!(!ring_store.capabilities().durable);
@@ -5034,15 +4823,9 @@ mod tests {
         ));
         assert!(messenger.ring_store_for(&channel).is_attached(&wasm_sub));
 
-        // Plant the in-memory delivery state the durable path would leave.
+        // Plant the substrate's telemetry drop counter for this subscriber
+        // (ring channels have no push window to plant).
         let key = (channel.address.clone(), wasm_sub.as_str().to_string());
-        messenger.push_windows.lock().unwrap().insert(
-            key.clone(),
-            PushWindow {
-                seeded: true,
-                ids: VecDeque::new(),
-            },
-        );
         messenger
             .drop_counters
             .lock()
@@ -5054,7 +4837,6 @@ mod tests {
             .await;
 
         assert!(!messenger.ring_store_for(&channel).is_attached(&wasm_sub));
-        assert!(!messenger.push_windows.lock().unwrap().contains_key(&key));
         assert!(!messenger.drop_counters.lock().unwrap().contains_key(&key));
     }
 

@@ -8,7 +8,8 @@
 //! Contents survive a restart, which is the only behavioural difference from
 //! [`RingStore`](super::RingStore) that the contract admits.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -24,11 +25,41 @@ use crate::messaging::db::{self, PendingPushInsert};
 
 use super::{
     Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage,
-    Parked, Priming, Released, ResumeCursor, RetentionStore, StoreReplay, TargetRecord,
+    Parked, Priming, Released, ResumeCursor, RetentionStore, StoreReplay, StoreRetained,
+    TargetRecord,
 };
 
+fn store_retained((seq, envelope): (i64, MessageEnvelope)) -> StoreRetained {
+    StoreRetained {
+        seq: u64::try_from(seq).expect("messaging: negative retained_seq"),
+        message: Arc::new(envelope),
+    }
+}
+
+/// Per-subscriber push window: ordered deque of live push_ids (oldest first)
+/// plus a `seeded` flag that records whether the deque has been initialised
+/// from the DB on first touch after boot.
+///
+/// `seeded = false` means the key has never been touched in this process; the
+/// deque is empty regardless of what the DB holds. On first touch the DB is
+/// queried once and `seeded` is set to `true`. The seeded/empty state
+/// (`seeded = true`, `ids.is_empty()`) is distinguishable from the never-seeded
+/// state, which is necessary because the deque can be legitimately empty after
+/// seed-then-overflow.
+struct PushWindow {
+    seeded: bool,
+    ids: VecDeque<i64>,
+}
+
+/// Parameters a caller supplies to the push-window overflow retirement methods.
+/// The channel is the store's own; only the per-subscriber knobs vary per call.
+pub(crate) struct PushRetireParams<'a> {
+    pub(crate) app_slug: &'a str,
+    pub(crate) subscriber: &'a ParticipantId,
+    pub(crate) push_depth: Depth,
+}
+
 /// The durable retention store for one channel.
-#[derive(Debug)]
 pub struct DbStore {
     db: Db,
     channel_uuid: Uuid,
@@ -39,6 +70,27 @@ pub struct DbStore {
     /// `Unbounded` is a legitimate durable choice and lifts the deferred cap
     /// with it.
     deferred_cap: Depth,
+    /// In-memory push-window tracking for bounded-`push_depth` subscribers on
+    /// this channel, keyed by subscriber id. Each entry is a deque of live
+    /// push-claim ids (oldest first) whose capacity is the subscriber's
+    /// `push_depth`; unbounded subscribers are never present. Mutated only while
+    /// the caller holds the SQLite connection (the overflow methods take it), so
+    /// the deque update is a brief in-memory operation under a sync mutex.
+    push_windows: Mutex<HashMap<String, PushWindow>>,
+    /// The channel's resume epoch, read from its row on first use. Immutable for
+    /// the row's lifetime — it is minted with the row and dies with it, and no
+    /// runtime path deletes a channel row — so one read serves every resume.
+    resume_epoch: OnceLock<Uuid>,
+}
+
+impl std::fmt::Debug for DbStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbStore")
+            .field("channel_uuid", &self.channel_uuid)
+            .field("address", &self.address)
+            .field("deferred_cap", &self.deferred_cap)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DbStore {
@@ -53,7 +105,186 @@ impl DbStore {
             channel_uuid,
             address: address.into(),
             deferred_cap: retain_depth,
+            push_windows: Mutex::new(HashMap::new()),
+            resume_epoch: OnceLock::new(),
         }
+    }
+
+    /// The channel's resume epoch, cached after the first read.
+    fn resume_epoch(&self, conn: &rusqlite::Connection) -> Uuid {
+        *self
+            .resume_epoch
+            .get_or_init(|| db::channel_resume_epoch(conn, self.channel_uuid))
+    }
+
+    /// Register a newly-created push-claim id into this subscriber's in-memory
+    /// push window. If the window is full, removes and returns the oldest
+    /// push_id for the caller to retire; the caller then routes the drop through
+    /// `Messenger::enact_overflow_noise`. Returns `None` when the window has
+    /// capacity or the subscriber is unbounded.
+    ///
+    /// On first touch after boot the deque is seeded from the DB (lazy, one-shot
+    /// per key): pre-existing undelivered non-parked push rows are loaded so the
+    /// bound is enforced immediately rather than waiting for the GC backstop pass.
+    /// For released parked rows the caller may pass an id already present in the
+    /// freshly-seeded deque; it is skipped (no double-count).
+    ///
+    /// Must be called after the push row is inserted and its `push_id` known,
+    /// while holding the SQLite connection (`conn`, used for the one-shot seed).
+    /// The caller deletes the returned push_id from `messaging_pending_pushes`.
+    pub(crate) fn record_push_and_check_overflow(
+        &self,
+        params: &PushRetireParams<'_>,
+        push_id: i64,
+        conn: &rusqlite::Connection,
+    ) -> Option<i64> {
+        let depth = match params.push_depth {
+            Depth::Unbounded => return None, // never tracked, never overflows
+            Depth::Bounded(0) => panic!(
+                "record_push_and_check_overflow called for Bounded(0) subscriber on channel {:?} \
+                 — Bounded(0) subscribers never get push rows",
+                self.address
+            ),
+            Depth::Bounded(n) => n as usize,
+        };
+
+        let mut windows = self.push_windows.lock().expect("push_windows poisoned");
+        let window = windows
+            .entry(params.subscriber.as_str().to_string())
+            .or_insert(PushWindow {
+                seeded: false,
+                ids: VecDeque::new(),
+            });
+
+        self.seed_window(window, conn, params, depth, push_id);
+
+        // Released parked rows: if the id is already present (seed counted it),
+        // skip rather than double-count. Valid under the held lock right after the
+        // seed. O(push_depth), always a small bounded integer.
+        if window.ids.contains(&push_id) {
+            return None;
+        }
+
+        window.ids.push_back(push_id);
+
+        if window.ids.len() <= depth {
+            return None; // window has capacity — no overflow
+        }
+
+        // Window is full: retire the oldest push-claim.
+        Some(window.ids.pop_front().expect("deque non-empty after push"))
+    }
+
+    /// Register a batch of just-released parked push ids for one subscriber into
+    /// its push window, atomically under a single lock: seed once, append only
+    /// ids not already present, then trim the front to `push_depth` in one pass —
+    /// collecting all retired ids for the caller to delete. Doing the whole batch
+    /// under one lock avoids the per-row hazard where an id evicted in iteration N
+    /// is invisible to the presence guard in iteration N+1 and gets re-added.
+    ///
+    /// Returns the retired ids (empty when the subscriber is unbounded). The
+    /// caller deletes them and routes `retired.len()` drops through
+    /// `enact_overflow_noise`. `push_ids` must all belong to this subscriber.
+    pub(crate) fn record_push_batch_and_check_overflow(
+        &self,
+        params: &PushRetireParams<'_>,
+        push_ids: &[i64],
+        conn: &rusqlite::Connection,
+    ) -> Vec<i64> {
+        if push_ids.is_empty() {
+            return vec![];
+        }
+        let depth = match params.push_depth {
+            Depth::Unbounded => return vec![], // never tracked
+            Depth::Bounded(0) => panic!(
+                "record_push_batch_and_check_overflow called for Bounded(0) subscriber on channel \
+                 {:?} — Bounded(0) subscribers never get push rows",
+                self.address
+            ),
+            Depth::Bounded(n) => n as usize,
+        };
+
+        let mut windows = self.push_windows.lock().expect("push_windows poisoned");
+        let window = windows
+            .entry(params.subscriber.as_str().to_string())
+            .or_insert(PushWindow {
+                seeded: false,
+                ids: VecDeque::new(),
+            });
+
+        // Seed once, excluding the first batch id so the seed will not include it;
+        // the rest are handled by the presence check below.
+        self.seed_window(window, conn, params, depth, push_ids[0]);
+
+        // Append each batch id not already in the deque. All additions happen
+        // before any trimming so eviction-by-trim cannot cause a later id to
+        // re-add an earlier one.
+        for &id in push_ids {
+            if !window.ids.contains(&id) {
+                window.ids.push_back(id);
+            }
+        }
+
+        let mut retired = Vec::new();
+        while window.ids.len() > depth {
+            retired.push(window.ids.pop_front().expect("deque non-empty during trim"));
+        }
+        retired
+    }
+
+    /// Lazy one-shot seed of a subscriber's push window from the DB. `exclude_id`
+    /// is the just-inserted push id, excluded so the seed captures pre-existing
+    /// rows only. No-op once `window.seeded` is set.
+    fn seed_window(
+        &self,
+        window: &mut PushWindow,
+        conn: &rusqlite::Connection,
+        params: &PushRetireParams<'_>,
+        depth: usize,
+        exclude_id: i64,
+    ) {
+        if window.seeded {
+            return;
+        }
+        let existing = db::load_push_window(
+            conn,
+            self.channel_uuid,
+            params.app_slug,
+            params.subscriber,
+            exclude_id,
+        );
+        for id in existing {
+            window.ids.push_back(id);
+        }
+        // Truncate to push_depth in case the DB drifted past bound before this
+        // boot (backstop hadn't run). Seed is side-effect-free on the DB.
+        let discarded = window.ids.len().saturating_sub(depth);
+        if discarded > 0 {
+            tracing::warn!(
+                channel = %self.address,
+                subscriber = params.subscriber.as_str(),
+                push_depth = depth,
+                found_in_db = window.ids.len(),
+                discarded_from_window = discarded,
+                "push window seed: DB has more rows than push_depth (backstop hadn't run); oldest \
+                 {discarded} ids discarded from in-memory window (GC backstop will clean DB rows \
+                 within ~1 hour)"
+            );
+            while window.ids.len() > depth {
+                window.ids.pop_front();
+            }
+        }
+        window.seeded = true;
+    }
+
+    /// Test-only: `true` if no push window has been touched since boot. Used to
+    /// assert unbounded subscribers never create window entries.
+    #[cfg(test)]
+    pub(crate) fn push_windows_is_empty(&self) -> bool {
+        self.push_windows
+            .lock()
+            .expect("push_windows poisoned")
+            .is_empty()
     }
 
     fn push_inserts(
@@ -73,9 +304,12 @@ impl DbStore {
     }
 
     fn committed(inserted: db::InsertedMessage) -> Committed {
+        let seq = inserted
+            .retained_seq
+            .expect("messaging: an appended message is assigned a retained_seq");
         Committed {
             message_uuid: inserted.uuid,
-            seq: MessageSeq(u64::try_from(inserted.id).expect("messaging: negative message rowid")),
+            seq: MessageSeq(u64::try_from(seq).expect("messaging: negative retained_seq")),
             target_records: inserted.push_ids.into_iter().map(TargetRecord).collect(),
         }
     }
@@ -148,6 +382,10 @@ impl RetentionStore for DbStore {
     async fn detach(&self, subscriber: &ParticipantId) {
         let conn = self.db.lock().await;
         db::delete_pushes_for_subscriber(&conn, self.channel_uuid, subscriber);
+        self.push_windows
+            .lock()
+            .expect("push_windows poisoned")
+            .remove(subscriber.as_str());
     }
 
     async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> Committed {
@@ -212,107 +450,85 @@ impl RetentionStore for DbStore {
 
     async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay {
         let conn = self.db.lock().await;
+        let epoch = self.resume_epoch(&conn);
 
-        let into_arcs = |rows: Vec<(i64, MessageEnvelope)>| -> Vec<Arc<MessageEnvelope>> {
-            rows.into_iter().map(|(_, e)| Arc::new(e)).collect()
+        let window = || -> Vec<StoreRetained> {
+            db::load_channel_retained_window_seq(&conn, self.channel_uuid, self.deferred_cap)
+                .into_iter()
+                .map(store_retained)
+                .collect()
+        };
+        let gap = |reason: GapReason| StoreReplay {
+            epoch,
+            messages: window(),
+            decision: ReplayDecision::Gap(reason),
         };
 
-        let high_water = match cursor {
-            None => {
-                let window =
-                    db::load_channel_retained_tail(&conn, self.channel_uuid, self.deferred_cap);
-                return StoreReplay {
-                    messages: into_arcs(window),
-                    decision: ReplayDecision::Fresh,
-                };
-            }
-            Some(ResumeCursor::Durable { high_water }) => high_water,
-            Some(ResumeCursor::Ring { .. }) => panic!(
-                "messaging store: {} is durable but was resumed with a ring cursor — a \
-                 resume-style consumer was wired to the wrong store",
-                self.address
-            ),
-        };
-
-        // The newest retained id is the resume anchor. A parked (unreleased) row
-        // carries no retained id, so it is absent here exactly as it is absent
-        // from the ring, keeping the two classes' resume answers aligned. Read
-        // it directly instead of materializing the whole tail: an up-to-date
-        // resume — the steady-state case — then touches no message bodies at all.
-        // TODO(substrate-durable-replay-empty-channel-gap): an empty retained
-        // window answers `UpToDate` to *any* cursor, including one whose
-        // high_water proves the client once saw messages this store no longer
-        // holds (all rows parked, or fully evicted). Discriminating `UpToDate`
-        // (cursor at the newest-ever id) from a gap here needs a persisted
-        // high-water / eviction watermark the durable resume model does not yet
-        // carry; that lands with the resume-consumer wiring.
-        let Some(newest_id) = db::channel_newest_retained_id(&conn, self.channel_uuid) else {
+        let Some(cursor) = cursor else {
             return StoreReplay {
-                messages: Vec::new(),
-                decision: ReplayDecision::UpToDate,
+                epoch,
+                messages: window(),
+                decision: ReplayDecision::Fresh,
             };
         };
-        if high_water == newest_id {
+
+        // A cursor from a different numbering domain — a wiped/recreated channel
+        // row, or another store entirely — names seqs this epoch never assigned.
+        if cursor.epoch != epoch {
+            return gap(GapReason::EpochChanged);
+        }
+
+        // The persisted high-water decides the empty window: a cursor at it is up
+        // to date even with no rows retained, one below it proves lost history,
+        // one above it a store rolled backwards.
+        let last_seq = u64::try_from(db::channel_last_retained_seq(&conn, self.channel_uuid))
+            .expect("messaging: negative last_retained_seq");
+        if cursor.seq == last_seq {
             return StoreReplay {
+                epoch,
                 messages: Vec::new(),
                 decision: ReplayDecision::UpToDate,
             };
         }
-        if high_water > newest_id {
-            let window =
-                db::load_channel_retained_tail(&conn, self.channel_uuid, self.deferred_cap);
-            return StoreReplay {
-                messages: into_arcs(window),
-                decision: ReplayDecision::Gap(GapReason::ResumeAhead),
-            };
+        if cursor.seq > last_seq {
+            return gap(GapReason::ResumeAhead);
         }
 
-        // The cursor trails the newest retained message. It is an exact suffix
-        // iff its next-expected id is still inside the retained window; otherwise
-        // the window dropped out from under it (a hole).
-        //
-        // TODO(substrate-durable-replay-sparse-rowid-gap): `oldest_id <=
-        // high_water + 1` assumes `messaging_messages.id` is dense per channel.
-        // It is not — the table is shared across channels (and parked rows
-        // consume ids), so a trailing cursor with every owed row still retained
-        // can read as a hole when another channel's ids fall between it and the
-        // window edge. Deciding exact-vs-hole precisely needs per-channel dense
-        // sequence numbers or an eviction watermark (the ring already has dense
-        // seqs); the current check errs toward a spurious hole (duplicate replay
-        // + gap signal), never toward silent loss. Lands with the resume model.
-        //
-        // TODO(substrate-durable-release-resume-ordering): a parked message
-        // released after newer messages were retained keeps its original (old)
-        // id, so it sorts below a resume cursor that advanced past those newer
-        // ids and is never re-sent here — where the ring appends a released
-        // message at a fresh seq above every trailing cursor. Aligning the two
-        // needs durable release to move the row to a fresh id (or a
-        // release-ordered anchor); this is the silent-loss direction and must be
-        // closed before a resume-style durable consumer is wired.
-        let oldest_id =
-            db::channel_retained_window_min_id(&conn, self.channel_uuid, self.deferred_cap)
-                .expect("a channel with a newest retained id has a window edge");
-        if oldest_id <= high_water + 1 {
-            // Strictly released rows only: the anchors above count the released
-            // set, so the served suffix must match it and never leak a
-            // due-but-unswept parked row.
-            let owed = db::load_channel_messages_after_released(
+        // A trailing cursor is an exact suffix iff every sequence assigned above
+        // it is still retained and the whole run fits the window cap. Counting
+        // rather than testing the window's oldest edge is what makes this exact:
+        // sequences are dense at assignment but eviction can leave a hole behind
+        // a row a tentative push protects, and an edge test would read such a
+        // window as a contiguous suffix and serve it as `Exact`.
+        let after = i64::try_from(cursor.seq).expect("messaging: resume seq out of range");
+        let owed = last_seq - cursor.seq;
+        let present = u64::try_from(db::channel_retained_count_after_seq(
+            &conn,
+            self.channel_uuid,
+            after,
+        ))
+        .expect("messaging: negative retained-row count");
+        let fits = match self.deferred_cap {
+            Depth::Unbounded => true,
+            Depth::Bounded(cap) => owed <= cap,
+        };
+        if present == owed && fits {
+            let messages = db::load_channel_messages_after_seq(
                 &conn,
                 self.channel_uuid,
-                high_water,
+                after,
                 self.deferred_cap,
-            );
+            )
+            .into_iter()
+            .map(store_retained)
+            .collect();
             StoreReplay {
-                messages: into_arcs(owed),
+                epoch,
+                messages,
                 decision: ReplayDecision::Exact,
             }
         } else {
-            let window =
-                db::load_channel_retained_tail(&conn, self.channel_uuid, self.deferred_cap);
-            StoreReplay {
-                messages: into_arcs(window),
-                decision: ReplayDecision::Gap(GapReason::HoleExceedsRing),
-            }
+            gap(GapReason::BeyondRetained)
         }
     }
 
@@ -330,7 +546,7 @@ impl RetentionStore for DbStore {
             .into_iter()
             .map(|row| Released {
                 seq: MessageSeq(
-                    u64::try_from(row.message_id).expect("messaging: negative message rowid"),
+                    u64::try_from(row.retained_seq).expect("messaging: negative retained_seq"),
                 ),
                 envelope: Arc::new(row.envelope),
                 target_records: row.push_ids.into_iter().map(TargetRecord).collect(),

@@ -958,7 +958,7 @@ mod tests {
                 resume,
             )
             .expect("subscribe");
-        assert_eq!(sub.decision, Replay::Gap(GapReason::HoleExceedsRing));
+        assert_eq!(sub.decision, Replay::Gap(GapReason::BeyondRetained));
         let seqs: Vec<u64> = sub.replay.iter().map(|d| d.seq).collect();
         assert_eq!(seqs, vec![4, 5]);
     }

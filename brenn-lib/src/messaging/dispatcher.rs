@@ -806,18 +806,16 @@ pub(crate) async fn register_released_pushes(
     let conn = db.lock().await;
     for (gkey, push_ids) in &groups {
         let (channel_addr, app_slug, subscriber_str) = gkey;
-        let &(push_depth, noise, channel_uuid) = group_meta
+        let &(push_depth, noise, _channel_uuid) = group_meta
             .get(gkey)
             .expect("group_meta populated alongside groups");
         let subscriber = super::ParticipantId::from_stored(subscriber_str.clone());
-        let retired_ids = messenger.record_push_batch_and_check_overflow(
-            &super::PushRegistration {
-                channel: channel_addr,
-                channel_uuid,
+        let db_store = messenger.db_store_for_address(channel_addr);
+        let retired_ids = db_store.record_push_batch_and_check_overflow(
+            &super::store::PushRetireParams {
                 app_slug,
                 subscriber: &subscriber,
                 push_depth,
-                noise,
             },
             push_ids,
             &conn,
@@ -828,9 +826,15 @@ pub(crate) async fn register_released_pushes(
                 subscriber = subscriber.as_str(),
                 "push-depth overflow on deliver-after release: retiring oldest push IDs"
             );
-        }
-        for retired_id in retired_ids {
-            delete_pending_push_by_id(&conn, retired_id);
+            for retired_id in &retired_ids {
+                delete_pending_push_by_id(&conn, *retired_id);
+            }
+            messenger.enact_overflow_noise(
+                channel_addr,
+                &subscriber,
+                noise,
+                retired_ids.len() as u64,
+            );
         }
     }
 }
@@ -1430,15 +1434,13 @@ mod tests {
         // Now register a new distinct id. With push_depth=1 and window=[parked_push_id],
         // the new id must overflow → return Some(parked_push_id).
         let new_id = parked_push_id + 1_000_000;
+        let db_store = messenger.db_store_for_address(&channel_addr);
         let conn = db.lock().await;
-        let retired = messenger.record_push_and_check_overflow(
-            &crate::messaging::PushRegistration {
-                channel: &channel_addr,
-                channel_uuid,
+        let retired = db_store.record_push_and_check_overflow(
+            &crate::messaging::store::PushRetireParams {
                 app_slug: "target",
                 subscriber: &subscriber,
                 push_depth: crate::messaging::config::Depth::Bounded(push_depth),
-                noise: crate::messaging::config::NoiseLevel::Silent,
             },
             new_id,
             &conn,
@@ -1558,22 +1560,20 @@ mod tests {
 
             // First call: seeded=false → seed loads parked_push_id, sets seeded=true.
             // id already present → returns None.
-            let reg = crate::messaging::PushRegistration {
-                channel: &channel_addr,
-                channel_uuid,
+            let db_store = messenger.db_store_for_address(&channel_addr);
+            let params = crate::messaging::store::PushRetireParams {
                 app_slug: "target",
                 subscriber: &subscriber,
                 push_depth: crate::messaging::config::Depth::Bounded(push_depth),
-                noise: crate::messaging::config::NoiseLevel::Silent,
             };
-            let r1 = messenger.record_push_and_check_overflow(&reg, parked_push_id, &conn);
+            let r1 = db_store.record_push_and_check_overflow(&params, parked_push_id, &conn);
             assert!(
                 r1.is_none(),
                 "first registration of released id should not overflow (already in seeded deque)"
             );
 
             // Second call with same id: seeded=true, id still present → skip.
-            let r2 = messenger.record_push_and_check_overflow(&reg, parked_push_id, &conn);
+            let r2 = db_store.record_push_and_check_overflow(&params, parked_push_id, &conn);
             assert!(
                 r2.is_none(),
                 "second registration of same id must be a no-op (no double-count)"
@@ -1583,7 +1583,7 @@ mod tests {
             // Depth=2 → push distinct_id → count=2 ≤ depth → no overflow.
             // If double-counted: deque = [parked, parked] (count=2) → 3rd push → overflow.
             let distinct_id = parked_push_id + 1_000_000; // guaranteed distinct
-            let r3 = messenger.record_push_and_check_overflow(&reg, distinct_id, &conn);
+            let r3 = db_store.record_push_and_check_overflow(&params, distinct_id, &conn);
             assert!(
                 r3.is_none(),
                 "third registration with distinct id must not overflow (deque count=2 ≤ depth=2); \

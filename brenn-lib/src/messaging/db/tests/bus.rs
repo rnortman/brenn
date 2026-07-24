@@ -1577,14 +1577,48 @@ fn update_message_and_pending_pushes_panics_on_missing_row() {
 fn insert_bus_msg(conn: &Connection, ch_uuid_bytes: &[u8], publish_ts_ns: i64) -> i64 {
     let msg_uuid = Uuid::new_v4();
     let msg_uuid_bytes = msg_uuid.as_bytes().to_vec();
+    // Allocate a dense per-channel retained_seq exactly as production does;
+    // GC and resume key on retained_seq, not rowid/publish_ts.
+    let seq: i64 = conn
+        .query_row(
+            "UPDATE messaging_channels SET last_retained_seq = last_retained_seq + 1
+             WHERE uuid = ?1 RETURNING last_retained_seq",
+            rusqlite::params![ch_uuid_bytes],
+            |row| row.get(0),
+        )
+        .expect("insert_bus_msg: allocate retained_seq (channel row must exist)");
     conn.execute(
         "INSERT INTO messaging_messages
            (uuid, channel_uuid, source, sender, body, urgency,
-            publish_ts_ns, created_at)
-         VALUES (?1, ?2, 'src', 'sender', '{\"x\":1}', 'low', ?3, '2024-01-01')",
-        rusqlite::params![msg_uuid_bytes, ch_uuid_bytes, publish_ts_ns],
+            publish_ts_ns, created_at, retained_seq)
+         VALUES (?1, ?2, 'src', 'sender', '{\"x\":1}', 'low', ?3, '2024-01-01', ?4)",
+        rusqlite::params![msg_uuid_bytes, ch_uuid_bytes, publish_ts_ns, seq],
     )
     .expect("insert_bus_msg");
+    conn.last_insert_rowid()
+}
+
+/// Helper: insert a parked bus message (a `deliver_after`, `retained_seq` NULL —
+/// no retention position until it releases). `deliver_after` may be future
+/// (strictly parked) or past (due-but-unswept); both stay `retained_seq NULL`
+/// until a release pass. Used to prove GC never reaps a parked row.
+fn insert_parked_bus_msg(
+    conn: &Connection,
+    ch_uuid_bytes: &[u8],
+    publish_ts_ns: i64,
+    deliver_after: &str,
+) -> i64 {
+    let msg_uuid = Uuid::new_v4();
+    let msg_uuid_bytes = msg_uuid.as_bytes().to_vec();
+    conn.execute(
+        "INSERT INTO messaging_messages
+           (uuid, channel_uuid, source, sender, body, urgency,
+            publish_ts_ns, created_at, deliver_after, retained_seq)
+         VALUES (?1, ?2, 'src', 'sender', '{\"x\":1}', 'low', ?3, '2024-01-01',
+                 ?4, NULL)",
+        rusqlite::params![msg_uuid_bytes, ch_uuid_bytes, publish_ts_ns, deliver_after],
+    )
+    .expect("insert_parked_bus_msg");
     conn.last_insert_rowid()
 }
 
@@ -1632,7 +1666,7 @@ fn bus_gc_evict_drop_bounds_channel() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:ch', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:ch', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1685,7 +1719,7 @@ fn bus_gc_evict_fewer_than_frontier_is_noop() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:ch2', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:ch2', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1723,7 +1757,7 @@ fn bus_gc_evict_deletes_both_delivered_and_undelivered_push_rows() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:ch3', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:ch3', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1768,7 +1802,7 @@ fn two_reaper_non_overlap_kind_fence() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:fence', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:fence', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1869,7 +1903,7 @@ fn bus_gc_retire_pushes_bounds_subscriber() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:ret', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:ret', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1891,8 +1925,66 @@ fn bus_gc_retire_pushes_bounds_subscriber() {
     assert_eq!(count_bus_messages(&conn, &ch_uuid_bytes), 8);
 }
 
-/// Delivered bus push rows for a bounded subscriber are retired by the backstop
-/// (regression test for the exploration §5/§11 delivered-push-row leak).
+/// The push reaper ranks by retention order. A late-released message has the
+/// oldest publish timestamp and the newest retention position: ranking on
+/// publish order would retire its freshly-released claim in preference to
+/// genuinely older ones, dropping a delivery while keeping the message row.
+#[test]
+fn bus_gc_retire_pushes_ranks_by_retention_order() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+
+    let ch_uuid = Uuid::new_v4();
+    let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
+    conn.execute(
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:rank', '2024-01-01', X'00000000000000000000000000000001')",
+        rusqlite::params![ch_uuid_bytes],
+    )
+    .unwrap();
+
+    let oldest = insert_bus_msg(&conn, &ch_uuid_bytes, 1000);
+    let newest = insert_bus_msg(&conn, &ch_uuid_bytes, 2000);
+    let late = insert_parked_bus_msg(&conn, &ch_uuid_bytes, 500, "2020-01-01T00:00:00+00:00");
+    let oldest_push = insert_bus_push(&conn, oldest, "app-a");
+    let newest_push = insert_bus_push(&conn, newest, "app-a");
+    conn.execute(
+        "INSERT INTO messaging_pending_pushes
+           (message_id, target_subscriber, target_app_slug, eager_wake, release_after, created_at)
+         VALUES (?1, 'conversation:1', 'app-a', 0, '2020-01-01T00:00:00+00:00', '2024-01-01')",
+        rusqlite::params![late],
+    )
+    .expect("insert parked push");
+    let late_push = conn.last_insert_rowid();
+
+    let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    assert_eq!(release_due_pushes(&conn, now).len(), 1);
+    assert_eq!(
+        retained_seq_of(&conn, late),
+        Some(3),
+        "released → newest seq"
+    );
+
+    let retired = bus_gc_retire_pushes(&conn, ch_uuid, "app-a", 2);
+    assert_eq!(retired, 1, "one claim past push_depth=2 is retired");
+
+    let alive = |push_id: i64| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM messaging_pending_pushes WHERE id = ?1",
+            rusqlite::params![push_id],
+            |r| r.get(0),
+        )
+        .expect("count push")
+    };
+    assert_eq!(
+        alive(oldest_push),
+        0,
+        "the lowest-seq claim is the one retired"
+    );
+    assert_eq!(alive(newest_push), 1);
+    assert_eq!(alive(late_push), 1, "the just-released claim is the newest");
+}
+
+/// Delivered bus push rows for a bounded subscriber are retired by the backstop.
 #[test]
 fn bus_gc_retire_pushes_reaps_delivered_push_rows() {
     let db = init_db_memory();
@@ -1901,7 +1993,7 @@ fn bus_gc_retire_pushes_reaps_delivered_push_rows() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:leak', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:leak', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1938,7 +2030,7 @@ fn bus_gc_retire_pushes_pull_only_noop() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:po', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:po', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -1963,7 +2055,7 @@ fn bus_gc_evict_archive_writes_jsonl_and_removes_body() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:arc', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:arc', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -2049,7 +2141,7 @@ fn bus_gc_evict_zero_frontier_evicts_all() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:zero', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:zero', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -2074,6 +2166,125 @@ fn bus_gc_evict_zero_frontier_evicts_all() {
     assert_eq!(count_bus_messages(&conn, &ch_uuid_bytes), 0);
 }
 
+/// GC evicts oldest-*retention-order* first (lowest `retained_seq`), not
+/// oldest-publish-timestamp: a late-released message is the newest retention
+/// entry despite an old rowid/publish_ts, so it survives eviction that reaps the
+/// genuinely older retained rows. Keying on publish_ts would wrongly evict it.
+#[test]
+fn bus_gc_evicts_lowest_retained_seq_first_late_release_survives() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+
+    let ch_uuid = Uuid::new_v4();
+    let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
+    conn.execute(
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:late', '2024-01-01', X'00000000000000000000000000000001')",
+        rusqlite::params![ch_uuid_bytes],
+    )
+    .unwrap();
+
+    // Three retained messages: seqs 1, 2, 3 at ascending publish_ts.
+    insert_bus_msg(&conn, &ch_uuid_bytes, 1000);
+    insert_bus_msg(&conn, &ch_uuid_bytes, 2000);
+    insert_bus_msg(&conn, &ch_uuid_bytes, 3000);
+    // A parked message with the OLDEST publish_ts, due for release now.
+    let late = insert_parked_bus_msg(&conn, &ch_uuid_bytes, 500, "2020-01-01T00:00:00+00:00");
+
+    // Release: enters retention as seq 4 despite the oldest publish_ts.
+    let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now);
+    assert_eq!(released.len(), 1, "the due parked message releases");
+    assert_eq!(
+        retained_seq_of(&conn, late),
+        Some(4),
+        "released → newest seq"
+    );
+
+    // frontier=2: keep the top-2 retention entries (seqs 3, 4), evict seqs 1, 2.
+    let (msgs, _) = bus_gc_evict_channel(
+        &conn,
+        ch_uuid,
+        "brenn:late",
+        ChannelScheme::Brenn,
+        2,
+        Sink::Drop,
+        None,
+    );
+    assert_eq!(msgs, 2, "the two lowest-seq retained rows are evicted");
+    assert_eq!(count_bus_messages(&conn, &ch_uuid_bytes), 2);
+    assert_eq!(
+        retained_seq_of(&conn, late),
+        Some(4),
+        "late-released row must survive as the newest retention entry"
+    );
+}
+
+/// A parked row (`retained_seq NULL`) is never evicted by GC, even when its
+/// publish_ts is older than the entire retained window and every retained row is
+/// reaped — and it still releases with a fresh seq afterwards. Guards the new
+/// parked-row exclusion predicate against the pre-existing reapable-parked defect.
+#[test]
+fn bus_gc_never_evicts_parked_row_which_later_releases() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+
+    let ch_uuid = Uuid::new_v4();
+    let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
+    conn.execute(
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:park2', '2024-01-01', X'00000000000000000000000000000001')",
+        rusqlite::params![ch_uuid_bytes],
+    )
+    .unwrap();
+
+    // Two retained messages (seqs 1, 2; high-water 2) plus a parked message with
+    // the oldest publish_ts, due but unswept.
+    insert_bus_msg(&conn, &ch_uuid_bytes, 1000);
+    insert_bus_msg(&conn, &ch_uuid_bytes, 2000);
+    let parked = insert_parked_bus_msg(&conn, &ch_uuid_bytes, 100, "2020-01-01T00:00:00+00:00");
+
+    // frontier=0 evicts every retained row; the parked row must survive.
+    let (msgs, _) = bus_gc_evict_channel(
+        &conn,
+        ch_uuid,
+        "brenn:park2",
+        ChannelScheme::Brenn,
+        0,
+        Sink::Drop,
+        None,
+    );
+    assert_eq!(msgs, 2, "only the two retained rows are evicted");
+    assert_eq!(
+        retained_seq_of(&conn, parked),
+        None,
+        "parked row survives GC"
+    );
+
+    // A second pass has nothing retained left; the parked row still survives.
+    let (msgs2, _) = bus_gc_evict_channel(
+        &conn,
+        ch_uuid,
+        "brenn:park2",
+        ChannelScheme::Brenn,
+        0,
+        Sink::Drop,
+        None,
+    );
+    assert_eq!(msgs2, 0, "no retained rows remain to evict");
+    assert_eq!(
+        retained_seq_of(&conn, parked),
+        None,
+        "still parked after GC"
+    );
+
+    // It releases with a fresh seq (3), continuing the dense high-water past the
+    // evicted 1 and 2.
+    let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now);
+    assert_eq!(released.len(), 1);
+    assert_eq!(retained_seq_of(&conn, parked), Some(3));
+    assert_eq!(last_retained_seq_of(&conn, ch_uuid), 3);
+}
+
 /// `bus_gc_retire_pushes` retires only rows for the specified app_slug,
 /// not rows belonging to other apps on the same channel.
 #[test]
@@ -2084,7 +2295,7 @@ fn bus_gc_retire_pushes_scoped_to_app_slug() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:scope', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:scope', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -2136,7 +2347,7 @@ fn bus_gc_retire_pushes_excludes_parked_rows() {
     let ch_uuid = Uuid::new_v4();
     let ch_uuid_bytes = ch_uuid.as_bytes().to_vec();
     conn.execute(
-        "INSERT INTO messaging_channels (uuid, address, created_at) VALUES (?1, 'brenn:park', '2024-01-01')",
+        "INSERT INTO messaging_channels (uuid, address, created_at, resume_epoch) VALUES (?1, 'brenn:park', '2024-01-01', X'00000000000000000000000000000001')",
         rusqlite::params![ch_uuid_bytes],
     )
     .unwrap();
@@ -3040,4 +3251,266 @@ fn unclaim_confirm_pending_makes_a_row_redeliverable() {
     let redeliverable = load_pending_pushes_for_channel(&conn, &sub, chan);
     assert_eq!(redeliverable.len(), 1);
     assert_eq!(redeliverable[0].1, m, "the unclaimed row redelivers");
+}
+
+// ---------------------------------------------------------------------------
+// Retention-sequence allocation (durable resume foundation)
+// ---------------------------------------------------------------------------
+
+fn retained_seq_of(conn: &Connection, message_id: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT retained_seq FROM messaging_messages WHERE id = ?1",
+        rusqlite::params![message_id],
+        |r| r.get(0),
+    )
+    .expect("read retained_seq")
+}
+
+fn last_retained_seq_of(conn: &Connection, channel: Uuid) -> i64 {
+    conn.query_row(
+        "SELECT last_retained_seq FROM messaging_channels WHERE uuid = ?1",
+        rusqlite::params![channel.as_bytes().to_vec()],
+        |r| r.get(0),
+    )
+    .expect("read last_retained_seq")
+}
+
+fn append_msg(conn: &Connection, channel: Uuid, body: &str) -> i64 {
+    insert_message_with_pushes(
+        conn,
+        channel,
+        "src",
+        "sender",
+        body,
+        Urgency::Low,
+        ChannelScheme::Brenn,
+        None,
+        None,
+        None,
+        utc_to_ns(Utc::now()),
+        &[],
+    )
+    .id
+}
+
+fn park_msg(conn: &Connection, channel: Uuid, body: &str, release_at: DateTime<Utc>) -> i64 {
+    insert_message_with_pushes(
+        conn,
+        channel,
+        "src",
+        "sender",
+        body,
+        Urgency::Low,
+        ChannelScheme::Brenn,
+        None,
+        None,
+        Some(release_at),
+        utc_to_ns(Utc::now()),
+        &[],
+    )
+    .id
+}
+
+/// Immediate appends get a dense, per-channel, ascending sequence and bump the
+/// channel's persisted high-water; two channels number independently.
+#[test]
+fn append_assigns_dense_per_channel_retained_seq() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let (a, b) = upsert_two_channels(&conn);
+
+    let a1 = append_msg(&conn, a, "a1");
+    let a2 = append_msg(&conn, a, "a2");
+    let b1 = append_msg(&conn, b, "b1");
+    let a3 = append_msg(&conn, a, "a3");
+
+    assert_eq!(retained_seq_of(&conn, a1), Some(1));
+    assert_eq!(retained_seq_of(&conn, a2), Some(2));
+    assert_eq!(retained_seq_of(&conn, a3), Some(3));
+    assert_eq!(
+        retained_seq_of(&conn, b1),
+        Some(1),
+        "channel B numbers from 1"
+    );
+    assert_eq!(last_retained_seq_of(&conn, a), 3);
+    assert_eq!(last_retained_seq_of(&conn, b), 1);
+}
+
+/// A parked message holds no sequence until it releases; at release it is
+/// assigned the next sequence — above every append made while it was parked, so
+/// a late-released message is the newest retention entry (converging with the
+/// ring).
+#[test]
+fn release_assigns_seq_in_release_order_making_a_late_release_newest() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let (a, _b) = upsert_two_channels(&conn);
+    let past = Utc::now() - chrono::Duration::hours(1);
+
+    let m1 = append_msg(&conn, a, "m1");
+    let p = park_msg(&conn, a, "p", past);
+    let m2 = append_msg(&conn, a, "m2");
+
+    assert_eq!(retained_seq_of(&conn, m1), Some(1));
+    assert_eq!(retained_seq_of(&conn, p), None, "parked holds no seq");
+    assert_eq!(retained_seq_of(&conn, m2), Some(2));
+    assert_eq!(
+        last_retained_seq_of(&conn, a),
+        2,
+        "parking allocates nothing"
+    );
+
+    let released = release_due_for_channel(&conn, a, Utc::now());
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].message_id, p);
+
+    assert_eq!(
+        retained_seq_of(&conn, p),
+        Some(3),
+        "the released message is the newest retention entry"
+    );
+    assert_eq!(last_retained_seq_of(&conn, a), 3);
+}
+
+/// The dispatcher's global release sweep is a release like any other: it must
+/// mint retention sequences, in release order, per channel. A row it cleared
+/// without one would sit in no retention read, outside the eviction universe,
+/// and below every resume high-water — retained by nobody's definition.
+#[test]
+fn the_global_release_sweep_assigns_seqs_in_release_order() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let (a, b) = upsert_two_channels(&conn);
+    let older = Utc::now() - chrono::Duration::hours(2);
+    let newer = Utc::now() - chrono::Duration::hours(1);
+
+    let a1 = append_msg(&conn, a, "a1");
+    // Rowid order is the reverse of release order, so a rowid-ordered sweep
+    // would number these the other way round.
+    let late = park_with_push(&conn, a, "late", newer);
+    let early = park_with_push(&conn, a, "early", older);
+    let b1 = park_with_push(&conn, b, "b1", older);
+
+    let released = release_due_pushes(&conn, Utc::now());
+    assert_eq!(released.len(), 3, "all three parked pushes come due");
+
+    assert_eq!(retained_seq_of(&conn, a1), Some(1));
+    assert_eq!(
+        retained_seq_of(&conn, early),
+        Some(2),
+        "the earlier release time takes the earlier retention position"
+    );
+    assert_eq!(retained_seq_of(&conn, late), Some(3));
+    assert_eq!(last_retained_seq_of(&conn, a), 3);
+    assert_eq!(
+        retained_seq_of(&conn, b1),
+        Some(1),
+        "the other channel numbers independently"
+    );
+    assert_eq!(last_retained_seq_of(&conn, b), 1);
+
+    // A released row is in the retained window, which is what the seq buys.
+    let tail: Vec<String> = load_channel_retained_tail(&conn, a, Depth::Unbounded)
+        .into_iter()
+        .map(|(_, e)| e.body)
+        .collect();
+    assert_eq!(tail, vec!["a1", "early", "late"]);
+}
+
+/// A parked message with one undelivered push claim, so the global sweep sees it.
+fn park_with_push(conn: &Connection, channel: Uuid, body: &str, release_at: DateTime<Utc>) -> i64 {
+    insert_message_with_pushes(
+        conn,
+        channel,
+        "src",
+        "sender",
+        body,
+        Urgency::Low,
+        ChannelScheme::Brenn,
+        None,
+        None,
+        Some(release_at),
+        utc_to_ns(Utc::now()),
+        &[PendingPushInsert {
+            target_subscriber: ParticipantId::for_conversation(1),
+            target_app_slug: "target".to_string(),
+            eager_wake: true,
+            release_after: Some(release_at),
+            delivery_deadline: None,
+        }],
+    )
+    .id
+}
+
+/// A parked message that is cancelled before release consumes no sequence, so a
+/// later append is not left with a hole — density is unaffected.
+#[test]
+fn a_cancelled_parked_message_consumes_no_seq() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let (a, _b) = upsert_two_channels(&conn);
+    let future = Utc::now() + chrono::Duration::hours(1);
+
+    let m1 = append_msg(&conn, a, "m1");
+    let p = park_msg(&conn, a, "p", future);
+    conn.execute(
+        "DELETE FROM messaging_messages WHERE id = ?1",
+        rusqlite::params![p],
+    )
+    .expect("cancel parked message");
+    let m2 = append_msg(&conn, a, "m2");
+
+    assert_eq!(retained_seq_of(&conn, m1), Some(1));
+    assert_eq!(
+        retained_seq_of(&conn, m2),
+        Some(2),
+        "no gap from the cancel"
+    );
+    assert_eq!(last_retained_seq_of(&conn, a), 2);
+}
+
+/// The partial unique index is the better-dead-than-wrong backstop: two retained
+/// rows on one channel cannot share a sequence.
+#[test]
+fn the_retained_seq_unique_index_rejects_a_duplicate() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let (a, _b) = upsert_two_channels(&conn);
+    let ab = a.as_bytes().to_vec();
+
+    conn.execute(
+        "INSERT INTO messaging_messages
+            (uuid, channel_uuid, source, sender, body, urgency, publish_ts_ns, created_at, retained_seq)
+         VALUES (?1, ?2, 's', 'a', 'x', 'low', 0, 'now', 7)",
+        rusqlite::params![Uuid::new_v4().as_bytes().to_vec(), ab.clone()],
+    )
+    .expect("first retained_seq row inserts");
+    let dup = conn.execute(
+        "INSERT INTO messaging_messages
+            (uuid, channel_uuid, source, sender, body, urgency, publish_ts_ns, created_at, retained_seq)
+         VALUES (?1, ?2, 's', 'a', 'y', 'low', 0, 'now', 7)",
+        rusqlite::params![Uuid::new_v4().as_bytes().to_vec(), ab.clone()],
+    );
+    match dup {
+        Err(rusqlite::Error::SqliteFailure(e, _)) => assert_eq!(
+            e.code,
+            rusqlite::ErrorCode::ConstraintViolation,
+            "a duplicate (channel, retained_seq) must fail on the unique index, not some \
+             other error"
+        ),
+        other => panic!("expected a constraint violation, got {other:?}"),
+    }
+
+    // The index is *partial*: parked rows carry no sequence, and any number of
+    // them coexist on one channel. A total index would reject the second.
+    for _ in 0..2 {
+        conn.execute(
+            "INSERT INTO messaging_messages
+                (uuid, channel_uuid, source, sender, body, urgency, publish_ts_ns, created_at,
+                 deliver_after, retained_seq)
+             VALUES (?1, ?2, 's', 'a', 'p', 'low', 0, 'now', '2099-01-01T00:00:00+00:00', NULL)",
+            rusqlite::params![Uuid::new_v4().as_bytes().to_vec(), ab.clone()],
+        )
+        .expect("unsequenced rows are not constrained by the partial index");
+    }
 }

@@ -794,7 +794,7 @@ async fn client_reconnect_past_ring_gaps() {
 
     // The client reconnects to the SAME backend (same epoch) and resubscribes
     // with its resume token (seq 1). The ring no longer contains everything past
-    // seq 1, so the server replies with the full ring plus a HoleExceedsRing gap.
+    // seq 1, so the server replies with the full ring plus a BeyondRetained gap.
     match next_event(&mut events).await {
         Event::Connected { .. } => {}
         other => panic!("expected reconnect Connected, got {other:?}"),

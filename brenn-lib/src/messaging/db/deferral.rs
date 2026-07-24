@@ -281,6 +281,9 @@ pub fn earliest_channel_release(conn: &Connection, channel_uuid: Uuid) -> Option
 #[derive(Debug)]
 pub struct ReleasedRow {
     pub message_id: i64,
+    /// The retention sequence assigned to this message as release moved it into
+    /// retention — a late-released message is the newest retention entry.
+    pub retained_seq: i64,
     pub envelope: MessageEnvelope,
     /// Empty when the message was parked with no delivery targets, or when its
     /// targets' rows were already delivered.
@@ -311,7 +314,10 @@ pub fn release_due_for_channel(
         .unchecked_transaction()
         .expect("messaging: begin release_due_for_channel tx");
 
-    let mut released: Vec<ReleasedRow> = Vec::new();
+    // The due messages in release order, awaiting the retention sequences and
+    // push ids that complete them. A `ReleasedRow` is built only once both are
+    // known, so no consumer can ever see one carrying a stand-in seq.
+    let mut due: Vec<(i64, MessageEnvelope)> = Vec::new();
     {
         let sql = format!(
             "{} ORDER BY m.deliver_after ASC, m.id ASC",
@@ -324,17 +330,15 @@ pub fn release_due_for_channel(
                 // The row still carries the release time this call is about to
                 // clear; a released message is not a deferred one.
                 envelope.deliver_after = None;
-                Ok(ReleasedRow {
-                    message_id: row.get(11)?,
-                    envelope,
-                    push_ids: Vec::new(),
-                })
+                Ok((row.get(11)?, envelope))
             })
             .expect("query release_due_for_channel");
         for r in rows {
-            released.push(r.expect("read released message row"));
+            due.push(r.expect("read released message row"));
         }
     }
+    let mut push_ids_by_message: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
     {
         let mut stmt = tx
             .prepare(
@@ -359,13 +363,14 @@ pub fn release_due_for_channel(
             // instant belongs to a message due at it. A push row without one
             // means some path wrote one grain alone, which is the bug this
             // panic exists to surface rather than dispatch around.
-            let row = released
-                .iter_mut()
-                .find(|m| m.message_id == message_id)
-                .unwrap_or_else(|| {
-                    panic!("messaging: released push {push_id} has no due message row")
-                });
-            row.push_ids.push(push_id);
+            assert!(
+                due.iter().any(|(id, _)| *id == message_id),
+                "messaging: released push {push_id} has no due message row"
+            );
+            push_ids_by_message
+                .entry(message_id)
+                .or_default()
+                .push(push_id);
         }
     }
 
@@ -384,6 +389,26 @@ pub fn release_due_for_channel(
         rusqlite::params![channel_uuid.as_bytes().to_vec(), now_str],
     )
     .expect("messaging: clear deliver_after for channel");
+
+    // `due` is in release order (release_at asc, id tie); allocating retention
+    // sequences in that order makes a late-released row the newest retention
+    // entry.
+    let mut released: Vec<ReleasedRow> = Vec::with_capacity(due.len());
+    for (message_id, envelope) in due {
+        let retained_seq = super::bus::allocate_retained_seq(&tx, channel_uuid);
+        tx.execute(
+            "UPDATE messaging_messages SET retained_seq = ?2 WHERE id = ?1",
+            rusqlite::params![message_id, retained_seq],
+        )
+        .expect("messaging: assign retained_seq at release");
+        released.push(ReleasedRow {
+            message_id,
+            retained_seq,
+            envelope,
+            push_ids: push_ids_by_message.remove(&message_id).unwrap_or_default(),
+        });
+    }
+
     tx.commit()
         .expect("messaging: commit release_due_for_channel");
     released

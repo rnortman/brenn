@@ -44,16 +44,19 @@ pub fn upsert_channels(conn: &Connection, entries: &[ChannelEntry]) {
         // First try INSERT OR IGNORE keyed by uuid (PK), then UPDATE
         // address/description if the row already existed.
         let transport_type_str = entry.transport_type.as_str();
+        // The UPDATE below never touches resume_epoch, so an existing channel
+        // keeps the epoch it was born with (the epoch dies only with the row).
         conn.execute(
             "INSERT OR IGNORE INTO messaging_channels \
-             (uuid, address, description, transport_type, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (uuid, address, description, transport_type, created_at, resume_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
                 uuid_bytes,
                 &entry.address,
                 &entry.description,
                 transport_type_str,
                 &now,
+                Uuid::new_v4().as_bytes().to_vec(),
             ],
         )
         .unwrap_or_else(|e| {
@@ -619,8 +622,9 @@ mod tests {
         let uuid = Uuid::new_v4();
         conn.execute(
             "INSERT INTO messaging_channels \
-             (uuid, address, description, transport_type, created_at) \
-             VALUES (?1, 'heartbeat', NULL, 'garbage', '2026-06-20T00:00:00Z')",
+             (uuid, address, description, transport_type, created_at, resume_epoch) \
+             VALUES (?1, 'heartbeat', NULL, 'garbage', '2026-06-20T00:00:00Z', \
+                     X'00000000000000000000000000000001')",
             rusqlite::params![uuid.as_bytes().to_vec()],
         )
         .expect("seed corrupt channel row");
@@ -639,8 +643,9 @@ mod tests {
         let uuid = Uuid::new_v4();
         conn.execute(
             "INSERT INTO messaging_channels \
-             (uuid, address, description, transport_type, created_at) \
-             VALUES (?1, 'heartbeat', NULL, 'ingress', '2026-06-20T00:00:00Z')",
+             (uuid, address, description, transport_type, created_at, resume_epoch) \
+             VALUES (?1, 'heartbeat', NULL, 'ingress', '2026-06-20T00:00:00Z', \
+                     X'00000000000000000000000000000001')",
             rusqlite::params![uuid.as_bytes().to_vec()],
         )
         .expect("seed ingress channel row");

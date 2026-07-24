@@ -1899,7 +1899,7 @@ async fn surface_ws_subscribe_resume_hole_exceeds_ring_gaps() {
     let mut ws = surface_ws_open(&ws_url, &token).await;
     consume_welcome(&mut ws).await;
 
-    // Resume from seq 1 but the ring only retains seq 3 → Gap(HoleExceedsRing)
+    // Resume from seq 1 but the ring only retains seq 3 → Gap(BeyondRetained)
     // with a full-ring replay.
     ws.send(subscribe_frame(
         EPH_ADDR,
@@ -1916,10 +1916,10 @@ async fn surface_ws_subscribe_resume_hole_exceeds_ring_gaps() {
                 matches!(
                     gap,
                     Some(GapInfo {
-                        reason: GapReason::HoleExceedsRing
+                        reason: GapReason::BeyondRetained
                     })
                 ),
-                "expected HoleExceedsRing, got {gap:?}"
+                "expected BeyondRetained, got {gap:?}"
             );
         }
         other => panic!("expected SubscribeResult, got {other:?}"),

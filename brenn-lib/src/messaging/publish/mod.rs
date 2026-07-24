@@ -1421,9 +1421,13 @@ struct RetirementPlanEntry {
 /// Retirement plan for one published message: channel identity (shared across all
 /// targets) plus per-target entries. Passed to `retire_windows` after commit.
 struct RetirementPlan {
-    /// Channel address (for push-window keying). Cloned once per message, not per target.
+    /// Channel address, used to label overflow noise. Cloned once per message,
+    /// not per target.
     channel_address: String,
-    channel_uuid: Uuid,
+    /// The channel's durable store, resolved once while the `ChannelEntry` is in
+    /// hand. `None` when no target is window-tracked — nothing to retire, so
+    /// nothing to resolve.
+    store: Option<Arc<super::store::DbStore>>,
     entries: Vec<RetirementPlanEntry>,
 }
 
@@ -1438,7 +1442,7 @@ impl Messenger {
     /// - Calling `retire_windows` for each returned plan after the commit.
     ///
     /// `track_in_window` is `false` for parked (`deliver_after` in the future)
-    /// rows — those must not be retired before they are ever delivered (design §3).
+    /// rows — those must not be retired before they are ever delivered.
     #[allow(clippy::too_many_arguments)]
     fn insert_pushes(
         &self,
@@ -1555,11 +1559,12 @@ impl Messenger {
             });
         }
 
+        let store = (!entries.is_empty()).then(|| self.db_store_for(channel));
         (
             inserted,
             RetirementPlan {
                 channel_address: channel.address.clone(),
-                channel_uuid: channel.uuid,
+                store,
                 entries,
             },
         )
@@ -1572,20 +1577,21 @@ impl Messenger {
     /// deletes by primary key) — they run in the same lock scope but outside any
     /// explicit transaction.
     fn retire_windows(&self, conn: &rusqlite::Connection, plan: &RetirementPlan) {
+        let Some(db_store) = &plan.store else {
+            return; // no window-tracked target on this message
+        };
         for entry in &plan.entries {
-            if let Some(retired_id) = self.record_push_and_check_overflow(
-                &super::PushRegistration {
-                    channel: &plan.channel_address,
-                    channel_uuid: plan.channel_uuid,
+            if let Some(retired_id) = db_store.record_push_and_check_overflow(
+                &super::store::PushRetireParams {
                     app_slug: &entry.app_slug,
                     subscriber: &entry.subscriber,
                     push_depth: entry.push_depth,
-                    noise: entry.noise,
                 },
                 entry.push_id,
                 conn,
             ) {
                 delete_pending_push_by_id(conn, retired_id);
+                self.enact_overflow_noise(&plan.channel_address, &entry.subscriber, entry.noise, 1);
             }
         }
     }

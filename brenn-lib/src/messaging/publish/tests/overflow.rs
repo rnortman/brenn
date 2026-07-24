@@ -154,6 +154,84 @@ async fn count_bus_push_rows(messenger: &Arc<Messenger>, conversation_id: i64) -
     .unwrap()
 }
 
+/// The publish path and the deliver-after release path enforce one push-depth
+/// bound between them: a window filled by immediate publishes is the window the
+/// release pass adds to, so releasing one more claim overflows it exactly once.
+/// Two independent bounds would let the subscriber hold more than `push_depth`.
+#[tokio::test]
+async fn publish_and_release_paths_enforce_one_push_depth_bound() {
+    let push_depth = 2u64;
+    let (m, channel_addr, _router) = build_bounded_messenger(push_depth, NoiseLevel::Metered).await;
+    let subscriber = crate::messaging::ParticipantId::for_conversation(2);
+
+    // Fill the depth-2 window through the publish path.
+    for i in 0..push_depth {
+        let _ = m
+            .publish(
+                crate::messaging::PublishOrigin::Conversation { id: 1 },
+                "pa-bob",
+                &channel_addr,
+                &format!("live{i}"),
+                Urgency::Low,
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    assert_eq!(
+        m.drop_counter(&channel_addr, &subscriber),
+        0,
+        "a full-but-not-over window drops nothing"
+    );
+
+    // A parked claim already due, released through the dispatcher path.
+    let channel_uuid = m
+        .directory
+        .resolve(&channel_addr)
+        .expect("channel registered")
+        .uuid;
+    let release_at = Utc::now() - chrono::Duration::seconds(1);
+    {
+        let conn = m.db.lock().await;
+        insert_message_with_pushes(
+            &conn,
+            channel_uuid,
+            "src",
+            "sender",
+            "parked",
+            Urgency::Low,
+            ChannelScheme::Brenn,
+            None,
+            None,
+            Some(release_at),
+            utc_to_ns(Utc::now()),
+            &[PendingPushInsert {
+                target_subscriber: subscriber.clone(),
+                target_app_slug: "pa-alice".to_string(),
+                eager_wake: false,
+                release_after: Some(release_at),
+                delivery_deadline: None,
+            }],
+        );
+    }
+
+    let db = m.db.clone();
+    let delivery_router: Arc<dyn WakeRouter> = Arc::new(CountingRouter::default());
+    crate::messaging::dispatcher::run_deliver_after_pass(&db, &delivery_router, &m).await;
+
+    assert_eq!(
+        m.drop_counter(&channel_addr, &subscriber),
+        1,
+        "the release lands in the window the publishes filled, overflowing it once"
+    );
+    assert_eq!(
+        count_bus_push_rows(&m, 2).await,
+        push_depth as i64,
+        "the subscriber never holds more than push_depth claims"
+    );
+}
+
 /// push_depth=0 subscriber: no pending_push row is ever created.
 #[tokio::test]
 async fn push_depth_zero_creates_no_push_rows() {
@@ -383,7 +461,7 @@ async fn push_window_seeded_from_db_on_first_touch() {
 
     // Insert push_depth pre-existing (non-parked, undelivered) push rows directly
     // into the DB, simulating rows that were there before the process restarted
-    // (the fresh Messenger starts with an empty push_windows map).
+    // (a fresh DbStore starts with an empty push window, seeded lazily on first touch).
     {
         let conn = m.db.lock().await;
         // Look up channel uuid by address (generated inside build_bounded_messenger).
@@ -576,10 +654,10 @@ async fn unbounded_push_depth_no_overflow() {
     assert_eq!(m.drop_counter(&channel_addr, &subscriber), 0);
     // All 10 push rows still exist (unbounded).
     assert_eq!(count_bus_push_rows(&m, 2).await, 10);
-    // Unbounded subscribers must never touch push_windows — the early-return
-    // in record_push_and_check_overflow must fire before any deque entry is created.
+    // Unbounded subscribers must never create a push-window entry.
     assert!(
-        m.push_windows_is_empty(),
+        m.db_store_for_address(&channel_addr)
+            .push_windows_is_empty(),
         "push_windows must remain empty for unbounded subscribers"
     );
 }

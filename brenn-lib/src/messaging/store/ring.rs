@@ -605,18 +605,10 @@ impl RetentionStore for RingStore {
     }
 
     async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay {
-        let resume = match cursor {
-            None => None,
-            Some(ResumeCursor::Ring { epoch, seq }) => Some(Resume { epoch, seq }),
-            Some(ResumeCursor::Durable { .. }) => panic!(
-                "messaging store: {} is ring-backed but was resumed with a durable cursor — a \
-                 resume-style consumer was wired to the wrong store",
-                self.address
-            ),
-        };
-        let replay = self.replay(resume);
+        let replay = self.replay(cursor);
         StoreReplay {
-            messages: replay.messages.into_iter().map(|r| r.message).collect(),
+            epoch: self.epoch,
+            messages: replay.messages,
             decision: replay.decision,
         }
     }

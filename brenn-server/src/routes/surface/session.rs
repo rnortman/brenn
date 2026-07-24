@@ -1748,8 +1748,8 @@ async fn handle_subscribe(
         Replay::Gap(BusGapReason::EpochChanged) => Some(GapInfo {
             reason: ProtoGapReason::EpochChanged,
         }),
-        Replay::Gap(BusGapReason::HoleExceedsRing) => Some(GapInfo {
-            reason: ProtoGapReason::HoleExceedsRing,
+        Replay::Gap(BusGapReason::BeyondRetained) => Some(GapInfo {
+            reason: ProtoGapReason::BeyondRetained,
         }),
         Replay::Gap(BusGapReason::ResumeAhead) => {
             unreachable!("ResumeAhead escalated to a violation above")

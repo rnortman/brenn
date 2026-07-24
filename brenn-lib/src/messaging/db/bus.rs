@@ -36,6 +36,9 @@ pub struct InsertedMessage {
     pub id: i64,
     pub uuid: Uuid,
     pub publish_ts_ns: i64,
+    /// The retention sequence assigned to this message, or `None` when it was
+    /// parked (a parked message holds no retention position until it releases).
+    pub retained_seq: Option<i64>,
     /// Row ids of the `messaging_pending_pushes` rows inserted, in the same
     /// order as the `pending_pushes` slice passed to `insert_message_with_pushes`.
     /// Used by the publish path to populate the in-memory push-window deques.
@@ -107,11 +110,17 @@ pub fn insert_message_with_pushes_in_tx(
     let dd = delivery_deadline.map(format_ts_for_db);
     let da = deliver_after.map(format_ts_for_db);
 
+    let retained_seq = match deliver_after {
+        None => Some(allocate_retained_seq(tx, channel_uuid)),
+        Some(_) => None,
+    };
+
     tx.execute(
         "INSERT INTO messaging_messages
          (uuid, channel_uuid, source, sender, body, urgency, envelope_type,
-          reply_to_uuid, delivery_deadline, deliver_after, publish_ts_ns, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          reply_to_uuid, delivery_deadline, deliver_after, publish_ts_ns, created_at,
+          retained_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             uuid_bytes,
             channel_bytes,
@@ -125,6 +134,7 @@ pub fn insert_message_with_pushes_in_tx(
             da,
             publish_ts_ns,
             now,
+            retained_seq,
         ],
     )
     .expect("messaging: insert message");
@@ -158,7 +168,66 @@ pub fn insert_message_with_pushes_in_tx(
         id: message_id,
         uuid,
         publish_ts_ns,
+        retained_seq,
         push_ids,
+    }
+}
+
+/// Allocate the next dense retention sequence for a channel.
+///
+/// The channel row's `last_retained_seq` is the allocator and the persisted
+/// high-water: bump it and return the new value. The DB is one mutex-guarded
+/// connection, so allocation is serial by construction; the partial unique index
+/// on `(channel_uuid, retained_seq)` is the better-dead-than-wrong backstop.
+///
+/// Takes a `&Connection` so an in-transaction caller (`&Transaction` derefs) and
+/// an autocommit one share the one allocator statement.
+pub fn allocate_retained_seq(conn: &Connection, channel_uuid: Uuid) -> i64 {
+    allocate_retained_seqs(conn, channel_uuid, 1)
+}
+
+/// Allocate a block of `count` consecutive retention sequences, returning the
+/// highest — the block is `highest - count + 1 ..= highest`.
+///
+/// One statement per block, for callers numbering a known set of messages at
+/// once (the migration backfill). `count` of zero is a caller bug: there is no
+/// sequence to return.
+///
+/// The channel row always exists — `messaging_messages.channel_uuid` is a
+/// foreign key into `messaging_channels`, enforced on every DB this runs on — so
+/// a missing row is a broken invariant and panics rather than inventing a seq.
+pub fn allocate_retained_seqs(conn: &Connection, channel_uuid: Uuid, count: u64) -> i64 {
+    assert!(count > 0, "messaging: allocate_retained_seqs: empty block");
+    let count = i64::try_from(count).expect("messaging: retained seq block out of range");
+    conn.query_row(
+        "UPDATE messaging_channels SET last_retained_seq = last_retained_seq + ?2
+         WHERE uuid = ?1 RETURNING last_retained_seq",
+        rusqlite::params![channel_uuid.as_bytes().to_vec(), count],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| {
+        panic!("messaging: allocate_retained_seqs: channel {channel_uuid} has no row: {e}")
+    })
+}
+
+/// Assign dense retention sequences to `message_ids` on one channel, in the
+/// order given — the caller's order *is* the retention order.
+pub fn assign_retained_seqs(conn: &Connection, channel_uuid: Uuid, message_ids: &[i64]) {
+    if message_ids.is_empty() {
+        return;
+    }
+    // The block ends at the returned high-water, so the first id takes the
+    // lowest sequence in it.
+    let highest = allocate_retained_seqs(conn, channel_uuid, message_ids.len() as u64);
+    let mut seq = highest - message_ids.len() as i64;
+    let mut assign = conn
+        .prepare_cached("UPDATE messaging_messages SET retained_seq = ?2 WHERE id = ?1")
+        .expect("messaging: prepare retained_seq assignment");
+    for &id in message_ids {
+        seq += 1;
+        assign
+            .execute(rusqlite::params![id, seq])
+            .expect("messaging: assign retained_seq");
     }
 }
 
@@ -256,12 +325,15 @@ pub fn bus_gc_evict_channel(
         .unchecked_transaction()
         .expect("bus_gc_evict_channel: begin transaction");
 
-    // Guard: if the channel has <= frontier rows, nothing is eligible.
-    // Checked inside the transaction for snapshot consistency.
+    // Guard: if the channel has <= frontier retained rows, nothing is eligible.
+    // Checked inside the transaction for snapshot consistency. Parked rows
+    // (`retained_seq IS NULL`) are excluded here and from every eligible-set
+    // predicate below — they have no retention position until release.
     let total_rows: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM messaging_messages
-             WHERE channel_uuid = ?1 AND envelope_type != 'ingress'",
+             WHERE channel_uuid = ?1 AND envelope_type != 'ingress'
+               AND retained_seq IS NOT NULL",
             rusqlite::params![channel_uuid_bytes],
             |row| row.get(0),
         )
@@ -270,10 +342,11 @@ pub fn bus_gc_evict_channel(
         return (0, 0);
     }
 
-    // Eligible = all rows except the `frontier` most-recent (by publish_ts_ns DESC).
-    // We identify eligible rows as those NOT in the top-frontier set.
-    // This is the same pattern as bus_gc_retire_pushes: avoids timestamp-tie
-    // ambiguity from a cutoff-based approach.
+    // Eligible = all retained rows except the `frontier` most-recent by
+    // `retained_seq` (dense per-channel retention order, unique via the partial
+    // index, so no tiebreaker is needed). Keying on `retained_seq` rather than
+    // publish timestamp makes eviction oldest-retention-first, so a late-released
+    // message (newest retention entry, old publish_ts) is never reaped.
 
     // Step 2 (archive): load eligible bodies and write to JSONL before deleting.
     if sink == Sink::Archive {
@@ -281,14 +354,10 @@ pub fn bus_gc_evict_channel(
         let path = archive_path
             .expect("bus_gc_evict_channel: archive_path is None despite validation (unreachable)");
 
-        // SELECT eligible rows: all bus messages for this channel that are NOT
-        // in the top-`frontier` most-recent set (by publish_ts_ns DESC, id DESC).
-        // The `id DESC` tiebreaker ensures a total order so that the keep-set
-        // is identical across all three sub-query evaluations in this transaction
-        // (archive SELECT, push DELETE, message DELETE). Without a tiebreaker,
-        // two rows sharing `publish_ts_ns` could be assigned to opposite sides of
-        // the frontier by different evaluations, producing archive-but-not-delete
-        // or delete-but-not-archive anomalies.
+        // `retained_seq` is dense and unique per channel (partial unique index),
+        // so it is a total order — the keep-set is identical across all three
+        // sub-query evaluations in this transaction (archive SELECT, push DELETE,
+        // message DELETE) without any tiebreaker.
         let mut stmt = tx
             .prepare(
                 "SELECT m.uuid, m.source, m.sender, m.body, m.urgency,
@@ -298,17 +367,19 @@ pub fn bus_gc_evict_channel(
                  LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
                  WHERE m.channel_uuid = ?1
                    AND m.envelope_type != 'ingress'
+                   AND m.retained_seq IS NOT NULL
                    AND m.id NOT IN (
                        SELECT id FROM messaging_messages
                        WHERE channel_uuid = ?1 AND envelope_type != 'ingress'
-                       ORDER BY publish_ts_ns DESC, id DESC
+                         AND retained_seq IS NOT NULL
+                       ORDER BY retained_seq DESC
                        LIMIT ?2
                    )
                    AND m.id NOT IN (
                        SELECT message_id FROM messaging_pending_pushes
                        WHERE confirm_pending = 1
                    )
-                 ORDER BY m.publish_ts_ns ASC",
+                 ORDER BY m.retained_seq ASC",
             )
             .expect("bus_gc_evict_channel: archive SELECT prepare");
 
@@ -409,16 +480,12 @@ pub fn bus_gc_evict_channel(
 
     // Step 3a: delete push rows for eligible messages FIRST (before message rows),
     // to satisfy the FK constraint on messaging_pending_pushes.message_id.
-    // Eligible = bus messages for this channel NOT in the top-frontier set.
-    // `id DESC` tiebreaker matches the archive SELECT above so the eligible set
-    // is identical across all evaluations.
-    // Tentative (`confirm_pending = 1`) push rows are excluded here exactly as
-    // they are in `bus_gc_retire_pushes`: they carry a below-water delivery's
-    // recovery evidence that the next resume's reconcile depends on, so eviction
-    // must not erase it. Their message row is kept alongside them (the message
-    // DELETE below applies the same exclusion) so the FK stays satisfied and the
-    // row remains recoverable; both rejoin the reapable universe once the flag
-    // clears at reconcile.
+    // Same eligible set as the archive SELECT (retained_seq total order).
+    // Tentative (`confirm_pending = 1`) push rows are excluded: they carry
+    // below-water recovery evidence that the next resume's reconcile depends on.
+    // Their message row is kept alongside them (the message DELETE below applies
+    // the same exclusion) so the FK stays satisfied; both rejoin the reapable
+    // universe once the flag clears at reconcile.
     let push_rows_retired = tx
         .execute(
             "DELETE FROM messaging_pending_pushes
@@ -427,10 +494,12 @@ pub fn bus_gc_evict_channel(
                  SELECT id FROM messaging_messages
                  WHERE channel_uuid = ?1
                    AND envelope_type != 'ingress'
+                   AND retained_seq IS NOT NULL
                    AND id NOT IN (
                        SELECT id FROM messaging_messages
                        WHERE channel_uuid = ?1 AND envelope_type != 'ingress'
-                       ORDER BY publish_ts_ns DESC, id DESC
+                         AND retained_seq IS NOT NULL
+                       ORDER BY retained_seq DESC
                        LIMIT ?2
                    )
              )",
@@ -439,16 +508,19 @@ pub fn bus_gc_evict_channel(
         .expect("bus_gc_evict_channel: DELETE push rows for evicted messages");
 
     // Step 3b: delete eligible message rows (FTS trigger fires on each DELETE).
-    // Same NOT IN predicate — snapshot is stable under the SQLite mutex.
+    // Snapshot is stable under the SQLite mutex. Parked rows (retained_seq NULL)
+    // are excluded — a long-parked message is never reaped before it releases.
     let messages_deleted = tx
         .execute(
             "DELETE FROM messaging_messages
              WHERE channel_uuid = ?1
                AND envelope_type != 'ingress'
+               AND retained_seq IS NOT NULL
                AND id NOT IN (
                    SELECT id FROM messaging_messages
                    WHERE channel_uuid = ?1 AND envelope_type != 'ingress'
-                   ORDER BY publish_ts_ns DESC, id DESC
+                     AND retained_seq IS NOT NULL
+                   ORDER BY retained_seq DESC
                    LIMIT ?2
                )
                AND id NOT IN (
@@ -463,13 +535,12 @@ pub fn bus_gc_evict_channel(
     (messages_deleted, push_rows_retired)
 }
 
-/// Backstop push-claim retirement for bounded-`push_depth` bus subscribers
-/// (design §2.5 step 3).
+/// Backstop push-claim retirement for bounded-`push_depth` bus subscribers.
 ///
 /// For each `(channel_uuid, app_slug)` subscription with a bounded `push_depth`
 /// of `n`, deletes any `messaging_pending_pushes` rows beyond the `n` most-recent
-/// by `publish_ts_ns` (ordered via JOIN to `messaging_messages`). This is the
-/// GC backstop — the primary retirement happens on the publish hot path (§2.4)
+/// by `retained_seq` (ordered via JOIN to `messaging_messages`). This is the
+/// GC backstop — the primary retirement happens on the publish hot path
 /// when the in-memory deque overflows; this catches anything the hot path missed.
 ///
 /// **Scope fence:** only rows with `envelope_type != 'ingress'` are touched
@@ -495,22 +566,17 @@ pub fn bus_gc_retire_pushes(
 
     let channel_uuid_bytes = channel_uuid.as_bytes().to_vec();
 
-    // Identify the push_depth-th most-recent push row for this (channel, subscriber)
-    // by publish_ts_ns. That row and everything older is past the window.
+    // Keep the push_depth most-recent rows by `retained_seq` and delete the
+    // rest. A late-released message has the oldest publish timestamp and the
+    // newest retention position, so ranking on `publish_ts_ns` would retire its
+    // freshly-released claim in preference to genuinely older ones. Every row in
+    // this universe is released (`release_after IS NULL`), so every one carries
+    // a `retained_seq`.
     //
-    // OFFSET = push_depth - 1 (0-indexed) gives the last row to keep (the
-    // push_depth-th most-recent). We capture its publish_ts_ns and delete all
-    // push rows for this (channel, subscriber) with publish_ts_ns <= that value
-    // that rank beyond push_depth in the DESC order.
-    //
-    // Alternative approach: use a NOT IN subquery with LIMIT push_depth to
-    // keep only the push_depth most-recent rows. This avoids ordering ambiguity
-    // (no assumption that pp.id tracks publish_ts_ns).
     // Only count/retire rows with `release_after IS NULL` (non-parked rows).
     // Parked rows (deliver_after pushes awaiting release) are excluded from the
-    // hot-path push-window deque (`publish.rs` `track_in_window = release_after.is_none()`)
-    // and must be equally excluded here so the two reapers operate on the same
-    // row universe (design §3 in-flight exclusion; correctness guarantee from code review).
+    // hot-path push-window deque and must be equally excluded here so the two
+    // reapers operate on the same row universe.
     //
     // Tentative rows (`confirm_pending = 1`) are excluded the same way parked rows
     // are: they are a below-water delivery whose receipt is not yet acknowledged, so
@@ -536,7 +602,7 @@ pub fn bus_gc_retire_pushes(
                      AND m2.channel_uuid = ?2
                      AND m2.envelope_type != 'ingress'
                      AND pp2.release_after IS NULL
-                   ORDER BY m2.publish_ts_ns DESC
+                   ORDER BY m2.retained_seq DESC
                    LIMIT ?3
                )
          )",
@@ -1087,103 +1153,139 @@ pub fn load_channel_messages_after(
     out
 }
 
-/// Like [`load_channel_messages_after`] but strictly `deliver_after IS NULL`:
-/// only *released* rows, never a due-but-unswept parked row.
+/// The retained suffix strictly after retention sequence `after_seq`, oldest
+/// first (seq ascending), capped by `clamp` — the `Exact` branch's re-send set.
 ///
-/// The resume anchors (`channel_newest_retained_id`,
-/// `channel_retained_window_min_id`) count exactly the released set; a resume
-/// replay must serve that same set. The clock-based loader would additionally
-/// hand out a matured row the release pass has not yet swept, which is neither
-/// in the anchors nor observable on the ring — so a resume-style consumer reads
-/// this variant.
-pub fn load_channel_messages_after_released(
+/// Keyed on `retained_seq`, the dense per-channel retention order: a parked row
+/// carries no `retained_seq` and is absent, and a late-released row (its seq
+/// assigned at release, above every trailing cursor) is present as the newest,
+/// converging with the ring. Each row is returned with its seq so a consumer
+/// mints its next cursor from this output alone.
+pub fn load_channel_messages_after_seq(
     conn: &Connection,
     channel_uuid: Uuid,
-    after_id: i64,
+    after_seq: i64,
     clamp: crate::messaging::config::Depth,
 ) -> Vec<(i64, MessageEnvelope)> {
-    // Column layout matches query::row_to_envelope (0-12); m.id is column 13.
-    let limit: i64 = match clamp {
-        crate::messaging::config::Depth::Unbounded => -1, // SQLite: no limit
-        crate::messaging::config::Depth::Bounded(n) => n as i64,
-    };
+    let sql = retained_window_sql("AND m.retained_seq > ?2", "?3");
     let mut stmt = conn
-        .prepare(
-            "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
-                    m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
-                    c.address, rc.address, m.envelope_type, m.id
-             FROM messaging_messages m
-             JOIN messaging_channels c ON c.uuid = m.channel_uuid
-             LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
-             WHERE m.channel_uuid = ?1 AND m.id > ?2
-               AND m.deliver_after IS NULL
-             ORDER BY m.id DESC LIMIT ?3",
-        )
-        .expect("prepare load_channel_messages_after_released");
+        .prepare(&sql)
+        .expect("prepare load_channel_messages_after_seq");
+    read_retained_rows(
+        &mut stmt,
+        rusqlite::params![
+            channel_uuid.as_bytes().to_vec(),
+            after_seq,
+            depth_limit(clamp)
+        ],
+    )
+    .into_iter()
+    .map(|row| (row.seq, row.envelope))
+    .collect()
+}
+
+/// The newest `limit` retained messages on `channel_uuid`, oldest first (seq
+/// ascending), each with its retention sequence — the whole retained window as
+/// the resume `Fresh`/`Gap` branches serve it.
+pub fn load_channel_retained_window_seq(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    limit: crate::messaging::config::Depth,
+) -> Vec<(i64, MessageEnvelope)> {
+    let sql = retained_window_sql("", "?2");
+    let mut stmt = conn
+        .prepare(&sql)
+        .expect("prepare load_channel_retained_window_seq");
+    read_retained_rows(
+        &mut stmt,
+        rusqlite::params![channel_uuid.as_bytes().to_vec(), depth_limit(limit)],
+    )
+    .into_iter()
+    .map(|row| (row.seq, row.envelope))
+    .collect()
+}
+
+/// One row of a retained-window read: the message plus both keys callers select
+/// on — its rowid identity and its retention position.
+struct RetainedRow {
+    id: i64,
+    seq: i64,
+    envelope: MessageEnvelope,
+}
+
+/// A retained-window row cap as SQLite spells it (`-1` is no limit).
+fn depth_limit(depth: crate::messaging::config::Depth) -> i64 {
+    match depth {
+        crate::messaging::config::Depth::Unbounded => -1,
+        crate::messaging::config::Depth::Bounded(n) => n as i64,
+    }
+}
+
+/// The one retained-window query body, shared by every retention-order read.
+///
+/// Selects the 13 envelope columns `query::row_to_envelope` decodes (0-12) plus
+/// `m.id` (13) and `m.retained_seq` (14), newest-first, for channel `?1`.
+/// `where_tail` adds predicates after the retained-set predicate; `limit_param`
+/// names the bind holding the row cap. One copy so a change to the retained-set
+/// predicate cannot land on some reads and miss others.
+fn retained_window_sql(where_tail: &str, limit_param: &str) -> String {
+    format!(
+        "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
+                m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
+                c.address, rc.address, m.envelope_type, m.id, m.retained_seq
+         FROM messaging_messages m
+         JOIN messaging_channels c ON c.uuid = m.channel_uuid
+         LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
+         WHERE m.channel_uuid = ?1 AND m.retained_seq IS NOT NULL {where_tail}
+         ORDER BY m.retained_seq DESC LIMIT {limit_param}"
+    )
+}
+
+/// Run a [`retained_window_sql`] statement, returning its rows oldest-first (the
+/// query orders newest-first, so the result is reversed).
+fn read_retained_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: &[&dyn rusqlite::ToSql],
+) -> Vec<RetainedRow> {
     let rows = stmt
-        .query_map(
-            rusqlite::params![channel_uuid.as_bytes().to_vec(), after_id, limit],
-            |row| {
-                let envelope = crate::messaging::query::row_to_envelope(row)?;
-                let id: i64 = row.get(13)?;
-                Ok((id, envelope))
-            },
-        )
-        .expect("query load_channel_messages_after_released");
-    let mut out: Vec<(i64, MessageEnvelope)> = rows
-        .map(|r| r.expect("read released channel message after"))
-        .collect();
-    // Query returned newest-first; deliver oldest-first.
+        .query_map(params, |row| {
+            let envelope = crate::messaging::query::row_to_envelope(row)?;
+            Ok(RetainedRow {
+                id: row.get(13)?,
+                seq: row.get(14)?,
+                envelope,
+            })
+        })
+        .expect("query retained-window rows");
+    let mut out: Vec<RetainedRow> = rows.map(|r| r.expect("read retained-window row")).collect();
     out.reverse();
     out
 }
 
-/// The newest `limit` released messages on `channel_uuid`, oldest first — the
-/// channel's retained ambience as a `DbStore` serves it.
+/// The newest `limit` retained messages on `channel_uuid`, oldest first — the
+/// channel's retained ambience as a `DbStore` serves it, returned as
+/// `(message_id, envelope)` for callers that seed per-message push rows.
 ///
-/// "Released" is a state, not a comparison: a row carrying a `deliver_after` is
-/// still parked, whatever the clock says, and becomes retained when a release
-/// pass clears the column. That is what lets a durable channel and a ring-backed
-/// one answer a retention read identically without either of them consulting an
-/// ambient clock.
+/// Ordered by `retained_seq` — the retention order — so a late-released message
+/// (its seq assigned at release) is the newest tail entry, as it is on the ring.
+/// A parked row carries no `retained_seq` and is absent, whatever the clock
+/// says.
 pub fn load_channel_retained_tail(
     conn: &Connection,
     channel_uuid: Uuid,
     limit: crate::messaging::config::Depth,
 ) -> Vec<(i64, MessageEnvelope)> {
-    // Column layout matches query::row_to_envelope (0-12); m.id is column 13.
-    let limit: i64 = match limit {
-        crate::messaging::config::Depth::Unbounded => -1, // SQLite: no limit
-        crate::messaging::config::Depth::Bounded(n) => n as i64,
-    };
+    let sql = retained_window_sql("", "?2");
     let mut stmt = conn
-        .prepare(
-            "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
-                    m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
-                    c.address, rc.address, m.envelope_type, m.id
-             FROM messaging_messages m
-             JOIN messaging_channels c ON c.uuid = m.channel_uuid
-             LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
-             WHERE m.channel_uuid = ?1 AND m.deliver_after IS NULL
-             ORDER BY m.id DESC LIMIT ?2",
-        )
+        .prepare(&sql)
         .expect("prepare load_channel_retained_tail");
-    let rows = stmt
-        .query_map(
-            rusqlite::params![channel_uuid.as_bytes().to_vec(), limit],
-            |row| {
-                let envelope = crate::messaging::query::row_to_envelope(row)?;
-                let id: i64 = row.get(13)?;
-                Ok((id, envelope))
-            },
-        )
-        .expect("query load_channel_retained_tail");
-    let mut out: Vec<(i64, MessageEnvelope)> = rows
-        .map(|r| r.expect("read retained channel message"))
-        .collect();
-    // Query returned newest-first; the tail is delivered oldest-first.
-    out.reverse();
-    out
+    read_retained_rows(
+        &mut stmt,
+        rusqlite::params![channel_uuid.as_bytes().to_vec(), depth_limit(limit)],
+    )
+    .into_iter()
+    .map(|row| (row.id, row.envelope))
+    .collect()
 }
 
 /// Smallest `messaging_messages.id` still retained for `channel_uuid`, or `None`
@@ -1212,47 +1314,49 @@ pub fn channel_max_message_id(conn: &Connection, channel_uuid: Uuid) -> Option<i
     .expect("messaging: query channel_max_message_id")
 }
 
-/// The newest retained (released) `messaging_messages.id` on a channel, or
-/// `None` when the channel holds no retained rows. Parked rows (a non-null
-/// `deliver_after`) are excluded — a parked future is not yet in retention.
-pub fn channel_newest_retained_id(conn: &Connection, channel_uuid: Uuid) -> Option<i64> {
+/// The highest retention sequence this channel ever assigned — its persisted
+/// resume high-water, carried on the channel row and surviving eviction of every
+/// retained message. `0` means nothing was ever retained.
+///
+/// This is what makes an empty retained window decidable: a cursor at this value
+/// is up to date even when no rows remain, and one below it proves the client
+/// once saw messages the store no longer holds.
+pub fn channel_last_retained_seq(conn: &Connection, channel_uuid: Uuid) -> i64 {
     conn.query_row(
-        "SELECT MAX(id) FROM messaging_messages
-         WHERE channel_uuid = ?1 AND deliver_after IS NULL",
+        "SELECT last_retained_seq FROM messaging_channels WHERE uuid = ?1",
         rusqlite::params![channel_uuid.as_bytes().to_vec()],
-        |row| row.get::<_, Option<i64>>(0),
+        |row| row.get::<_, i64>(0),
     )
-    .expect("messaging: query channel_newest_retained_id")
+    .unwrap_or_else(|e| panic!("messaging: channel {channel_uuid} has no row: {e}"))
 }
 
-/// The oldest retained `messaging_messages.id` still inside the newest-`clamp`
-/// retained window, or `None` when the channel holds no retained rows.
-pub fn channel_retained_window_min_id(
+/// The channel's persisted resume epoch — the identity of its numbering domain,
+/// minted once with the channel row and dying only with it.
+pub fn channel_resume_epoch(conn: &Connection, channel_uuid: Uuid) -> Uuid {
+    let bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT resume_epoch FROM messaging_channels WHERE uuid = ?1",
+            rusqlite::params![channel_uuid.as_bytes().to_vec()],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|e| panic!("messaging: channel {channel_uuid} has no row: {e}"));
+    Uuid::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("messaging: channel {channel_uuid} resume_epoch {bytes:?}: {e}"))
+}
+
+/// How many retained rows the channel still holds above `after_seq`, unclamped.
+pub fn channel_retained_count_after_seq(
     conn: &Connection,
     channel_uuid: Uuid,
-    clamp: crate::messaging::config::Depth,
-) -> Option<i64> {
-    match clamp {
-        crate::messaging::config::Depth::Unbounded => conn
-            .query_row(
-                "SELECT MIN(id) FROM messaging_messages
-                 WHERE channel_uuid = ?1 AND deliver_after IS NULL",
-                rusqlite::params![channel_uuid.as_bytes().to_vec()],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .expect("messaging: query channel_retained_window_min_id"),
-        crate::messaging::config::Depth::Bounded(n) => conn
-            .query_row(
-                "SELECT MIN(id) FROM (
-                     SELECT id FROM messaging_messages
-                     WHERE channel_uuid = ?1 AND deliver_after IS NULL
-                     ORDER BY id DESC LIMIT ?2
-                 )",
-                rusqlite::params![channel_uuid.as_bytes().to_vec(), n as i64],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .expect("messaging: query channel_retained_window_min_id"),
-    }
+    after_seq: i64,
+) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messaging_messages
+         WHERE channel_uuid = ?1 AND retained_seq IS NOT NULL AND retained_seq > ?2",
+        rusqlite::params![channel_uuid.as_bytes().to_vec(), after_seq],
+        |row| row.get(0),
+    )
+    .expect("messaging: query channel_retained_count_after_seq")
 }
 
 /// Earliest pending `delivery_deadline`, or `None` if no rows are
@@ -1300,12 +1404,19 @@ pub fn earliest_pending_release(conn: &Connection) -> Option<DateTime<Utc>> {
 /// Atomically release every push row due at `now`, returning the affected push
 /// ids. Used by the deliver-after task.
 ///
-/// Release clears both grains of the hold: the push rows' `release_after`,
-/// which is what makes them dispatchable, and their messages' `deliver_after`,
-/// which is what hides the message from a store's retention read. Clearing only
-/// the push grain would leave the message row asserting it is still parked
-/// forever, so a channel-scoped release running later would report the same
-/// message as freshly released and dispatch it twice.
+/// Release clears both grains of the hold and mints the third: the push rows'
+/// `release_after`, which is what makes them dispatchable; their messages'
+/// `deliver_after`, which is what hides the message from a store's retention
+/// read; and a fresh `retained_seq` per released message, which is what gives it
+/// a position in retention. Clearing only the push grain would leave the message
+/// row asserting it is still parked forever, so a channel-scoped release running
+/// later would report the same message as freshly released and dispatch it
+/// twice; leaving the sequence unassigned would leave the message in no
+/// retention read, no eviction universe, and below every resume high-water.
+///
+/// Sequences are minted per channel in release order (`deliver_after` ascending,
+/// rowid breaking ties), so retention order is consistent regardless of which
+/// release path runs.
 pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
     let now_str = format_ts_for_db(now);
     let tx = conn
@@ -1330,6 +1441,9 @@ pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
         }
     }
     if !affected.is_empty() {
+        // Read the message grain in release order before clearing it: once
+        // `deliver_after` is NULL the order it carried is gone.
+        let due = due_messages_in_release_order(&tx, &now_str);
         tx.execute(
             "UPDATE messaging_pending_pushes SET release_after = NULL
              WHERE release_after IS NOT NULL
@@ -1344,9 +1458,44 @@ pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
             rusqlite::params![now_str],
         )
         .expect("messaging: clear deliver_after");
+        for (channel_uuid, message_ids) in due {
+            assign_retained_seqs(&tx, channel_uuid, &message_ids);
+        }
     }
     tx.commit().expect("commit release_due_pushes");
     affected
+}
+
+/// The messages due at `now_str`, grouped by channel, each channel's ids in
+/// release order (`deliver_after` ascending, rowid breaking ties).
+///
+/// Ingress rows carry no channel and never carry `deliver_after` (the schema
+/// CHECK enforces it), so the channel filter drops nothing a release owns.
+fn due_messages_in_release_order(conn: &Connection, now_str: &str) -> Vec<(Uuid, Vec<i64>)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT channel_uuid, id FROM messaging_messages
+             WHERE deliver_after IS NOT NULL AND deliver_after <= ?1
+               AND channel_uuid IS NOT NULL
+             ORDER BY deliver_after ASC, id ASC",
+        )
+        .expect("messaging: prepare due-message release order scan");
+    let rows = stmt
+        .query_map(rusqlite::params![now_str], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })
+        .expect("messaging: query due-message release order scan");
+    let mut grouped: Vec<(Uuid, Vec<i64>)> = Vec::new();
+    for r in rows {
+        let (channel_bytes, message_id) = r.expect("messaging: read due message row");
+        let channel_uuid = Uuid::from_slice(&channel_bytes)
+            .expect("messaging: malformed channel uuid on a due message row");
+        match grouped.iter_mut().find(|(uuid, _)| *uuid == channel_uuid) {
+            Some((_, ids)) => ids.push(message_id),
+            None => grouped.push((channel_uuid, vec![message_id])),
+        }
+    }
+    grouped
 }
 
 /// Load a list of pending-push rows by id. Skips delivered rows and rows

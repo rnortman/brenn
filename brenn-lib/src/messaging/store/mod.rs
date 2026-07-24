@@ -30,12 +30,13 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope, Urgency};
-use brenn_queue::{QuotaExceeded, ReplayDecision};
+use brenn_queue::{QuotaExceeded, ReplayDecision, Resume, Retained};
 
 use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 
 pub use db::DbStore;
+pub(crate) use db::PushRetireParams;
 pub use registry::RingStores;
 pub use ring::RingStore;
 
@@ -165,27 +166,36 @@ pub enum DeferralOutcome {
     NotDeferred,
 }
 
-/// A resume-style consumer's last-read position, in whichever form its store
-/// keeps positions.
+/// A resume-style consumer's last-read position: the epoch that numbered its
+/// seqs and the last dense sequence it saw.
 ///
-/// Non-durable rings number messages densely per incarnation, so a ring resume
-/// is an `(epoch, seq)` pair. Durable rows are numbered by monotonic rowid, so a
-/// durable resume is a high-water rowid. A store rejects a cursor shaped for the
-/// other class: presenting one to the wrong store is a wiring bug, not a state
-/// to tolerate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResumeCursor {
-    /// Ring position: the incarnation epoch and the last dense seq seen.
-    Ring { epoch: Uuid, seq: u64 },
-    /// Durable position: the highest `messaging_messages.id` seen.
-    Durable { high_water: i64 },
-}
+/// One shape for both stores. A non-durable ring's epoch dies every boot; a
+/// durable channel's `resume_epoch` is persisted on the channel row and dies
+/// only with it. A cursor is meaningful only within the epoch that assigned its
+/// seq — a foreign epoch answers `Gap(EpochChanged)` on either store, so there
+/// is no "wrong store" condition left to detect: durability is derived from the
+/// scheme in the address, and a channel cannot change class without becoming a
+/// different channel.
+pub type ResumeCursor = Resume<Uuid>;
+
+/// One replayed message with the sequence number its store assigned it, so a
+/// consumer can mint its next cursor from replay output alone.
+///
+/// The ring's own retained-entry shape, carried through to the trait boundary
+/// rather than repacked: one concept, one type, as with [`ResumeCursor`].
+pub type StoreRetained = Retained<Arc<MessageEnvelope>>;
 
 /// The result of [`RetentionStore::replay_from`]: the owed retained-window
-/// messages, oldest first, and the typed decision that produced them.
+/// messages (oldest first, seq ascending), the typed decision that produced
+/// them, and the epoch that numbered them.
+///
+/// A consumer mints its next cursor from this alone — `epoch` plus the last
+/// message's `seq`, or the current cursor's seq when nothing was owed — never
+/// from a side channel.
 #[derive(Debug, Clone)]
 pub struct StoreReplay {
-    pub messages: Vec<Arc<MessageEnvelope>>,
+    pub epoch: Uuid,
+    pub messages: Vec<StoreRetained>,
     pub decision: ReplayDecision,
 }
 
@@ -295,22 +305,26 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// same.
     async fn retained_tail(&self, limit: Depth) -> Vec<Arc<MessageEnvelope>>;
 
-    /// Cursor-relative retained-window replay with a typed gap on overflow — and,
-    /// for the ring, on an incarnation change.
+    /// Cursor-relative retained-window replay with a typed gap on overflow or an
+    /// epoch change, over a persisted dense sequence — one piece of math, both
+    /// stores.
     ///
-    /// `None` resumes fresh: the whole retained window, no gap. A cursor that
-    /// matches the newest retained message is up to date and owed nothing; one
-    /// that trails it is owed the messages after it, `Exact` when the retained
-    /// window still reaches back to its position and `Gap` when the window has
-    /// dropped older messages out from under it (or, ring-only, the epoch turned
-    /// over). A cursor ahead of the newest retained message never happened on an
-    /// honest client and is reported as its own gap reason so a transport can
-    /// escalate it.
+    /// `None` resumes fresh: the whole retained window, no gap. A cursor bearing
+    /// a foreign epoch gaps `EpochChanged`. A cursor at the highest sequence the
+    /// channel ever assigned is up to date and owed nothing — including when the
+    /// retained window is empty, because nothing newer was ever assigned. A
+    /// trailing cursor is owed the messages after it, `Exact` when the retained
+    /// window still reaches back to its position and `Gap(BeyondRetained)` when
+    /// the window dropped older messages out from under it. A cursor ahead of the
+    /// highest assigned sequence never happened within one epoch on an honest
+    /// client and is reported as its own gap reason so a transport can escalate
+    /// it.
     ///
     /// Serves resume-style consumers that own their cursor; backend push
-    /// consumers advance by taking their window instead. The gap is computed over
-    /// the retained window (bounded by the channel's `retain_depth`), so both
-    /// stores answer the same shape from the same history.
+    /// consumers advance by taking their window instead. Both stores answer over
+    /// a dense per-channel sequence assigned in retention order, so a
+    /// late-released message sorts newest on either — the ring by construction,
+    /// the durable store by assigning its sequence at release.
     async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay;
 
     /// When this channel's next unreleased message comes due, or `None` when

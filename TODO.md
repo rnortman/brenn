@@ -16,58 +16,6 @@ Code site (`TODO(substrate-surface-resume-on-replay-from)`):
 `brenn-server/src/routes/surface/session.rs` (the `match last_seq` fresh/suffix/gap
 block in the fresh-attach/resume replay).
 
-## `substrate-durable-replay-sparse-rowid-gap`
-
-`DbStore::replay_from` (`brenn-lib/src/messaging/store/db.rs`) decides exact-vs-hole
-with `oldest_id <= high_water + 1`, which assumes `messaging_messages.id` is dense per
-channel. It is not: the table is shared across all durable channels and parked rows
-also consume ids, so a trailing cursor whose owed rows are all still retained can be
-misread as a hole once another channel's ids fall between it and the window edge. The
-result is a spurious `HoleExceedsRing` gap (duplicate full-window replay + a loss
-signal a transport may escalate) on any deployment with ≥2 active durable channels.
-The current check errs toward the safe direction (spurious hole, never silent loss).
-A precise decision needs per-channel dense sequence numbers or a per-channel eviction
-watermark — a durable resume-model change. No production caller today (`replay_from` is
-landed ahead of its consumer). Done when a multi-channel interleaved-id resume returns
-`Exact`, pinned by a parity/regression test with a second interleaving channel.
-
-Code site (`TODO(substrate-durable-replay-sparse-rowid-gap)`):
-`brenn-lib/src/messaging/store/db.rs` (the Exact/Hole discriminator in `replay_from`).
-
-## `substrate-durable-release-resume-ordering`
-
-A parked durable message released after newer messages were retained keeps its
-original (old) `messaging_messages.id`, so it sorts below a resume cursor that already
-advanced past the newer ids and `DbStore::replay_from` never re-sends it — whereas
-`RingStore::release_due` appends a released message at a fresh seq above every trailing
-cursor, so the ring delivers it. This is a store-parity divergence in the silent-loss
-direction: a durable resume-style consumer permanently misses a late-released parked
-message. Closing it needs durable release to move the row to a fresh id (delete +
-reinsert in the release transaction) or a release-ordered resume anchor. No production
-caller today (`replay_from` is unwired); must be closed before a resume-style durable
-consumer is wired. Done when a park → publish-newer → resume-past → release → resume
-sequence owes the released message on both stores, pinned by a parity test.
-
-Code site (`TODO(substrate-durable-release-resume-ordering)`):
-`brenn-lib/src/messaging/store/db.rs` (the trailing-cursor branches of `replay_from`).
-
-## `substrate-durable-replay-empty-channel-gap`
-
-`DbStore::replay_from` returns `UpToDate` for *any* cursor when the channel holds no
-retained rows (`channel_newest_retained_id` is `None`) — including a cursor whose
-`high_water` proves the client once saw messages the store no longer holds (all
-remaining rows parked, or the history fully evicted). The honest answer is a typed gap
-when the cursor is behind the last-ever id and `UpToDate` only when it is at it, but the
-two cannot be told apart without a persisted high-water / eviction watermark the durable
-resume model does not yet carry (returning a blanket gap would instead misfire on the
-legitimate "cursor at newest, channel drained" case). Narrow (needs an all-parked or
-fully-evicted channel) and no production caller today. Done when the empty-window branch
-discriminates gap-vs-uptodate against a persisted watermark, pinned by a test.
-
-Code site (`TODO(substrate-durable-replay-empty-channel-gap)`):
-`brenn-lib/src/messaging/store/db.rs` (the `channel_newest_retained_id` `None` branch of
-`replay_from`).
-
 ## `substrate-unsubscribe-publish-race`
 
 `unsubscribe_dynamic` (`brenn-lib/src/messaging/subscribe.rs`) tears down a
@@ -837,6 +785,12 @@ component cannot see or cancel its own parked message), so this needs a design
 decision about cache ownership and mutation routing. Done when the drain loop skips
 the query for a port with zero deferred messages.
 
+A per-`DbStore` count is now structurally possible — `Messenger::store_for` caches
+one `DbStore` per channel rather than minting a throwaway handle per call — but the
+routing problem above is unchanged: the count must still be seeded at boot and kept
+accurate across every park/cancel/release/quota site, including the durable park via
+`insert_pushes` that does not route through `DbStore::park`.
+
 Code site (`TODO(substrate-deferred-view-count-shortcut)`):
 `brenn-server/src/wasm_dispatch/mod.rs` (the `for out in &cfg.outputs`
 deferred-view loop in `drain_step`).
@@ -924,3 +878,24 @@ evictions are metered/alarmed without waiting for it to activate.
 Code site (`TODO(substrate-ring-noise-eviction-time)`):
 `brenn-lib/src/messaging/mod.rs` (the ring-port `enact_overflow_noise` call in
 `load_activation_snapshot`).
+
+## `substrate-drop-counters-into-store`
+
+Per-subscriber overflow accounting is split. The durable push-window deque lives
+on `DbStore` and the ring cursor's drop count lives on `RingStore`, but the
+telemetry counter both feed — `Messenger::drop_counters` — is a single map on the
+`Messenger`, keyed by `(channel_address, subscriber_id)` and holding entries for
+both store kinds. So the store that owns the drop does not own the count, and a
+caller wanting a subscriber's drop total must know to ask the `Messenger` rather
+than the store. The move is not mechanical: `RingStore::dropped_total` already
+exists with different semantics (a cursor-derived running total, not a noise-gated
+counter — `Silent` channels count nothing in `drop_counters`), the map is read
+under a held lock during `load_activation_snapshot` to keep the per-drain snapshot
+atomic, and the `inject_drop`/`drop_counter` testutils API plus the brenn-server
+tests that use it are written against the `Messenger` map. Done when each store
+owns its subscribers' drop counts behind a `dropped_total` trait method, the
+`Messenger` map is gone, and the snapshot still reads one consistent set of counts
+per drain.
+
+Code site (`TODO(substrate-drop-counters-into-store)`):
+`brenn-lib/src/messaging/mod.rs` (the `drop_counters` field on `Messenger`).

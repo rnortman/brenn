@@ -26,9 +26,12 @@ pub enum GapReason {
     /// The resume epoch differs from the ring's — the ring's host restarted, or
     /// the resume came from a different instance.
     EpochChanged,
-    /// The messages between the subscriber's last-seen seq and the ring's oldest
-    /// retained seq have been evicted.
-    HoleExceedsRing,
+    /// The messages between the subscriber's last-seen seq and the oldest
+    /// retained entry have been evicted — the store no longer holds the history
+    /// the cursor resumes from. Store-neutral: the same condition on a ring
+    /// whose depth dropped them and on a durable channel whose window reaped
+    /// them.
+    BeyondRetained,
     /// The subscriber claims a seq this epoch never assigned. Not reachable for
     /// an honest subscriber; the distinct reason lets a transport escalate it as
     /// a protocol violation.
@@ -240,7 +243,7 @@ impl<M: Clone, Ep: Copy + PartialEq> RetainedRing<M, Ep> {
             },
             _ => Replay {
                 messages: whole(),
-                decision: ReplayDecision::Gap(GapReason::HoleExceedsRing),
+                decision: ReplayDecision::Gap(GapReason::BeyondRetained),
             },
         }
     }
@@ -390,7 +393,7 @@ mod tests {
         let replay = r.replay(Some(Resume { epoch: 1, seq: 1 }));
         assert_eq!(
             replay.decision,
-            ReplayDecision::Gap(GapReason::HoleExceedsRing)
+            ReplayDecision::Gap(GapReason::BeyondRetained)
         );
         assert_eq!(replay.messages.len(), 2);
     }
