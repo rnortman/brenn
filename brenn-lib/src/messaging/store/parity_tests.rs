@@ -17,13 +17,15 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelScheme, Urgency};
+use brenn_queue::{GapReason, ReplayDecision};
 
 use crate::db::init_db_memory;
 use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 use crate::messaging::db::{upsert_channels, utc_to_ns};
 use crate::messaging::store::{
-    DbStore, DeferralOutcome, DeliveryTarget, NewMessage, RetentionStore, RingStore,
+    Attached, DbStore, DeferralOutcome, DeliveryTarget, NewMessage, Priming, ResumeCursor,
+    RetentionStore, RingStore, StoreReplay,
 };
 use crate::messaging::testutils::test_channel_entry;
 
@@ -656,6 +658,205 @@ async fn touching_another_senders_parked_message_panics_on_ring() {
     cancel_across_senders(1).await;
 }
 
+// ── Wake source ─────────────────────────────────────────────────────────────
+//
+// Each store registers subscribers through its own mechanism (push rows vs
+// cursors), but both must answer the trait contract identically.
+
+fn wasm_sub(slug: &str) -> ParticipantId {
+    ParticipantId::for_wasm(slug)
+}
+
+/// Retained priming on a fresh queue owes the channel's retained tail as
+/// NEW — both stores agree.
+#[tokio::test]
+async fn attach_with_retained_priming_seeds_the_tail_as_owed() {
+    for store in stores(DEPTH).await {
+        for body in ["a", "b", "c"] {
+            let msg = message_for(store.as_ref(), "alice", body);
+            store.append(msg, &[]).await;
+        }
+        let sub = wasm_sub("proc");
+        let attached = store
+            .attach(&sub, "proc", DEPTH, Priming::Retained, true)
+            .await;
+        assert_eq!(attached, Attached::Created, "{}", store.address());
+        assert!(store.has_deliverable(&sub).await, "{}", store.address());
+        assert_eq!(
+            store.deliverable_subscribers().await,
+            vec![sub],
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// Head priming owes nothing at attach: the tail already retained is context,
+/// not new, so a fresh head-primed queue is owed only what publishes next.
+#[tokio::test]
+async fn attach_with_head_priming_owes_nothing() {
+    for store in stores(DEPTH).await {
+        for body in ["a", "b", "c"] {
+            let msg = message_for(store.as_ref(), "alice", body);
+            store.append(msg, &[]).await;
+        }
+        let sub = wasm_sub("proc");
+        let attached = store.attach(&sub, "proc", DEPTH, Priming::Head, true).await;
+        assert_eq!(attached, Attached::Created, "{}", store.address());
+        assert!(!store.has_deliverable(&sub).await, "{}", store.address());
+    }
+}
+
+/// The durable store honors `fresh_queue = false` — a surviving queue keeps
+/// its pending rows and is not re-primed.
+#[tokio::test]
+async fn durable_attach_does_not_reprime_a_surviving_queue() {
+    let (store, _db) = durable_store(DEPTH).await;
+    for body in ["a", "b"] {
+        store.append(message("alice", body), &[]).await;
+    }
+    let sub = wasm_sub("proc");
+    let attached =
+        RetentionStore::attach(&store, &sub, "proc", DEPTH, Priming::Retained, false).await;
+    assert_eq!(attached, Attached::Existing);
+    assert!(!store.has_deliverable(&sub).await);
+}
+
+#[tokio::test]
+async fn deliverable_subscribers_and_has_deliverable_agree_across_stores() {
+    let (db_store, db) = durable_store(DEPTH).await;
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+
+    let committed = db_store
+        .append(message("alice", "a"), &[target("proc")])
+        .await;
+    ring.attach(&wasm_sub("proc"), 4, Priming::Head);
+    RetentionStore::append(&ring, message_for(&ring, "alice", "a"), &[]).await;
+
+    for store in [
+        &db_store as &dyn RetentionStore,
+        &ring as &dyn RetentionStore,
+    ] {
+        assert!(
+            store.has_deliverable(&wasm_sub("proc")).await,
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            store.deliverable_subscribers().await,
+            vec![wasm_sub("proc")],
+            "{}",
+            store.address()
+        );
+        assert!(
+            !store.has_deliverable(&wasm_sub("ghost")).await,
+            "{}",
+            store.address()
+        );
+    }
+
+    {
+        let conn = db.lock().await;
+        let push_ids: Vec<i64> = committed.target_records.iter().map(|r| r.0).collect();
+        crate::messaging::db::mark_pending_pushes_delivered(&conn, &push_ids);
+    }
+    ring.take(&wasm_sub("proc"));
+
+    for store in [
+        &db_store as &dyn RetentionStore,
+        &ring as &dyn RetentionStore,
+    ] {
+        assert!(
+            !store.has_deliverable(&wasm_sub("proc")).await,
+            "{}",
+            store.address()
+        );
+        assert!(
+            store.deliverable_subscribers().await.is_empty(),
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn detach_tears_down_a_subscribers_delivery_state() {
+    for store in stores(DEPTH).await {
+        for body in ["a", "b", "c"] {
+            let msg = message_for(store.as_ref(), "alice", body);
+            store.append(msg, &[]).await;
+        }
+        let sub = wasm_sub("proc");
+        store
+            .attach(&sub, "proc", DEPTH, Priming::Retained, true)
+            .await;
+        assert!(store.has_deliverable(&sub).await, "{}", store.address());
+
+        // Detaching an unknown subscriber removes nothing and leaves the real
+        // one owed.
+        store.detach(&wasm_sub("ghost")).await;
+        assert!(store.has_deliverable(&sub).await, "{}", store.address());
+
+        store.detach(&sub).await;
+        assert!(!store.has_deliverable(&sub).await, "{}", store.address());
+        assert!(
+            store.deliverable_subscribers().await.is_empty(),
+            "{}",
+            store.address()
+        );
+
+        // The messages are still retained for whoever attaches next.
+        assert_eq!(
+            retained_bodies(store.as_ref()).await,
+            vec!["a", "b", "c"],
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_parked_message_owes_no_subscriber_until_release() {
+    for store in stores(DEPTH).await {
+        store
+            .park(
+                message_for(&*store, "alice", "later"),
+                soon(),
+                &[target("proc")],
+            )
+            .await
+            .expect("within cap");
+        assert!(
+            store.deliverable_subscribers().await.is_empty(),
+            "parked message must owe no one: {}",
+            store.address()
+        );
+        assert!(
+            !store.has_deliverable(&wasm_sub("proc")).await,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_released_durable_push_makes_its_target_owed() {
+    let (store, _db) = durable_store(DEPTH).await;
+    let release_at = soon();
+    store
+        .park(message("alice", "later"), release_at, &[target("proc")])
+        .await
+        .expect("within cap");
+    assert!(store.deliverable_subscribers().await.is_empty());
+
+    store.release_due(release_at).await;
+    assert_eq!(
+        store.deliverable_subscribers().await,
+        vec![wasm_sub("proc")]
+    );
+    assert!(store.has_deliverable(&wasm_sub("proc")).await);
+}
+
 // ── The durable store's second grain ──────────────────────────────────────
 //
 // Every shared-contract read above joins through `messaging_messages`, so a
@@ -733,4 +934,210 @@ async fn edit_reschedules_the_durable_push_rows() {
         1,
         "the push row must come due with the message it delivers"
     );
+}
+
+// ── Resume replay ───────────────────────────────────────────────────────────
+
+/// Append `bodies` in order, returning each committed message's store-native
+/// position (ring dense seq / durable rowid) so a case can build the store's
+/// own resume cursor from it.
+async fn append_all(store: &dyn RetentionStore, bodies: &[&str]) -> Vec<u64> {
+    let mut seqs = Vec::new();
+    for body in bodies {
+        let committed = store.append(message_for(store, "s1", body), &[]).await;
+        seqs.push(committed.seq.0);
+    }
+    seqs
+}
+
+fn replay_bodies(replay: &StoreReplay) -> Vec<String> {
+    replay.messages.iter().map(|e| e.body.clone()).collect()
+}
+
+fn ring_cursor(epoch: Uuid) -> impl Fn(u64) -> ResumeCursor {
+    move |seq| ResumeCursor::Ring { epoch, seq }
+}
+
+fn durable_cursor(seq: u64) -> ResumeCursor {
+    ResumeCursor::Durable {
+        high_water: i64::try_from(seq).expect("rowid fits i64"),
+    }
+}
+
+/// The core resume decisions, run against whichever store the cursor is shaped
+/// for: fresh replays the whole window, a cursor at the newest message is up to
+/// date, a trailing cursor is owed exactly the suffix after it, and a cursor
+/// past the newest is reported as a resume-ahead gap.
+async fn replay_scenarios(store: Arc<dyn RetentionStore>, cursor: impl Fn(u64) -> ResumeCursor) {
+    let seqs = append_all(&*store, &["m1", "m2", "m3", "m4"]).await;
+    let addr = store.address().to_string();
+
+    let fresh = store.replay_from(None).await;
+    assert_eq!(fresh.decision, ReplayDecision::Fresh, "{addr}");
+    assert_eq!(replay_bodies(&fresh), ["m1", "m2", "m3", "m4"], "{addr}");
+
+    let up_to_date = store.replay_from(Some(cursor(seqs[3]))).await;
+    assert_eq!(up_to_date.decision, ReplayDecision::UpToDate, "{addr}");
+    assert!(up_to_date.messages.is_empty(), "{addr}");
+
+    let exact = store.replay_from(Some(cursor(seqs[1]))).await;
+    assert_eq!(exact.decision, ReplayDecision::Exact, "{addr}");
+    assert_eq!(replay_bodies(&exact), ["m3", "m4"], "{addr}");
+
+    let ahead = store.replay_from(Some(cursor(seqs[3] + 5))).await;
+    assert_eq!(
+        ahead.decision,
+        ReplayDecision::Gap(GapReason::ResumeAhead),
+        "{addr}"
+    );
+    assert_eq!(replay_bodies(&ahead), ["m1", "m2", "m3", "m4"], "{addr}");
+}
+
+/// A cursor the retained window has dropped out from under (depth 2, four
+/// messages) is a hole: the whole surviving window plus the typed gap.
+async fn replay_gap_on_overflow(
+    store: Arc<dyn RetentionStore>,
+    cursor: impl Fn(u64) -> ResumeCursor,
+) {
+    let seqs = append_all(&*store, &["m1", "m2", "m3", "m4"]).await;
+    let addr = store.address().to_string();
+
+    let gap = store.replay_from(Some(cursor(seqs[0]))).await;
+    assert_eq!(
+        gap.decision,
+        ReplayDecision::Gap(GapReason::HoleExceedsRing),
+        "{addr}"
+    );
+    assert_eq!(replay_bodies(&gap), ["m3", "m4"], "{addr}");
+}
+
+#[tokio::test]
+async fn ring_replay_from_covers_fresh_exact_uptodate_and_resume_ahead() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    let epoch = ring.epoch();
+    replay_scenarios(Arc::new(ring), ring_cursor(epoch)).await;
+}
+
+#[tokio::test]
+async fn durable_replay_from_covers_fresh_exact_uptodate_and_resume_ahead() {
+    let (db_store, _db) = durable_store(DEPTH).await;
+    replay_scenarios(Arc::new(db_store), durable_cursor).await;
+}
+
+#[tokio::test]
+async fn ring_replay_from_reports_hole_when_the_window_dropped_the_cursor() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(2));
+    let epoch = ring.epoch();
+    replay_gap_on_overflow(Arc::new(ring), ring_cursor(epoch)).await;
+}
+
+#[tokio::test]
+async fn durable_replay_from_reports_hole_when_the_window_dropped_the_cursor() {
+    let (db_store, _db) = durable_store(2).await;
+    replay_gap_on_overflow(Arc::new(db_store), durable_cursor).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "wired to the wrong store")]
+async fn ring_replay_from_rejects_a_durable_cursor() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    let _ = ring
+        .replay_from(Some(ResumeCursor::Durable { high_water: 1 }))
+        .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "wired to the wrong store")]
+async fn durable_replay_from_rejects_a_ring_cursor() {
+    let (db_store, _db) = durable_store(DEPTH).await;
+    let _ = db_store
+        .replay_from(Some(ResumeCursor::Ring {
+            epoch: Uuid::new_v4(),
+            seq: 1,
+        }))
+        .await;
+}
+
+/// A parked message is in no store's resume anchor before release, and once
+/// released it is owed to a cursor at the pre-park head. Parking last keeps the
+/// released row above the cursor on both stores, so the two agree here.
+async fn replay_parked_then_released(
+    store: Arc<dyn RetentionStore>,
+    cursor: impl Fn(u64) -> ResumeCursor,
+) {
+    let seqs = append_all(&*store, &["m1", "m2", "m3", "m4"]).await;
+    let addr = store.address().to_string();
+
+    store
+        .park(
+            message_for(&*store, "s1", "parked"),
+            soon(),
+            &[target("proc")],
+        )
+        .await
+        .expect("park within cap");
+
+    // Parked message is not owed: a cursor at the newest retained is up to date.
+    let before = store.replay_from(Some(cursor(seqs[3]))).await;
+    assert_eq!(before.decision, ReplayDecision::UpToDate, "{addr}");
+    assert!(before.messages.is_empty(), "{addr}");
+
+    store.release_due(soon()).await;
+
+    // After release the same cursor is owed exactly the released message.
+    let after = store.replay_from(Some(cursor(seqs[3]))).await;
+    assert_eq!(after.decision, ReplayDecision::Exact, "{addr}");
+    assert_eq!(replay_bodies(&after), ["parked"], "{addr}");
+}
+
+#[tokio::test]
+async fn ring_replay_from_ignores_a_parked_message_and_serves_it_after_release() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    let epoch = ring.epoch();
+    replay_parked_then_released(Arc::new(ring), ring_cursor(epoch)).await;
+}
+
+#[tokio::test]
+async fn durable_replay_from_ignores_a_parked_message_and_serves_it_after_release() {
+    let (db_store, _db) = durable_store(DEPTH).await;
+    replay_parked_then_released(Arc::new(db_store), durable_cursor).await;
+}
+
+/// The durable Exact branch serves only *released* rows: a parked row whose
+/// release time is already in the wall-clock past but which the release pass has
+/// not swept (its `deliver_after` is still set) is excluded, matching the anchors
+/// that count the released set and the ring that never holds a parked message.
+#[tokio::test]
+async fn durable_replay_exact_excludes_a_due_but_unreleased_parked_row() {
+    let (store, _db) = durable_store(DEPTH).await;
+    let seqs = append_all(&store, &["m1", "m2"]).await;
+
+    // Release time in the wall-clock past, but never released (deliver_after
+    // stays set): the clock-based loader would leak it, the strict one must not.
+    let past = DateTime::from_timestamp(1_000_000_000, 0).expect("representable");
+    store
+        .park(message("s1", "due-unreleased"), past, &[target("proc")])
+        .await
+        .expect("park within cap");
+
+    let exact = store.replay_from(Some(durable_cursor(seqs[0]))).await;
+    assert_eq!(exact.decision, ReplayDecision::Exact);
+    assert_eq!(replay_bodies(&exact), ["m2"]);
+}
+
+/// An empty retained window answers `UpToDate` to a present cursor. Pins the
+/// current durable branch; discriminating a true gap here is
+/// `substrate-durable-replay-empty-channel-gap`.
+#[tokio::test]
+async fn durable_replay_from_on_an_empty_retained_window_is_uptodate() {
+    let (store, _db) = durable_store(DEPTH).await;
+    // Only a parked message exists — nothing is retained.
+    store
+        .park(message("s1", "parked"), soon(), &[target("proc")])
+        .await
+        .expect("park within cap");
+
+    let replay = store.replay_from(Some(durable_cursor(5))).await;
+    assert_eq!(replay.decision, ReplayDecision::UpToDate);
+    assert!(replay.messages.is_empty());
 }

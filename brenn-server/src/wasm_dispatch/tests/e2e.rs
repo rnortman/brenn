@@ -837,7 +837,7 @@ async fn output_port_defer_edit_reschedules_the_guests_own_parked_message() {
 #[tokio::test]
 async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
     use brenn_lib::messaging::Urgency;
-    use brenn_lib::messaging::store::{NewMessage, RingStores, ring::Priming};
+    use brenn_lib::messaging::store::{NewMessage, Priming, RingStores};
 
     let slug = "e2e-ring";
     let entry = testutils::ephemeral_channel_entry("e2e-ring-in", 8);

@@ -35,7 +35,7 @@ use super::db::{
     upsert_channels,
 };
 use super::{
-    ChannelEntry, ChannelScheme, Depth, Messenger, NoiseLevel, SubscriberEntry,
+    ChannelEntry, ChannelScheme, Depth, Messenger, NoiseLevel, ParticipantId, SubscriberEntry,
     SubscriberEntryKind, WakeMin, mqtt_channel_uuid_from_address,
 };
 use crate::db::format_ts_for_db;
@@ -675,6 +675,21 @@ impl Messenger {
             ),
         };
 
+        // 4. Tear down delivery state. The directory still holds the channel,
+        //    so `detach_subscriber` resolves.
+        //
+        // TODO(substrate-unsubscribe-publish-race): this push-row teardown is
+        // not serialized against a concurrent publish. A publish that resolved
+        // its targets (app still subscribed) before this ran can insert its push
+        // rows after the delete, leaving rows that name a fully-unsubscribed
+        // subscriber — the dispatcher keeps waking for it and may deliver after
+        // the ack. Closing it means the insert must pass a "sub row exists"
+        // guard in the same lock scope as the delete; that guard rides on the
+        // publish-pipeline reshape that replaces per-publish target resolution
+        // with the store's attached set, so it lands there, not here.
+        let subscriber = ParticipantId::for_app(app_slug, &self.source);
+        self.detach_subscriber(address, &subscriber).await;
+
         Ok(UnsubscribeOutcome {
             channel_uuid,
             still_subscribed,
@@ -689,11 +704,14 @@ mod tests {
     use crate::config::AppConfig;
     use crate::db::init_db_memory;
     use crate::messaging::config::{MessagingGlobalConfig, ResolvedChannel, Sink};
-    use crate::messaging::db::{load_dynamic_subscriptions, upsert_channels};
+    use crate::messaging::db::{
+        PendingPushInsert, channel_has_deliverable_for, insert_message_with_pushes,
+        load_dynamic_subscriptions, upsert_channels,
+    };
     use crate::messaging::test_support::test_app_config;
     use crate::messaging::{
         ChannelDetails, ChannelEntry, ChannelScheme, MessageEnvelope, MessagingDirectory,
-        ParticipantId, WakeRouter,
+        ParticipantId, Urgency, WakeRouter,
     };
     use indexmap::IndexMap;
     use std::sync::Arc;
@@ -1511,6 +1529,37 @@ mod tests {
             .await
             .expect("subscribe succeeds");
 
+        // Plant delivery state: a pending push owed to this subscriber, so the
+        // channel reports it as owed work before the unsubscribe tears it down.
+        let subscriber = ParticipantId::for_app("graf", &m.source);
+        {
+            let conn = m.db.lock().await;
+            insert_message_with_pushes(
+                &conn,
+                uuid,
+                "src",
+                "someone",
+                "owed",
+                Urgency::Normal,
+                ChannelScheme::Brenn,
+                None,
+                None,
+                None,
+                0,
+                &[PendingPushInsert {
+                    target_subscriber: subscriber.clone(),
+                    target_app_slug: "graf".to_string(),
+                    eager_wake: true,
+                    release_after: None,
+                    delivery_deadline: None,
+                }],
+            );
+            assert!(
+                channel_has_deliverable_for(&conn, uuid, &subscriber),
+                "subscriber is owed the planted push before unsubscribe"
+            );
+        }
+
         let outcome = m
             .unsubscribe_dynamic("graf", "heartbeat")
             .await
@@ -1527,6 +1576,15 @@ mod tests {
             load_dynamic_subscriptions(&conn)
         };
         assert!(rows.is_empty(), "durable row removed");
+
+        // Delivery state torn down: no pending pushes remain for the subscriber.
+        {
+            let conn = m.db.lock().await;
+            assert!(
+                !channel_has_deliverable_for(&conn, uuid, &subscriber),
+                "detach deleted the subscriber's delivery state on unsubscribe"
+            );
+        }
 
         // Directory subscriber folded out.
         let entry = m.directory.resolve("heartbeat").expect("channel present");

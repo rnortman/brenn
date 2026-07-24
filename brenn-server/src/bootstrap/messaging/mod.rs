@@ -1006,78 +1006,48 @@ pub(crate) async fn build_messaging(
     .with_ring_stores(ring_stores)
     .with_ephemeral_bus(ephemeral_bus);
 
-    // Primes on creation: the retained tail (capped by push_depth) is seeded as
-    // NEW, so a component wired to a warm ephemeral channel wakes on the tail
-    // rather than only on the next publish.
+    // A queue is fresh iff its registration did not survive the restart. Ring
+    // registrations never survive; a durable registration survives iff its
+    // `messaging_subscriptions` row was present on the prior boot (the snapshot
+    // taken before `rebuild_subscriptions` truncated the table).
+    //
+    // TODO(substrate-ring-push-depth-single-authority): the cursor's push depth is
+    // seeded here from the config value, but the sampled/triggering checks re-read
+    // the config value at snapshot time. They agree only because both derive from
+    // this source; a retune path would split them.
+    //
+    // TODO(substrate-priming-atomic-marker): the durable new-queue marker (the
+    // `rebuild_subscriptions` row) and the seed commit inside `attach` land in
+    // separate autocommit scopes with reachable panics between them; a crash in
+    // the window makes the next boot skip priming (silent delivery gap). Make
+    // marker + seed atomic in the durable-priming refactor.
+    //
+    // TODO(substrate-priming-kind-qualified-key): the snapshot key is kind-blind
+    // (`app_slug` is the bare slug for both App- and Wasm-kind rows), so a prior
+    // boot's App subscriber sharing this slug on this channel aliases here and
+    // suppresses priming of a genuinely new WASM queue. Key on a kind-qualified
+    // subscriber identity in the durable-priming refactor.
+    let mut primed_any = false;
     for c in &resolved_wasm_consumers {
         let subscriber = brenn_lib::messaging::ParticipantId::for_wasm(&c.slug);
         for inp in &c.inputs {
-            if !nondurable_uuids.contains(&inp.sub.channel_uuid) {
-                continue;
-            }
-            // TODO(substrate-ring-push-depth-single-authority): the cursor's push
-            // depth is seeded here from the config value, but the sampled/triggering
-            // checks re-read the config value at snapshot time. They agree only
-            // because both derive from this source; a retune path would split them.
             let push_depth = inp
                 .sub
                 .push_depth
                 .clamped_to(brenn_lib::messaging::WASM_WINDOW_MAX_NEW);
-            messenger.attach_ring_subscriber(
-                &inp.sub.channel_uuid,
-                &subscriber,
-                push_depth,
-                messaging::store::ring::Priming::Retained,
-            );
-        }
-    }
-
-    // Durable priming: a newly-created durable WASM queue seeds pending pushes
-    // from the retained tail (capped by push_depth) so the consumer wakes on it
-    // as NEW. Must match the ring priming above.
-    //
-    // TODO(substrate-priming-atomic-marker): the new-queue marker (the
-    // `rebuild_subscriptions` row above) and this seed commit in separate
-    // autocommit scopes with reachable panics between them; a crash in the window
-    // makes the next boot skip priming (silent delivery gap). Make marker + seed
-    // atomic in the durable-priming refactor.
-    let mut primed_any = false;
-    {
-        let conn = messenger.db().lock().await;
-        for c in &resolved_wasm_consumers {
-            let subscriber = brenn_lib::messaging::ParticipantId::for_wasm(&c.slug);
-            for inp in &c.inputs {
-                if nondurable_uuids.contains(&inp.sub.channel_uuid) {
-                    continue;
-                }
-                // TODO(substrate-priming-kind-qualified-key): the snapshot key is
-                // kind-blind (`app_slug` is the bare slug for both App- and
-                // Wasm-kind rows), so a prior boot's App subscriber sharing this
-                // slug on this channel aliases here and suppresses priming of a
-                // genuinely new WASM queue. Key on a kind-qualified subscriber
-                // identity in the durable-priming refactor.
-                if prior_subscription_keys.contains(&(inp.sub.channel_uuid, c.slug.clone())) {
-                    continue;
-                }
-                let cap = messaging::config::Depth::Bounded(
-                    inp.sub
-                        .push_depth
-                        .clamped_to(brenn_lib::messaging::WASM_WINDOW_MAX_NEW),
-                );
-                let tail =
-                    messaging::db::load_channel_retained_tail(&conn, inp.sub.channel_uuid, cap);
-                if tail.is_empty() {
-                    continue;
-                }
-                let message_ids: Vec<i64> = tail.iter().map(|(id, _)| *id).collect();
-                messaging::db::seed_pending_pushes_for_messages(
-                    &conn,
-                    &message_ids,
-                    &subscriber,
+            let fresh_queue = nondurable_uuids.contains(&inp.sub.channel_uuid)
+                || !prior_subscription_keys.contains(&(inp.sub.channel_uuid, c.slug.clone()));
+            let attached = messenger
+                .attach_subscriber(
+                    &inp.sub.channel_address,
                     &c.slug,
-                );
-                primed_any = true;
-            }
+                    &subscriber,
+                    push_depth,
+                    messaging::store::Priming::Retained,
+                    fresh_queue,
+                )
+                .await;
+            primed_any |= attached == messaging::store::Attached::Created;
         }
     }
     // Kick so primed consumers drain immediately rather than at the next poll.

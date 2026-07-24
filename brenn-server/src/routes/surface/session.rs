@@ -2003,6 +2003,11 @@ async fn handle_durable_subscribe(
             .map(|(_, message_id, _)| *message_id)
             .collect();
 
+        // TODO(substrate-surface-resume-on-replay-from): migrate this fresh /
+        // suffix / gap decision onto `RetentionStore::replay_from`, whose typed
+        // `ReplayDecision`/`GapReason` contract the store parity tests pin. This
+        // copy duplicates that logic and grew its own gap taxonomy; collapsing it
+        // is deferred until the surface wire shape is settled.
         let (retained, window_gap) = match last_seq {
             // A fresh attach (no resume token) receives the channel's most recent
             // rows clamped to `retain_depth`, anchored at the window tail — the

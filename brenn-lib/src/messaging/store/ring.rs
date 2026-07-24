@@ -32,8 +32,9 @@ use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 use crate::messaging::db::ns_to_utc;
 use crate::messaging::store::{
-    Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage, Parked,
-    Released, RetentionStore, instant_of, release_time_of,
+    Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage,
+    Parked, Priming, Released, ResumeCursor, RetentionStore, StoreReplay, instant_of,
+    release_time_of,
 };
 
 /// Maximum retained-ring depth accepted at construction.
@@ -52,28 +53,6 @@ pub struct RetainedMessage {
     /// the envelope, never inside it.
     pub seq: u64,
     pub envelope: Arc<MessageEnvelope>,
-}
-
-/// Whether a subscriber's cursor already existed when it attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attached {
-    /// The queue came into existence on this attach. The caller's priming
-    /// choice took effect, and a primed queue is owed the retained tail.
-    Created,
-    /// The subscriber was already attached; its position carried over and only
-    /// its push depth was retuned.
-    Existing,
-}
-
-/// Where a subscriber's cursor starts when its queue comes into existence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Priming {
-    /// Owed the channel's retained tail, capped by the subscriber's push depth
-    /// — attach is a delivery point. The rule for component queues.
-    Retained,
-    /// Owed only what is published from now on. The rule for subscriber kinds
-    /// that get their attach history by another route, or none at all.
-    Head,
 }
 
 /// Per-channel mutable state. One lock covers all three structures, so seq
@@ -549,6 +528,44 @@ impl RetentionStore for RingStore {
         self.capabilities
     }
 
+    async fn deliverable_subscribers(&self) -> Vec<ParticipantId> {
+        RingStore::deliverable_subscribers(self)
+    }
+
+    /// The inherent `has_deliverable` panics for an unattached subscriber (its
+    /// callers hold a live cursor and a missing one is a wiring bug); the trait
+    /// contract is looser — an unknown subscriber is owed nothing — so this
+    /// answers `false` rather than panicking when no cursor exists.
+    ///
+    /// Resolved under a single lock hold: a check-then-act over two `state()`
+    /// acquisitions would let a concurrent `detach` remove the cursor between
+    /// the attach check and the deliverable read, dropping into the inherent
+    /// method's unattached panic.
+    async fn has_deliverable(&self, subscriber: &ParticipantId) -> bool {
+        let state = self.state();
+        state
+            .cursors
+            .get(subscriber)
+            .is_some_and(|cursor| cursor.has_deliverable(&state.ring))
+    }
+
+    /// Cursor-tracked: the store self-determines Created vs Existing from
+    /// cursor presence; `app_slug` and `fresh_queue` are unused.
+    async fn attach(
+        &self,
+        subscriber: &ParticipantId,
+        _app_slug: &str,
+        push_depth: u64,
+        priming: Priming,
+        _fresh_queue: bool,
+    ) -> Attached {
+        RingStore::attach(self, subscriber, push_depth, priming)
+    }
+
+    async fn detach(&self, subscriber: &ParticipantId) {
+        RingStore::detach(self, subscriber);
+    }
+
     /// Subscribers on a ring-backed channel carry their own cursors, so the
     /// target list names who was in scope at publish time and nothing is
     /// recorded per target.
@@ -585,6 +602,23 @@ impl RetentionStore for RingStore {
             .into_iter()
             .map(|m| m.envelope)
             .collect()
+    }
+
+    async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay {
+        let resume = match cursor {
+            None => None,
+            Some(ResumeCursor::Ring { epoch, seq }) => Some(Resume { epoch, seq }),
+            Some(ResumeCursor::Durable { .. }) => panic!(
+                "messaging store: {} is ring-backed but was resumed with a durable cursor — a \
+                 resume-style consumer was wired to the wrong store",
+                self.address
+            ),
+        };
+        let replay = self.replay(resume);
+        StoreReplay {
+            messages: replay.messages.into_iter().map(|r| r.message).collect(),
+            decision: replay.decision,
+        }
     }
 
     async fn next_release(&self) -> Option<DateTime<Utc>> {

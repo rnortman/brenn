@@ -563,13 +563,36 @@ pub fn delete_pending_push_by_id(conn: &Connection, push_id: i64) {
     .expect("delete_pending_push_by_id: DELETE");
 }
 
+/// Delete every `messaging_pending_pushes` row owned by `subscriber` on the
+/// channel `channel_uuid` — undelivered, tentative, and parked alike. Returns
+/// the number of rows removed.
+///
+/// # Panics
+///
+/// Panics on any SQL error.
+pub fn delete_pushes_for_subscriber(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    subscriber: &ParticipantId,
+) -> usize {
+    conn.execute(
+        "DELETE FROM messaging_pending_pushes
+         WHERE target_subscriber = ?1
+           AND message_id IN (
+               SELECT id FROM messaging_messages WHERE channel_uuid = ?2
+           )",
+        rusqlite::params![subscriber.as_str(), channel_uuid.as_bytes().to_vec()],
+    )
+    .expect("delete_pushes_for_subscriber: DELETE")
+}
+
 // ---------------------------------------------------------------------------
 // Push-window seed queries
 // ---------------------------------------------------------------------------
 
 /// Load all undelivered, non-parked push ids for a `(channel, subscriber)`
 /// key, excluding a specific push id. Used to seed the in-memory push window
-/// on first touch after boot (design §2.4 lazy first-touch rebuild — Gap B).
+/// on first touch after boot.
 ///
 /// `exclude_push_id`: the push id that was just inserted for the current
 /// publish; excluded from the seed so the seed reflects pre-existing rows
@@ -951,6 +974,61 @@ pub fn load_pending_pushes_for_channel(
     .collect()
 }
 
+/// Distinct subscribers on `channel_uuid` holding at least one owed,
+/// deliverable pending push — the durable sibling of a ring channel's set of
+/// cursors that trail the ring head.
+///
+/// "Owed, deliverable" is the same predicate `load_pending_pushes_for_channel`
+/// serves from (`delivered_at IS NULL AND release_after IS NULL`): a row still
+/// parked behind its `release_after` hold is owed to nobody yet, so it does not
+/// list its target here.
+pub fn channel_deliverable_subscribers(
+    conn: &Connection,
+    channel_uuid: Uuid,
+) -> Vec<ParticipantId> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT pp.target_subscriber
+             FROM messaging_pending_pushes pp
+             JOIN messaging_messages m ON pp.message_id = m.id
+             WHERE m.channel_uuid = ?1
+               AND pp.delivered_at IS NULL
+               AND pp.release_after IS NULL",
+        )
+        .expect("prepare channel_deliverable_subscribers");
+    let rows = stmt
+        .query_map(rusqlite::params![channel_uuid.as_bytes().to_vec()], |row| {
+            row.get::<_, String>(0)
+        })
+        .expect("query channel_deliverable_subscribers");
+    rows.map(|r| ParticipantId::from_stored(r.expect("read deliverable subscriber")))
+        .collect()
+}
+
+/// Whether `subscriber` holds any owed, deliverable pending push on
+/// `channel_uuid`. Same predicate as [`channel_deliverable_subscribers`],
+/// scoped to one subscriber.
+pub fn channel_has_deliverable_for(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    subscriber: &ParticipantId,
+) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM messaging_pending_pushes pp
+             JOIN messaging_messages m ON pp.message_id = m.id
+             WHERE m.channel_uuid = ?1
+               AND pp.target_subscriber = ?2
+               AND pp.delivered_at IS NULL
+               AND pp.release_after IS NULL)",
+        rusqlite::params![channel_uuid.as_bytes().to_vec(), subscriber.as_str()],
+        |row| row.get::<_, i64>(0),
+    )
+    .expect("query channel_has_deliverable_for")
+        != 0
+}
+
 /// Load the newest `clamp` messages of `channel_uuid` with `m.id > after_id`,
 /// returned in `m.id ASC` order as `(message_id, envelope)` pairs. Used for the
 /// `Resume::Durable` retained re-send: it reads `messaging_messages` directly
@@ -1003,6 +1081,57 @@ pub fn load_channel_messages_after(
         .expect("query load_channel_messages_after");
     let mut out: Vec<(i64, MessageEnvelope)> = rows
         .map(|r| r.expect("read channel message after"))
+        .collect();
+    // Query returned newest-first; deliver oldest-first.
+    out.reverse();
+    out
+}
+
+/// Like [`load_channel_messages_after`] but strictly `deliver_after IS NULL`:
+/// only *released* rows, never a due-but-unswept parked row.
+///
+/// The resume anchors (`channel_newest_retained_id`,
+/// `channel_retained_window_min_id`) count exactly the released set; a resume
+/// replay must serve that same set. The clock-based loader would additionally
+/// hand out a matured row the release pass has not yet swept, which is neither
+/// in the anchors nor observable on the ring — so a resume-style consumer reads
+/// this variant.
+pub fn load_channel_messages_after_released(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    after_id: i64,
+    clamp: crate::messaging::config::Depth,
+) -> Vec<(i64, MessageEnvelope)> {
+    // Column layout matches query::row_to_envelope (0-12); m.id is column 13.
+    let limit: i64 = match clamp {
+        crate::messaging::config::Depth::Unbounded => -1, // SQLite: no limit
+        crate::messaging::config::Depth::Bounded(n) => n as i64,
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
+                    m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
+                    c.address, rc.address, m.envelope_type, m.id
+             FROM messaging_messages m
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid
+             LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
+             WHERE m.channel_uuid = ?1 AND m.id > ?2
+               AND m.deliver_after IS NULL
+             ORDER BY m.id DESC LIMIT ?3",
+        )
+        .expect("prepare load_channel_messages_after_released");
+    let rows = stmt
+        .query_map(
+            rusqlite::params![channel_uuid.as_bytes().to_vec(), after_id, limit],
+            |row| {
+                let envelope = crate::messaging::query::row_to_envelope(row)?;
+                let id: i64 = row.get(13)?;
+                Ok((id, envelope))
+            },
+        )
+        .expect("query load_channel_messages_after_released");
+    let mut out: Vec<(i64, MessageEnvelope)> = rows
+        .map(|r| r.expect("read released channel message after"))
         .collect();
     // Query returned newest-first; deliver oldest-first.
     out.reverse();
@@ -1081,6 +1210,49 @@ pub fn channel_max_message_id(conn: &Connection, channel_uuid: Uuid) -> Option<i
         |row| row.get::<_, Option<i64>>(0),
     )
     .expect("messaging: query channel_max_message_id")
+}
+
+/// The newest retained (released) `messaging_messages.id` on a channel, or
+/// `None` when the channel holds no retained rows. Parked rows (a non-null
+/// `deliver_after`) are excluded — a parked future is not yet in retention.
+pub fn channel_newest_retained_id(conn: &Connection, channel_uuid: Uuid) -> Option<i64> {
+    conn.query_row(
+        "SELECT MAX(id) FROM messaging_messages
+         WHERE channel_uuid = ?1 AND deliver_after IS NULL",
+        rusqlite::params![channel_uuid.as_bytes().to_vec()],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .expect("messaging: query channel_newest_retained_id")
+}
+
+/// The oldest retained `messaging_messages.id` still inside the newest-`clamp`
+/// retained window, or `None` when the channel holds no retained rows.
+pub fn channel_retained_window_min_id(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    clamp: crate::messaging::config::Depth,
+) -> Option<i64> {
+    match clamp {
+        crate::messaging::config::Depth::Unbounded => conn
+            .query_row(
+                "SELECT MIN(id) FROM messaging_messages
+                 WHERE channel_uuid = ?1 AND deliver_after IS NULL",
+                rusqlite::params![channel_uuid.as_bytes().to_vec()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("messaging: query channel_retained_window_min_id"),
+        crate::messaging::config::Depth::Bounded(n) => conn
+            .query_row(
+                "SELECT MIN(id) FROM (
+                     SELECT id FROM messaging_messages
+                     WHERE channel_uuid = ?1 AND deliver_after IS NULL
+                     ORDER BY id DESC LIMIT ?2
+                 )",
+                rusqlite::params![channel_uuid.as_bytes().to_vec(), n as i64],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("messaging: query channel_retained_window_min_id"),
+    }
 }
 
 /// Earliest pending `delivery_deadline`, or `None` if no rows are

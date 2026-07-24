@@ -1,5 +1,92 @@
 # TODOs
 
+## `substrate-surface-resume-on-replay-from`
+
+The surface session's durable resume path (`brenn-server/src/routes/surface/session.rs`)
+independently implements the fresh / `id > last_seq` suffix / gap-detection decisions
+against `db::load_channel_messages_after`, duplicating `RetentionStore::replay_from`
+(`brenn-lib/src/messaging/store/`) — which is the intended single resume surface and
+whose typed `ReplayDecision`/`GapReason` contract the store parity tests pin. The
+surface copy has already grown its own gap taxonomy and will keep drifting. Collapse
+it onto `replay_from` once the surface wire shape is settled, so resume semantics have
+one source of truth. Done when the surface resume reads through `replay_from` and the
+duplicated window/gap logic in `session.rs` is gone.
+
+Code site (`TODO(substrate-surface-resume-on-replay-from)`):
+`brenn-server/src/routes/surface/session.rs` (the `match last_seq` fresh/suffix/gap
+block in the fresh-attach/resume replay).
+
+## `substrate-durable-replay-sparse-rowid-gap`
+
+`DbStore::replay_from` (`brenn-lib/src/messaging/store/db.rs`) decides exact-vs-hole
+with `oldest_id <= high_water + 1`, which assumes `messaging_messages.id` is dense per
+channel. It is not: the table is shared across all durable channels and parked rows
+also consume ids, so a trailing cursor whose owed rows are all still retained can be
+misread as a hole once another channel's ids fall between it and the window edge. The
+result is a spurious `HoleExceedsRing` gap (duplicate full-window replay + a loss
+signal a transport may escalate) on any deployment with ≥2 active durable channels.
+The current check errs toward the safe direction (spurious hole, never silent loss).
+A precise decision needs per-channel dense sequence numbers or a per-channel eviction
+watermark — a durable resume-model change. No production caller today (`replay_from` is
+landed ahead of its consumer). Done when a multi-channel interleaved-id resume returns
+`Exact`, pinned by a parity/regression test with a second interleaving channel.
+
+Code site (`TODO(substrate-durable-replay-sparse-rowid-gap)`):
+`brenn-lib/src/messaging/store/db.rs` (the Exact/Hole discriminator in `replay_from`).
+
+## `substrate-durable-release-resume-ordering`
+
+A parked durable message released after newer messages were retained keeps its
+original (old) `messaging_messages.id`, so it sorts below a resume cursor that already
+advanced past the newer ids and `DbStore::replay_from` never re-sends it — whereas
+`RingStore::release_due` appends a released message at a fresh seq above every trailing
+cursor, so the ring delivers it. This is a store-parity divergence in the silent-loss
+direction: a durable resume-style consumer permanently misses a late-released parked
+message. Closing it needs durable release to move the row to a fresh id (delete +
+reinsert in the release transaction) or a release-ordered resume anchor. No production
+caller today (`replay_from` is unwired); must be closed before a resume-style durable
+consumer is wired. Done when a park → publish-newer → resume-past → release → resume
+sequence owes the released message on both stores, pinned by a parity test.
+
+Code site (`TODO(substrate-durable-release-resume-ordering)`):
+`brenn-lib/src/messaging/store/db.rs` (the trailing-cursor branches of `replay_from`).
+
+## `substrate-durable-replay-empty-channel-gap`
+
+`DbStore::replay_from` returns `UpToDate` for *any* cursor when the channel holds no
+retained rows (`channel_newest_retained_id` is `None`) — including a cursor whose
+`high_water` proves the client once saw messages the store no longer holds (all
+remaining rows parked, or the history fully evicted). The honest answer is a typed gap
+when the cursor is behind the last-ever id and `UpToDate` only when it is at it, but the
+two cannot be told apart without a persisted high-water / eviction watermark the durable
+resume model does not yet carry (returning a blanket gap would instead misfire on the
+legitimate "cursor at newest, channel drained" case). Narrow (needs an all-parked or
+fully-evicted channel) and no production caller today. Done when the empty-window branch
+discriminates gap-vs-uptodate against a persisted watermark, pinned by a test.
+
+Code site (`TODO(substrate-durable-replay-empty-channel-gap)`):
+`brenn-lib/src/messaging/store/db.rs` (the `channel_newest_retained_id` `None` branch of
+`replay_from`).
+
+## `substrate-unsubscribe-publish-race`
+
+`unsubscribe_dynamic` (`brenn-lib/src/messaging/subscribe.rs`) tears down a
+subscriber's push rows via `detach_subscriber`, but that delete is not serialized
+against a concurrent publish. A publish that resolved its target list (app still
+subscribed) before the unsubscribe ran can insert its push rows *after* the delete,
+leaving rows naming a fully-unsubscribed subscriber: the dispatcher keeps reporting it
+as owed work (via `channel_deliverable_subscribers`) and may deliver a message after
+the unsubscribe was acknowledged. Closing it means the push insert must pass a "durable
+sub row exists" guard in the same lock scope as the delete — which rides on the
+publish-pipeline reshape that replaces per-publish target resolution with the store's
+attached set, so it lands with that work, not as a standalone patch. Done when a
+publish racing an unsubscribe cannot leave an owed push row for the departed subscriber,
+pinned by a test.
+
+Code site (`TODO(substrate-unsubscribe-publish-race)`):
+`brenn-lib/src/messaging/subscribe.rs` (the `detach_subscriber` teardown step in
+`unsubscribe_dynamic`).
+
 ## `scrub-template-drift-cache-skip`
 
 `repo_template_matches_the_tracked_public_config` (scrub/tests/rules.rs) guards

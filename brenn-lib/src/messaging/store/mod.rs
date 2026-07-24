@@ -30,7 +30,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope, Urgency};
-use brenn_queue::QuotaExceeded;
+use brenn_queue::{QuotaExceeded, ReplayDecision};
 
 use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
@@ -106,6 +106,32 @@ pub struct Parked {
     pub target_records: Vec<TargetRecord>,
 }
 
+/// Whether a subscriber's delivery state already existed when it attached.
+///
+/// Shared vocabulary across the stores: priming is a delivery point, so it
+/// applies only when the queue comes into existence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attached {
+    /// The queue came into existence on this attach. The caller's priming
+    /// choice took effect, and a primed queue is owed the retained tail.
+    Created,
+    /// The subscriber was already attached; its position carried over and only
+    /// its push depth was retuned.
+    Existing,
+}
+
+/// Where a subscriber's delivery state starts when its queue comes into
+/// existence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priming {
+    /// Owed the channel's retained tail, capped by the subscriber's push depth
+    /// — attach is a delivery point. The rule for component queues.
+    Retained,
+    /// Owed only what is published from now on. The rule for subscriber kinds
+    /// that get their attach history by another route, or none at all.
+    Head,
+}
+
 /// A message that has just crossed from parked to retained.
 #[derive(Debug, Clone)]
 pub struct Released {
@@ -137,6 +163,30 @@ pub enum DeferralOutcome {
     /// caller acted on and this call. Inherent to scheduling, so it is a
     /// reportable no-op rather than a failure.
     NotDeferred,
+}
+
+/// A resume-style consumer's last-read position, in whichever form its store
+/// keeps positions.
+///
+/// Non-durable rings number messages densely per incarnation, so a ring resume
+/// is an `(epoch, seq)` pair. Durable rows are numbered by monotonic rowid, so a
+/// durable resume is a high-water rowid. A store rejects a cursor shaped for the
+/// other class: presenting one to the wrong store is a wiring bug, not a state
+/// to tolerate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeCursor {
+    /// Ring position: the incarnation epoch and the last dense seq seen.
+    Ring { epoch: Uuid, seq: u64 },
+    /// Durable position: the highest `messaging_messages.id` seen.
+    Durable { high_water: i64 },
+}
+
+/// The result of [`RetentionStore::replay_from`]: the owed retained-window
+/// messages, oldest first, and the typed decision that produced them.
+#[derive(Debug, Clone)]
+pub struct StoreReplay {
+    pub messages: Vec<Arc<MessageEnvelope>>,
+    pub decision: ReplayDecision,
 }
 
 /// Where a channel's messages live between publish and delivery.
@@ -175,6 +225,50 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
 
     fn capabilities(&self) -> ChannelCapabilities;
 
+    /// Every subscriber this store currently owes deliverable work — the
+    /// dispatcher's class-blind "where is there work" question. Empty when no
+    /// subscriber is owed anything.
+    ///
+    /// "Owed, deliverable" means a retained message the subscriber has not yet
+    /// taken and that has not been dropped from under it: a ring subscriber
+    /// whose cursor trails the ring head, a durable subscriber with an
+    /// undelivered, unparked push row. Parked (not-yet-released) messages are
+    /// owed to nobody until they release.
+    async fn deliverable_subscribers(&self) -> Vec<ParticipantId>;
+
+    /// Whether `subscriber` is owed deliverable work on this channel.
+    ///
+    /// A subscriber this store has never seen is owed nothing and answers
+    /// `false`; it is not an error to ask.
+    async fn has_deliverable(&self, subscriber: &ParticipantId) -> bool;
+
+    /// Register `subscriber`'s delivery state on this channel, or retune an
+    /// existing one's push depth. Priming seeds owed messages only when the
+    /// queue comes into existence; a re-registration keeps its position and
+    /// returns [`Attached::Existing`].
+    ///
+    /// `fresh_queue`: caller's assertion that this queue did not survive a
+    /// restart. Implementations that track their own cursors may ignore it.
+    ///
+    /// `app_slug`: the subscriber's application name, used by stores that
+    /// record per-target push rows.
+    async fn attach(
+        &self,
+        subscriber: &ParticipantId,
+        app_slug: &str,
+        push_depth: u64,
+        priming: Priming,
+        fresh_queue: bool,
+    ) -> Attached;
+
+    /// Tear down `subscriber`'s delivery state on this channel — the inverse of
+    /// [`RetentionStore::attach`]. Its position and unread obligations go; the
+    /// retained messages stay for whoever else is owed them.
+    ///
+    /// Idempotent: detaching a subscriber the store never saw removes nothing
+    /// and is not an error.
+    async fn detach(&self, subscriber: &ParticipantId);
+
     /// Commit a message into retention, immediately deliverable.
     async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> Committed;
 
@@ -200,6 +294,24 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// passes, so neither store needs a `now` to answer and both answer the
     /// same.
     async fn retained_tail(&self, limit: Depth) -> Vec<Arc<MessageEnvelope>>;
+
+    /// Cursor-relative retained-window replay with a typed gap on overflow — and,
+    /// for the ring, on an incarnation change.
+    ///
+    /// `None` resumes fresh: the whole retained window, no gap. A cursor that
+    /// matches the newest retained message is up to date and owed nothing; one
+    /// that trails it is owed the messages after it, `Exact` when the retained
+    /// window still reaches back to its position and `Gap` when the window has
+    /// dropped older messages out from under it (or, ring-only, the epoch turned
+    /// over). A cursor ahead of the newest retained message never happened on an
+    /// honest client and is reported as its own gap reason so a transport can
+    /// escalate it.
+    ///
+    /// Serves resume-style consumers that own their cursor; backend push
+    /// consumers advance by taking their window instead. The gap is computed over
+    /// the retained window (bounded by the channel's `retain_depth`), so both
+    /// stores answer the same shape from the same history.
+    async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay;
 
     /// When this channel's next unreleased message comes due, or `None` when
     /// nothing is parked.

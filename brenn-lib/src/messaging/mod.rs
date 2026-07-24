@@ -1889,20 +1889,65 @@ impl Messenger {
         channel_uuid: &Uuid,
         subscriber: &ParticipantId,
         push_depth: u64,
-        priming: store::ring::Priming,
-    ) -> store::ring::Attached {
+        priming: store::Priming,
+    ) -> store::Attached {
         self.ring_store(channel_uuid)
             .attach(subscriber, push_depth, priming)
     }
 
-    /// Drop `subscriber`'s cursor on a ring-backed channel. The retained
-    /// messages stay for whoever else is owed them.
+    /// Register `subscriber`'s delivery state on the channel at
+    /// `channel_address`, delegating to the channel's store.
+    ///
+    /// `push_depth` must be pre-clamped by the caller.
+    /// `fresh_queue`: whether this queue is newly created (see
+    /// [`RetentionStore::attach`] for the contract).
     ///
     /// # Panics
     ///
-    /// If `channel_uuid` names no ring-backed channel.
-    pub fn detach_ring_subscriber(&self, channel_uuid: &Uuid, subscriber: &ParticipantId) {
-        self.ring_store(channel_uuid).detach(subscriber);
+    /// If `channel_address` resolves to no channel — a wired input must resolve.
+    pub async fn attach_subscriber(
+        &self,
+        channel_address: &str,
+        app_slug: &str,
+        subscriber: &ParticipantId,
+        push_depth: u64,
+        priming: store::Priming,
+        fresh_queue: bool,
+    ) -> store::Attached {
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: attach requested for channel {channel_address:?} not in the \
+                 directory — a wired input must resolve"
+            )
+        });
+        self.store_for(&entry)
+            .attach(subscriber, app_slug, push_depth, priming, fresh_queue)
+            .await
+    }
+
+    /// Tear down `subscriber`'s delivery state and in-memory push window /
+    /// drop counter on the channel at `channel_address`. The inverse of
+    /// [`Messenger::attach_subscriber`].
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel.
+    pub async fn detach_subscriber(&self, channel_address: &str, subscriber: &ParticipantId) {
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: detach requested for channel {channel_address:?} not in the directory"
+            )
+        });
+        self.store_for(&entry).detach(subscriber).await;
+        let key = (entry.address.clone(), subscriber.as_str().to_string());
+        self.push_windows
+            .lock()
+            .expect("push_windows poisoned")
+            .remove(&key);
+        self.drop_counters
+            .lock()
+            .expect("drop_counters poisoned")
+            .remove(&key);
     }
 
     /// The ring store for a non-durable channel uuid, panicking if there is
@@ -4956,7 +5001,7 @@ mod tests {
         )
         .with_ring_stores(ring_stores);
         let wasm_sub = ParticipantId::for_wasm("waker");
-        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
 
         // Nothing owed yet → no wake.
         messenger.wake_ring_consumers();
@@ -4973,6 +5018,44 @@ mod tests {
             *router.wakes.lock().unwrap(),
             vec![SubscriberEntryKind::Wasm("waker".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn detach_subscriber_drops_the_cursor_and_clears_in_memory_state() {
+        let (messenger, channel, wasm_sub) = build_ring_wasm_messenger(
+            "dropme",
+            crate::messaging::testutils::ephemeral_channel_entry("detach-ch", 8),
+        );
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
+        messenger.ring_store_for(&channel).append(ring_envelope(
+            &channel.address,
+            ChannelScheme::Ephemeral,
+            "a",
+        ));
+        assert!(messenger.ring_store_for(&channel).is_attached(&wasm_sub));
+
+        // Plant the in-memory delivery state the durable path would leave.
+        let key = (channel.address.clone(), wasm_sub.as_str().to_string());
+        messenger.push_windows.lock().unwrap().insert(
+            key.clone(),
+            PushWindow {
+                seeded: true,
+                ids: VecDeque::new(),
+            },
+        );
+        messenger
+            .drop_counters
+            .lock()
+            .unwrap()
+            .insert(key.clone(), 3);
+
+        messenger
+            .detach_subscriber(&channel.address, &wasm_sub)
+            .await;
+
+        assert!(!messenger.ring_store_for(&channel).is_attached(&wasm_sub));
+        assert!(!messenger.push_windows.lock().unwrap().contains_key(&key));
+        assert!(!messenger.drop_counters.lock().unwrap().contains_key(&key));
     }
 
     fn ring_envelope(channel: &str, scheme: ChannelScheme, body: &str) -> MessageEnvelope {
@@ -5018,13 +5101,8 @@ mod tests {
         );
         // Attach at head: only messages published after attach are owed.
         assert_eq!(
-            messenger.attach_ring_subscriber(
-                &channel.uuid,
-                &wasm_sub,
-                2,
-                store::ring::Priming::Head
-            ),
-            store::ring::Attached::Created
+            messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 2, store::Priming::Head),
+            store::Attached::Created
         );
 
         let store = messenger.ring_store_for(&channel);
@@ -5072,7 +5150,7 @@ mod tests {
             "ring-empty",
             crate::messaging::testutils::local_channel_entry("ring-empty-ch", 8),
         );
-        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
 
         let inputs = vec![ring_input(&channel, Depth::Bounded(4), Depth::Bounded(8))];
         assert!(
@@ -5110,7 +5188,7 @@ mod tests {
             "ring-drop",
             crate::messaging::testutils::ephemeral_channel_entry("ring-drop-ch", 2),
         );
-        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 8, store::ring::Priming::Head);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 8, store::Priming::Head);
 
         // Four publishes into a depth-2 ring: the oldest two are evicted before
         // the cursor takes them → two accountable drops.
@@ -5226,7 +5304,7 @@ mod tests {
             "ring-noise",
             crate::messaging::testutils::ephemeral_channel_entry("ring-noise-ch", 8),
         );
-        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 1, store::ring::Priming::Head);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 1, store::Priming::Head);
         let store = messenger.ring_store_for(&channel);
         for i in 0..3 {
             store.append(ring_envelope(
@@ -5315,7 +5393,7 @@ mod tests {
         let wasm_sub = ParticipantId::for_wasm("mixed");
 
         // Ring port: attach + one retained message that is not owed (context only).
-        messenger.attach_ring_subscriber(&ring.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+        messenger.attach_ring_subscriber(&ring.uuid, &wasm_sub, 4, store::Priming::Head);
         let ctx_env = ring_envelope(&ring.address, ChannelScheme::Ephemeral, "ring-ctx");
         let ctx_mid = ctx_env.message_id;
         messenger.ring_store_for(&ring).append(ctx_env);
