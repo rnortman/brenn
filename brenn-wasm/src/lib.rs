@@ -854,6 +854,11 @@ pub struct ProcessorPublish {
     /// result inbox `brenn:tool-results/<slug>`). `None` for ordinary port
     /// publishes. The host resolves this address to a channel reference at flush.
     pub reply_to: Option<String>,
+    /// Requested release time (epoch milliseconds UTC) for a deferred publish, or
+    /// `None` for an immediate one. A value at or before flush time publishes
+    /// immediately; a future value parks until it. Set only via
+    /// `ports.publish-deferred`.
+    pub deliver_after: Option<u64>,
 }
 
 /// Logical port label carried on the `ProcessorPublish` synthesized from an async
@@ -1045,6 +1050,7 @@ impl ProcessorData {
         port: String,
         payload: String,
         guest_urgency: Option<processor_bindings::brenn::processor::ports::Urgency>,
+        deliver_after: Option<u64>,
     ) -> Result<(), PublishError> {
         // Per-activation total-call budget (successful + failed).
         // Checked first to bound log-flood DoS from repeated unbound-port calls by
@@ -1094,6 +1100,22 @@ impl ProcessorData {
                 self.max_payload_bytes
             )));
         }
+        // deliver_after is guest-supplied epoch-ms UTC. The host schedules it as a
+        // timestamp, whose representable range is far narrower than u64; a value
+        // outside it would otherwise collapse host-side into an immediate publish,
+        // silently turning a deferred publish into a now one. Reject it here, where
+        // the guest still has the error channel, using chrono itself as the range
+        // authority so the bound cannot drift.
+        if let Some(ms) = deliver_after
+            && i64::try_from(ms)
+                .ok()
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                .is_none()
+        {
+            return Err(PublishError::InvalidPayload(format!(
+                "deliver_after {ms} ms is not a representable timestamp"
+            )));
+        }
         // Per-sink token-bucket budget — checked before the global buffer/byte
         // backstops (tightest, most specific gate first; globals remain outer
         // defense-in-depth). A bound port always has a seeded budget entry; a
@@ -1135,6 +1157,7 @@ impl ProcessorData {
             payload,
             urgency,
             reply_to: None,
+            deliver_after,
         });
         // Charge the sink on acceptance. The entry existed and had sufficient budget
         // above; a vanished entry here is a host invariant violation — fail fast.
@@ -1307,7 +1330,7 @@ impl ProcessorData {
 
 impl processor_bindings::brenn::processor::ports::Host for ProcessorData {
     fn publish(&mut self, port: String, payload: String) -> Result<(), PublishError> {
-        self.do_publish(port, payload, None)
+        self.do_publish(port, payload, None, None)
     }
 
     fn publish_with_urgency(
@@ -1316,7 +1339,17 @@ impl processor_bindings::brenn::processor::ports::Host for ProcessorData {
         payload: String,
         urgency: processor_bindings::brenn::processor::ports::Urgency,
     ) -> Result<(), PublishError> {
-        self.do_publish(port, payload, Some(urgency))
+        self.do_publish(port, payload, Some(urgency), None)
+    }
+
+    fn publish_deferred(
+        &mut self,
+        port: String,
+        payload: String,
+        deliver_after: u64,
+    ) -> Result<(), PublishError> {
+        // No clock read here; the host decides park-vs-immediate at flush.
+        self.do_publish(port, payload, None, Some(deliver_after))
     }
 }
 
@@ -1523,6 +1556,7 @@ impl ProcessorData {
                 payload: req.body_json,
                 urgency: ProcessorUrgency::Normal,
                 reply_to: Some(req.reply_to),
+                deliver_after: None,
             });
         }
         publishes
@@ -2467,6 +2501,7 @@ impl ProcessorComponent {
         processor_pre: &ProcessorPre<ProcessorData>,
         carry: &mut HashMap<SinkKey, u64>,
     ) -> ProcessorOutcome {
+        let activation_now = activation.now;
         let wit_ports: Vec<_> = activation
             .ports
             .into_iter()
@@ -2483,8 +2518,10 @@ impl ProcessorComponent {
                 },
             )
             .collect();
-        let wit_activation =
-            processor_bindings::brenn::processor::types::Activation { ports: wit_ports };
+        let wit_activation = processor_bindings::brenn::processor::types::Activation {
+            ports: wit_ports,
+            now: activation_now,
+        };
         let instance = match processor_pre.instantiate(&mut store) {
             Ok(i) => i,
             // Deliberately skips the carry writeback tail below: the guest never ran,
@@ -2790,7 +2827,7 @@ mod processor_store_host_tests {
         let mut data = make_publish_data("brenn:secret", acl);
 
         let err = data
-            .do_publish("out".to_string(), "payload".to_string(), None)
+            .do_publish("out".to_string(), "payload".to_string(), None, None)
             .expect_err("publish to a channel outside the output ACL must be denied");
         assert!(
             matches!(err, PublishError::NotPermitted),
@@ -2821,7 +2858,7 @@ mod processor_store_host_tests {
         let acl: OutputAclFn = Arc::new(|addr: &str| addr == "brenn:allowed");
         let mut data = make_publish_data("brenn:allowed", acl);
 
-        data.do_publish("out".to_string(), "payload".to_string(), None)
+        data.do_publish("out".to_string(), "payload".to_string(), None, None)
             .expect("publish to an in-allowlist channel must succeed");
         assert_eq!(
             data.publish_buffer.len(),
@@ -2839,7 +2876,52 @@ mod processor_store_host_tests {
         assert_eq!(data.publish_call_count, 1);
     }
 
-    // --- do_mqtt_publish host-fn tests (design §2.5, §3.3, §4 "WASM egress") ---
+    /// A `deliver_after` outside the representable timestamp range is rejected at
+    /// buffer time — where the guest still holds the error channel — rather than
+    /// collapsing host-side into an immediate publish.
+    #[test]
+    fn do_publish_rejects_unrepresentable_deliver_after() {
+        let acl: OutputAclFn = Arc::new(|addr: &str| addr == "brenn:allowed");
+        let mut data = make_publish_data("brenn:allowed", acl);
+
+        let err = data
+            .do_publish(
+                "out".to_string(),
+                "payload".to_string(),
+                None,
+                Some(u64::MAX),
+            )
+            .expect_err("an unrepresentable deliver_after must be refused");
+        assert!(
+            matches!(err, PublishError::InvalidPayload(_)),
+            "unrepresentable deliver_after must be invalid-payload, got {err:?}"
+        );
+        assert_eq!(
+            data.publish_buffer.len(),
+            0,
+            "a rejected deferred publish must buffer nothing"
+        );
+        assert_eq!(
+            data.published_bytes, 0,
+            "a rejected deferred publish must count no bytes"
+        );
+
+        // A representable future time buffers normally.
+        data.do_publish(
+            "out".to_string(),
+            "payload".to_string(),
+            None,
+            Some(4_000_000_000_000),
+        )
+        .expect("a representable deliver_after must buffer");
+        assert_eq!(data.publish_buffer.len(), 1);
+        assert_eq!(
+            data.publish_buffer[0].deliver_after,
+            Some(4_000_000_000_000)
+        );
+    }
+
+    // --- do_mqtt_publish host-fn tests ---
 
     /// Build a `ProcessorData` whose MQTT-publish callback returns `outcome`.
     fn make_mqtt_data(outcome: MqttPublishOutcome) -> ProcessorData {
@@ -2978,7 +3060,7 @@ mod processor_store_host_tests {
         // Spend half the budget via ports.publish, the rest via mqtt-publish.
         let half = MAX_PUBLISH_CALLS_PER_ACTIVATION / 2;
         for _ in 0..half {
-            data.do_publish("out".to_string(), "p".to_string(), None)
+            data.do_publish("out".to_string(), "p".to_string(), None, None)
                 .expect("under budget");
         }
         for _ in half..MAX_PUBLISH_CALLS_PER_ACTIVATION {
@@ -3391,6 +3473,7 @@ mod processor_store_host_tests {
             payload: "port-body".to_string(),
             urgency: ProcessorUrgency::Normal,
             reply_to: None,
+            deliver_after: None,
         });
         data.do_queue_async("git-repo-pull".into(), "{}".into(), "c1")
             .expect("valid async call must buffer");
@@ -3460,7 +3543,7 @@ mod processor_store_host_tests {
 
         for i in 0..MAX_PUBLISH_CALLS_PER_ACTIVATION {
             let err = data
-                .do_publish("out".to_string(), "payload".to_string(), None)
+                .do_publish("out".to_string(), "payload".to_string(), None, None)
                 .expect_err("denied publish must return an error");
             assert!(
                 matches!(err, PublishError::NotPermitted),
@@ -3470,7 +3553,7 @@ mod processor_store_host_tests {
         // Budget now exhausted: the gate that fires first is the call-budget check,
         // so the next call is QuotaExceeded, not NotPermitted.
         let err = data
-            .do_publish("out".to_string(), "payload".to_string(), None)
+            .do_publish("out".to_string(), "payload".to_string(), None, None)
             .expect_err("over-budget publish must return an error");
         assert!(
             matches!(err, PublishError::QuotaExceeded),
@@ -3494,6 +3577,7 @@ mod processor_store_host_tests {
                 new_from,
                 dropped: 0,
             }],
+            now: None,
         }
     }
 
@@ -3519,6 +3603,7 @@ mod processor_store_host_tests {
                     dropped: 0,
                 },
             ],
+            now: None,
         };
         assert_eq!(compute_grant_input_mt(&amp, &act), 3000 + 2000);
     }
@@ -3563,11 +3648,11 @@ mod processor_store_host_tests {
             .insert(SinkKey::Port("out".to_string()), budget_mt);
 
         for i in 0..(n + 1) {
-            data.do_publish("out".to_string(), "p".to_string(), None)
+            data.do_publish("out".to_string(), "p".to_string(), None, None)
                 .unwrap_or_else(|e| panic!("publish {i} within budget must succeed, got {e:?}"));
         }
         let err = data
-            .do_publish("out".to_string(), "p".to_string(), None)
+            .do_publish("out".to_string(), "p".to_string(), None, None)
             .expect_err("the N+2nd publish must be rejected");
         assert!(matches!(err, PublishError::QuotaExceeded));
         assert_eq!(
@@ -3611,14 +3696,14 @@ mod processor_store_host_tests {
             tool_call_count: 0,
         };
         // Drain A.
-        data.do_publish("a".to_string(), "p".to_string(), None)
+        data.do_publish("a".to_string(), "p".to_string(), None, None)
             .expect("A first publish ok");
         assert!(matches!(
-            data.do_publish("a".to_string(), "p".to_string(), None),
+            data.do_publish("a".to_string(), "p".to_string(), None, None),
             Err(PublishError::QuotaExceeded)
         ));
         // B is unaffected.
-        data.do_publish("b".to_string(), "p".to_string(), None)
+        data.do_publish("b".to_string(), "p".to_string(), None, None)
             .expect("B publishes despite A being dry");
         assert_eq!(
             data.publish_suppressed_by_sink

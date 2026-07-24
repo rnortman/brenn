@@ -72,7 +72,7 @@ fn activation(template: &serde_json::Value, spec: &serde_json::Value) -> Process
             dropped: port["dropped"].as_u64().expect("dropped"),
         })
         .collect();
-    ProcessorActivation { ports }
+    ProcessorActivation { ports, now: None }
 }
 
 /// Reduce one activation's outcome to the canonical transcript entry: the flush

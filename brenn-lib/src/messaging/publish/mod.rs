@@ -55,8 +55,7 @@ use super::gates::{
     check_body_size, publish_acl_allows, reply_to_visible, resolve_publish_sender, well_formed_name,
 };
 use super::{
-    ChannelScheme, EphemeralPublishResult, Messenger, ParticipantId, SubscriberEntryKind, Urgency,
-    WakeEconomics, WakeMin,
+    ChannelScheme, Messenger, ParticipantId, SubscriberEntryKind, Urgency, WakeEconomics, WakeMin,
     config::{Depth, NoiseLevel},
 };
 use crate::access::AppCapability;
@@ -70,14 +69,13 @@ type ResolvedChannelTargets = (
     Vec<SubscriberEntryKind>,
 );
 
-/// Outcome of `Messenger::publish`. Maps directly to the success / failure
-/// JSON returned to CC by the `MessageSend` PostToolUse intercept.
+/// Outcome of a publish, on any pub/sub scheme. Maps directly to the success /
+/// failure JSON returned to CC by the `MessageSend` PostToolUse intercept.
 ///
-/// The six variants match the design (§6.3 / §3.2). `MalformedAddress`
-/// covers shape errors on either `to` or `reply_to` (missing
-/// `brenn:` prefix, disallowed characters). `UnknownChannel` covers
-/// well-formed addresses that don't resolve to a registered channel,
-/// for either `to` or `reply_to`.
+/// `MalformedAddress` covers shape errors on either `to` or `reply_to` (missing
+/// or unrecognized scheme prefix, disallowed characters). `UnknownChannel`
+/// covers well-formed addresses that don't resolve to a registered channel, for
+/// either `to` or `reply_to`.
 #[derive(Debug)]
 pub enum PublishResult {
     Ok {
@@ -97,14 +95,14 @@ pub enum PublishResult {
     /// disallowed characters, or otherwise malformed. Carries the
     /// offending string.
     MalformedAddress(String),
-    /// Sender app holds no `MessagingPublish` grant (Phase-2 publish/subscribe
-    /// split, design §2.5): the publish path now gates on `MessagingPublish`
-    /// specifically, not the participation `OR`. A `messaging_subscribe`-only app
-    /// is `MissingSender` here. This is a layer-1 (grant) absence — distinct from
-    /// `AclDenied`, which is a layer-2 (ACL scope) denial with the grant held.
+    /// Sender app holds no `MessagingPublish` grant (publish/subscribe split):
+    /// the publish path gates on `MessagingPublish` specifically, not the
+    /// participation `OR`. A `messaging_subscribe`-only app is `MissingSender`
+    /// here. This is a layer-1 (grant) absence — distinct from `AclDenied`,
+    /// which is a layer-2 (ACL scope) denial with the grant held.
     MissingSender,
     /// Sender app holds `MessagingPublish` but the target `brenn:` channel is not
-    /// covered by any `brenn_publish` ACL matcher (layer-2 deny, design §2.2).
+    /// covered by any `brenn_publish` ACL matcher (layer-2 deny).
     /// Distinct from `MissingSender` (layer-1 grant absence) so the LLM-facing
     /// error and automation-outcome class can name the *allowlist*, not the
     /// grant. Carries the offending address (`brenn:<channel>`). Budget is not
@@ -112,16 +110,30 @@ pub enum PublishResult {
     AclDenied(String),
     /// Body length > `max_body_bytes`. Budget is not consumed.
     BodyTooLarge { len: usize, max: usize },
+    /// The per-`(sender, channel)` send-rate gate refused this publish. No
+    /// message was published and no budget was consumed.
+    RateLimited,
+    /// A capability-gated option field was supplied for a channel whose
+    /// capabilities do not carry it — `reply_to` or `delivery_deadline` on a
+    /// non-durable channel.
+    UnsupportedOption { field: &'static str },
+    /// A deferred (`deliver_after`) publish was refused because the channel's
+    /// deferred set is at its channel-wide cap (`retain_depth`). Refusing new
+    /// work rather than silently cancelling already-scheduled work; no message
+    /// was parked and no budget was consumed.
+    DeferredQuotaExceeded { cap: u64 },
 }
 
 impl PublishResult {
     /// Kind tag for every denial that warrants an intercept-level security
-    /// signal, mirroring `EphemeralPublishResult::signal_kind`. A caller that
-    /// signals durable denials derives the log `kind` field from this method.
+    /// signal, and the key of the per-`(sender, kind)` denied-publish counter.
+    /// A caller that signals denials derives the log `kind` field from here.
     ///
-    /// `Ok` and `BudgetExhausted` return `None`: `BudgetExhausted` is a normal
-    /// operational condition with its own LLM-facing recovery path, not a
-    /// policy denial (the analog of ephemeral `RateLimited`).
+    /// `Ok`, `BudgetExhausted`, `RateLimited`, and `UnsupportedOption` return
+    /// `None`. The two limit arms are normal operational conditions with their
+    /// own counters and LLM-facing recovery paths, not policy denials;
+    /// `UnsupportedOption` is a caller input error about the option set, not
+    /// about authorization.
     pub fn signal_kind(&self) -> Option<DenialKind> {
         match self {
             Self::MalformedAddress(_) => Some(DenialKind::MalformedAddress),
@@ -129,7 +141,11 @@ impl PublishResult {
             Self::MissingSender => Some(DenialKind::MissingSender),
             Self::AclDenied(_) => Some(DenialKind::AclDenied),
             Self::BodyTooLarge { .. } => Some(DenialKind::BodyTooLarge),
-            Self::Ok { .. } | Self::BudgetExhausted => None,
+            Self::Ok { .. }
+            | Self::BudgetExhausted
+            | Self::RateLimited
+            | Self::UnsupportedOption { .. }
+            | Self::DeferredQuotaExceeded { .. } => None,
         }
     }
 
@@ -177,16 +193,6 @@ pub enum SurfaceSendVerdict {
     /// The budget refused the draw. The caller answers its client a rate limit —
     /// never a violation and never a kill.
     Denied,
-}
-
-/// Outcome of `Messenger::publish_any`: the union of the durable and ephemeral
-/// pipeline results. The scheme of the target address selects the arm — a
-/// `brenn:` (or any non-`ephemeral:`) address routes to `publish` (`Durable`);
-/// an `ephemeral:` address routes to the `EphemeralBus` (`Ephemeral`).
-#[derive(Debug)]
-pub enum AnyPublishResult {
-    Durable(PublishResult),
-    Ephemeral(EphemeralPublishResult),
 }
 
 /// Identifies the publisher for the send-budget gate.
@@ -262,85 +268,7 @@ enum PublishPrincipal<'a> {
 }
 
 impl Messenger {
-    /// Scheme-dispatching publish entry point above the two pipelines. The
-    /// app-facing surface (LLM `MessageSend` intercept, later automation/WASM)
-    /// calls this; the target address scheme picks the pipeline.
-    ///
-    /// `ephemeral:` addresses route to the `EphemeralBus`; everything else routes
-    /// to `publish` unchanged (including its own handling of unknown schemes as
-    /// `MalformedAddress`). The ephemeral arm rejects the durable-only option
-    /// fields fail-fast rather than silently dropping them, resolves the sender
-    /// slug to its policy (layer-1 grant gate), then calls the bus with the
-    /// resolved principal. `origin` is durable-only (budget bookkeeping) and
-    /// unused on the ephemeral arm.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn publish_any(
-        &self,
-        origin: PublishOrigin,
-        sender_app_slug: &str,
-        addr: &str,
-        body: &str,
-        urgency: super::Urgency,
-        reply_to: Option<&str>,
-        deliver_after: Option<DateTime<Utc>>,
-        delivery_deadline: Option<DateTime<Utc>>,
-    ) -> AnyPublishResult {
-        if !matches!(ChannelScheme::of(addr), Some(ChannelScheme::Ephemeral)) {
-            return AnyPublishResult::Durable(
-                self.publish(
-                    origin,
-                    sender_app_slug,
-                    addr,
-                    body,
-                    urgency,
-                    reply_to,
-                    deliver_after,
-                    delivery_deadline,
-                )
-                .await,
-            );
-        }
-
-        // Ephemeral arm. Durable-only options are unsupported on `ephemeral:`
-        // targets — reject fail-fast rather than silently dropping.
-        if reply_to.is_some() {
-            return AnyPublishResult::Ephemeral(EphemeralPublishResult::UnsupportedOption {
-                field: "reply_to",
-            });
-        }
-        if deliver_after.is_some() {
-            return AnyPublishResult::Ephemeral(EphemeralPublishResult::UnsupportedOption {
-                field: "deliver_after",
-            });
-        }
-        if delivery_deadline.is_some() {
-            return AnyPublishResult::Ephemeral(EphemeralPublishResult::UnsupportedOption {
-                field: "delivery_deadline",
-            });
-        }
-
-        // Layer-1 sender gate: app exists and holds `EphemeralPublish`. Mirrors
-        // the durable split — layer-2 (ACL) lives inside `EphemeralBus::publish`.
-        let app = match resolve_publish_sender(
-            &self.apps,
-            sender_app_slug,
-            AppCapability::EphemeralPublish,
-        ) {
-            Some(a) => a,
-            None => return AnyPublishResult::Ephemeral(EphemeralPublishResult::MissingSender),
-        };
-
-        let sender = ParticipantId::for_app(sender_app_slug, &self.source);
-        AnyPublishResult::Ephemeral(self.ephemeral_bus.publish(
-            &sender,
-            &app.policy,
-            addr,
-            body,
-            urgency,
-        ))
-    }
-
-    /// Publish a message on behalf of a CC subprocess.
+    /// Publish a message on behalf of a CC subprocess, on any pub/sub scheme.
     ///
     /// The `origin` and `sender_app_slug` identify the publisher (used for
     /// budget bookkeeping and sender-config lookup). A `Conversation` origin
@@ -608,10 +536,24 @@ impl Messenger {
         )
     }
 
-    /// Shared durable-publish gate sequence behind `publish`,
-    /// `publish_from_surface`, and `publish_from_system`. The `principal`
-    /// selects the layer-1 authority source (app vs surface vs system); every
-    /// other gate is identical across arms.
+    /// The one publish gate sequence, behind `publish`, `publish_from_surface`,
+    /// and `publish_from_system`, for every pub/sub scheme.
+    ///
+    /// The `principal` selects the layer-1 authority source (app vs surface vs
+    /// system); every other gate is identical across arms. Where behavior
+    /// differs by class it is driven by the resolved channel's
+    /// [`ChannelCapabilities`](brenn_envelope::ChannelCapabilities), never by
+    /// matching on the scheme at a call site: `durable` picks the commit (DB
+    /// rows vs the in-memory ring), admits the durable-only option fields, and
+    /// gates the surface send budget; `transportable` decides whether a commit
+    /// also fans out to attached wire receivers.
+    ///
+    /// Records the per-`(sender, kind)` denied-publish counter for every denial
+    /// arm that carries a [`DenialKind`], so the counter cannot drift from the
+    /// outcome. It does not log denials: it lacks the boundary context to tell
+    /// an attack from a server bug, and the same arms are "impossible, panic"
+    /// for the surface caller. A caller passing an attacker-influenceable
+    /// address owns boundary-appropriate security signaling.
     #[allow(clippy::too_many_arguments)]
     async fn publish_core(
         &self,
@@ -624,8 +566,122 @@ impl Messenger {
         deliver_after: Option<DateTime<Utc>>,
         delivery_deadline: Option<DateTime<Utc>>,
     ) -> PublishResult {
+        let sender = self.principal_identity(principal);
+        let result = self
+            .publish_gated(
+                origin,
+                principal,
+                &sender,
+                addr,
+                body,
+                urgency,
+                reply_to,
+                deliver_after,
+                delivery_deadline,
+            )
+            .await;
+        self.record_publish_denial(&sender, &result);
+        result
+    }
+
+    /// The stored principal string for a publish, derivable before any policy
+    /// lookup so a denial as early as the address gate is still attributable.
+    fn principal_identity(&self, principal: PublishPrincipal<'_>) -> String {
+        match principal {
+            PublishPrincipal::App { slug } => ParticipantId::for_app(slug, &self.source),
+            PublishPrincipal::Surface {
+                slug,
+                component: Some(instance),
+                ..
+            } => ParticipantId::for_surface_component(slug, instance),
+            PublishPrincipal::Surface {
+                slug,
+                component: None,
+                ..
+            } => ParticipantId::for_surface(slug),
+            PublishPrincipal::System { component } => ParticipantId::for_system(component),
+        }
+        .as_str()
+        .to_owned()
+    }
+
+    /// Draw one token from the per-(sender, channel) send-rate bucket, creating
+    /// it on first use at the channel's resolved rate. Returns `true` when the
+    /// publish is admitted, `false` when the rate limit refused it.
+    ///
+    /// The grain is deliberate: a sender's aggregate allowance is this rate
+    /// times the channels its ACLs cover, and that channel set is
+    /// operator-declared config — no publisher can mint a channel to widen its
+    /// own budget. If dynamic channel creation is ever added, a bus-wide
+    /// per-sender backstop bucket must land with it.
+    ///
+    /// This gate is not surface-specific — it runs on every scheme — so it
+    /// reports a plain admit/deny rather than a [`SurfaceSendVerdict`].
+    fn draw_send_rate(&self, sender: &str, channel: &super::ChannelEntry) -> bool {
+        let outcome = {
+            let mut buckets = self
+                .send_rate_buckets
+                .lock()
+                .expect("messaging: send_rate_buckets lock poisoned");
+            buckets
+                .entry((sender.to_owned(), channel.uuid))
+                .or_insert_with(|| channel.resolved_channel.send_rate.bucket())
+                .try_consume()
+        };
+        match outcome {
+            TokenBucketOutcome::Granted => true,
+            TokenBucketOutcome::GrantedAfterSuppression { suppressed } => {
+                warn!(
+                    sender,
+                    channel = %channel.address,
+                    suppressed,
+                    "send rate limit lifted"
+                );
+                true
+            }
+            TokenBucketOutcome::Denied { first } => {
+                *self
+                    .publish_rate_limited
+                    .lock()
+                    .expect("messaging: publish_rate_limited lock poisoned")
+                    .entry(sender.to_owned())
+                    .or_insert(0) += 1;
+                if first {
+                    warn!(sender, channel = %channel.address, "rate-limiting sender");
+                }
+                false
+            }
+        }
+    }
+
+    /// Count a denied publish under `(sender, kind)`. A no-op for results that
+    /// carry no [`DenialKind`].
+    fn record_publish_denial(&self, sender: &str, result: &PublishResult) {
+        if let Some(kind) = result.signal_kind() {
+            *self
+                .publish_denied
+                .lock()
+                .expect("messaging: publish_denied lock poisoned")
+                .entry((sender.to_owned(), kind.as_str().to_owned()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_gated(
+        &self,
+        origin: PublishOrigin,
+        principal: PublishPrincipal<'_>,
+        sender: &str,
+        addr: &str,
+        body: &str,
+        urgency: super::Urgency,
+        reply_to: Option<&str>,
+        deliver_after: Option<DateTime<Utc>>,
+        delivery_deadline: Option<DateTime<Utc>>,
+    ) -> PublishResult {
         // 1. Validate address shape, then resolve. Shape errors return
-        //    `MalformedAddress` (per design §3.2 / §6.3); well-formed
+        //    `MalformedAddress`; well-formed
         //    addresses that don't resolve return `UnknownChannel`. The bare
         //    channel name (prefix stripped) is captured here for the layer-2
         //    ACL check below.
@@ -639,6 +695,14 @@ impl Messenger {
         //    operator channels (catalog, error relay) get the same shape gate as
         //    every other principal. `directory.resolve` stays the authoritative
         //    existence check and the layer-2 ACL still gates below.
+        //
+        //    The scheme comes from the address itself: one ladder serves every
+        //    pub/sub scheme, and the scheme is what the shape gate and the
+        //    layer-2 ACL are asked about.
+        let scheme = match ChannelScheme::of(addr) {
+            Some(s) => s,
+            None => return PublishResult::MalformedAddress(addr.to_string()),
+        };
         let reserved_system_target = matches!(principal, PublishPrincipal::System { .. })
             && addr
                 .strip_prefix(ChannelScheme::Brenn.prefix())
@@ -649,7 +713,7 @@ impl Messenger {
                 _ => return PublishResult::MalformedAddress(addr.to_string()),
             }
         } else {
-            match well_formed_name(addr, ChannelScheme::Brenn) {
+            match well_formed_name(addr, scheme) {
                 Some(name) => name,
                 None => return PublishResult::MalformedAddress(addr.to_string()),
             }
@@ -658,43 +722,42 @@ impl Messenger {
             Some(c) => c,
             None => return PublishResult::UnknownChannel(addr.to_string()),
         };
+        let capabilities = channel.capabilities();
 
         // AUTHZ WARNING (security-5): the per-channel sender authorization
-        // (allowlist) below is now LIVE (Phase 2, design §2.2). The automation
-        // fire path (`automation/fire.rs`, `fire_one`) re-checks this same policy
-        // at fire time (design §2.3, Seam B). Automation jobs store `action.to` at
-        // create time and fire later; a policy tightened after job creation would
-        // be stale at fire time unless that re-check is present.
+        // (allowlist) below is live. The automation fire path
+        // (`automation/fire.rs`, `fire_one`) re-checks this same policy at fire
+        // time. Automation jobs store `action.to` at create time and fire later;
+        // a policy tightened after job creation would be stale at fire time
+        // unless that re-check is present.
 
-        // 2. Sender authority + Phase-2 publish authorization (design §2.2, Seam
-        //    A), resolved per principal source. Layer-1: gate on the
-        //    `MessagingPublish` grant specifically — NOT `messaging_enabled()`
-        //    (the participation `OR`). This is the publish/subscribe split
-        //    (design §2.5): a `messaging_subscribe`-only sender is `MissingSender`
+        // 2. Sender authority + publish authorization, resolved per principal
+        //    source. Layer-1: gate on the `MessagingPublish` grant
+        //    specifically — NOT `messaging_enabled()` (the participation `OR`).
+        //    This is the publish/subscribe split: a
+        //    `messaging_subscribe`-only sender is `MissingSender`
         //    here. Yields the policy (for the layer-2 ACL), the stored principal
         //    string, and the optional `Conversation`-origin send budget:
         //    `Some(budget)` for an app (read in the `Conversation` arm of step 5;
         //    falls back to the global default for an app with no `[app.messaging]`
         //    block), `None` for the always-`System` surface arm.
-        let (policy, sender, conversation_send_budget) = match principal {
+        //
+        //    The grant the layer-1 gate demands follows the target's scheme:
+        //    `ephemeral:` traffic is authorized by `EphemeralPublish`, every
+        //    other pub/sub scheme by `MessagingPublish`.
+        let grant = match scheme {
+            ChannelScheme::Ephemeral => AppCapability::EphemeralPublish,
+            _ => AppCapability::MessagingPublish,
+        };
+        let (policy, conversation_send_budget) = match principal {
             PublishPrincipal::App { slug } => {
-                let app =
-                    match resolve_publish_sender(&self.apps, slug, AppCapability::MessagingPublish)
-                    {
-                        Some(a) => a,
-                        None => return PublishResult::MissingSender,
-                    };
-                (
-                    &app.policy,
-                    ParticipantId::for_app(slug, &self.source)
-                        .as_str()
-                        .to_owned(),
-                    Some(app.messaging_send_budget()),
-                )
+                let app = match resolve_publish_sender(&self.apps, slug, grant) {
+                    Some(a) => a,
+                    None => return PublishResult::MissingSender,
+                };
+                (&app.policy, Some(app.messaging_send_budget()))
             }
-            PublishPrincipal::Surface {
-                slug, component, ..
-            } => {
+            PublishPrincipal::Surface { slug, .. } => {
                 // Surfaces are not in `self.apps`; their boot-resolved policy
                 // lives in the unified `subscribers` registry, the same
                 // authority the delivery-time gate reads via `subscriber_policy`.
@@ -713,19 +776,13 @@ impl Messenger {
                         instance: None,
                     })
                     .map(|r| r.policy.as_ref())
-                    .filter(|p| p.has_grant(AppCapability::MessagingPublish))
+                    .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
                     None => return PublishResult::MissingSender,
                 };
                 (
                     policy,
-                    match component {
-                        Some(instance) => ParticipantId::for_surface_component(slug, instance),
-                        None => ParticipantId::for_surface(slug),
-                    }
-                    .as_str()
-                    .to_owned(),
                     // Surface is always paired with a `System` origin (see
                     // `publish_from_surface`), which never reads the budget below.
                     // `None` makes that pairing structural: a future `Surface` +
@@ -742,26 +799,45 @@ impl Messenger {
                     .subscribers
                     .get(&SubscriberEntryKind::System(component.to_string()))
                     .map(|r| r.policy.as_ref())
-                    .filter(|p| p.has_grant(AppCapability::MessagingPublish))
+                    .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
                     None => return PublishResult::MissingSender,
                 };
                 (
                     policy,
-                    ParticipantId::for_system(component).as_str().to_owned(),
                     // System is always paired with a `System` origin, which never
                     // reads the budget below — same structural `None` as Surface.
                     None,
                 )
             }
         };
-        // Layer-2: per-channel `brenn_publish` ACL against the bare channel name
-        // captured at gate 1. This is a pure in-memory policy read against the
-        // already-resolved channel and runs BEFORE the budget decrement / DB work,
-        // so an out-of-scope publish consumes no budget and takes no lock.
-        if !publish_acl_allows(policy, ChannelScheme::Brenn, channel_name) {
+        // Layer-2: the target scheme's per-channel publish ACL against the bare
+        // channel name captured at gate 1. This is a pure in-memory policy read
+        // against the already-resolved channel and runs BEFORE the budget
+        // decrement / DB work, so an out-of-scope publish consumes no budget and
+        // takes no lock.
+        if !publish_acl_allows(policy, scheme, channel_name) {
             return PublishResult::AclDenied(addr.to_string());
+        }
+
+        // 2a. Option fields the channel's capabilities do not carry. `reply_to`
+        //     and `delivery_deadline` are durable-only; rejected fail-fast rather
+        //     than silently dropped, still before any budget or rate token.
+        //
+        //     MUST run after the layer-1 grant gate and layer-2 publish ACL:
+        //     otherwise an unauthorized sender attaching one of these options
+        //     would receive the distinct `UnsupportedOption` instead of
+        //     `MissingSender`/`AclDenied`, leaking channel existence.
+        if !capabilities.durable {
+            for (present, field) in [
+                (reply_to.is_some(), "reply_to"),
+                (delivery_deadline.is_some(), "delivery_deadline"),
+            ] {
+                if present {
+                    return PublishResult::UnsupportedOption { field };
+                }
+            }
         }
 
         // 3. Body length.
@@ -771,6 +847,37 @@ impl Messenger {
                 max: e.max,
             };
         }
+
+        // 3a. Resolve reply_to (if any): shape → visibility → resolve. Shape
+        //    errors return `MalformedAddress`. The visibility gate runs BEFORE
+        //    resolution so an out-of-visibility reply_to fails identically
+        //    whether or not the channel exists — closing the success/failure
+        //    existence oracle a plain resolve would open. Visibility is the
+        //    union of the sender's publish allowlist and its delivery scope:
+        //    channels it could name in `to`, plus channels it could legitimately
+        //    learn about as a subscriber (a reply target is a channel the sender
+        //    expects to hear replies on). Out-of-scope → `AclDenied`;
+        //    in-scope-but-unresolved → `UnknownChannel`.
+        //
+        //    Validate-only (spends no token), so it runs ahead of both spending
+        //    gates below: a publish doomed by a malformed or out-of-scope
+        //    reply_to costs no surface-budget and no rate token.
+        let reply_to_uuid = if let Some(rt_addr) = reply_to {
+            let rt_name = match well_formed_name(rt_addr, ChannelScheme::Brenn) {
+                Some(name) => name,
+                None => return PublishResult::MalformedAddress(rt_addr.to_string()),
+            };
+            let visible = reply_to_visible(policy, ChannelScheme::Brenn, rt_name, rt_addr);
+            if !visible {
+                return PublishResult::AclDenied(rt_addr.to_string());
+            }
+            match self.directory.resolve(rt_addr) {
+                Some(c) => Some(c.uuid),
+                None => return PublishResult::UnknownChannel(rt_addr.to_string()),
+            }
+        } else {
+            None
+        };
 
         // 3b. Surface send budget, keyed by principal — the surface's own kernel
         //     identity or one component kind on it. Every durable publish a
@@ -792,17 +899,25 @@ impl Messenger {
         // Platform-origin surface telemetry (geometry/status/stamps) is exempt:
         // it skips only this step and passes every other gate. See
         // `PublishPrincipal::Surface`.
-        if let PublishPrincipal::Surface {
-            slug,
-            component,
-            platform: false,
-        } = principal
+        //
+        // Scoped to durable channels by capability: this bucket bounds what a
+        // surface writes into the server's *persistent* substrate, and its
+        // sustained rate is sized for that (single-digit publishes per minute).
+        // A non-durable channel writes nothing to disk and carries traffic
+        // orders of magnitude faster; it is bounded by the per-(sender, channel)
+        // send-rate gate below, which every scheme runs.
+        if capabilities.durable
+            && let PublishPrincipal::Surface {
+                slug,
+                component,
+                platform: false,
+            } = principal
             && matches!(
                 self.draw_surface_send_budget(
                     SurfaceSendDraw {
                         slug,
                         component,
-                        principal: &sender,
+                        principal: sender,
                         channel: Some(addr),
                         tokens: 1,
                     },
@@ -814,34 +929,74 @@ impl Messenger {
             return PublishResult::BudgetExhausted;
         }
 
-        // 4. Resolve reply_to (if any): shape → visibility → resolve. Shape
-        //    errors return `MalformedAddress`. The visibility gate runs BEFORE
-        //    resolution so an out-of-visibility reply_to fails identically
-        //    whether or not the channel exists — closing the success/failure
-        //    existence oracle a plain resolve would open. Visibility is the
-        //    union of the sender's publish allowlist and its delivery scope:
-        //    channels it could name in `to`, plus channels it could legitimately
-        //    learn about as a subscriber (a reply target is a channel the sender
-        //    expects to hear replies on). Out-of-scope → `AclDenied`;
-        //    in-scope-but-unresolved → `UnknownChannel`.
-        let reply_to_uuid = if let Some(rt_addr) = reply_to {
-            let rt_name = match well_formed_name(rt_addr, ChannelScheme::Brenn) {
-                Some(name) => name,
-                None => return PublishResult::MalformedAddress(rt_addr.to_string()),
-            };
-            let visible = reply_to_visible(policy, ChannelScheme::Brenn, rt_name, rt_addr);
-            if !visible {
-                return PublishResult::AclDenied(rt_addr.to_string());
-            }
-            match self.directory.resolve(rt_addr) {
-                Some(c) => Some(c.uuid),
-                None => return PublishResult::UnknownChannel(rt_addr.to_string()),
-            }
-        } else {
-            None
-        };
+        // 3c. Per-(sender, channel) send-rate gate — the one unified rate limit,
+        //     on every scheme. Every validate-only gate (shape, authorization,
+        //     size, reply_to) runs ahead of it, so a publish doomed by any of
+        //     those costs no token. Of the two spending gates, the surface send
+        //     budget (3b) is drawn first: a durable surface publish that is then
+        //     rate-limited here has already spent one surface-budget token. That
+        //     ordering is deliberate — the surface budget only gates durable
+        //     surface writes, the common case is a publish that passes both, and
+        //     a rate token refills far faster than the scarce surface budget.
+        if !self.draw_send_rate(sender, &channel) {
+            return PublishResult::RateLimited;
+        }
 
-        // 5. DB work: budget decrement (creates row if needed) + resolve push
+        // 5. Commit into the channel's retention, chosen by capability. A
+        //    non-durable channel's messages live in its in-memory ring: no DB
+        //    row, no push rows, no context feed (its subscribers read the ring
+        //    directly). The per-conversation send budget still applies — it
+        //    bounds what a conversation sends, not where the bytes land.
+        if !capabilities.durable {
+            let remaining_budget = match origin {
+                PublishOrigin::Conversation { id } => {
+                    let budget = conversation_send_budget.expect(
+                        "Conversation origin requires a send budget — only App principals \
+                         produce Conversation-origin publishes",
+                    );
+                    let conn = self.db.lock().await;
+                    match decrement_send_budget(&conn, id, budget) {
+                        BudgetDecrement::Ok { remaining } => Some(remaining),
+                        BudgetDecrement::Exhausted => return PublishResult::BudgetExhausted,
+                    }
+                }
+                PublishOrigin::System => None,
+            };
+            // A released message carries no `deliver_after`, matching the durable
+            // row whose column is cleared at release: subscribers see the same
+            // metadata whichever producer path parked it. The release time lives
+            // in the ring's deferred set, not on the envelope.
+            let envelope = brenn_envelope::MessageEnvelope {
+                message_id: Uuid::new_v4(),
+                source: self.source.as_ref().into(),
+                channel: channel.address.clone(),
+                sender: sender.into(),
+                publish_ts: Utc::now(),
+                body: body.to_string(),
+                reply_to: None,
+                delivery_deadline: None,
+                deliver_after: None,
+                urgency,
+                envelope_type: scheme,
+            };
+            let message_id = envelope.message_id;
+            // Mirrors the durable path: a future deliver_after parks the message;
+            // a past or absent one commits immediately.
+            let release = deliver_after.filter(|da| *da > Utc::now());
+            if let Err(brenn_queue::QuotaExceeded { cap }) =
+                self.commit_nondurable(&channel, envelope, release)
+            {
+                return PublishResult::DeferredQuotaExceeded { cap };
+            }
+            self.dispatch_kick();
+            return PublishResult::Ok {
+                message_id,
+                address: channel.address.clone(),
+                remaining_budget,
+            };
+        }
+
+        // 5d. DB work: budget decrement (creates row if needed) + resolve push
         //    targets + insert message + insert pending pushes + push-window
         //    retirement, all in a single lock scope. A single SQLite mutex
         //    serializes concurrent publishers; the `UPDATE ... WHERE remaining > 0`
@@ -879,7 +1034,7 @@ impl Messenger {
                 &push_targets,
                 ChannelScheme::Brenn,
                 self.source.as_ref(),
-                &sender,
+                sender,
                 body,
                 urgency,
                 publish_ts_ns,
@@ -912,7 +1067,7 @@ impl Messenger {
                 message.uuid,
                 self.source.as_ref().to_owned(),
                 channel.address.clone(),
-                sender.clone(),
+                sender.to_owned(),
                 publish_ts_ns,
                 body.to_owned(),
                 reply_to.map(|s| s.to_owned()),
@@ -1587,6 +1742,11 @@ pub struct WasmPublish<'a> {
     /// publishes. Host-resolved to a channel reference at flush; the address must
     /// resolve in the directory (a miss is a host-wiring bug, not attacker input).
     pub reply_to: Option<&'a str>,
+    /// Requested release time for a deferred publish (`ports.publish-deferred`),
+    /// or `None` for an immediate one. A value in the future parks the message
+    /// until it; a past/absent value commits immediately. Mutually exclusive with
+    /// `reply_to` in practice (tool requests never defer).
+    pub deliver_after: Option<DateTime<Utc>>,
 }
 
 impl Messenger {
@@ -1620,13 +1780,24 @@ impl Messenger {
             .as_str()
             .to_owned();
         let source = self.source.as_ref();
+        // One clock read for the whole flush's park-vs-immediate decisions, so
+        // every entry in the batch is judged against the same instant.
+        let flush_now = Utc::now();
 
         let mut all_retirements: Vec<RetirementPlan> = Vec::with_capacity(publishes.len());
-        // Deferred durable depth-0 context feeds (design §6): built under the
-        // lock, fanned out after it is released. Each is one committed envelope +
-        // its seq + the fold-0 surface subscribers on its channel.
+        // Deferred durable depth-0 context feeds: built under the lock, fanned
+        // out after it is released.
         let mut context_feeds: Vec<(super::MessageEnvelope, i64, Vec<SubscriberEntryKind>)> =
             Vec::new();
+        // Non-durable outputs: minted in call order, committed to their rings
+        // after the durable transaction commits and its lock is released. The
+        // third element is the release time for a deferred entry (`Some` parks,
+        // `None` appends immediately).
+        let mut nondurable_pending: Vec<(
+            Arc<super::ChannelEntry>,
+            super::MessageEnvelope,
+            Option<DateTime<Utc>>,
+        )> = Vec::new();
 
         {
             let conn = self.db.lock().await;
@@ -1642,31 +1813,60 @@ impl Messenger {
 
             // Monotonic publish_ts_ns assignment: each message gets
             // max(prev_ts + 1, now) to guarantee strictly increasing timestamps
-            // within the activation (call-order visibility contract, design §2.3).
+            // within the activation (call-order visibility contract).
             let mut prev_ts: Option<i64> = None;
 
             for publish in publishes {
                 let channel_addr = publish.channel_address;
+                let entry = self.directory.resolve(channel_addr).unwrap_or_else(|| {
+                    panic!(
+                        "publish_from_wasm: channel {channel_addr:?} not in directory — \
+                         boot validation should have caught this (slug={consumer_slug})"
+                    )
+                });
+
+                // Non-durable: skip the durable transaction machinery; ring
+                // append is deferred to after the lock.
+                if !entry.capabilities().durable {
+                    let scheme = ChannelScheme::of(channel_addr).unwrap_or_else(|| {
+                        panic!(
+                            "publish_from_wasm: channel {channel_addr:?} carries no scheme prefix \
+                             (slug={consumer_slug})"
+                        )
+                    });
+                    let release = publish.deliver_after.filter(|da| *da > flush_now);
+                    // A released message carries no `deliver_after` — the release
+                    // time lives in the ring's deferred set, and the retained form
+                    // matches the durable row whose column is cleared at release
+                    // (so subscribers see identical metadata whichever producer
+                    // parked it).
+                    let envelope = super::MessageEnvelope {
+                        message_id: Uuid::new_v4(),
+                        source: source.to_owned(),
+                        channel: entry.address.clone(),
+                        sender: sender.clone(),
+                        publish_ts: Utc::now(),
+                        body: publish.body.to_string(),
+                        reply_to: None,
+                        delivery_deadline: None,
+                        deliver_after: None,
+                        urgency: publish.urgency,
+                        envelope_type: scheme,
+                    };
+                    nondurable_pending.push((entry, envelope, release));
+                    continue;
+                }
+
                 let (channel, push_targets, context_targets) =
                     targets_cache.entry(channel_addr).or_insert_with(|| {
-                        let ch = self.directory.resolve(channel_addr).unwrap_or_else(|| {
-                            panic!(
-                                "publish_from_wasm: channel {channel_addr:?} not in directory — \
-                                 boot validation should have caught this (slug={consumer_slug})"
-                            )
-                        });
-                        assert_eq!(
-                            ch.transport_type,
-                            ChannelScheme::Brenn,
-                            "publish_from_wasm: channel {channel_addr:?} has transport_type={tt:?}; \
-                             only Brenn channels are permitted this slice (slug={consumer_slug})",
-                            tt = ch.transport_type,
+                        let targets = self.resolve_push_targets(
+                            &conn,
+                            &entry.address,
+                            entry.subscribers.as_slice(),
                         );
-                        let targets =
-                            self.resolve_push_targets(&conn, &ch.address, ch.subscribers.as_slice());
-                        let context =
-                            self.resolve_context_targets(&ch.address, ch.subscribers.as_slice());
-                        (ch, targets, context)
+                        let context = self
+                            .resolve_context_targets(&entry.address, entry.subscribers.as_slice());
+                        (entry.clone(), targets, context)
                     });
 
                 let now_ns = db::utc_to_ns(Utc::now());
@@ -1692,6 +1892,7 @@ impl Messenger {
                         .uuid
                 });
 
+                let release = publish.deliver_after.filter(|da| *da > flush_now);
                 let (inserted, plan) = self.insert_pushes(
                     &tx,
                     channel,
@@ -1703,10 +1904,13 @@ impl Messenger {
                     publish.urgency,
                     publish_ts_ns,
                     reply_to_uuid,
-                    None, // no deliver_after
+                    release,
                     None, // no delivery_deadline
                 );
-                if !context_targets.is_empty()
+                // A parked message is not observable before release, so it must
+                // not feed context now.
+                if release.is_none()
+                    && !context_targets.is_empty()
                     && self
                         .router
                         .any_context_session_attached(&channel.address, context_targets)
@@ -1752,10 +1956,28 @@ impl Messenger {
             }
         }
 
-        // Durable depth-0 context feeds, fanned out after the lock is released
-        // (design §6). Nothing owed to a disconnected session.
+        // Durable depth-0 context feeds, fanned out after the lock is released.
         for (envelope, seq, targets) in &context_feeds {
             self.fan_out_context_feed(targets, envelope, *seq).await;
+        }
+
+        // Non-durable commits, after the durable lock is released. A flush has
+        // no error channel back to the guest, so a deferred-cap overflow is
+        // logged, counted (a dropped schedule is a component that never wakes
+        // again — a health check can read the counter), and the schedule dropped.
+        for (entry, envelope, release) in nondurable_pending {
+            if let Err(brenn_queue::QuotaExceeded { cap }) =
+                self.commit_nondurable(&entry, envelope, release)
+            {
+                self.record_dropped_deferred(consumer_slug, &entry.address);
+                warn!(
+                    consumer_slug = consumer_slug,
+                    channel = entry.address.as_str(),
+                    cap,
+                    "publish_from_wasm: deferred publish dropped — channel deferred set \
+                     at its retain_depth cap"
+                );
+            }
         }
 
         self.dispatch_kick();
@@ -1981,8 +2203,7 @@ impl Messenger {
             }
         }
 
-        // Durable depth-0 context feeds, fanned out after the lock is released
-        // (design §6). Nothing owed to a disconnected session.
+        // Durable depth-0 context feeds, fanned out after the lock is released.
         for (envelope, seq, targets) in &context_feeds {
             self.fan_out_context_feed(targets, envelope, *seq).await;
         }

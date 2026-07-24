@@ -1009,6 +1009,7 @@ async fn processor_dual_multi_port_activation_per_port_publish_resolution() {
         address: out1_addr.clone(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,
@@ -1031,6 +1032,7 @@ async fn processor_dual_multi_port_activation_per_port_publish_resolution() {
         address: out2_addr.clone(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,

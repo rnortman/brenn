@@ -457,6 +457,7 @@ pub(crate) async fn build_messaging(
             address: format!("webhook:{}", ep.slug),
             description: ep.description.clone(),
             resolved_channel: messaging::config::ResolvedChannel {
+                send_rate: global_defaults.default_send_rate,
                 push_depth: global_defaults.default_push_depth,
                 retain_depth: global_defaults.default_retain_depth,
                 standing_retain_depth: global_defaults.default_standing_retain_depth,
@@ -489,6 +490,7 @@ pub(crate) async fn build_messaging(
             address: channel.channel_address.clone(),
             description: None,
             resolved_channel: messaging::config::ResolvedChannel {
+                send_rate: global_defaults.default_send_rate,
                 push_depth: global_defaults.default_push_depth,
                 retain_depth: global_defaults.default_retain_depth,
                 standing_retain_depth: global_defaults.default_standing_retain_depth,
@@ -690,6 +692,17 @@ pub(crate) async fn build_messaging(
     ));
     brenn_lib::messaging::system::fold_spec_subscriptions(&mut all_entries, &system_participants);
 
+    // The non-durable channels join the one directory here, after the WASM and
+    // surface resolution passes above. Those passes read `pre_directory`, whose
+    // channel set is the durable one they are wired to today; the participants
+    // that reach a ring-backed channel resolve through the final directory
+    // instead. `local:` entries are included: a backend `local:` channel is a
+    // channel of this process, and surface binding resolution never consults the
+    // `[[channel]]` table for `local:` addresses.
+    all_entries.extend(nondurable_channels.iter().cloned());
+
+    let ring_stores = Arc::new(messaging::store::RingStores::build(&nondurable_channels));
+
     let directory = Arc::new(messaging::config::finalize_directory_with_subscribers(
         all_entries,
         &apps_with_messaging,
@@ -730,8 +743,13 @@ pub(crate) async fn build_messaging(
     let mut dynamic_mqtt_ingress: Vec<DynamicMqttIngress> = Vec::new();
     {
         let conn = db.lock().await;
-        let entries: Vec<messaging::ChannelEntry> =
-            directory.list().iter().map(|e| (**e).clone()).collect();
+        // Durable channels only: a non-durable channel has no `messaging_channels`
+        // row to upsert, and writing one would outlive the data it names.
+        let entries: Vec<messaging::ChannelEntry> = directory
+            .list_durable()
+            .iter()
+            .map(|e| (**e).clone())
+            .collect();
         messaging::db::upsert_channels(&conn, &entries);
         messaging::db::rebuild_subscriptions(
             &conn,
@@ -931,10 +949,10 @@ pub(crate) async fn build_messaging(
     subscriber_registrations.extend(brenn_lib::messaging::system::registrations_from_specs(
         &system_participants,
     ));
-    // Build the config-resolved ephemeral bus and attach it to the Messenger,
-    // replacing the empty default installed by `Messenger::new`.
+    // The bus and the Messenger share the same ring stores; `with_ephemeral_bus`
+    // replaces the empty default installed by `Messenger::new`.
     let ephemeral_bus = messaging::EphemeralBus::new(
-        ephemeral_channels,
+        &ring_stores,
         source.clone(),
         config.messaging.max_body_bytes,
     );
@@ -960,6 +978,7 @@ pub(crate) async fn build_messaging(
             .iter()
             .map(|s| (s.slug.clone(), s.principal_send_budgets().collect())),
     )
+    .with_ring_stores(ring_stores)
     .with_ephemeral_bus(ephemeral_bus);
 
     MessagingResult {

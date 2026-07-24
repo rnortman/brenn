@@ -310,6 +310,7 @@ pub mod tests {
             address: address.to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -611,6 +612,7 @@ pub mod tests {
                 address: canonical_address("news"),
                 description: None,
                 resolved_channel: ResolvedChannel {
+                    send_rate: Default::default(),
                     push_depth: Depth::Unbounded,
                     retain_depth: Depth::Unbounded,
                     standing_retain_depth: Depth::Bounded(2),
@@ -640,6 +642,7 @@ pub mod tests {
             address: canonical_address("news"),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Bounded(2),
@@ -705,6 +708,7 @@ pub mod tests {
                 address: canonical_address("legacy"),
                 description: None,
                 resolved_channel: ResolvedChannel {
+                    send_rate: Default::default(),
                     push_depth: Depth::Unbounded,
                     retain_depth: Depth::Unbounded,
                     standing_retain_depth: Depth::Unbounded,
@@ -734,6 +738,7 @@ pub mod tests {
             address: canonical_address("legacy"),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -801,6 +806,7 @@ pub mod tests {
                     address: canonical_address("sub-clamp"),
                     description: None,
                     resolved_channel: ResolvedChannel {
+                        send_rate: Default::default(),
                         push_depth: Depth::Bounded(0),
                         retain_depth: Depth::Unbounded,
                         standing_retain_depth: standing,
@@ -836,6 +842,7 @@ pub mod tests {
                 address: canonical_address("sub-clamp"),
                 description: None,
                 resolved_channel: ResolvedChannel {
+                    send_rate: Default::default(),
                     push_depth: Depth::Bounded(0),
                     retain_depth: Depth::Unbounded,
                     standing_retain_depth: standing,
@@ -960,6 +967,7 @@ pub mod tests {
             address: address.to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: standing,
@@ -1607,6 +1615,7 @@ pub mod tests {
             address: canonical_address("news"),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,

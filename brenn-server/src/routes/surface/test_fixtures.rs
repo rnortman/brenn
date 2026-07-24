@@ -19,10 +19,9 @@ use brenn_lib::messaging::config::{
     ChannelConfigRaw, Depth, MessagingGlobalConfig, ResolvedComponent, ResolvedSurface,
     SurfaceOutput, SurfaceSendBudget, build_channel_entries,
 };
+use brenn_lib::messaging::store::RingStores;
 use brenn_lib::messaging::testutils::ephemeral_channel_entry;
-use brenn_lib::messaging::{
-    ChannelEntry, EphemeralBus, EphemeralPublishResult, ParticipantId, Urgency,
-};
+use brenn_lib::messaging::{ChannelEntry, EphemeralBus, ParticipantId, Urgency};
 use brenn_lib::obs::alerting::AlertDispatcher;
 
 use super::build_surface_runtimes;
@@ -96,7 +95,11 @@ pub(crate) fn deskbar_context_feed() -> ResolvedSurface {
 /// origin and body cap. Single construction site so every surface test exercises
 /// the same bus configuration.
 pub(crate) fn fixture_bus(entries: Vec<ChannelEntry>) -> Arc<EphemeralBus> {
-    EphemeralBus::new(entries, Arc::from(TEST_ORIGIN), TEST_MAX_BODY_BYTES)
+    EphemeralBus::new(
+        &RingStores::build(&entries),
+        Arc::from(TEST_ORIGIN),
+        TEST_MAX_BODY_BYTES,
+    )
 }
 
 /// Directory holding one declared `brenn:` channel with the given bare address,
@@ -110,6 +113,7 @@ pub(crate) fn directory_with_standing(
     standing_retain_depth: Option<Depth>,
 ) -> MessagingDirectory {
     let raw = ChannelConfigRaw {
+        send_rate: None,
         uuid: Some("11111111-1111-4111-8111-111111111111".to_string()),
         address: bare_address.to_string(),
         description: None,
@@ -193,11 +197,16 @@ pub(crate) fn surface_harness(
 ) -> SurfaceTestHarness {
     let (mut state, alerts, _handle) = test_state_with_capturing_alerter(db);
     let flusher = state.alert_dispatcher.clone();
-    let bus = fixture_bus(entries);
+    let stores = Arc::new(RingStores::build(&entries));
+    let bus = EphemeralBus::new(&stores, Arc::from(TEST_ORIGIN), TEST_MAX_BODY_BYTES);
+    // The surface publishes through the Messenger, so the fixture needs one
+    // with the channels, stores, and a subscriber registration carrying the
+    // surface's boot-resolved policy.
+    let messenger = fixture_messenger(db, &entries, &surface, Arc::clone(&stores), &bus);
     state.surfaces = Arc::new(build_surface_runtimes(
         vec![surface],
         bus.clone(),
-        None,
+        Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
         crate::test_support::surface::description_params(),
@@ -208,6 +217,49 @@ pub(crate) fn surface_harness(
         flusher,
         bus,
     }
+}
+
+/// A `Messenger` over the fixture's channels, wired the way boot wires one.
+pub(crate) fn fixture_messenger(
+    db: &db::Db,
+    entries: &[ChannelEntry],
+    surface: &ResolvedSurface,
+    stores: Arc<RingStores>,
+    bus: &Arc<EphemeralBus>,
+) -> Arc<brenn_lib::messaging::Messenger> {
+    use brenn_lib::messaging::{
+        SubscriberEntryKind, SubscriberRegistration, WakeEconomics, WakeRouter,
+    };
+
+    let messenger = brenn_lib::messaging::Messenger::new(
+        db.clone(),
+        Arc::new(MessagingDirectory::with_entries(entries.to_vec())),
+        Arc::from(TEST_ORIGIN),
+        Arc::new(indexmap::IndexMap::new()),
+        Arc::new(brenn_lib::messaging::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig {
+            max_body_bytes: TEST_MAX_BODY_BYTES,
+            ..Default::default()
+        },
+    );
+    let registration = SubscriberRegistration {
+        policy: Arc::new(surface.policy.clone()),
+        wake: WakeEconomics::Eager,
+    };
+    messenger
+        .with_subscriber_registrations(
+            [(
+                SubscriberEntryKind::Surface {
+                    slug: surface.slug.clone(),
+                    instance: None,
+                },
+                registration,
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .with_ring_stores(stores)
+        .with_ephemeral_bus(Arc::clone(bus))
 }
 
 /// The dominant pattern in both suites: a `deskbar_sub` surface over a bus whose
@@ -233,16 +285,35 @@ pub(crate) fn publish_as(
     n: usize,
 ) {
     let participant = ParticipantId::for_surface(sender);
-    let policy = publish_policy(&[name]);
     for _ in 0..n {
-        assert!(
-            matches!(
-                bus.publish(&participant, &policy, addr, body, Urgency::Normal),
-                EphemeralPublishResult::Ok { .. }
-            ),
-            "fixture publish must succeed (ACL/scheme/rate drift otherwise)"
-        );
+        commit_eph(bus, name, addr, &participant, body);
     }
+}
+
+/// Commit one message on an `ephemeral:` channel, bypassing the publish gates.
+pub(super) fn commit_eph(
+    bus: &EphemeralBus,
+    name: &str,
+    addr: &str,
+    sender: &ParticipantId,
+    body: &str,
+) {
+    bus.append_and_fan_out(
+        name,
+        brenn_lib::messaging::MessageEnvelope {
+            message_id: uuid::Uuid::new_v4(),
+            source: "test".into(),
+            channel: addr.to_string(),
+            sender: sender.as_str().into(),
+            publish_ts: chrono::Utc::now(),
+            body: body.to_string(),
+            reply_to: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            urgency: Urgency::Normal,
+            envelope_type: brenn_lib::messaging::ChannelScheme::Ephemeral,
+        },
+    );
 }
 
 /// Publish one message onto the fixture channel `EPH_ADDR` as a distinct

@@ -29,7 +29,7 @@ use axum::extract::ws::{Message, WebSocket};
 use brenn_lib::access::AppCapability;
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::messaging::{
-    EphemeralDelivery, EphemeralEvent, EphemeralPublishResult, EphemeralReceiver, EphemeralResume,
+    EphemeralDelivery, EphemeralEvent, EphemeralReceiver, EphemeralResume,
     GapReason as BusGapReason, MessageEnvelope, Messenger, PublishResult, Replay,
     SurfaceBatchPublish, SurfaceSendVerdict, Urgency, db,
 };
@@ -2465,182 +2465,135 @@ async fn handle_publish(
     //    rung it asks for.
     let urgency = urgency.unwrap_or(out.default_urgency);
     let OutputPort { address, class, .. } = out;
-    let outcome = match class {
-        DeliveryClass::Ephemeral => match runtime.bus.publish(
-            &runtime.participant,
-            &runtime.policy,
-            address,
-            body,
-            urgency,
-        ) {
-            EphemeralPublishResult::Ok { .. } => {
-                counters.publish_ok(component);
-                PublishOutcome::Ok
-            }
-            // Bus-level per-sender gate — the second rate-limit gate.
-            EphemeralPublishResult::RateLimited => {
-                counters.publish_rate_limited(component);
-                PublishOutcome::RateLimited
-            }
-            // Reaching this means the transport pre-check (step 2) and the bus
-            // disagree on body size — a boot/config-wiring bug, since both derive
-            // from config.messaging.max_body_bytes. Not panicked (body is
-            // client-controlled input), but it must scream: a bare counter bump
-            // would fold silently into the routine transport-rejection count.
-            EphemeralPublishResult::BodyTooLarge { len, max } => {
-                error!(
-                    len,
-                    max,
-                    transport_max = runtime.max_body_bytes,
-                    "surface Publish: transport and bus body-size caps disagree"
+    // `local:` traffic never crosses the wire: the page-local router is its sole
+    // source of truth, so a `local:` publish must never reach the server. Not
+    // attacker-reachable — `class` comes from the boot-resolved output map, which
+    // excludes `local:` bindings by construction (`SurfaceRuntime::build`), so a
+    // client naming a local output port was already killed by the unbound-port
+    // violation above. Die rather than route page-local traffic onto the bus.
+    assert!(
+        !matches!(class, DeliveryClass::Local),
+        "surface {slug}: output {address} classified Local — local: channels never reach the \
+         server (the output map excludes them); this is a broken boot invariant"
+    );
+    // One publish path for every class the wire can carry: the channel's
+    // capabilities decide where the message lands, inside the pipeline. A bound
+    // output implies a directory channel implies messaging configured implies
+    // `Some(messenger)`, so `None` here is a broken boot invariant, not
+    // attacker-reachable. (`SurfaceRuntime::build` asserts the same
+    // Messenger-present invariant for subscriptions; the output direction is
+    // enforced fail-fast here at first use — see its comment.)
+    let messenger = runtime.messenger.as_ref().unwrap_or_else(|| {
+        panic!(
+            "surface {slug}: output {address} bound but runtime has no Messenger — a bound \
+             output implies a directory channel implies messaging configured implies \
+             Some(messenger)"
+        )
+    });
+    // The reserved error-report port rides the ordinary publish path but has two
+    // distinct postures below: on success an audit emit restoring the
+    // user/session correlation the report body omits, and on the
+    // broken-boot-invariant outcomes an `error!` carrying the report body instead
+    // of the bound-output panic — killing the server over its own diagnostics
+    // channel, on an attacker-sendable frame path, inverts priorities.
+    // A report about a component is published under that component's sub-identity
+    // (resolved at step 1b): attribution lands on the component the report is
+    // about, and a crash-looping component's report flood draws down its own
+    // budget rather than its neighbours'. A kernel self-report carries the bare
+    // surface identity.
+    let outcome = match messenger
+        .publish_from_surface(slug, component, address, body, urgency)
+        .await
+    {
+        PublishResult::Ok { .. } => {
+            counters.publish_ok(component);
+            if is_error_report {
+                // The auth layer attests user/session; the report body does not
+                // carry them (server-attested facts do not belong in a
+                // surface-attributed body). Keyed by the session span +
+                // publish_ts, this restores the correlation.
+                info!(
+                    target: "surface_report",
+                    surface = %slug,
+                    session_id = %ctx.session_id,
+                    user = %username,
+                    "surface error report published"
                 );
-                counters.publish_body_cap_disagreement += 1;
-                PublishOutcome::BodyTooLarge {
-                    len: len as u64,
-                    max: max as u64,
-                }
             }
-            // Boot validation proved every bound output exists and is policy-covered,
-            // so these are broken boot invariants, not attacker-reachable (the only
-            // client influence — an unbound port — was already killed above).
-            other @ (EphemeralPublishResult::AclDenied(_)
-            | EphemeralPublishResult::UnknownChannel(_)
-            | EphemeralPublishResult::MalformedAddress(_)) => panic!(
-                "surface {slug}: EphemeralBus rejected bound output {address}: {other:?} — boot \
-                 validation guarantees every bound output exists and is policy-covered"
-            ),
-            // Dispatch-arm-only variants: never produced by EphemeralBus::publish.
-            other @ (EphemeralPublishResult::MissingSender
-            | EphemeralPublishResult::UnsupportedOption { .. }) => {
-                unreachable!("EphemeralBus::publish never produces {other:?}")
-            }
-        },
-        // Durable (`brenn:`) output: publish through the Messenger. A bound
-        // `brenn:` output implies a directory channel implies messaging
-        // configured implies `Some(messenger)`, so `None` here is a broken boot
-        // invariant, not attacker-reachable. (`SurfaceRuntime::build` asserts the
-        // same Messenger-present invariant for durable *subscriptions*; the output
-        // direction is enforced fail-fast here at first use — see its comment.)
-        DeliveryClass::Durable => {
-            let messenger = runtime.messenger.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "surface {slug}: durable output {address} bound but runtime has no Messenger \
-                     — a bound `brenn:` output implies a directory channel implies messaging \
-                     configured implies Some(messenger)"
-                )
-            });
-            // The reserved error-report port rides the ordinary durable publish
-            // path but has two distinct postures below: on success an audit emit
-            // restoring the user/session correlation the report body omits, and on
-            // the broken-boot-invariant outcomes an `error!` carrying the report
-            // body instead of the bound-output panic — killing the server over its
-            // own diagnostics channel, on an attacker-sendable frame path, inverts
-            // priorities.
-            // A report about a component is published under that component's
-            // sub-identity (resolved at step 1b): attribution lands on the
-            // component the report is about, and a crash-looping component's
-            // report flood draws down its own budget rather than its neighbours'.
-            // A kernel self-report carries the bare surface identity.
-            match messenger
-                .publish_from_surface(slug, component, address, body, urgency)
-                .await
-            {
-                PublishResult::Ok { .. } => {
-                    counters.publish_ok(component);
-                    if is_error_report {
-                        // The auth layer attests user/session; the report body
-                        // does not carry them (server-attested facts do not belong
-                        // in a surface-attributed body). Keyed by the session span
-                        // + publish_ts, this restores the correlation.
-                        info!(
-                            target: "surface_report",
-                            surface = %slug,
-                            session_id = %ctx.session_id,
-                            user = %username,
-                            "surface error report published"
-                        );
-                    }
-                    PublishOutcome::Ok
-                }
-                // Same transport-vs-bus body-cap skew as the ephemeral arm: both
-                // caps derive from config.messaging.max_body_bytes, so a
-                // disagreement is a config-wiring bug. Scream, don't panic (body
-                // is client-controlled input) — surface it as an outcome.
-                PublishResult::BodyTooLarge { len, max } => {
-                    error!(
-                        len,
-                        max,
-                        transport_max = runtime.max_body_bytes,
-                        "surface durable Publish: transport and messenger body-size caps disagree"
-                    );
-                    counters.publish_body_cap_disagreement += 1;
-                    PublishOutcome::BodyTooLarge {
-                        len: len as u64,
-                        max: max as u64,
-                    }
-                }
-                // The output binding, its `brenn_publish` ACL coverage, and the
-                // channel's existence are all boot-validated and boot-static, so a
-                // denial here is a broken boot invariant — not attacker-reachable
-                // (the only client influence, an unbound port, was killed above).
-                // For an ordinary bound output that means panic (a user-visible
-                // publish silently failing is doing the wrong thing). On the
-                // reserved error-report port the same outcomes instead `error!`
-                // the full report body and return `Failed`: this branch handles
-                // attacker-adjacent input on a diagnostics channel, so it fails
-                // loud-and-closed rather than trusting the invariant with the
-                // process's life. The report is preserved in the `error!` line
-                // (and the shell console-logged it before publishing).
-                other @ (PublishResult::MissingSender
-                | PublishResult::AclDenied(_)
-                | PublishResult::UnknownChannel(_)
-                | PublishResult::MalformedAddress(_)) => {
-                    if is_error_report {
-                        error!(
-                            surface = %slug,
-                            session_id = %ctx.session_id,
-                            user = %username,
-                            channel = %address,
-                            outcome = ?other,
-                            // Client-composed content: render via `Debug` so embedded
-                            // newlines / ANSI escapes are escaped rather than forging or
-                            // mangling lines in the operator's primary diagnostic stream.
-                            body = ?body,
-                            "surface error report publish failed on the reserved port; report \
-                             preserved in this log line only"
-                        );
-                        PublishOutcome::Failed
-                    } else {
-                        panic!(
-                            "surface {slug}: publish_from_surface rejected bound durable output \
-                             {address}: {other:?} — boot validation guarantees every bound output \
-                             exists and is policy-covered"
-                        )
-                    }
-                }
-                // The per-surface send budget can deny a durable surface
-                // publish. Client-facing meaning is identical to any rate limit
-                // — slow down — so it maps to the existing RateLimited wire
-                // outcome and counter; the publish gate already emitted the
-                // first-denial warn attributed to the slug.
-                PublishResult::BudgetExhausted => {
-                    counters.publish_rate_limited(component);
-                    PublishOutcome::RateLimited
-                }
+            PublishOutcome::Ok
+        }
+        // Reaching this means the transport pre-check (step 2) and the pipeline
+        // disagree on body size — a config-wiring bug, since both derive from
+        // config.messaging.max_body_bytes. Not panicked (body is client-controlled
+        // input), but it must scream: a bare counter bump would fold silently into
+        // the routine transport-rejection count.
+        PublishResult::BodyTooLarge { len, max } => {
+            error!(
+                len,
+                max,
+                transport_max = runtime.max_body_bytes,
+                "surface Publish: transport and messenger body-size caps disagree"
+            );
+            counters.publish_body_cap_disagreement += 1;
+            PublishOutcome::BodyTooLarge {
+                len: len as u64,
+                max: max as u64,
             }
         }
-        // `local:` traffic never crosses the wire: the page-local router is its
-        // sole source of truth, so a `local:` publish must never reach the
-        // server. Not attacker-reachable — `class` is looked up from the
-        // boot-resolved output map, which excludes `local:` bindings by
-        // construction (`SurfaceRuntime::build`), so a client naming a local
-        // output port was already killed by the unbound-port violation above.
-        // Broken boot invariant: die rather than route page-local traffic onto
-        // the bus.
-        DeliveryClass::Local => panic!(
-            "surface {slug}: output {address} classified Local — local: channels never reach the \
-             server (the output map excludes them); this is a broken boot invariant"
-        ),
+        // The output binding, its publish ACL coverage, and the channel's
+        // existence are all boot-validated and boot-static, so a denial here is a
+        // broken boot invariant — not attacker-reachable (the only client
+        // influence, an unbound port, was killed above). `UnsupportedOption` joins
+        // them: this call passes no option fields at all, so producing one would
+        // mean the pipeline invented one. For an ordinary bound output that means
+        // panic (a user-visible publish silently failing is doing the wrong
+        // thing). On the reserved error-report port the same outcomes instead
+        // `error!` the full report body and return `Failed`: this branch handles
+        // attacker-adjacent input on a diagnostics channel, so it fails
+        // loud-and-closed rather than trusting the invariant with the process's
+        // life. The report is preserved in the `error!` line (and the shell
+        // console-logged it before publishing).
+        // `DeferredQuotaExceeded` joins them for the same reason as
+        // `UnsupportedOption`: it can only arise from a future `deliver_after`,
+        // an option field this call never passes, so producing one means the
+        // pipeline invented it.
+        other @ (PublishResult::MissingSender
+        | PublishResult::AclDenied(_)
+        | PublishResult::UnknownChannel(_)
+        | PublishResult::MalformedAddress(_)
+        | PublishResult::UnsupportedOption { .. }
+        | PublishResult::DeferredQuotaExceeded { .. }) => {
+            if is_error_report {
+                error!(
+                    surface = %slug,
+                    session_id = %ctx.session_id,
+                    user = %username,
+                    channel = %address,
+                    outcome = ?other,
+                    // Client-composed content: render via `Debug` so embedded
+                    // newlines / ANSI escapes are escaped rather than forging or
+                    // mangling lines in the operator's primary diagnostic stream.
+                    body = ?body,
+                    "surface error report publish failed on the reserved port; report preserved \
+                     in this log line only"
+                );
+                PublishOutcome::Failed
+            } else {
+                panic!(
+                    "surface {slug}: publish_from_surface rejected bound output {address}: \
+                     {other:?} — boot validation guarantees every bound output exists and is \
+                     policy-covered"
+                )
+            }
+        }
+        // The per-surface send budget (durable targets) and the per-(sender,
+        // channel) send-rate gate (every target) can both deny. Client-facing
+        // meaning is identical — slow down — so both map to the RateLimited wire
+        // outcome and counter; each gate already emitted its own first-denial warn.
+        PublishResult::BudgetExhausted | PublishResult::RateLimited => {
+            counters.publish_rate_limited(component);
+            PublishOutcome::RateLimited
+        }
     };
     let frame = ServerFrame::PublishResult {
         correlation,
@@ -3226,10 +3179,9 @@ fn delivery_stream(
 mod tests {
     use brenn_lib::access::acl::ChannelMatcher;
     use brenn_lib::access::{AppCapability, AppPolicy};
+    use brenn_lib::messaging::store::RingStores;
     use brenn_lib::messaging::testutils::ephemeral_channel_entry;
-    use brenn_lib::messaging::{
-        EphemeralBus, EphemeralEvent, EphemeralPublishResult, ParticipantId, Urgency,
-    };
+    use brenn_lib::messaging::{EphemeralBus, EphemeralEvent, ParticipantId, Urgency};
 
     use super::super::test_fixtures::{
         TEST_MAX_BODY_BYTES, TEST_ORIGIN, durable_resume, fixture_bus,
@@ -3243,7 +3195,7 @@ mod tests {
 
     fn bus(retain_depth: u64) -> Arc<EphemeralBus> {
         EphemeralBus::new(
-            vec![ephemeral_channel_entry("protobar", retain_depth)],
+            &RingStores::build(&[ephemeral_channel_entry("protobar", retain_depth)]),
             Arc::from("test-source"),
             1024,
         )
@@ -3256,23 +3208,16 @@ mod tests {
         Arc::new(p)
     }
 
-    fn publisher_policy() -> AppPolicy {
-        let mut p = AppPolicy::default();
-        p.grants.insert(AppCapability::EphemeralPublish);
-        p.acls.ephemeral_publish = vec![ChannelMatcher::Exact(CHANNEL_NAME.to_string())];
-        p
-    }
-
     fn publish_n(bus: &EphemeralBus, n: usize) {
         let sender = ParticipantId::for_surface("deskbar");
-        let policy = publisher_policy();
         for _ in 0..n {
-            // Assert success so fixture drift (ACL/scheme mismatch) fails loudly
-            // here instead of hanging every downstream `stream.next().await`.
-            assert!(matches!(
-                bus.publish(&sender, &policy, CHANNEL, "hi", Urgency::Normal),
-                EphemeralPublishResult::Ok { .. }
-            ));
+            crate::routes::surface::test_fixtures::commit_eph(
+                bus,
+                CHANNEL_NAME,
+                CHANNEL,
+                &sender,
+                "hi",
+            );
         }
     }
 
@@ -3310,7 +3255,7 @@ mod tests {
         const OVERSHOOT: u64 = 3;
         let flood = CAPACITY as usize + OVERSHOOT as usize;
         let bus = EphemeralBus::with_broadcast_capacity(
-            vec![ephemeral_channel_entry("protobar", 0)],
+            &RingStores::build(&[ephemeral_channel_entry("protobar", 0)]),
             Arc::from("test-source"),
             1024,
             CAPACITY,
@@ -3639,6 +3584,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(Uuid::new_v4().to_string()),
             address: "durable-demo".to_string(),
             description: None,
@@ -3728,6 +3674,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(Uuid::new_v4().to_string()),
             address: "surface-errors".to_string(),
             description: None,
@@ -3871,7 +3818,7 @@ mod tests {
     /// The same broken-boot-invariant outcome on an *ordinary* bound output still
     /// panics — the backstop is scoped to the reserved port alone.
     #[tokio::test]
-    #[should_panic(expected = "rejected bound durable output")]
+    #[should_panic(expected = "rejected bound output")]
     async fn ordinary_bound_output_acl_denied_still_panics() {
         let db = brenn_lib::db::init_db_memory();
         let (mut ctx, _rx) = report_ctx(&db, false).await;
@@ -5083,6 +5030,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(Uuid::new_v4().to_string()),
             address: "batch-out".to_string(),
             description: None,
@@ -5255,23 +5203,23 @@ mod tests {
         );
     }
 
-    /// **The bus per-sender gate is never consulted on the batch path.** The
-    /// batch paid once, whole, at admission; a second bucket metering per entry
+    /// **The send-rate gate is never consulted on the batch path.** The batch
+    /// paid once, whole, at admission; a second bucket metering per entry
     /// afterwards could only lose a wide flush's tail under an `Ok`. Driven with
-    /// a flush wider than the bus burst — the case that loses entries if the gate
-    /// is in the path at all — and pinned on the bus's own rate-limit counter,
-    /// which is the gate's only fingerprint.
+    /// a flush wider than the default burst — the case that loses entries if the
+    /// gate is in the path at all — and pinned on the messenger's rate-limit
+    /// counter, which is the gate's only fingerprint.
     #[tokio::test]
-    async fn the_bus_per_sender_gate_is_never_consulted_on_the_batch_path() {
-        use brenn_lib::messaging::EPHEMERAL_SENDER_BURST;
+    async fn the_send_rate_gate_is_never_consulted_on_the_batch_path() {
+        use brenn_lib::messaging::config::SendRate;
 
         let db = brenn_lib::db::init_db_memory();
         let (ctx, mut rx) = batch_ctx(&db).await;
         let mut counters = SessionCounters::default();
 
-        // Wider than the bus per-sender burst, and still a conforming flush the
-        // instance's backstop admits whole.
-        let n = EPHEMERAL_SENDER_BURST as usize + 8;
+        // Wider than the default send-rate burst, and still a conforming flush
+        // the instance's backstop admits whole.
+        let n = SendRate::default().burst as usize + 8;
         assert!(
             n <= MAX_PUBLISHES_PER_ACTIVATION,
             "still a conforming flush"
@@ -5292,8 +5240,10 @@ mod tests {
         );
         assert_eq!(
             ctx.runtime
-                .bus
-                .rate_limited_count(ctx.runtime.participant.as_str()),
+                .messenger
+                .as_ref()
+                .expect("batch fixture wires a messenger")
+                .publish_rate_limited_count(ctx.runtime.participant.as_str()),
             0,
             "the gate's counter never moved — it was not in the path"
         );

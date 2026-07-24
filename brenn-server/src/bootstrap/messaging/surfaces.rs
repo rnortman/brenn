@@ -8,22 +8,11 @@ use brenn_lib::messaging::config::{
     ResolvedSubscription, ResolvedSurface, ResolvedSurfaceSubscription, SurfaceBinding,
     SurfaceComponentRaw, SurfaceConfigRaw, SurfaceOutput, SurfaceOutputRaw, SurfaceSendBudget,
 };
-use brenn_lib::messaging::{
-    ChannelEntry, ChannelScheme, EPHEMERAL_SENDER_BURST, EPHEMERAL_SENDER_REFILL_AMOUNT,
-    EPHEMERAL_SENDER_REFILL_INTERVAL, MessagingDirectory, Urgency,
-};
+use brenn_lib::messaging::{ChannelEntry, ChannelScheme, MessagingDirectory, Urgency};
 use brenn_surface_proto::Abi;
 use indexmap::IndexMap;
 
 use super::resolve_publish_millitokens;
-
-// The per-surface publish cap compares publish_per_sec (per second) against
-// EPHEMERAL_SENDER_REFILL_AMOUNT (per interval); that comparison is unit-valid
-// only while the bus refill interval is exactly 1s. Pin it at compile time.
-const _: () = assert!(
-    EPHEMERAL_SENDER_REFILL_INTERVAL.as_secs() == 1
-        && EPHEMERAL_SENDER_REFILL_INTERVAL.subsec_nanos() == 0
-);
 
 /// Fold two declared depths of one shared subscription into the depth that
 /// covers both. `Unbounded` dominates — it is "no cap", and a cap that bounds
@@ -729,20 +718,34 @@ pub(crate) fn resolve_surfaces(
         // Publish token-bucket caps. Floor: both must be >= 1 when present (a
         // surface with publish grants and a zero budget is a config
         // contradiction; a surface that shouldn't publish simply omits the
-        // grants and outputs). Ceiling: neither may exceed the bus per-sender
-        // gate (EPHEMERAL_SENDER_BURST / EPHEMERAL_SENDER_REFILL_AMOUNT), so the
-        // per-connection bucket trips no later than the bus gate for that
-        // connection — the documented "connection bucket trips first" layering.
-        // Equality is safe: equal-sized buckets both start full, so the
-        // connection bucket is never more permissive.
+        // grants and outputs). Ceiling: neither may exceed the global default
+        // send rate, so the per-connection bucket trips no later than the
+        // substrate's per-(sender, channel) gate for that connection — the
+        // documented "connection bucket trips first" layering. Equality is safe:
+        // equal-sized buckets both start full, so the connection bucket is never
+        // more permissive.
+        //
+        // Checked against the global default rather than each channel's
+        // resolved rate: a channel may override *downward*, and a surface
+        // publishing to such a channel trips the substrate gate first. That is
+        // the operator asking for a tighter bound on that channel, not a
+        // layering violation.
         //
         // This is a single-connection guard, not defense in depth. The aggregate
         // across all sessions/users of a surface shares the one surface:<slug>
-        // bus participant and its single per-sender gate — shared-fate: N
-        // sessions can still jointly drain it. The durable publish arm has no
-        // bus-level per-sender gate at all (see security-posture §6.3). Those
-        // aggregate bounds are recorded design decisions, not gaps this check
-        // closes.
+        // participant and its send-rate gate — shared-fate: N sessions can still
+        // jointly drain it. Those aggregate bounds are recorded design
+        // decisions, not gaps this check closes.
+        //
+        // The per-second comparison below is unit-valid only while the refill
+        // interval is one second.
+        let send_rate = globals.default_send_rate;
+        assert_eq!(
+            send_rate.refill_interval_secs, 1,
+            "config: [messaging].default_send_rate.refill_interval_secs must be 1 — the \
+             per-surface publish_per_sec ceiling is compared against `refill` as a per-second \
+             rate",
+        );
         let publish_burst = surface
             .publish_burst
             .unwrap_or(DEFAULT_SURFACE_PUBLISH_BURST);
@@ -760,16 +763,18 @@ pub(crate) fn resolve_surfaces(
              publish grants is a contradiction; omit the grants instead)",
         );
         assert!(
-            publish_burst <= EPHEMERAL_SENDER_BURST,
-            "config: [[surface]] {slug:?}: publish_burst {publish_burst} exceeds the bus \
-             per-sender burst ({EPHEMERAL_SENDER_BURST}); the per-connection bucket must trip \
-             first — see the shared-fate note on the publish budget block",
+            publish_burst <= send_rate.burst,
+            "config: [[surface]] {slug:?}: publish_burst {publish_burst} exceeds the default \
+             send-rate burst ({}); the per-connection bucket must trip first — see the \
+             shared-fate note on the publish budget block",
+            send_rate.burst,
         );
         assert!(
-            publish_per_sec <= EPHEMERAL_SENDER_REFILL_AMOUNT,
-            "config: [[surface]] {slug:?}: publish_per_sec {publish_per_sec} exceeds the bus \
-             per-sender refill ({EPHEMERAL_SENDER_REFILL_AMOUNT}/s); the per-connection bucket \
-             must trip first — see the shared-fate note on the publish budget block",
+            publish_per_sec <= send_rate.refill,
+            "config: [[surface]] {slug:?}: publish_per_sec {publish_per_sec} exceeds the default \
+             send rate ({}/s); the per-connection bucket must trip first — see the shared-fate \
+             note on the publish budget block",
+            send_rate.refill,
         );
 
         // Skin (CSS pack + fonts): default `bench`, validated against the

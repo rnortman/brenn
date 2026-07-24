@@ -70,6 +70,7 @@ fn single_activation(envelope: String) -> ProcessorActivation {
             new_from: 0,
             dropped: 0,
         }],
+        now: None,
     }
 }
 
@@ -81,6 +82,7 @@ fn multi_activation(envelopes: Vec<String>) -> ProcessorActivation {
             new_from: 0,
             dropped: 0,
         }],
+        now: None,
     }
 }
 

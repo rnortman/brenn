@@ -458,6 +458,7 @@ mod tests {
             address: canonical_address("pa-alice"),
             description: None,
             resolved_channel: crate::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: crate::messaging::config::Depth::Unbounded,
                 retain_depth: crate::messaging::config::Depth::Unbounded,
                 standing_retain_depth: crate::messaging::config::Depth::Unbounded,

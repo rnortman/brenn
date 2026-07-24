@@ -77,6 +77,10 @@ pub enum RuntimeSubscribeError {
     UnknownChannel { address: String },
     /// `qos` supplied for a non-MQTT (`brenn:`/`webhook:`) address (design §2.3).
     QosOnNonMqtt { address: String },
+    /// The address names a non-durable (`ephemeral:`/`local:`) channel. Dynamic
+    /// subscription registrations are durable rows, which such a channel cannot
+    /// carry.
+    NonDurableChannel { address: String },
     /// An `mqtt:` address with an invalid topic filter (wildcard placement, empty
     /// topic, etc.). Surfaced here because channel creation validates the filter
     /// before deriving the channel (design §2.3 step 2). Carries the parser's
@@ -133,6 +137,11 @@ impl std::fmt::Display for RuntimeSubscribeError {
                 f,
                 "qos is only valid for mqtt: addresses; channel {address:?} is not MQTT — \
                  omit qos"
+            ),
+            RuntimeSubscribeError::NonDurableChannel { address } => write!(
+                f,
+                "channel {address:?} is non-durable; dynamic subscriptions are not \
+                 available on it"
             ),
             RuntimeSubscribeError::InvalidMqttFilter { address, detail } => {
                 write!(f, "invalid mqtt topic filter in {address:?}: {detail}")
@@ -341,6 +350,7 @@ impl Messenger {
             address: canonical,
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: self.defaults.default_send_rate,
                 push_depth: self.defaults.default_push_depth,
                 retain_depth: self.defaults.default_retain_depth,
                 standing_retain_depth: self.defaults.default_standing_retain_depth,
@@ -396,6 +406,17 @@ impl Messenger {
         //    never auto-create: a channel nobody publishes to is meaningless, so
         //    an absent one is a terminal `UnknownChannel` error.
         let entry = self.resolve_or_create_channel(address, is_mqtt).await?;
+        // 2b. A dynamic subscription is a durable row plus a directory subscriber,
+        //     and a non-durable channel has no place to keep the row. Registering
+        //     one would persist a subscription to data that does not survive the
+        //     restart the row does.
+        // TODO(substrate-nondurable-subscribe): accept these once non-durable
+        // registrations are held in memory alongside their channel's ring.
+        if !entry.capabilities().durable {
+            return Err(RuntimeSubscribeError::NonDurableChannel {
+                address: address.to_string(),
+            });
+        }
         let qos = params.qos;
 
         // 3. Resolve the requested params via the shared resolver (design §2.2).
@@ -723,6 +744,7 @@ mod tests {
             description: None,
             transport_type: transport,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Bounded(0),
                 retain_depth: Depth::Bounded(10),
                 standing_retain_depth: Depth::Bounded(10),
@@ -799,6 +821,38 @@ mod tests {
                 created_at: crate::db::format_ts_for_db(chrono::Utc::now()),
             },
         );
+    }
+
+    /// A non-durable channel is in the one directory, so it resolves — and a
+    /// dynamic subscribe to it is refused, because the registration it would
+    /// create is a durable row the channel's data would not outlive. Nothing is
+    /// persisted and nothing is folded.
+    #[tokio::test]
+    async fn subscribe_to_a_nondurable_channel_is_refused() {
+        let ch = channel("ephemeral:chatter", ChannelScheme::Ephemeral);
+        let uuid = ch.uuid;
+        let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
+
+        let err = m
+            .subscribe_dynamic("graf", "ephemeral:chatter", pull_only(None))
+            .await
+            .expect_err("a non-durable channel takes no dynamic subscription");
+        assert!(
+            matches!(err, RuntimeSubscribeError::NonDurableChannel { ref address }
+                if address == "ephemeral:chatter"),
+            "got {err:?}"
+        );
+
+        let rows = {
+            let conn = m.db.lock().await;
+            load_dynamic_subscriptions(&conn)
+        };
+        assert!(rows.is_empty(), "no durable row was written");
+        let entry = m
+            .directory
+            .by_uuid(&uuid)
+            .expect("the channel stays in the directory");
+        assert!(entry.subscribers.is_empty(), "no subscriber was folded");
     }
 
     /// A pull-only subscribe to an existing `brenn:` channel: resolves params,

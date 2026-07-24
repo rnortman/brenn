@@ -161,6 +161,69 @@ pub enum Sink {
     Archive,
 }
 
+/// Per-`(sender, channel)` send-rate gate: the token bucket every publish draws
+/// one token from, on every scheme.
+///
+/// The grain is one bucket per publishing principal per channel. A sender's
+/// aggregate budget is therefore (this rate × the channels its ACLs let it
+/// publish to), which is bounded because the channel set is operator-declared
+/// config: no publisher can mint a channel to widen its budget.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SendRate {
+    /// Publishes admitted before refill matters.
+    pub burst: u32,
+    /// Seconds between refills.
+    pub refill_interval_secs: u64,
+    /// Tokens returned per interval — the sustained rate.
+    pub refill: u32,
+}
+
+impl Default for SendRate {
+    fn default() -> Self {
+        // Far above any legitimate sustained rate while bounding a runaway
+        // publisher — including an untrusted out-of-tree component.
+        Self {
+            burst: 240,
+            refill_interval_secs: 1,
+            refill: 30,
+        }
+    }
+}
+
+impl SendRate {
+    /// Panics if any field would produce a nonsensical or deny-all bucket.
+    /// `context` names the channel address or global-default key in the panic
+    /// message. Must be called at boot — `bucket()` is built lazily, so an
+    /// invalid rate would panic mid-publish instead.
+    pub fn validate(&self, context: &str) {
+        assert!(
+            self.refill_interval_secs >= 1,
+            "config: {context} send_rate.refill_interval_secs must be >= 1 \
+             (a zero interval has no meaning and divides by zero on refill)",
+        );
+        assert!(
+            self.burst >= 1,
+            "config: {context} send_rate.burst must be >= 1 \
+             (a zero burst admits no publish — a silent deny-all)",
+        );
+        assert!(
+            self.refill >= 1,
+            "config: {context} send_rate.refill must be >= 1 \
+             (a zero refill never replenishes — a burst-then-deny-all)",
+        );
+    }
+
+    /// A fresh bucket enforcing this rate.
+    pub fn bucket(&self) -> crate::token_bucket::TokenBucket {
+        crate::token_bucket::TokenBucket::new(
+            self.burst,
+            std::time::Duration::from_secs(self.refill_interval_secs),
+            self.refill,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Raw config types
 // ---------------------------------------------------------------------------
@@ -204,6 +267,9 @@ pub struct ChannelConfigRaw {
     pub sink: Option<Sink>,
     /// Per-channel wake-min policy. `None` ⇒ inherit from global default.
     pub wake_min: Option<WakeMin>,
+    /// Per-`(sender, channel)` send-rate gate. `None` ⇒ inherit from global
+    /// default. Class-uniform: every scheme is rate-gated.
+    pub send_rate: Option<SendRate>,
 }
 
 /// `[messaging]` section.
@@ -237,6 +303,9 @@ pub struct MessagingGlobalConfig {
     /// `Normal`-urgency message wakes a `Normal` conversation subscriber, matching
     /// old `Immediate` behavior; a `Low`-urgency message parks, matching old `None`).
     pub default_wake_min: WakeMin,
+    /// Global default per-`(sender, channel)` send rate, overridable per
+    /// `[[channel]]`.
+    pub default_send_rate: SendRate,
 }
 
 impl Default for MessagingGlobalConfig {
@@ -253,6 +322,7 @@ impl Default for MessagingGlobalConfig {
             archive_path: None,
             // Migration parity: Normal means old-Immediate still wakes, old-None parks.
             default_wake_min: WakeMin::Normal,
+            default_send_rate: SendRate::default(),
         }
     }
 }
@@ -393,19 +463,25 @@ pub struct WasmConsumerConfigRaw {
     /// convention (authoring-shape asymmetry vs. the LLM `[app.acl.*]` sub-table is
     /// deliberate — both resolve into the same `AppPolicy`). A non-empty
     /// `subscribe_acl` derives the `MessagingSubscribe` transport grant and IS
-    /// enforced at delivery time over `Wasm` subscribers (dynamic-sub-persistence
-    /// design §2.2); an empty list means the consumer holds no subscribe
+    /// enforced at delivery time over `Wasm` subscribers; an empty list means
+    /// the consumer holds no subscribe
     /// authorization (deny-by-default at delivery). This list narrows `brenn:`
     /// subscriptions only; `webhook:` and `mqtt:` subscriptions are narrowed by
     /// `webhook_acl` / `mqtt_subscribe_acl` respectively.
     #[serde(default)]
     pub subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Layer-2 publish ACL: channel matchers narrowing which `brenn:` channels this
-    /// component's output ports may publish to (design §2.5.1). Same flat-`Vec`
-    /// shape as `subscribe_acl`. Enforced at `do_publish` via the `OutputAclFn` →
-    /// `allows_brenn_publish` seam (Phase 3, commit `d7f099b7`).
+    /// component's output ports may publish to. Same flat-`Vec` shape as
+    /// `subscribe_acl`; deny-by-default when empty.
     #[serde(default)]
     pub publish_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
+    /// Layer-2 ephemeral publish ACL: channel matchers narrowing which
+    /// `ephemeral:` channels this component's output ports may publish to. Same
+    /// shape as `publish_acl`, scoped to the `ephemeral:` scheme (matchers are
+    /// scheme-stripped names). Non-empty derives the `EphemeralPublish` capability;
+    /// empty means deny-by-default.
+    #[serde(default)]
+    pub ephemeral_publish_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Layer-2 MQTT publish ACL: per-client allowlist narrowing which
     /// `[[mqtt_client]]` slugs this component's `mqtt-publish` host call may target
     /// (mqtt-egress-unify design §2.5). Reuses the **same** `client`-keyed
@@ -510,6 +586,7 @@ impl WasmConsumerConfigRaw {
             outputs: vec![],
             subscribe_acl: vec![],
             publish_acl: vec![],
+            ephemeral_publish_acl: vec![],
             mqtt_publish_acl: vec![],
             mqtt_subscribe_acl: vec![],
             webhook_acl: vec![],
@@ -991,6 +1068,22 @@ pub struct ResolvedChannel {
     pub sink: Sink,
     /// Channel-level wake-min default (used as subscriber-inheritance template).
     pub wake_min: WakeMin,
+    /// Per-`(sender, this channel)` send-rate gate applied to every publish.
+    pub send_rate: SendRate,
+}
+
+impl Default for ResolvedChannel {
+    fn default() -> Self {
+        Self {
+            push_depth: Depth::Unbounded,
+            retain_depth: Depth::Unbounded,
+            standing_retain_depth: Depth::Unbounded,
+            noise: NoiseLevel::Silent,
+            sink: Sink::Drop,
+            wake_min: WakeMin::Normal,
+            send_rate: SendRate::default(),
+        }
+    }
 }
 
 /// Resolved millitoken budget knobs for one WASM egress sink (output port or MQTT
@@ -1318,6 +1411,12 @@ pub fn build_channel_entries(
     raw_channels: &[ChannelConfigRaw],
     defaults: &MessagingGlobalConfig,
 ) -> Vec<ChannelEntry> {
+    // The global default is inherited by every channel that omits a per-channel
+    // override, so it is validated once here, unconditionally.
+    defaults
+        .default_send_rate
+        .validate("[messaging].default_send_rate");
+
     let mut seen_uuids = HashSet::new();
     let mut seen_addresses = HashSet::new();
     let mut entries = Vec::with_capacity(raw_channels.len());
@@ -1380,6 +1479,8 @@ pub fn build_channel_entries(
         let retain_depth = ch.retain_depth.unwrap_or(defaults.default_retain_depth);
         let noise = ch.noise.unwrap_or(defaults.default_noise);
         let wake_min = ch.wake_min.unwrap_or(defaults.default_wake_min);
+        let send_rate = ch.send_rate.unwrap_or(defaults.default_send_rate);
+        send_rate.validate(&format!("[[channel]] {canonical:?}"));
 
         let (standing_retain_depth, sink) = if capabilities.durable {
             (
@@ -1417,6 +1518,7 @@ pub fn build_channel_entries(
             noise,
             sink,
             wake_min,
+            send_rate,
         };
 
         // Fail fast if archive sink configured but no archive_path set.
@@ -2070,6 +2172,7 @@ mod tests {
 
     fn raw_channel(uuid: &str, address: &str) -> ChannelConfigRaw {
         ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(uuid.to_string()),
             address: address.to_string(),
             description: None,
@@ -2141,6 +2244,7 @@ mod tests {
 
     fn raw_nondurable(address: &str) -> ChannelConfigRaw {
         ChannelConfigRaw {
+            send_rate: None,
             uuid: None,
             address: address.to_string(),
             description: None,
@@ -2239,6 +2343,7 @@ mod tests {
     fn nondurable_channel_resolves_explicit_values() {
         let entries = build_channel_entries(
             &[ChannelConfigRaw {
+                send_rate: None,
                 uuid: None,
                 address: "ephemeral:keep-two".to_string(),
                 description: None,
@@ -2328,6 +2433,49 @@ mod tests {
         let mut raw = raw_nondurable("ephemeral:has-uuid");
         raw.uuid = Some("1f6c6e3a-1d6e-4f7c-9b6a-12cb7e4a8d32".to_string());
         build_channel_entries(&[raw], &global_defaults());
+    }
+
+    /// A zero refill interval is rejected at boot (it would panic lazily on
+    /// first publish).
+    #[test]
+    #[should_panic(expected = "send_rate.refill_interval_secs must be >= 1")]
+    fn channel_zero_refill_interval_send_rate_panics() {
+        let mut raw = raw_nondurable("ephemeral:zero-interval");
+        raw.retain_depth = Some(Depth::Bounded(4));
+        raw.send_rate = Some(SendRate {
+            burst: 10,
+            refill_interval_secs: 0,
+            refill: 10,
+        });
+        build_channel_entries(&[raw], &global_defaults());
+    }
+
+    /// A zero burst is a silent deny-all — rejected at boot.
+    #[test]
+    #[should_panic(expected = "send_rate.burst must be >= 1")]
+    fn channel_zero_burst_send_rate_panics() {
+        let mut raw = raw_nondurable("ephemeral:zero-burst");
+        raw.retain_depth = Some(Depth::Bounded(4));
+        raw.send_rate = Some(SendRate {
+            burst: 0,
+            refill_interval_secs: 1,
+            refill: 10,
+        });
+        build_channel_entries(&[raw], &global_defaults());
+    }
+
+    /// An invalid `default_send_rate` is caught at boot even with no
+    /// `[[channel]]` blocks.
+    #[test]
+    #[should_panic(expected = "[messaging].default_send_rate send_rate.refill must be >= 1")]
+    fn zero_refill_default_send_rate_panics_without_channels() {
+        let mut defaults = global_defaults();
+        defaults.default_send_rate = SendRate {
+            burst: 10,
+            refill_interval_secs: 1,
+            refill: 0,
+        };
+        build_channel_entries(&[], &defaults);
     }
 
     #[test]
@@ -3240,6 +3388,7 @@ channel = "brenn:alerts.high"
             address: "brenn:my-channel".to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -3291,6 +3440,7 @@ channel = "brenn:alerts.high"
             address: "brenn:alerts".to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -3350,6 +3500,7 @@ channel = "brenn:alerts.high"
             address: "brenn:alerts".to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -3396,6 +3547,7 @@ channel = "brenn:alerts.high"
             address: chan_address.clone(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -3792,6 +3944,7 @@ grants = []
             address: "brenn:ch".to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -4218,6 +4371,7 @@ grants = []
             address: "brenn:reconstructed".to_string(),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,

@@ -136,6 +136,7 @@ fn webhook_channel(endpoint_slug: &str) -> ChannelEntry {
         address,
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,

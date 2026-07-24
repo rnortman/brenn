@@ -22,6 +22,11 @@
 pub struct Activation<E> {
     /// One window per bound input port, in config order.
     pub ports: Vec<PortWindow<E>>,
+    /// The host's wall clock at drain, epoch milliseconds UTC. Lets a guest
+    /// compute an absolute future instant (e.g. for a deferred publish) without
+    /// holding a clock of its own. `None` when the host exposes no UTC wall
+    /// clock.
+    pub now: Option<u64>,
 }
 
 /// One input port's view onto its channel at activation time: retained context
@@ -113,7 +118,9 @@ mod tests {
         };
         let activation = Activation {
             ports: vec![window.clone()],
+            now: Some(1_700_000_000_000),
         };
+        assert_eq!(activation.now, Some(1_700_000_000_000));
 
         let PortWindow {
             port,
@@ -140,8 +147,10 @@ mod tests {
         // whole bound set, not just the ports that woke the instance.
         let both = Activation {
             ports: vec![window, context_only],
+            now: None,
         };
         assert_eq!(both.ports.len(), 2);
+        assert_eq!(both.now, None);
     }
 
     /// The window/activation accessors: the `new_from` split, the `new_len`
@@ -172,6 +181,7 @@ mod tests {
         // `total_dropped` folds `dropped` across every port, not any other field.
         let activation = Activation {
             ports: vec![with_new, context_only],
+            now: None,
         };
         assert_eq!(activation.total_dropped(), 7);
     }

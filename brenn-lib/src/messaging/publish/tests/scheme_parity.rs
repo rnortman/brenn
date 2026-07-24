@@ -1,0 +1,653 @@
+//! One publish ladder, every pub/sub scheme: the gates a publish passes, and the
+//! outcomes it can produce, do not depend on the target's delivery class.
+
+use super::super::*;
+use super::{CountingRouter, test_app_config};
+use crate::access::AppCapability;
+use crate::access::acl::ChannelMatcher;
+use crate::db::init_db_memory;
+use crate::messaging::config::{MessagingGlobalConfig, ResolvedMessagingConfig, SendRate};
+use crate::messaging::store::RingStores;
+use crate::messaging::testutils::{
+    ephemeral_channel_entry, local_channel_entry, test_channel_entry,
+};
+use crate::messaging::{
+    EphemeralBus, MessagingDirectory, WakeRouter, canonical_address, db::upsert_channels,
+};
+use indexmap::IndexMap;
+use std::sync::Arc;
+
+const SOURCE: &str = "test-source";
+const DURABLE: &str = "durable-chan";
+const CONVERSATION: i64 = 1;
+
+/// The one sender used across the ladder tests: covered by every scheme's
+/// publish ACL, so a denial in these tests is always the gate under test.
+fn publisher(slug: &str) -> crate::config::AppConfig {
+    let mut cfg = test_app_config(
+        slug,
+        Some(ResolvedMessagingConfig {
+            send_budget: 100,
+            subscriptions: vec![],
+        }),
+        vec!["bob".to_string()],
+    );
+    cfg.policy.grants.insert(AppCapability::EphemeralPublish);
+    cfg.policy
+        .acls
+        .ephemeral_publish
+        .push(ChannelMatcher::Prefix(String::new()));
+    cfg
+}
+
+/// A messenger holding one channel of each class — durable, transportable
+/// non-durable, and confined non-durable — with its stores and bus wired the way
+/// boot wires them.
+async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
+    let db = init_db_memory();
+    let durable = test_channel_entry(DURABLE, vec![]);
+    let ephemeral = ephemeral_channel_entry("eph-chan", 8);
+    let local = local_channel_entry("local-chan", 8);
+    {
+        let conn = db.lock().await;
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, created_at) \
+             VALUES (1, 'bob', 'h', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, status, app_slug, created_at, updated_at) \
+             VALUES (1, 1, 'active', 'pub-app', '2024-01-01', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        upsert_channels(&conn, std::slice::from_ref(&durable));
+    }
+
+    let mut durable = durable;
+    durable.resolved_channel.send_rate = rate;
+    let mut ephemeral = ephemeral;
+    ephemeral.resolved_channel.send_rate = rate;
+    let mut local = local;
+    local.resolved_channel.send_rate = rate;
+
+    let nondurable = [ephemeral.clone(), local.clone()];
+    let directory = Arc::new(MessagingDirectory::with_entries(vec![
+        durable, ephemeral, local,
+    ]));
+
+    let mut apps: IndexMap<String, crate::config::AppConfig> = IndexMap::new();
+    apps.insert("pub-app".to_string(), publisher("pub-app"));
+    apps.insert(
+        "no-grants".to_string(),
+        test_app_config("no-grants", None, vec!["bob".to_string()]),
+    );
+
+    let stores = Arc::new(RingStores::build(&nondurable));
+    let bus = EphemeralBus::new(&stores, Arc::from(SOURCE), 1024);
+    Messenger::new(
+        db,
+        directory,
+        Arc::from(SOURCE),
+        Arc::new(apps),
+        Arc::new(CountingRouter::default()) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig::default(),
+    )
+    .with_ring_stores(stores)
+    .with_ephemeral_bus(bus)
+}
+
+async fn send(m: &Messenger, slug: &str, addr: &str, body: &str) -> PublishResult {
+    m.publish(
+        PublishOrigin::Conversation { id: CONVERSATION },
+        slug,
+        addr,
+        body,
+        Urgency::Normal,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Every class's target address, for the per-scheme sweeps.
+fn all_targets() -> Vec<String> {
+    vec![
+        canonical_address(DURABLE),
+        "ephemeral:eph-chan".to_string(),
+        "local:local-chan".to_string(),
+    ]
+}
+
+// --- Commit ---------------------------------------------------------------
+
+#[tokio::test]
+async fn an_ephemeral_publish_lands_in_the_ring_and_fans_out() {
+    let m = parity_messenger(SendRate::default()).await;
+    let PublishResult::Ok { address, .. } = send(&m, "pub-app", "ephemeral:eph-chan", "hi").await
+    else {
+        panic!("expected Ok");
+    };
+    assert_eq!(address, "ephemeral:eph-chan");
+
+    let store = m.ephemeral_bus().store("eph-chan").expect("bus channel");
+    let retained = store.retained_tail(10);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].envelope.body, "hi");
+    assert_eq!(retained[0].envelope.sender, "app:pub-app@test-source");
+    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 1);
+}
+
+/// `local:` has no publish ACL vocabulary yet, so the ladder denies every
+/// `local:` publish at layer-2.
+/// TODO(substrate-local-publish-acl): give `local:` its own publish ACL list;
+/// this test should then assert the confined commit instead of the denial.
+#[tokio::test]
+async fn a_local_publish_is_acl_denied_until_local_acl_exists() {
+    let m = parity_messenger(SendRate::default()).await;
+    let result = send(&m, "pub-app", "local:local-chan", "hi").await;
+    assert!(
+        matches!(result, PublishResult::AclDenied(ref a) if a == "local:local-chan"),
+        "got {result:?}",
+    );
+    // The bus never sees a confined channel regardless of the denial.
+    assert!(m.ephemeral_bus().store("local-chan").is_none());
+}
+
+/// A confined immediate publish appends to its own ring and is never handed to
+/// the bus. Exercised directly (bypassing the ladder) because `local:` has no
+/// publish ACL yet.
+#[tokio::test]
+async fn a_confined_immediate_publish_appends_straight_to_the_ring() {
+    let m = parity_messenger(SendRate::default()).await;
+    let entry = m
+        .directory()
+        .resolve("local:local-chan")
+        .expect("local channel resolves in the directory");
+
+    let envelope = brenn_envelope::MessageEnvelope {
+        message_id: uuid::Uuid::new_v4(),
+        source: SOURCE.into(),
+        channel: entry.address.clone(),
+        sender: "app:pub-app@test-source".into(),
+        publish_ts: chrono::Utc::now(),
+        body: "confined".to_string(),
+        reply_to: None,
+        delivery_deadline: None,
+        deliver_after: None,
+        urgency: Urgency::Normal,
+        envelope_type: ChannelScheme::Local,
+    };
+    m.commit_nondurable(&entry, envelope, None)
+        .expect("immediate commit never hits the deferred cap");
+
+    let retained = m.ring_store_for(&entry).retained_tail(10);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].envelope.body, "confined");
+    // Confined channels have no bus wire — the bus must not see the channel.
+    assert!(m.ephemeral_bus().store("local-chan").is_none());
+}
+
+/// An unauthorized sender attaching `reply_to` to an existing non-durable
+/// channel must get `MissingSender`, never `UnsupportedOption` — the latter
+/// would confirm the channel exists.
+#[tokio::test]
+async fn a_nondurable_option_probe_never_reveals_channel_existence() {
+    let m = parity_messenger(SendRate::default()).await;
+    // `no-grants` holds neither MessagingPublish nor EphemeralPublish.
+    let result = m
+        .publish(
+            PublishOrigin::Conversation { id: CONVERSATION },
+            "no-grants",
+            "ephemeral:eph-chan",
+            "hi",
+            Urgency::Normal,
+            Some("brenn:answers"),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, PublishResult::MissingSender),
+        "an out-of-ACL reply_to probe on an existing ephemeral channel must not \
+         return UnsupportedOption; got {result:?}",
+    );
+}
+
+/// A `brenn:` publish writes its row and reports the conversation's remaining
+/// budget.
+#[tokio::test]
+async fn a_durable_publish_still_commits_to_the_database() {
+    let m = parity_messenger(SendRate::default()).await;
+    let addr = canonical_address(DURABLE);
+    let result = send(&m, "pub-app", &addr, "hi").await;
+    let PublishResult::Ok {
+        remaining_budget, ..
+    } = result
+    else {
+        panic!("got {result:?}");
+    };
+    assert_eq!(remaining_budget, Some(99));
+}
+
+/// The per-conversation send budget bounds what a conversation sends, not where
+/// the bytes land — so it is drawn on every scheme.
+#[tokio::test]
+async fn the_conversation_budget_is_drawn_on_every_scheme() {
+    let m = parity_messenger(SendRate::default()).await;
+    let durable = canonical_address(DURABLE);
+    for (addr, expected) in [(durable.as_str(), 99), ("ephemeral:eph-chan", 98)] {
+        let result = send(&m, "pub-app", addr, "hi").await;
+        let PublishResult::Ok {
+            remaining_budget, ..
+        } = result
+        else {
+            panic!("{addr}: got {result:?}");
+        };
+        assert_eq!(remaining_budget, Some(expected), "{addr}");
+    }
+}
+
+// --- Gate parity ----------------------------------------------------------
+
+#[tokio::test]
+async fn a_malformed_address_is_rejected_on_every_scheme() {
+    let m = parity_messenger(SendRate::default()).await;
+    for addr in ["brenn:a b", "ephemeral:", "local:a/b"] {
+        let result = send(&m, "pub-app", addr, "hi").await;
+        assert!(
+            matches!(result, PublishResult::MalformedAddress(ref a) if a == addr),
+            "{addr}: got {result:?}",
+        );
+    }
+    // An address with no recognized scheme at all fails the same gate.
+    let result = send(&m, "pub-app", "weird:thing", "hi").await;
+    assert!(
+        matches!(result, PublishResult::MalformedAddress(ref a) if a == "weird:thing"),
+        "got {result:?}",
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_channel_is_unknown_on_every_scheme() {
+    let m = parity_messenger(SendRate::default()).await;
+    for addr in ["brenn:nope", "ephemeral:nope", "local:nope"] {
+        let result = send(&m, "pub-app", addr, "hi").await;
+        assert!(
+            matches!(result, PublishResult::UnknownChannel(ref a) if a == addr),
+            "{addr}: got {result:?}",
+        );
+    }
+}
+
+/// Layer-1 is one gate whose *grant* follows the scheme: an app holding neither
+/// grant is `MissingSender` everywhere.
+#[tokio::test]
+async fn a_grantless_sender_is_missing_on_every_scheme() {
+    let m = parity_messenger(SendRate::default()).await;
+    for addr in all_targets() {
+        let result = send(&m, "no-grants", &addr, "hi").await;
+        assert!(
+            matches!(result, PublishResult::MissingSender),
+            "{addr}: got {result:?}",
+        );
+        // An unknown slug lands on the same arm.
+        let result = send(&m, "nobody", &addr, "hi").await;
+        assert!(
+            matches!(result, PublishResult::MissingSender),
+            "{addr}: got {result:?}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_denial_bumps_the_one_denied_counter() {
+    let m = parity_messenger(SendRate::default()).await;
+    let sender = "app:pub-app@test-source";
+    let _ = send(&m, "pub-app", "brenn:nope", "hi").await;
+    let _ = send(&m, "pub-app", "ephemeral:nope", "hi").await;
+    assert_eq!(m.publish_denied_count(sender, "unknown_channel"), 2);
+    let _ = send(&m, "pub-app", "ephemeral:a b", "hi").await;
+    assert_eq!(m.publish_denied_count(sender, "malformed_address"), 1);
+    // A success bumps nothing.
+    let _ = send(&m, "pub-app", "ephemeral:eph-chan", "hi").await;
+    assert_eq!(m.publish_denied_count(sender, "unknown_channel"), 2);
+    assert_eq!(m.publish_denied_count(sender, "malformed_address"), 1);
+}
+
+// --- Capability-gated option fields ---------------------------------------
+
+#[tokio::test]
+async fn durable_only_options_are_rejected_on_a_nondurable_channel() {
+    let m = parity_messenger(SendRate::default()).await;
+    let now = chrono::Utc::now();
+    struct Case {
+        field: &'static str,
+        reply_to: Option<&'static str>,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+        delivery_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    let cases = [
+        Case {
+            field: "reply_to",
+            reply_to: Some("brenn:durable-chan"),
+            deliver_after: None,
+            delivery_deadline: None,
+        },
+        Case {
+            field: "delivery_deadline",
+            reply_to: None,
+            deliver_after: None,
+            delivery_deadline: Some(now),
+        },
+    ];
+    for Case {
+        field,
+        reply_to,
+        deliver_after,
+        delivery_deadline,
+    } in cases
+    {
+        let result = m
+            .publish(
+                PublishOrigin::Conversation { id: CONVERSATION },
+                "pub-app",
+                "ephemeral:eph-chan",
+                "hi",
+                Urgency::Normal,
+                reply_to,
+                deliver_after,
+                delivery_deadline,
+            )
+            .await;
+        assert!(
+            matches!(result, PublishResult::UnsupportedOption { field: f } if f == field),
+            "{field}: got {result:?}",
+        );
+    }
+    // Nothing was committed and no budget was spent.
+    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 0);
+}
+
+// --- deliver_after on non-durable channels (park + release) ---------------
+
+async fn publish_deferred(
+    m: &Messenger,
+    addr: &str,
+    body: &str,
+    deliver_after: chrono::DateTime<chrono::Utc>,
+) -> PublishResult {
+    m.publish(
+        PublishOrigin::Conversation { id: CONVERSATION },
+        "pub-app",
+        addr,
+        body,
+        Urgency::Normal,
+        None,
+        Some(deliver_after),
+        None,
+    )
+    .await
+}
+
+/// A future `deliver_after` on an `ephemeral:` channel parks the message: it is
+/// in no read (not committed, not fanned out, not retained) until the release
+/// pass moves it in, at which point it appears in retention.
+#[tokio::test]
+async fn a_future_deliver_after_parks_and_then_releases_on_an_ephemeral_channel() {
+    let m = parity_messenger(SendRate::default()).await;
+    // Truncated to ms: the ring store keeps release times as epoch-ms, so
+    // `earliest_ring_release` reports at ms granularity.
+    let base =
+        chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis()).unwrap();
+    let release_at = base + chrono::Duration::seconds(30);
+
+    assert!(matches!(
+        publish_deferred(&m, "ephemeral:eph-chan", "later", release_at).await,
+        PublishResult::Ok { .. }
+    ));
+
+    // Parked, not committed: no publish counted, nothing retained, one in the
+    // deferred set.
+    let store = m.ephemeral_bus().store("eph-chan").unwrap().clone();
+    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 0);
+    assert!(store.retained_tail(10).is_empty());
+    assert_eq!(store.deferred_len(), 1);
+    assert_eq!(m.earliest_ring_release(), Some(release_at));
+
+    // Not due yet — releases nothing.
+    assert_eq!(
+        m.release_due_ring_messages(base + chrono::Duration::seconds(15)),
+        0
+    );
+    assert_eq!(store.deferred_len(), 1);
+    assert!(store.retained_tail(10).is_empty());
+
+    // Due — released into retention, and the deferred set empties.
+    assert_eq!(
+        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        1
+    );
+    let tail = store.retained_tail(10);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].envelope.body, "later");
+    assert_eq!(store.deferred_len(), 0);
+    assert_eq!(m.earliest_ring_release(), None);
+}
+
+/// A confined `local:` channel releases straight into its own retention — it
+/// has no wire to fan out to. Parked directly on the store: a `local:` publish
+/// through the ladder is still blocked on the separate local-publish ACL, so
+/// this exercises the confined branch of the dispatcher release pass, not the
+/// publish path.
+#[tokio::test]
+async fn the_release_pass_releases_a_confined_local_channels_parked_message() {
+    use brenn_envelope::{ChannelScheme, MessageEnvelope};
+
+    let m = parity_messenger(SendRate::default()).await;
+    let base =
+        chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis()).unwrap();
+    let release_at = base + chrono::Duration::seconds(30);
+
+    let store = m
+        .ring_stores()
+        .get_by_address("local:local-chan")
+        .unwrap()
+        .clone();
+    store
+        .park(
+            MessageEnvelope {
+                message_id: uuid::Uuid::new_v4(),
+                source: SOURCE.into(),
+                channel: "local:local-chan".into(),
+                sender: "app:pub-app@test-source".into(),
+                publish_ts: base,
+                body: "soon".to_string(),
+                reply_to: None,
+                delivery_deadline: None,
+                deliver_after: None,
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Local,
+            },
+            release_at,
+        )
+        .expect("park");
+
+    assert!(store.retained_tail(10).is_empty());
+    assert_eq!(m.earliest_ring_release(), Some(release_at));
+
+    assert_eq!(
+        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        1
+    );
+    let tail = store.retained_tail(10);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].envelope.body, "soon");
+}
+
+/// A past-or-present `deliver_after` is not parked — it commits immediately,
+/// exactly like a publish with no `deliver_after` at all.
+#[tokio::test]
+async fn a_past_deliver_after_commits_immediately() {
+    let m = parity_messenger(SendRate::default()).await;
+    let past = chrono::Utc::now() - chrono::Duration::seconds(30);
+
+    assert!(matches!(
+        publish_deferred(&m, "ephemeral:eph-chan", "now", past).await,
+        PublishResult::Ok { .. }
+    ));
+    // Committed immediately: counted and retained, nothing parked.
+    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 1);
+    let store = m.ephemeral_bus().store("eph-chan").unwrap().clone();
+    assert_eq!(store.retained_tail(10).len(), 1);
+    assert_eq!(store.deferred_len(), 0);
+}
+
+/// A released `ephemeral:` message is fanned out live to an already-attached
+/// receiver — the surface's existing broadcast subscribe path.
+#[tokio::test]
+async fn a_released_ephemeral_message_reaches_a_live_subscriber() {
+    use crate::access::{AppCapability, AppPolicy, acl::ChannelMatcher};
+    use crate::messaging::{EphemeralEvent, ParticipantId};
+
+    let m = parity_messenger(SendRate::default()).await;
+    let base = chrono::Utc::now();
+    let release_at = base + chrono::Duration::seconds(30);
+
+    let mut policy = AppPolicy::with_grants(&[AppCapability::EphemeralSubscribe]);
+    policy.acls.ephemeral_subscribe = vec![ChannelMatcher::Exact("eph-chan".to_string())];
+    let mut receiver = m
+        .ephemeral_bus()
+        .subscribe(
+            ParticipantId::for_app("sub-app", SOURCE),
+            Arc::new(policy),
+            "ephemeral:eph-chan",
+            None,
+        )
+        .expect("subscribe")
+        .receiver;
+
+    assert!(matches!(
+        publish_deferred(&m, "ephemeral:eph-chan", "later", release_at).await,
+        PublishResult::Ok { .. }
+    ));
+    assert_eq!(
+        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        1
+    );
+
+    match receiver.recv().await {
+        Some(EphemeralEvent::Delivery(d)) => assert_eq!(d.envelope.body, "later"),
+        other => panic!("expected the released message, got {other:?}"),
+    }
+}
+
+/// The deferred set is capped channel-wide by `retain_depth`; beyond it a
+/// deferred publish is refused with the quota outcome, never drop-oldest.
+#[tokio::test]
+async fn deferred_quota_exceeded_at_the_channel_cap() {
+    let m = parity_messenger(SendRate::default()).await;
+    let release_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+
+    // retain_depth is 8, so the ninth park is refused.
+    for i in 0..8 {
+        assert!(matches!(
+            publish_deferred(&m, "ephemeral:eph-chan", &format!("m{i}"), release_at).await,
+            PublishResult::Ok { .. }
+        ));
+    }
+    assert!(matches!(
+        publish_deferred(&m, "ephemeral:eph-chan", "overflow", release_at).await,
+        PublishResult::DeferredQuotaExceeded { cap: 8 }
+    ));
+    assert_eq!(
+        m.ephemeral_bus().store("eph-chan").unwrap().deferred_len(),
+        8
+    );
+}
+
+// --- Send-rate gate -------------------------------------------------------
+
+fn tight_rate() -> SendRate {
+    SendRate {
+        burst: 2,
+        refill_interval_secs: 1,
+        refill: 1,
+    }
+}
+
+/// A `brenn:` publisher is rate-gated by the per-(sender, channel) send-rate
+/// gate.
+#[tokio::test(start_paused = true)]
+async fn the_send_rate_gate_fires_on_a_durable_channel() {
+    let m = parity_messenger(tight_rate()).await;
+    let addr = canonical_address(DURABLE);
+    for _ in 0..2 {
+        assert!(matches!(
+            send(&m, "pub-app", &addr, "x").await,
+            PublishResult::Ok { .. }
+        ));
+    }
+    let result = send(&m, "pub-app", &addr, "x").await;
+    assert!(matches!(result, PublishResult::RateLimited), "{result:?}");
+    assert_eq!(m.publish_rate_limited_count("app:pub-app@test-source"), 1);
+
+    // A whole refill interval returns exactly `refill` tokens.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(matches!(
+        send(&m, "pub-app", &addr, "x").await,
+        PublishResult::Ok { .. }
+    ));
+    assert!(matches!(
+        send(&m, "pub-app", &addr, "x").await,
+        PublishResult::RateLimited
+    ));
+}
+
+/// The grain is `(sender, channel)`: draining one channel's bucket leaves the
+/// same sender's budget on every other channel intact.
+#[tokio::test(start_paused = true)]
+async fn the_send_rate_gate_is_per_channel() {
+    let m = parity_messenger(tight_rate()).await;
+    let addr = canonical_address(DURABLE);
+    for _ in 0..2 {
+        let _ = send(&m, "pub-app", &addr, "x").await;
+    }
+    assert!(matches!(
+        send(&m, "pub-app", &addr, "x").await,
+        PublishResult::RateLimited
+    ));
+    assert!(matches!(
+        send(&m, "pub-app", "ephemeral:eph-chan", "x").await,
+        PublishResult::Ok { .. }
+    ));
+}
+
+/// A publish the earlier gates doom spends no rate token.
+#[tokio::test(start_paused = true)]
+async fn a_doomed_publish_consumes_no_rate_token() {
+    let m = parity_messenger(tight_rate()).await;
+    for _ in 0..10 {
+        let _ = send(&m, "pub-app", "ephemeral:eph-chan", &"x".repeat(999_999)).await;
+    }
+    assert_eq!(m.publish_rate_limited_count("app:pub-app@test-source"), 0);
+    assert!(matches!(
+        send(&m, "pub-app", "ephemeral:eph-chan", "x").await,
+        PublishResult::Ok { .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_rejected_on_every_scheme() {
+    let m = parity_messenger(SendRate::default()).await;
+    let body = "x".repeat(m.defaults.max_body_bytes + 1);
+    for addr in [canonical_address(DURABLE), "ephemeral:eph-chan".to_string()] {
+        let result = send(&m, "pub-app", &addr, &body).await;
+        assert!(
+            matches!(result, PublishResult::BodyTooLarge { .. }),
+            "{addr}: got {result:?}",
+        );
+    }
+}

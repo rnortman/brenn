@@ -636,16 +636,16 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
             if has_tool_grants {
                 grants.insert(brenn_wasm::Capability::Tools);
             }
-            // Lower the resolved `brenn_publish` ACL to the brenn-lib-free output-ACL
-            // predicate the WASM host calls in `do_publish`. The closure owns the
-            // `brenn:`-prefix convention so `brenn-wasm` never sees a brenn-lib type nor
-            // parses the address: `output_ports` holds the FULL `brenn:<name>` address,
-            // while `allows_brenn_publish` takes the stripped name. A non-`brenn:`
-            // address can never be in a `brenn_publish` ACL, so it denies.
+            // Lower the resolved publish ACLs to the brenn-lib-free output-ACL
+            // predicate. `brenn-wasm` never sees a brenn-lib type; this closure
+            // owns the scheme-prefix convention and dispatches to the right
+            // per-scheme ACL.
             let policy = consumer.policy.clone();
             let output_acl: brenn_wasm::OutputAclFn = std::sync::Arc::new(move |addr: &str| {
-                match addr.strip_prefix(brenn_lib::messaging::BRENN_ADDRESS_PREFIX) {
-                    Some(name) => policy.allows_brenn_publish(name),
+                match brenn_lib::messaging::ChannelScheme::split(addr) {
+                    Some((scheme, name)) => {
+                        brenn_lib::messaging::gates::publish_acl_allows(&policy, scheme, name)
+                    }
                     None => false,
                 }
             });

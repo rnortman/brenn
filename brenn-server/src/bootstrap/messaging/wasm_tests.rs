@@ -426,10 +426,10 @@ fn reserved_tool_results_output_port_panics() {
     resolve(&raw, &dir);
 }
 
-/// Output channel must be a `brenn:` address; non-brenn panics.
+/// Output channel must be a pub/sub scheme; an egress scheme (webhook:) panics.
 #[test]
-#[should_panic(expected = "must be a brenn: address")]
-fn non_brenn_output_channel_panics() {
+#[should_panic(expected = "must be a pub/sub address")]
+fn egress_scheme_output_channel_panics() {
     let wh = ChannelEntry {
         uuid: webhook_channel_uuid_from_slug("wh"),
         transport_type: ChannelScheme::Webhook,
@@ -441,6 +441,86 @@ fn non_brenn_output_channel_panics() {
         component_path: "/tmp/a.wasm".into(),
         subscriptions: vec![sub_raw("brenn:in-ch", "in")],
         outputs: vec![out_raw("out", "webhook:wh")], // must panic
+        ..minimal_wasm_consumer()
+    }];
+    resolve(&raw, &dir);
+}
+
+/// An `ephemeral:` output resolves when the consumer carries a covering
+/// `ephemeral_publish_acl`.
+#[test]
+fn ephemeral_output_resolves_with_ephemeral_publish_acl() {
+    let in_e = brenn_entry("brenn:in-ch");
+    let eph = ChannelEntry {
+        uuid: uuid::Uuid::new_v4(),
+        transport_type: ChannelScheme::Ephemeral,
+        ..brenn_entry("ephemeral:eph-out")
+    };
+    let dir = dir_of(vec![in_e, eph]);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "eph-pub".to_string(),
+        component_path: "/tmp/a.wasm".into(),
+        grants: vec![WasmGrant::Ports],
+        ephemeral_publish_acl: vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
+            "eph-out".to_string(),
+        )],
+        subscriptions: vec![sub_raw("brenn:in-ch", "in")],
+        outputs: vec![out_raw("out", "ephemeral:eph-out")],
+        ..minimal_wasm_consumer()
+    }];
+    let resolved = resolve(&raw, &dir);
+    let c = &resolved[0];
+    assert_eq!(c.outputs[0].channel_address, "ephemeral:eph-out");
+    assert!(
+        c.policy.allows_ephemeral_publish("eph-out"),
+        "the resolved policy must authorize the bound ephemeral output"
+    );
+    assert!(
+        !c.policy.allows_ephemeral_publish("other"),
+        "authorization is scoped to the authored matcher"
+    );
+}
+
+/// A bound `ephemeral:` output with no `ephemeral_publish_acl` panics at boot —
+/// under deny-by-default it could never publish to its own bound channel.
+#[test]
+#[should_panic(expected = "ephemeral_publish_acl is empty")]
+fn ephemeral_output_without_acl_panics() {
+    let eph = ChannelEntry {
+        uuid: uuid::Uuid::new_v4(),
+        transport_type: ChannelScheme::Ephemeral,
+        ..brenn_entry("ephemeral:eph-out")
+    };
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch"), eph]);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "eph-noacl".to_string(),
+        component_path: "/tmp/a.wasm".into(),
+        grants: vec![WasmGrant::Ports],
+        subscriptions: vec![sub_raw("brenn:in-ch", "in")],
+        outputs: vec![out_raw("out", "ephemeral:eph-out")], // must panic
+        ..minimal_wasm_consumer()
+    }];
+    resolve(&raw, &dir);
+}
+
+/// A bound `local:` output panics at boot — `local:` has no publish ACL yet.
+/// TODO(substrate-local-publish-acl): should resolve once `local:` has a
+/// publish ACL.
+#[test]
+#[should_panic(expected = "bound local: output port")]
+fn local_output_panics_until_local_acl_exists() {
+    let loc = ChannelEntry {
+        uuid: uuid::Uuid::new_v4(),
+        transport_type: ChannelScheme::Local,
+        ..brenn_entry("local:loc-out")
+    };
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch"), loc]);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "loc-out".to_string(),
+        component_path: "/tmp/a.wasm".into(),
+        grants: vec![WasmGrant::Ports],
+        subscriptions: vec![sub_raw("brenn:in-ch", "in")],
+        outputs: vec![out_raw("out", "local:loc-out")], // must panic
         ..minimal_wasm_consumer()
     }];
     resolve(&raw, &dir);
@@ -509,7 +589,7 @@ fn resolved_consumer_carries_port_and_channel_info() {
 /// publish to its own operator-authored bound channels, so resolution refuses
 /// it at startup rather than letting every publish silently deny at runtime.
 #[test]
-#[should_panic(expected = "bound output port(s) but publish_acl is empty")]
+#[should_panic(expected = "bound brenn: output port but publish_acl is empty")]
 fn bound_output_with_empty_publish_acl_panics() {
     let dir = dir_of(vec![
         brenn_entry("brenn:bound-in"),
@@ -556,7 +636,7 @@ fn ports_grant_no_outputs_empty_publish_acl_resolves() {
 /// dead config. Fail-fast at resolution rather than silently dropping the ACL
 /// (which would surface as an unexplained NotPermitted once outputs are added).
 #[test]
-#[should_panic(expected = "publish_acl has 1 matcher(s) but \"ports\" is not in grants")]
+#[should_panic(expected = "a publish ACL has matcher(s) but \"ports\" is not in grants")]
 fn non_empty_publish_acl_without_ports_grant_panics() {
     use brenn_lib::access::raw::ChannelMatcherRaw;
     let (dir, chan_addr) = make_brenn_dir("brenn:dead-acl-ch");

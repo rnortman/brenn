@@ -102,6 +102,7 @@ pub fn load_channels_by_uuids(
         )
         .expect("messaging: prepare load_channels_by_uuids");
     let resolved_channel = ResolvedChannel {
+        send_rate: Default::default(),
         push_depth: defaults.default_push_depth,
         retain_depth: defaults.default_retain_depth,
         standing_retain_depth: defaults.default_standing_retain_depth,
@@ -327,6 +328,7 @@ mod tests {
             description: None,
             transport_type: ChannelScheme::Brenn,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -508,6 +510,7 @@ mod tests {
             description: description.map(str::to_string),
             transport_type: transport,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,

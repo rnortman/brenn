@@ -123,6 +123,7 @@ pub fn wasm_channel_entry(
         address: channel_addr,
         description: None,
         resolved_channel: config::ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,
@@ -155,6 +156,7 @@ pub fn test_channel_entry(name: &str, subscribers: Vec<SubscriberEntry>) -> Chan
         address: canonical_address(name),
         description: None,
         resolved_channel: config::ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,
@@ -178,6 +180,7 @@ pub fn ephemeral_channel_entry(name: &str, retain_depth: u64) -> ChannelEntry {
         address: format!("ephemeral:{name}"),
         description: None,
         resolved_channel: config::ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Bounded(retain_depth),
             standing_retain_depth: Depth::Bounded(retain_depth),
@@ -188,6 +191,17 @@ pub fn ephemeral_channel_entry(name: &str, retain_depth: u64) -> ChannelEntry {
         subscribers: vec![],
         transport_type: ChannelScheme::Ephemeral,
         mount: None,
+    }
+}
+
+/// Build a `local:` `ChannelEntry` with the deterministic name-derived uuid —
+/// non-durable like `ephemeral:`, and confined on top of it.
+pub fn local_channel_entry(name: &str, retain_depth: u64) -> ChannelEntry {
+    ChannelEntry {
+        uuid: super::local_channel_uuid_from_name(name),
+        address: format!("local:{name}"),
+        transport_type: ChannelScheme::Local,
+        ..ephemeral_channel_entry(name, retain_depth)
     }
 }
 

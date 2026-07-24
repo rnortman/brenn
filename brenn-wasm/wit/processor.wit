@@ -91,7 +91,14 @@ interface types {
     /// bound port appears in every activation; a port with no new messages
     /// arrives as a pure-context window (`new-from == envelopes` length).
     /// Guests must not assume `ports` has length 1.
-    record activation { ports: list<port-window> }
+    ///
+    /// `now` is the host's wall clock at drain, epoch milliseconds UTC. It lets
+    /// a guest compute an absolute `deliver-after` for `ports.publish-deferred`
+    /// without holding a clock of its own — clock authority stays with the host.
+    /// It is `none` when the host exposes no UTC wall clock (the surface page
+    /// kernel, whose clock is a monotonic page-load timer, not UTC); a guest
+    /// that needs deferred publish runs only where `now` is `some`.
+    record activation { ports: list<port-window>, now: option<u64> }
 
     /// Outcome of processing the batch. A guest trap is a distinct,
     /// host-observed failure (not representable here).
@@ -148,6 +155,26 @@ interface ports {
     /// default. Existing components compiled without this import keep working
     /// (additive WIT ABI — no package version bump).
     publish-with-urgency: func(port: string, payload: string, urgency: urgency)
+        -> result<_, publish-error>;
+
+    /// Buffer one message for the port's channel, held until `deliver-after`
+    /// (epoch milliseconds UTC) before it becomes observable to any subscriber,
+    /// replay, or context read. A `deliver-after` at or before the host's `now`
+    /// (see `activation.now`) publishes immediately, exactly like `publish`.
+    /// Urgency is the port default; use the sender-intent form via a later
+    /// activation if an override is needed.
+    ///
+    /// This is the timer idiom: a component schedules a message to itself (or a
+    /// peer) at a future instant, most commonly to wake itself again. Like
+    /// `publish`, the call is BUFFERED and flushed atomically iff receive
+    /// returns ok — an err/trap schedules nothing. The parked message is bounded
+    /// channel-wide by the channel's retain depth; beyond that the flush drops
+    /// the schedule (host-logged), since a post-activation flush has no error
+    /// channel back to the guest.
+    ///
+    /// Same provenance/trust note as `publish`: the message carries
+    /// `sender = "wasm:<slug>"` with no external-origin marker.
+    publish-deferred: func(port: string, payload: string, deliver-after: u64)
         -> result<_, publish-error>;
 }
 

@@ -179,6 +179,7 @@ fn single_port_activation(
             new_from,
             dropped: 0,
         }],
+        now: None,
     }
 }
 
@@ -737,6 +738,7 @@ fn context_envelopes_count_matches_new_from() {
             new_from: 2,
             dropped: 0,
         }],
+        now: None,
     };
     match comp.handle(activation) {
         ProcessorOutcome::Ok(publishes) => {
@@ -864,6 +866,7 @@ fn host_invariant_violation_new_from_exceeds_len_returns_labeled_error() {
             new_from: 2,
             dropped: 0,
         }],
+        now: None,
     };
     match comp.handle(activation) {
         ProcessorOutcome::Err(e) => {

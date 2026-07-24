@@ -41,6 +41,8 @@ pub fn resolve_publish_sender<'a>(
 /// per-scheme publish ACL; `mqtt:`/`webhook:`/`pwa_push:`/`local:` are not
 /// publishable through this gate (mqtt egress has its own gate; `local:` never
 /// crosses the wire, so no server-side publish reaches it) and deny here.
+// TODO(substrate-local-publish-acl): `local:` has no publish ACL list, so no
+// principal can publish to a confined channel.
 pub fn publish_acl_allows(policy: &AppPolicy, scheme: ChannelScheme, name: &str) -> bool {
     match scheme {
         ChannelScheme::Brenn => policy.allows_brenn_publish(name),

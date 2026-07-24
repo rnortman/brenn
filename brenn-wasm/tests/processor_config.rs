@@ -58,7 +58,10 @@ fn load_config_component(config: HashMap<String, String>) -> ProcessorComponent 
 
 /// Build an empty activation (no port windows — hits the legacy path in the fixture).
 fn empty_activation() -> ProcessorActivation {
-    ProcessorActivation { ports: vec![] }
+    ProcessorActivation {
+        ports: vec![],
+        now: None,
+    }
 }
 
 /// Build a directive envelope JSON string.
@@ -79,6 +82,7 @@ fn single_activation(envelope: String) -> ProcessorActivation {
             new_from: 0,
             dropped: 0,
         }],
+        now: None,
     }
 }
 

@@ -27,9 +27,9 @@ use brenn_lib::messaging::db::{
 };
 use brenn_lib::messaging::testutils::ephemeral_channel_entry;
 use brenn_lib::messaging::{
-    ChannelEntry, ChannelScheme, EphemeralBus, EphemeralPublishResult, MessagingDirectory,
-    MessagingGlobalConfig, Messenger, ParticipantId, PublishResult, SubscriberEntry,
-    SubscriberEntryKind, Urgency, WakeMin, WakeRouter, dispatcher,
+    ChannelEntry, ChannelScheme, EphemeralBus, MessagingDirectory, MessagingGlobalConfig,
+    Messenger, ParticipantId, PublishResult, SubscriberEntry, SubscriberEntryKind, Urgency,
+    WakeMin, WakeRouter, dispatcher,
 };
 use brenn_lib::obs::alerting::{
     AlertDispatcher, AlertSeverity as NativeAlertSeverity, make_capturing_alerter_with_severity,
@@ -136,11 +136,18 @@ fn surface_state_severity(
     state.alert_dispatcher = alert_dispatcher;
     // Barrier channel on the bus so `drain_barrier` (an ephemeral no-op publish)
     // resolves for any severity test that uses it.
-    let bus = fixture_bus(vec![ephemeral_channel_entry(BARRIER_EPH_NAME, 0)]);
+    let entries = vec![ephemeral_channel_entry(BARRIER_EPH_NAME, 0)];
+    let stores = Arc::new(brenn_lib::messaging::store::RingStores::build(&entries));
+    let bus = EphemeralBus::new(
+        &stores,
+        Arc::from(super::test_fixtures::TEST_ORIGIN),
+        TEST_MAX_BODY_BYTES,
+    );
+    let messenger = super::test_fixtures::fixture_messenger(db, &entries, &resolved, stores, &bus);
     state.surfaces = Arc::new(build_surface_runtimes(
         vec![resolved],
         bus,
-        None,
+        Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
         crate::test_support::surface::description_params(),
@@ -2208,6 +2215,7 @@ async fn durable_publish_state(
     // Declare brenn:writer-out in the DB + directory.
     let channel_uuid = Uuid::new_v4();
     let raw = ChannelConfigRaw {
+        send_rate: None,
         uuid: Some(channel_uuid.to_string()),
         address: DUR_OUT_NAME.to_string(),
         description: None,
@@ -2277,6 +2285,7 @@ async fn error_report_publish_state(db: &db::Db) -> (AppState, Uuid) {
 
     let channel_uuid = Uuid::new_v4();
     let raw = ChannelConfigRaw {
+        send_rate: None,
         uuid: Some(channel_uuid.to_string()),
         address: "surface-errors".to_string(),
         description: None,
@@ -2865,6 +2874,7 @@ fn durable_channel_entry(uuid: Uuid, retain_depth: Depth) -> ChannelEntry {
         address: DURABLE_ADDR.to_string(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth,
             standing_retain_depth: retain_depth,
@@ -4128,16 +4138,7 @@ async fn assert_no_deliver(ws: &mut SurfaceWs) {
 /// Publish one ephemeral message onto `addr` as a distinct sender.
 fn publish_eph(bus: &EphemeralBus, name: &str, addr: &str, body: &str) {
     let participant = ParticipantId::for_surface("eph-pub");
-    let mut policy = AppPolicy::default();
-    policy.grants.insert(AppCapability::EphemeralPublish);
-    policy.acls.ephemeral_publish = vec![ChannelMatcher::Exact(name.to_string())];
-    assert!(
-        matches!(
-            bus.publish(&participant, &policy, addr, body, Urgency::Normal),
-            EphemeralPublishResult::Ok { .. }
-        ),
-        "ephemeral fixture publish must succeed"
-    );
+    super::test_fixtures::commit_eph(bus, name, addr, &participant, body);
 }
 
 /// Publish-while-detached: three rows park; on attach + `Subscribe` they drain in
@@ -5607,6 +5608,7 @@ async fn geometry_status_rig(db: &db::Db) -> GeoStatusRig {
     let geometry_uuid = Uuid::new_v4();
     let status_uuid = Uuid::new_v4();
     let bounded = |uuid: Uuid, address: &str| ChannelConfigRaw {
+        send_rate: None,
         uuid: Some(uuid.to_string()),
         address: address.to_string(),
         description: None,

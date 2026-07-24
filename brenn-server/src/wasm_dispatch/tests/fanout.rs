@@ -395,6 +395,7 @@ async fn webhook_message_invokes_consumer_with_webhook_envelope_type() {
         address: channel_addr.clone(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,

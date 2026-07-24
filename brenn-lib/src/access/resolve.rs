@@ -260,6 +260,7 @@ pub fn build_wasm_policy(
     let crate::access::raw::WasmAclsRaw {
         subscribe: subscribe_acl,
         publish: publish_acl,
+        ephemeral_publish: ephemeral_publish_acl,
         mqtt_publish: mqtt_publish_acl,
         mqtt_subscribe: mqtt_subscribe_acl,
         webhook: webhook_acl,
@@ -296,8 +297,8 @@ pub fn build_wasm_policy(
     // `MessagingPublish`), there is no "subscribe" WIT interface and therefore no
     // `WasmGrant` that maps to `MessagingSubscribe`: a WASM consumer's input
     // subscriptions are declared statically in config, not exercised through a host
-    // function. The delivery-time ACL gate (`allows_brenn_delivery`,
-    // dynamic-sub-persistence design §2.2) requires *both* the `MessagingSubscribe`
+    // function. The delivery-time ACL gate (`allows_brenn_delivery`) requires
+    // *both* the `MessagingSubscribe`
     // grant *and* a covering `brenn_subscribe` matcher; without deriving the grant
     // here, every operator-blessed `[[wasm_consumer.subscription]]` would be denied
     // at delivery (no `WasmGrant` could ever satisfy the gate). The presence of a
@@ -321,6 +322,11 @@ pub fn build_wasm_policy(
     if !webhook_acl.is_empty() {
         grant_set.insert(AppCapability::Webhook);
     }
+    // Same derivation for ephemeral publish: ACL presence is the authorization
+    // signal. Empty ⇒ no grant ⇒ deny-by-default.
+    if !ephemeral_publish_acl.is_empty() {
+        grant_set.insert(AppCapability::EphemeralPublish);
+    }
 
     let owner = format!("wasm consumer {slug:?}");
     let acls = AclSet {
@@ -331,6 +337,10 @@ pub fn build_wasm_policy(
         brenn_publish: publish_acl
             .iter()
             .map(|m| resolve_channel(&owner, "publish_acl", m))
+            .collect(),
+        ephemeral_publish: ephemeral_publish_acl
+            .iter()
+            .map(|m| resolve_channel(&owner, "ephemeral_publish_acl", m))
             .collect(),
         // MQTT publish ACL: the same `client`-keyed `MqttClientMatcher` the LLM
         // side resolves into. Charset-validate the client slug here; the

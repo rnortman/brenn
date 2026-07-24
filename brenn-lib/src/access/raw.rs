@@ -108,6 +108,8 @@ pub struct WasmAclsRaw<'a> {
     pub subscribe: &'a [ChannelMatcherRaw],
     /// `brenn:` publish matchers.
     pub publish: &'a [ChannelMatcherRaw],
+    /// `ephemeral:` publish matchers (non-empty derives the `EphemeralPublish` grant).
+    pub ephemeral_publish: &'a [ChannelMatcherRaw],
     /// MQTT publish matchers (client-scoped).
     pub mqtt_publish: &'a [MqttClientMatcherRaw],
     /// MQTT subscribe matchers (non-empty derives the `MqttSubscribe` grant).

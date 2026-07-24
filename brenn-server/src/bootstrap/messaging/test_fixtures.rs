@@ -93,6 +93,7 @@ pub(super) fn minimal_wasm_consumer() -> WasmConsumerConfigRaw {
         outputs: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -118,6 +119,7 @@ pub(super) fn brenn_entry_with(
         address: addr.to_string(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth,
             retain_depth,
             standing_retain_depth: retain_depth,

@@ -720,3 +720,29 @@ still rejects a genuinely different response).
 
 Code site (`TODO(intercept-noop-shape)`):
 `brenn-server/src/intercept_helpers.rs` (`warn_if_unexpected_tool_response`).
+
+---
+
+## `substrate-local-publish-acl`
+
+`local:` channels resolve in the directory and carry a store, but no principal
+can publish to one: the ACL vocabulary has `brenn_publish` and
+`ephemeral_publish` and nothing for confined channels, so
+`publish_acl_allows` denies every `local:` target. Done when a `local:` publish
+ACL list exists in config and a backend component can publish to a confined
+channel.
+
+Code site (`TODO(substrate-local-publish-acl)`):
+`brenn-lib/src/messaging/gates.rs` (`publish_acl_allows`).
+
+## `substrate-nondurable-subscribe`
+
+`subscribe_dynamic` refuses `ephemeral:`/`local:` channels: a dynamic
+subscription is a durable `messaging_subscriptions` row, and a non-durable
+channel's data does not survive the restart that row would. Subscriber
+registrations for non-durable channels belong in memory, alongside the
+channel's ring, and expire with it. Done when a dynamic subscribe to a
+non-durable channel registers an in-memory subscriber and delivers.
+
+Code site (`TODO(substrate-nondurable-subscribe)`):
+`brenn-lib/src/messaging/subscribe.rs` (`subscribe_dynamic`, step 2b).

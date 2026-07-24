@@ -2144,7 +2144,9 @@ impl ClientCore {
         let buffer = self.seed_buffer(&instance, &ports);
         ReadyActivation {
             instance,
-            activation: Activation { ports },
+            // The page kernel has no UTC wall clock (only a monotonic
+            // performance.now() timer), so no honest value to give.
+            activation: Activation { ports, now: None },
             buffer,
             effects: loud_effects,
         }

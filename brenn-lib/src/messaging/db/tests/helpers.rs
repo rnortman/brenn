@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub(super) fn default_resolved_channel() -> ResolvedChannel {
     ResolvedChannel {
+        send_rate: Default::default(),
         push_depth: Depth::Unbounded,
         retain_depth: Depth::Unbounded,
         standing_retain_depth: Depth::Unbounded,

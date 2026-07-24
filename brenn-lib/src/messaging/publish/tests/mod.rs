@@ -1,9 +1,9 @@
 mod acl_gate;
-mod dispatch_any;
 mod dispatch_row;
 mod ingress;
 mod overflow;
 mod publish_core;
+mod scheme_parity;
 mod surface;
 mod system;
 mod transport_ingress;
@@ -135,6 +135,7 @@ pub(super) async fn build_messenger(
         address: canonical_address("pa-alice"),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,

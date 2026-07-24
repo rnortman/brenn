@@ -17,6 +17,7 @@
 //! of the channel entry, not of where its messages sit.
 
 pub mod db;
+pub mod registry;
 pub mod ring;
 
 #[cfg(test)]
@@ -35,6 +36,7 @@ use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 
 pub use db::DbStore;
+pub use registry::RingStores;
 pub use ring::RingStore;
 
 /// A message on its way into a channel, before the store has given it an

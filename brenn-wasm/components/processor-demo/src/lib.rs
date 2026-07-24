@@ -7,15 +7,17 @@
 //   - If the body is exactly the sentinel `"__trap__"`, traps unconditionally
 //     so the always-trap acceptance criterion is exercisable.
 //   - If `envelope_type == Webhook`: parses `body` as a WebhookEnvelope,
-//     then publishes the inner `body` on port "out".
-//     A publish error returns Err(ProcessingFailed) with the error diagnostic.
+//     then publishes the inner `body` on port "out". If the inner body is the
+//     sentinel `"__defer__"`, schedules a deferred self-publish on "out" one
+//     minute out (via the host-stamped activation `now`) instead of an immediate
+//     publish. A publish error returns Err(ProcessingFailed) with the diagnostic.
 //
 // Does not import `store` (import-GC strips it; host links it regardless —
 // exercising the subset-instantiation property).
 //
 // Returns Ok on success (all new entries processed).
 
-use brenn_guest::{Activation, Error, MessageEnvelopeExt, Processor, publish};
+use brenn_guest::{Activation, Error, MessageEnvelopeExt, Processor, publish, publish_deferred};
 
 struct ProcessorDemo;
 
@@ -25,25 +27,26 @@ impl Processor for ProcessorDemo {
             for env in window.new_envelopes() {
                 let env = env?;
 
-                // Assert `channel` field is present and non-empty.
                 if env.channel.is_empty() {
-                    return Err(Error::failed(
-                        "envelope missing non-empty 'channel' field",
-                    ));
+                    return Err(Error::failed("envelope missing non-empty 'channel' field"));
                 }
 
-                // Sentinel body triggers a deliberate trap — exercising the
-                // always-trap acceptance criterion.
                 if env.body == "__trap__" {
-                    unreachable!(
-                        "processor-demo: deliberate trap on sentinel body __trap__"
-                    );
+                    unreachable!("processor-demo: deliberate trap on sentinel body __trap__");
                 }
 
-                // If webhook envelope: extract inner body and publish on "out".
                 if env.envelope_type == brenn_guest::ChannelScheme::Webhook {
                     let webhook = env.webhook_body()?;
-                    publish("out", &webhook.body)?;
+                    // Backend activations always carry a host-stamped `now`;
+                    // its absence traps.
+                    if webhook.body == "__defer__" {
+                        let now = activation
+                            .now()
+                            .expect("backend activation carries a host-stamped now");
+                        publish_deferred("out", "deferred-payload", now + 60_000)?;
+                    } else {
+                        publish("out", &webhook.body)?;
+                    }
                 }
             }
         }

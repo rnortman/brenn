@@ -37,7 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use uuid::Uuid;
 
@@ -50,10 +50,9 @@ pub use config::{
 };
 pub use edit::{CancelResult, EditFields, EditResult};
 pub use ephemeral::{
-    EPHEMERAL_BROADCAST_CAPACITY, EPHEMERAL_SENDER_BURST, EPHEMERAL_SENDER_REFILL_AMOUNT,
-    EPHEMERAL_SENDER_REFILL_INTERVAL, EphemeralBus, EphemeralDelivery, EphemeralEvent,
-    EphemeralPublishResult, EphemeralReceiver, EphemeralResume, EphemeralSubscribeError,
-    EphemeralSubscription, GapReason, Replay,
+    EPHEMERAL_BROADCAST_CAPACITY, EphemeralBus, EphemeralDelivery, EphemeralEvent,
+    EphemeralReceiver, EphemeralResume, EphemeralSubscribeError, EphemeralSubscription, GapReason,
+    Replay,
 };
 pub use identity::{ParticipantId, SubscriberKind};
 pub use ingress::{
@@ -66,8 +65,8 @@ pub use ingress::{
     repo_sync_staleness_days, set_repo_sync_staleness_days, split_stale_repo_sync,
 };
 pub use publish::{
-    AnyPublishResult, PublishOrigin, PublishResult, SurfaceBatchPublish, SurfaceSendDraw,
-    SurfaceSendVerdict, WasmPublish, is_well_formed_address,
+    PublishOrigin, PublishResult, SurfaceBatchPublish, SurfaceSendDraw, SurfaceSendVerdict,
+    WasmPublish, is_well_formed_address,
 };
 pub use query::{MessageQuery, QueryError};
 
@@ -632,6 +631,19 @@ impl MessagingDirectory {
                     .cloned()
                     .expect("order references a uuid not present in by_uuid")
             })
+            .collect()
+    }
+
+    /// The durable channels only, in the same order [`Self::list`] gives.
+    ///
+    /// The directory holds every pub/sub channel, durable or not. Callers whose
+    /// work is the database itself — the channel-row upsert, the retention
+    /// reaper, the operator listings that read persisted state — walk this
+    /// instead, because a non-durable channel has no row for them to act on.
+    pub fn list_durable(&self) -> Vec<Arc<ChannelEntry>> {
+        self.list()
+            .into_iter()
+            .filter(|e| e.capabilities().durable)
             .collect()
     }
 
@@ -1220,6 +1232,14 @@ pub struct Messenger {
     /// returns `UnknownChannel`); boot replaces it via `with_ephemeral_bus`
     /// once the resolved `[[ephemeral_channel]]` entries are available.
     ephemeral_bus: Arc<EphemeralBus>,
+    /// Retention stores for the process's non-durable channels, keyed by channel
+    /// UUID. Empty on a `Messenger` with no `ephemeral:`/`local:` channels; boot
+    /// installs the config-resolved set via [`Messenger::with_ring_stores`].
+    ///
+    /// The durable half of the same registry needs no map: a `DbStore` is a
+    /// handle over the shared connection, minted from the channel entry on
+    /// demand in [`Messenger::store_for`].
+    ring_stores: Arc<store::RingStores>,
     /// Durable send budgets for surface principals, keyed by the principal's two
     /// grains: `(slug, None)` is the surface's own kernel identity, `(slug,
     /// Some(instance))` is one declared component instance on it. Installed
@@ -1237,6 +1257,28 @@ pub struct Messenger {
     /// (panic). The `std::sync::Mutex` holds no lock across an await.
     pub(crate) surface_send_budgets:
         HashMap<(String, Option<String>), Mutex<crate::token_bucket::TokenBucket>>,
+    /// The unified send-rate gate: one token bucket per `(sender, channel)`,
+    /// created on that pair's first publish at the channel's resolved rate.
+    /// Every publish on every scheme draws from it.
+    ///
+    /// Bounded without eviction: senders are config-resolved principals and
+    /// channels are config-declared, so the key space is a product of two
+    /// operator-authored sets.
+    pub(crate) send_rate_buckets: Mutex<HashMap<(String, Uuid), crate::token_bucket::TokenBucket>>,
+    /// Per-sender count of publishes the send-rate gate refused.
+    pub(crate) publish_rate_limited: Mutex<HashMap<String, u64>>,
+    /// Per-`(sender, denial kind)` count of denied publishes, where the kind is
+    /// a `PublishResult::signal_kind()` tag. Keyed by the config-resolved
+    /// principal, never by the attacker-controlled address, so the key set stays
+    /// bounded.
+    pub(crate) publish_denied: Mutex<HashMap<(String, String), u64>>,
+    /// Per-`(consumer, channel)` count of deferred WASM publishes dropped at flush
+    /// because the channel's deferred set was at its `retain_depth` cap. The flush
+    /// has no error channel back to the guest, so this counter is the only durable
+    /// evidence that a scheduled self-publish never landed — a silently missing
+    /// timer a health check can surface. Keyed by config-resolved principals, so
+    /// the key set stays bounded.
+    pub(crate) dropped_deferred: Mutex<HashMap<(String, String), u64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,9 +1443,12 @@ impl Messenger {
             crate::messaging::db::bump_incarnation(&conn);
         }
 
-        // Default empty ephemeral bus (zero channels); boot swaps in the
-        // config-resolved bus via `with_ephemeral_bus`.
-        let ephemeral_bus = EphemeralBus::new(Vec::new(), source.clone(), defaults.max_body_bytes);
+        // Default empty store registry and ephemeral bus (zero channels); boot
+        // swaps in the config-resolved pair via `with_ring_stores` /
+        // `with_ephemeral_bus`.
+        let ring_stores = Arc::new(store::RingStores::empty());
+        let ephemeral_bus =
+            EphemeralBus::new(&ring_stores, source.clone(), defaults.max_body_bytes);
         Arc::new(Self {
             db,
             directory,
@@ -1417,8 +1462,58 @@ impl Messenger {
             drop_counters: Mutex::new(HashMap::<PushWindowKey, u64>::new()),
             pending_bus_pushes_scan_count: AtomicU64::new(0),
             ephemeral_bus,
+            ring_stores,
             surface_send_budgets: HashMap::new(),
+            send_rate_buckets: Mutex::new(HashMap::new()),
+            publish_rate_limited: Mutex::new(HashMap::new()),
+            publish_denied: Mutex::new(HashMap::new()),
+            dropped_deferred: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Count one deferred WASM publish dropped at flush for `(consumer, channel)`
+    /// because the channel's deferred set was at its `retain_depth` cap.
+    pub(crate) fn record_dropped_deferred(&self, consumer: &str, channel: &str) {
+        *self
+            .dropped_deferred
+            .lock()
+            .expect("messaging: dropped_deferred lock poisoned")
+            .entry((consumer.to_owned(), channel.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Count of deferred publishes dropped at flush for a `(consumer, channel)`
+    /// pair — a scheduled self-publish that never landed because the deferred set
+    /// was at its cap.
+    pub fn dropped_deferred_count(&self, consumer: &str, channel: &str) -> u64 {
+        *self
+            .dropped_deferred
+            .lock()
+            .expect("messaging: dropped_deferred lock poisoned")
+            .get(&(consumer.to_owned(), channel.to_owned()))
+            .unwrap_or(&0)
+    }
+
+    /// Count of publishes the send-rate gate refused for `sender`, across all
+    /// channels.
+    pub fn publish_rate_limited_count(&self, sender: &str) -> u64 {
+        *self
+            .publish_rate_limited
+            .lock()
+            .expect("messaging: publish_rate_limited lock poisoned")
+            .get(sender)
+            .unwrap_or(&0)
+    }
+
+    /// Count of denied publishes for a `(sender, kind)` pair, where `kind` is a
+    /// `PublishResult::signal_kind()` tag.
+    pub fn publish_denied_count(&self, sender: &str, kind: &str) -> u64 {
+        *self
+            .publish_denied
+            .lock()
+            .expect("messaging: publish_denied lock poisoned")
+            .get(&(sender.to_owned(), kind.to_owned()))
+            .unwrap_or(&0)
     }
 
     /// Install (or extend) subscriber registrations before the `Messenger` is
@@ -1525,6 +1620,162 @@ impl Messenger {
         &self.ephemeral_bus
     }
 
+    /// Install the config-resolved non-durable stores before the `Messenger` is
+    /// shared, replacing the empty default from `new`. Same boot-only contract
+    /// as [`Messenger::with_ephemeral_bus`]: the field is set exactly once,
+    /// while the `Arc` is still uniquely owned.
+    pub fn with_ring_stores(mut self: Arc<Self>, stores: Arc<store::RingStores>) -> Arc<Self> {
+        let inner = Arc::get_mut(&mut self).expect(
+            "with_ring_stores must run before the Messenger Arc is shared (boot-ordering bug)",
+        );
+        inner.ring_stores = stores;
+        self
+    }
+
+    /// The non-durable store registry.
+    pub fn ring_stores(&self) -> &Arc<store::RingStores> {
+        &self.ring_stores
+    }
+
+    /// The retention store for a registered channel — where its messages live
+    /// between publish and delivery.
+    ///
+    /// The channel's capabilities pick the implementation, once: a durable
+    /// channel gets a `DbStore` handle over the shared connection, a non-durable
+    /// one gets the process's ring for that channel. Callers hold
+    /// `Arc<dyn RetentionStore>` and never re-decide the class.
+    ///
+    /// # Panics
+    ///
+    /// If a non-durable entry has no ring. Boot builds one store per non-durable
+    /// channel from the same entries it registers in the directory, so a miss
+    /// means the two halves of the registry disagree about which channels exist.
+    pub fn store_for(&self, entry: &ChannelEntry) -> Arc<dyn store::RetentionStore> {
+        if entry.capabilities().durable {
+            return Arc::new(store::DbStore::new(
+                self.db.clone(),
+                entry.uuid,
+                entry.address.clone(),
+                entry.resolved_channel.retain_depth,
+            ));
+        }
+        self.ring_stores
+            .get(&entry.uuid)
+            .unwrap_or_else(|| {
+                panic!(
+                    "messaging: non-durable channel {:?} is in the directory but has no retention \
+                     store — the directory and the store registry disagree",
+                    entry.address
+                )
+            })
+            .clone()
+    }
+
+    /// The ring behind a non-durable channel, for the publish path that needs
+    /// the store's own allocation back rather than the trait's committed record.
+    ///
+    /// # Panics
+    ///
+    /// If the entry is durable, or if a non-durable entry has no ring — both are
+    /// the registry disagreeing with itself.
+    pub(crate) fn ring_store_for(&self, entry: &ChannelEntry) -> &Arc<store::RingStore> {
+        assert!(
+            !entry.capabilities().durable,
+            "messaging: channel {:?} is durable and has no ring store",
+            entry.address
+        );
+        self.ring_stores.get(&entry.uuid).unwrap_or_else(|| {
+            panic!(
+                "messaging: non-durable channel {:?} is in the directory but has no retention \
+                 store — the directory and the store registry disagree",
+                entry.address
+            )
+        })
+    }
+
+    /// Commit a freshly-minted non-durable envelope into its channel's retention.
+    ///
+    /// This is the one place the park / fan-out / append fork lives, so every
+    /// non-durable producer (the publish ladder, the WASM flush, and whatever the
+    /// in/out-port cycle adds) makes the same decision the same way:
+    /// - a future `release` parks the message in the ring's deferred set;
+    /// - otherwise a transportable channel commits-and-fans-out under its fan-out
+    ///   gate, and a confined channel appends straight to its ring.
+    ///
+    /// `QuotaExceeded` (deferred set at the channel-wide `retain_depth` cap) is
+    /// returned for the caller to render in its own vocabulary; every other outcome
+    /// is infallible. Does not kick the dispatcher — the caller does, once per
+    /// batch.
+    pub(crate) fn commit_nondurable(
+        &self,
+        entry: &ChannelEntry,
+        envelope: MessageEnvelope,
+        release: Option<DateTime<Utc>>,
+    ) -> Result<(), brenn_queue::QuotaExceeded> {
+        match release {
+            Some(release_at) => {
+                self.ring_store_for(entry).park(envelope, release_at)?;
+            }
+            None if entry.capabilities().transportable => {
+                let name = entry
+                    .address
+                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "messaging: transportable non-durable channel {:?} carries no \
+                             ephemeral: prefix",
+                            entry.address
+                        )
+                    });
+                self.ephemeral_bus.append_and_fan_out(name, envelope);
+            }
+            None => {
+                self.ring_store_for(entry).append(envelope);
+            }
+        }
+        Ok(())
+    }
+
+    /// The earliest due-time across every non-durable channel's deferred set, or
+    /// `None` when nothing is parked.
+    pub fn earliest_ring_release(&self) -> Option<DateTime<Utc>> {
+        self.ring_stores
+            .iter()
+            .filter_map(|store| store.next_release())
+            .min()
+    }
+
+    /// Release every ring-parked message due at or before `now` into retention.
+    ///
+    /// A transportable (`ephemeral:`) channel releases and fans out to attached
+    /// wire receivers under its fan-out gate; a confined (`local:`) channel has
+    /// no wire, so it releases straight into its own retention. Returns the total
+    /// released across all channels.
+    pub fn release_due_ring_messages(&self, now: DateTime<Utc>) -> usize {
+        let mut released = 0;
+        for store in self.ring_stores.iter() {
+            // Skip a store with nothing due before touching any release lock.
+            // `next_release` takes only the store-internal lock; the release path
+            // re-checks under the fan-out gate, so this guard is race-safe. This
+            // keeps a high-frequency publish workload from contending with a no-op
+            // release sweep on every dispatcher wake.
+            match store.next_release() {
+                Some(due) if due <= now => {}
+                _ => continue,
+            }
+            if store.capabilities().transportable {
+                let name = store
+                    .address()
+                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
+                    .expect("transportable ring store must carry the ephemeral: prefix");
+                released += self.ephemeral_bus.release_due_and_fan_out(name, now);
+            } else {
+                released += store.release_due(now).len();
+            }
+        }
+        released
+    }
+
     pub fn directory(&self) -> &Arc<MessagingDirectory> {
         &self.directory
     }
@@ -1563,7 +1814,7 @@ impl Messenger {
     /// Resolved access-control policy for a directory subscriber, covering
     /// every subscriber kind: `App(slug)` resolves via `self.apps`; every other
     /// kind resolves through the unified `subscribers` registry. This is the
-    /// lookup the delivery-time ACL gate calls (design §2.2) so LLM apps, WASM
+    /// lookup the delivery-time ACL gate calls, so LLM apps, WASM
     /// consumers, surfaces, and system components are enforced uniformly;
     /// `app_policy` alone cannot reach the non-app subscribers (their policies
     /// are not in `apps`). Every resolved subscriber should carry a policy, so a
@@ -1943,8 +2194,10 @@ impl Messenger {
     /// retained for a possible future operator/admin surface (Open Question 2);
     /// do not re-nominate it for the per-app role.
     pub fn list_channels(&self) -> Vec<ChannelListing> {
+        // Durable channels only: this dump describes persisted channel state, so
+        // the non-durable half of the directory is not its subject.
         self.directory
-            .list()
+            .list_durable()
             .iter()
             .map(|entry| match entry.transport_type {
                 ChannelScheme::Webhook => ChannelListing {
@@ -2060,7 +2313,7 @@ impl Messenger {
         // from the ACL matchers below, not the directory.
         let mut rows: Vec<ChannelListing> = self
             .directory
-            .list()
+            .list_durable()
             .iter()
             .filter_map(|entry| match entry.transport_type {
                 ChannelScheme::Webhook if policy.allows_channel_access(&entry.address) => {
@@ -2159,7 +2412,9 @@ impl Messenger {
     /// host-state corruption and panics, the same parse-or-panic contract
     /// `list_channels` uses.
     pub async fn list_subscriptions(&self, app_slug: &str) -> Vec<SubscriptionListing> {
-        let entries = self.directory.list();
+        // Durable channels only: a subscription row exists for a durable channel,
+        // and the per-app view is built from those rows.
+        let entries = self.directory.list_durable();
         let conn = self.db.lock().await;
         entries
             .iter()
@@ -3336,12 +3591,11 @@ mod tests {
         );
     }
 
-    /// `Messenger::new` installs an empty default ephemeral bus (zero channels):
-    /// any ephemeral publish reports `UnknownChannel` rather than silently
-    /// succeeding or panicking, until boot replaces the bus via
-    /// `with_ephemeral_bus`. Pins the pre-wiring contract.
+    /// `Messenger::new` installs an empty default ephemeral bus (zero channels)
+    /// and an empty store registry, so nothing resolves until boot replaces both.
+    /// Pins the pre-wiring contract.
     #[test]
-    fn new_installs_empty_default_ephemeral_bus() {
+    fn new_installs_an_empty_default_bus_and_registry() {
         use std::sync::Arc;
 
         let messenger = Messenger::new(
@@ -3353,19 +3607,8 @@ mod tests {
             crate::messaging::config::MessagingGlobalConfig::default(),
         );
 
-        let sender = ParticipantId::for_app("someapp", "test-source");
-        let policy = crate::access::AppPolicy::default();
-        let result = messenger.ephemeral_bus().publish(
-            &sender,
-            &policy,
-            "ephemeral:anything",
-            "hi",
-            Urgency::Normal,
-        );
-        assert!(
-            matches!(result, EphemeralPublishResult::UnknownChannel(_)),
-            "default empty bus must reject every channel as UnknownChannel, got {result:?}"
-        );
+        assert!(messenger.ephemeral_bus().store("anything").is_none());
+        assert_eq!(messenger.ring_stores().len(), 0);
     }
 
     /// `with_ephemeral_bus` must run before the `Messenger` `Arc` is shared:
@@ -3386,8 +3629,104 @@ mod tests {
         );
         // Share the Arc so Arc::get_mut can no longer succeed.
         let _shared = Arc::clone(&messenger);
-        let bus = EphemeralBus::new(Vec::new(), Arc::from("test-source"), 1024);
+        let bus = EphemeralBus::new(&store::RingStores::empty(), Arc::from("test-source"), 1024);
         let _ = messenger.with_ephemeral_bus(bus);
+    }
+
+    /// One directory, two kinds of store: a channel's capabilities pick the
+    /// implementation, and `list_durable` is the view for callers whose subject
+    /// is the database.
+    #[tokio::test]
+    async fn store_for_picks_the_implementation_from_the_capabilities() {
+        use std::sync::Arc;
+
+        let durable = crate::messaging::testutils::test_channel_entry("heartbeat", vec![]);
+        let ephemeral = crate::messaging::testutils::ephemeral_channel_entry("chatter", 4);
+        let entries = vec![durable.clone(), ephemeral.clone()];
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&ephemeral)));
+
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(entries)),
+            Arc::from("test-source"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            crate::messaging::config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(Arc::clone(&ring_stores));
+
+        let durable_store = messenger.store_for(&durable);
+        assert!(durable_store.capabilities().durable);
+        assert_eq!(durable_store.channel_uuid(), durable.uuid);
+
+        let ring_store = messenger.store_for(&ephemeral);
+        assert!(!ring_store.capabilities().durable);
+        assert!(ring_store.capabilities().transportable);
+        assert_eq!(ring_store.address(), "ephemeral:chatter");
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&ring_store) as *const store::RingStore,
+                Arc::as_ptr(ring_stores.get(&ephemeral.uuid).expect("registered")),
+            ),
+            "the store handed out is the registry's, not a fresh ring"
+        );
+
+        let durable_addresses: Vec<String> = messenger
+            .directory()
+            .list_durable()
+            .iter()
+            .map(|e| e.address.clone())
+            .collect();
+        assert_eq!(durable_addresses, vec![durable.address.clone()]);
+        assert_eq!(messenger.directory().list().len(), 2);
+    }
+
+    /// A non-durable channel in the directory with no store is the two halves of
+    /// the registry disagreeing — a wiring bug, not a state to serve traffic on.
+    #[tokio::test]
+    #[should_panic(expected = "has no retention store")]
+    async fn store_for_panics_on_an_unregistered_nondurable_channel() {
+        use std::sync::Arc;
+
+        let ephemeral = crate::messaging::testutils::ephemeral_channel_entry("orphan", 4);
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![ephemeral.clone()])),
+            Arc::from("test-source"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            crate::messaging::config::MessagingGlobalConfig::default(),
+        );
+        let _ = messenger.store_for(&ephemeral);
+    }
+
+    /// The operator listings read persisted state, so a registered non-durable
+    /// channel is outside their subject rather than a reason to panic.
+    #[tokio::test]
+    async fn listings_skip_the_nondurable_half_of_the_directory() {
+        use std::sync::Arc;
+
+        let durable = crate::messaging::testutils::test_channel_entry("heartbeat", vec![]);
+        let ephemeral = crate::messaging::testutils::ephemeral_channel_entry("chatter", 4);
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![
+                durable.clone(),
+                ephemeral,
+            ])),
+            Arc::from("test-source"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            crate::messaging::config::MessagingGlobalConfig::default(),
+        );
+
+        let listed: Vec<String> = messenger
+            .list_channels()
+            .into_iter()
+            .map(|c| c.address)
+            .collect();
+        assert_eq!(listed, vec![durable.address]);
+        assert!(messenger.list_subscriptions("graf").await.is_empty());
     }
 
     /// `MqttDetails` inside `ChannelDetails` serializes untagged with the

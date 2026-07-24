@@ -5,7 +5,7 @@ pub type Activation = brenn::processor::types::Activation;
 pub type ReceiveError = brenn::processor::types::ReceiveError;
 #[doc(hidden)]
 #[allow(non_snake_case, unused_unsafe)]
-pub unsafe fn _export_receive_cabi<T_: Guest>(arg0: *mut u8,arg1: usize,) -> *mut u8 { unsafe {#[cfg(target_arch="wasm32")]
+pub unsafe fn _export_receive_cabi<T_: Guest>(arg0: *mut u8,arg1: usize,arg2: i32,arg3: i64,) -> *mut u8 { unsafe {#[cfg(target_arch="wasm32")]
 _rt::run_ctors_once();let result12 = {
   let base11 = arg0;
   let len11 = arg1;
@@ -50,6 +50,14 @@ _rt::run_ctors_once();let result12 = {
   _rt::cabi_dealloc(base11, len11 * (8+4*::core::mem::size_of::<*const u8>()), ::core::mem::size_of::<*const u8>());
   T_::receive(brenn::processor::types::Activation{
     ports: result11,
+    now: match arg2 {
+      0 => None,
+      1 => {
+        let e = arg3 as u64;
+        Some(e)
+      }
+      _ => _rt::invalid_enum_discriminant(),
+    },
   })
 };
 let ptr13 = (&raw mut _RET_AREA.0).cast::<u8>();
@@ -121,8 +129,8 @@ macro_rules! __export_world_processor_cabi{
   ($ty:ident with_types_in $($path_to_types:tt)*) => (const _: () = {
 
     #[unsafe(export_name = "receive")]
-    unsafe extern "C" fn export_receive(arg0: *mut u8,arg1: usize,) -> *mut u8 {
-      unsafe { $($path_to_types)*::_export_receive_cabi::<$ty>(arg0, arg1) }
+    unsafe extern "C" fn export_receive(arg0: *mut u8,arg1: usize,arg2: i32,arg3: i64,) -> *mut u8 {
+      unsafe { $($path_to_types)*::_export_receive_cabi::<$ty>(arg0, arg1, arg2, arg3) }
     }
     #[unsafe(export_name = "cabi_post_receive")]
     unsafe extern "C" fn _post_return_receive(arg0: *mut u8,) {
@@ -346,6 +354,88 @@ pub mod brenn {
           #[cfg(not(target_arch = "wasm32"))]
           unsafe extern "C" fn wit_import3(_: *mut u8, _: usize, _: *mut u8, _: usize, _: i32, _: *mut u8, ) { unreachable!() }
           wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, urgency.clone() as i32, ptr2);
+          let l4 = i32::from(*ptr2.add(0).cast::<u8>());
+          let result10 = match l4 {
+            0 => {
+              let e = ();
+              Ok(e)
+            }
+            1 => {
+              let e = {
+                let l5 = i32::from(*ptr2.add(::core::mem::size_of::<*const u8>()).cast::<u8>());
+                let v9 = match l5 {
+                  0 => {
+                    PublishError::NotPermitted
+                  }
+                  1 => {
+                    let e9 = {
+                      let l6 = *ptr2.add(2*::core::mem::size_of::<*const u8>()).cast::<*mut u8>();
+                      let l7 = *ptr2.add(3*::core::mem::size_of::<*const u8>()).cast::<usize>();
+                      let len8 = l7;
+                      let bytes8 = _rt::Vec::from_raw_parts(l6.cast(), len8, len8);
+
+                      _rt::string_lift(bytes8)
+                    };
+                    PublishError::InvalidPayload(e9)
+                  }
+                  n => {
+                    debug_assert_eq!(n, 2, "invalid enum discriminant");
+                    PublishError::QuotaExceeded
+                  }
+                };
+
+                v9
+              };
+              Err(e)
+            }
+            _ => _rt::invalid_enum_discriminant(),
+          };
+          result10
+        }
+      }
+      #[allow(unused_unsafe, clippy::all)]
+      /// Buffer one message for the port's channel, held until `deliver-after`
+      /// (epoch milliseconds UTC) before it becomes observable to any subscriber,
+      /// replay, or context read. A `deliver-after` at or before the host's `now`
+      /// (see `activation.now`) publishes immediately, exactly like `publish`.
+      /// Urgency is the port default; use the sender-intent form via a later
+      /// activation if an override is needed.
+      ///
+      /// This is the timer idiom: a component schedules a message to itself (or a
+      /// peer) at a future instant, most commonly to wake itself again. Like
+      /// `publish`, the call is BUFFERED and flushed atomically iff receive
+      /// returns ok — an err/trap schedules nothing. The parked message is bounded
+      /// channel-wide by the channel's retain depth; beyond that the flush drops
+      /// the schedule (host-logged), since a post-activation flush has no error
+      /// channel back to the guest.
+      ///
+      /// Same provenance/trust note as `publish`: the message carries
+      /// `sender = "wasm:<slug>"` with no external-origin marker.
+      #[allow(async_fn_in_trait)]
+      pub fn publish_deferred(port: &str,payload: &str,deliver_after: u64,) -> Result<(),PublishError>{
+        unsafe {
+
+          #[cfg_attr(target_pointer_width="64", repr(align(8)))]
+          #[cfg_attr(target_pointer_width="32", repr(align(4)))]
+          struct RetArea([::core::mem::MaybeUninit::<u8>; 4*::core::mem::size_of::<*const u8>()]);
+          let mut ret_area = RetArea([::core::mem::MaybeUninit::uninit(); 4*::core::mem::size_of::<*const u8>()]);
+          let vec0 = port;
+          let ptr0 = vec0.as_ptr().cast::<u8>();
+          let len0 = vec0.len();
+          let vec1 = payload;
+          let ptr1 = vec1.as_ptr().cast::<u8>();
+          let len1 = vec1.len();
+          let ptr2 = ret_area.0.as_mut_ptr().cast::<u8>();
+          #[cfg(target_arch = "wasm32")]
+          #[link(wasm_import_module = "brenn:processor/ports@0.1.0")]
+          unsafe extern "C" {
+            #[link_name = "publish-deferred"]
+            fn wit_import3(_: *mut u8, _: usize, _: *mut u8, _: usize, _: i64, _: *mut u8, );
+          }
+
+          #[cfg(not(target_arch = "wasm32"))]
+          unsafe extern "C" fn wit_import3(_: *mut u8, _: usize, _: *mut u8, _: usize, _: i64, _: *mut u8, ) { unreachable!() }
+          wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, _rt::as_i64(&deliver_after), ptr2);
           let l4 = i32::from(*ptr2.add(0).cast::<u8>());
           let result10 = match l4 {
             0 => {
@@ -1786,13 +1876,21 @@ pub mod brenn {
       /// bound port appears in every activation; a port with no new messages
       /// arrives as a pure-context window (`new-from == envelopes` length).
       /// Guests must not assume `ports` has length 1.
+      ///
+      /// `now` is the host's wall clock at drain, epoch milliseconds UTC. It lets
+      /// a guest compute an absolute `deliver-after` for `ports.publish-deferred`
+      /// without holding a clock of its own — clock authority stays with the host.
+      /// It is `none` when the host exposes no UTC wall clock (the surface page
+      /// kernel, whose clock is a monotonic page-load timer, not UTC); a guest
+      /// that needs deferred publish runs only where `now` is `some`.
       #[derive(Clone)]
       pub struct Activation {
         pub ports: _rt::Vec::<PortWindow>,
+        pub now: Option<u64>,
       }
       impl ::core::fmt::Debug for Activation {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-          f.debug_struct("Activation").field("ports", &self.ports).finish()
+          f.debug_struct("Activation").field("ports", &self.ports).field("now", &self.now).finish()
         }
       }
       /// Outcome of processing the batch. A guest trap is a distinct,
@@ -1844,6 +1942,34 @@ mod _rt {
       panic!("invalid enum discriminant")
     } else {
       unsafe { core::hint::unreachable_unchecked() }
+    }
+  }
+  
+  pub fn as_i64<T: AsI64>(t: T) -> i64 {
+    t.as_i64()
+  }
+
+  pub trait AsI64 {
+    fn as_i64(self) -> i64;
+  }
+
+  impl<'a, T: Copy + AsI64> AsI64 for &'a T {
+    fn as_i64(self) -> i64 {
+      (*self).as_i64()
+    }
+  }
+  
+  impl AsI64 for i64 {
+    #[inline]
+    fn as_i64(self) -> i64 {
+      self as i64
+    }
+  }
+  
+  impl AsI64 for u64 {
+    #[inline]
+    fn as_i64(self) -> i64 {
+      self as i64
     }
   }
   
@@ -2062,49 +2188,50 @@ pub(crate) use __export_processor_impl as export;
 #[unsafe(link_section = "component-type:wit-bindgen:0.58.0:brenn:processor@0.1.0:processor:encoded world")]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1956] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa4\x0e\x01A\x02\x01\
-A\x17\x01B\x09\x01q\x03\x0dnot-permitted\0\0\x0finvalid-payload\x01s\0\x0equota-\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2020] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe4\x0e\x01A\x02\x01\
+A\x17\x01B\x0b\x01q\x03\x0dnot-permitted\0\0\x0finvalid-payload\x01s\0\x0equota-\
 exceeded\0\0\x04\0\x0dpublish-error\x03\0\0\x01m\x04\x08very-low\x03low\x06norma\
 l\x04high\x04\0\x07urgency\x03\0\x02\x01j\0\x01\x01\x01@\x02\x04ports\x07payload\
 s\0\x04\x04\0\x07publish\x01\x05\x01@\x03\x04ports\x07payloads\x07urgency\x03\0\x04\
-\x04\0\x14publish-with-urgency\x01\x06\x03\0\x1bbrenn:processor/ports@0.1.0\x05\0\
-\x01B\x1b\x04\0\x0btransaction\x03\x01\x01q\x03\x0acontention\0\0\x07backend\x01\
-s\0\x0equota-exceeded\0\0\x04\0\x0bstore-error\x03\0\x01\x01h\0\x01p}\x01k\x04\x01\
-j\x01\x05\x01\x02\x01@\x03\x04self\x03\x09namespaces\x03key\x04\0\x06\x04\0\x17[\
-method]transaction.get\x01\x07\x01j\0\x01\x02\x01@\x04\x04self\x03\x09namespaces\
-\x03key\x04\x05value\x04\0\x08\x04\0\x17[method]transaction.put\x01\x09\x01@\x03\
-\x04self\x03\x09namespaces\x03key\x04\0\x08\x04\0\x1a[method]transaction.delete\x01\
-\x0a\x01o\x02\x04\x04\x01p\x0b\x01j\x01\x0c\x01\x02\x01@\x05\x04self\x03\x09name\
-spaces\x05start\x04\x03end\x05\x05limity\0\x0d\x04\0\x18[method]transaction.scan\
-\x01\x0e\x01@\x01\x04self\x03\0\x08\x04\0\x1a[method]transaction.commit\x01\x0f\x01\
-@\x01\x04self\x03\x01\0\x04\0\x1c[method]transaction.rollback\x01\x10\x01i\0\x01\
-j\x01\x11\x01\x02\x01@\0\0\x12\x04\0\x05begin\x01\x13\x03\0\x1bbrenn:processor/s\
-tore@0.1.0\x05\x01\x01B\x04\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\
-\0\x05level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\
-\x03\0\x19brenn:processor/log@0.1.0\x05\x02\x01B\x04\x01m\x03\x04info\x07warning\
-\x08critical\x04\0\x08severity\x03\0\0\x01@\x03\x08severity\x01\x05titles\x04bod\
-ys\x01\0\x04\0\x05alert\x01\x02\x03\0\x1bbrenn:processor/alert@0.1.0\x05\x03\x01\
-B\x03\x01ks\x01@\x01\x03keys\0\0\x04\0\x03get\x01\x01\x03\0\x1cbrenn:processor/c\
-onfig@0.1.0\x05\x04\x01B\x07\x01q\x06\x0dnot-permitted\0\0\x0cno-connector\0\0\x0f\
-invalid-payload\x01s\0\x0equota-exceeded\0\0\x06broker\x01s\0\x0fbroker-rejected\
-\x01s\0\x04\0\x12mqtt-publish-error\x03\0\0\x01p}\x01ks\x01j\0\x01\x01\x01@\x06\x06\
-clients\x05topics\x07payload\x02\x0ccontent-type\x03\x03qos}\x06retain\x7f\0\x04\
-\x04\0\x0cmqtt-publish\x01\x05\x03\0\x1abrenn:processor/mqtt@0.1.0\x05\x05\x01B\x08\
-\x01q\x06\x0bnot-granted\0\0\x06denied\x01s\0\x0cinvalid-args\x01s\0\x0crate-lim\
-ited\0\0\x0bwrong-class\0\0\x08internal\x01s\0\x04\0\x0atool-error\x03\0\0\x01j\x01\
-s\x01\x01\x01@\x02\x04tools\x09args-jsons\0\x02\x04\0\x09call-fast\x01\x03\x01j\0\
-\x01\x01\x01@\x03\x04tools\x09args-jsons\x07call-ids\0\x04\x04\0\x0acall-async\x01\
-\x05\x03\0\x1bbrenn:processor/tools@0.1.0\x05\x06\x01B\x0a\x01s\x04\0\x0denvelop\
-e-json\x03\0\0\x01p\x01\x01r\x04\x04ports\x09envelopes\x02\x08new-fromy\x07dropp\
-edy\x04\0\x0bport-window\x03\0\x03\x01p\x04\x01r\x01\x05ports\x05\x04\0\x0aactiv\
-ation\x03\0\x06\x01q\x02\x12malformed-envelope\x01s\0\x11processing-failed\x01s\0\
-\x04\0\x0dreceive-error\x03\0\x08\x03\0\x1bbrenn:processor/types@0.1.0\x05\x07\x02\
-\x03\0\x07\x0aactivation\x03\0\x0aactivation\x03\0\x08\x02\x03\0\x07\x0dreceive-\
-error\x03\0\x0dreceive-error\x03\0\x0a\x01j\0\x01\x0b\x01@\x01\x01a\x09\0\x0c\x04\
-\0\x07receive\x01\x0d\x04\0\x1fbrenn:processor/processor@0.1.0\x04\0\x0b\x0f\x01\
-\0\x09processor\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\
-\x070.251.0\x10wit-bindgen-rust\x060.58.0";
+\x04\0\x14publish-with-urgency\x01\x06\x01@\x03\x04ports\x07payloads\x0ddeliver-\
+afterw\0\x04\x04\0\x10publish-deferred\x01\x07\x03\0\x1bbrenn:processor/ports@0.\
+1.0\x05\0\x01B\x1b\x04\0\x0btransaction\x03\x01\x01q\x03\x0acontention\0\0\x07ba\
+ckend\x01s\0\x0equota-exceeded\0\0\x04\0\x0bstore-error\x03\0\x01\x01h\0\x01p}\x01\
+k\x04\x01j\x01\x05\x01\x02\x01@\x03\x04self\x03\x09namespaces\x03key\x04\0\x06\x04\
+\0\x17[method]transaction.get\x01\x07\x01j\0\x01\x02\x01@\x04\x04self\x03\x09nam\
+espaces\x03key\x04\x05value\x04\0\x08\x04\0\x17[method]transaction.put\x01\x09\x01\
+@\x03\x04self\x03\x09namespaces\x03key\x04\0\x08\x04\0\x1a[method]transaction.de\
+lete\x01\x0a\x01o\x02\x04\x04\x01p\x0b\x01j\x01\x0c\x01\x02\x01@\x05\x04self\x03\
+\x09namespaces\x05start\x04\x03end\x05\x05limity\0\x0d\x04\0\x18[method]transact\
+ion.scan\x01\x0e\x01@\x01\x04self\x03\0\x08\x04\0\x1a[method]transaction.commit\x01\
+\x0f\x01@\x01\x04self\x03\x01\0\x04\0\x1c[method]transaction.rollback\x01\x10\x01\
+i\0\x01j\x01\x11\x01\x02\x01@\0\0\x12\x04\0\x05begin\x01\x13\x03\0\x1bbrenn:proc\
+essor/store@0.1.0\x05\x01\x01B\x04\x01m\x05\x05trace\x05debug\x04info\x04warn\x05\
+error\x04\0\x05level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03lo\
+g\x01\x02\x03\0\x19brenn:processor/log@0.1.0\x05\x02\x01B\x04\x01m\x03\x04info\x07\
+warning\x08critical\x04\0\x08severity\x03\0\0\x01@\x03\x08severity\x01\x05titles\
+\x04bodys\x01\0\x04\0\x05alert\x01\x02\x03\0\x1bbrenn:processor/alert@0.1.0\x05\x03\
+\x01B\x03\x01ks\x01@\x01\x03keys\0\0\x04\0\x03get\x01\x01\x03\0\x1cbrenn:process\
+or/config@0.1.0\x05\x04\x01B\x07\x01q\x06\x0dnot-permitted\0\0\x0cno-connector\0\
+\0\x0finvalid-payload\x01s\0\x0equota-exceeded\0\0\x06broker\x01s\0\x0fbroker-re\
+jected\x01s\0\x04\0\x12mqtt-publish-error\x03\0\0\x01p}\x01ks\x01j\0\x01\x01\x01\
+@\x06\x06clients\x05topics\x07payload\x02\x0ccontent-type\x03\x03qos}\x06retain\x7f\
+\0\x04\x04\0\x0cmqtt-publish\x01\x05\x03\0\x1abrenn:processor/mqtt@0.1.0\x05\x05\
+\x01B\x08\x01q\x06\x0bnot-granted\0\0\x06denied\x01s\0\x0cinvalid-args\x01s\0\x0c\
+rate-limited\0\0\x0bwrong-class\0\0\x08internal\x01s\0\x04\0\x0atool-error\x03\0\
+\0\x01j\x01s\x01\x01\x01@\x02\x04tools\x09args-jsons\0\x02\x04\0\x09call-fast\x01\
+\x03\x01j\0\x01\x01\x01@\x03\x04tools\x09args-jsons\x07call-ids\0\x04\x04\0\x0ac\
+all-async\x01\x05\x03\0\x1bbrenn:processor/tools@0.1.0\x05\x06\x01B\x0b\x01s\x04\
+\0\x0denvelope-json\x03\0\0\x01p\x01\x01r\x04\x04ports\x09envelopes\x02\x08new-f\
+romy\x07droppedy\x04\0\x0bport-window\x03\0\x03\x01p\x04\x01kw\x01r\x02\x05ports\
+\x05\x03now\x06\x04\0\x0aactivation\x03\0\x07\x01q\x02\x12malformed-envelope\x01\
+s\0\x11processing-failed\x01s\0\x04\0\x0dreceive-error\x03\0\x09\x03\0\x1bbrenn:\
+processor/types@0.1.0\x05\x07\x02\x03\0\x07\x0aactivation\x03\0\x0aactivation\x03\
+\0\x08\x02\x03\0\x07\x0dreceive-error\x03\0\x0dreceive-error\x03\0\x0a\x01j\0\x01\
+\x0b\x01@\x01\x01a\x09\0\x0c\x04\0\x07receive\x01\x0d\x04\0\x1fbrenn:processor/p\
+rocessor@0.1.0\x04\0\x0b\x0f\x01\0\x09processor\x03\0\0\0G\x09producers\x01\x0cp\
+rocessed-by\x02\x0dwit-component\x070.251.0\x10wit-bindgen-rust\x060.58.0";
 
 #[inline(never)]
 #[doc(hidden)]

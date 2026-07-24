@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
@@ -28,13 +27,10 @@ use brenn_envelope::{ChannelScheme, MessageEnvelope, Urgency};
 use brenn_queue::{ReplayDecision, Resume};
 
 use crate::access::AppPolicy;
-use crate::messaging::ChannelEntry;
 use crate::messaging::gates::{check_body_size, publish_acl_allows, well_formed_name};
-use crate::messaging::store::RingStore;
 use crate::messaging::store::ring::RetainedMessage;
+use crate::messaging::store::{RingStore, RingStores};
 use crate::messaging::{EPHEMERAL_ADDRESS_PREFIX, ParticipantId};
-use crate::obs::security::DenialKind;
-use crate::token_bucket::{TokenBucket, TokenBucketOutcome};
 
 // ---------------------------------------------------------------------------
 // Sanity caps (memory) and rate-gate tuning
@@ -47,15 +43,6 @@ use crate::token_bucket::{TokenBucket, TokenBucketOutcome};
 /// slow attached receiver may lag before it is charged a typed gap; it is not
 /// an operator knob.
 pub const EPHEMERAL_BROADCAST_CAPACITY: u32 = 256;
-
-/// Per-sender rate-gate burst capacity (tokens available before refill matters).
-pub const EPHEMERAL_SENDER_BURST: u32 = 240;
-
-/// Per-sender rate-gate refill interval.
-pub const EPHEMERAL_SENDER_REFILL_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Per-sender rate-gate sustained refill: 30 tokens (messages) per interval.
-pub const EPHEMERAL_SENDER_REFILL_AMOUNT: u32 = 30;
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -89,18 +76,12 @@ struct EphemeralChannel {
 
 /// Component-owned observability counters, shared via `Arc`.
 struct EphemeralMetrics {
-    /// Per-sender rate-limited (denied) count.
-    rate_limited: Mutex<HashMap<String, u64>>,
     /// Per-`(channel, participant)` overflow-dropped message count, summed from
     /// broadcast `Lagged` events.
     drops: Mutex<HashMap<(String, String), u64>>,
     /// Per-`(channel, participant)` delivery-time ACL denials. Expected to stay
     /// zero (policies are boot-static); nonzero signals a wiring bug.
     delivery_denied: Mutex<HashMap<(String, String), u64>>,
-    /// Per-`(sender, deny_kind)` denied-publish count. The kind is a static
-    /// `deny_kind()` tag, and the sender is the config-resolved principal, so
-    /// the key set is bounded (never keyed by the attacker-controlled address).
-    publish_denied: Mutex<HashMap<(String, String), u64>>,
 }
 
 impl EphemeralMetrics {
@@ -143,9 +124,6 @@ pub struct EphemeralBus {
     max_body_bytes: usize,
     /// Channels keyed by bare name; immutable after boot.
     channels: HashMap<String, EphemeralChannel>,
-    /// Per-sender token buckets, created lazily on first publish. Bounded by the
-    /// config-declared sender set, so no eviction is needed.
-    sender_buckets: Mutex<HashMap<String, TokenBucket>>,
     metrics: Arc<EphemeralMetrics>,
 }
 
@@ -153,94 +131,12 @@ pub struct EphemeralBus {
 // Publish
 // ---------------------------------------------------------------------------
 
-/// Outcome of an `EphemeralBus::publish`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EphemeralPublishResult {
-    /// Published: carries the assigned message id, resolved address, and seq.
-    Ok {
-        message_id: Uuid,
-        address: String,
-        seq: u64,
-    },
-    /// Well-formed `ephemeral:` address that names no declared channel.
-    UnknownChannel(String),
-    /// Address failed shape validation (missing/other prefix, empty name, or
-    /// disallowed characters).
-    MalformedAddress(String),
-    /// Sender app holds no `EphemeralPublish` grant. Produced by the dispatch
-    /// arm (scheme dispatch), never by `EphemeralBus` itself.
-    MissingSender,
-    /// Sender holds the grant but the target channel is not covered by any
-    /// `ephemeral_publish` ACL matcher. Carries the offending address.
-    AclDenied(String),
-    /// Per-sender rate limit exceeded; no message was published.
-    RateLimited,
-    /// Body length `> max_body_bytes`.
-    BodyTooLarge { len: usize, max: usize },
-    /// A durable-only option (`reply_to` / `deliver_after` / `delivery_deadline`)
-    /// was supplied with an `ephemeral:` target. Produced by the dispatch arm.
-    UnsupportedOption { field: &'static str },
-}
-
-impl EphemeralPublishResult {
-    /// Kind tag for the denial arms the bus itself produces; doubles as the
-    /// `publish_denied` counter key and the security-log `kind` field.
-    ///
-    /// `Ok`/`RateLimited` return `None` (`RateLimited` has its own
-    /// `rate_limited` counter and first-occurrence warn); `MissingSender` and
-    /// `UnsupportedOption` also return `None` — neither originates inside the
-    /// bus (both are produced by the dispatch arm), so the bus never counts
-    /// them.
-    pub fn deny_kind(&self) -> Option<DenialKind> {
-        match self {
-            Self::MalformedAddress(_) => Some(DenialKind::MalformedAddress),
-            Self::UnknownChannel(_) => Some(DenialKind::UnknownChannel),
-            Self::AclDenied(_) => Some(DenialKind::AclDenied),
-            Self::BodyTooLarge { .. } => Some(DenialKind::BodyTooLarge),
-            Self::Ok { .. }
-            | Self::RateLimited
-            | Self::MissingSender
-            | Self::UnsupportedOption { .. } => None,
-        }
-    }
-
-    /// Kind tag for every denial that warrants an intercept-level security
-    /// signal — a superset of `deny_kind()` that also covers `MissingSender`.
-    /// `MissingSender` is produced only by the dispatch arm, never inside the
-    /// bus, so it has no `publish_denied` counter; the security log is its
-    /// sole meter and this tag names it there. A caller that signals denials
-    /// derives the log `kind` field from this method so it stays in lockstep
-    /// with the bus counter key (`deny_kind()`).
-    pub fn signal_kind(&self) -> Option<DenialKind> {
-        match self {
-            Self::MissingSender => Some(DenialKind::MissingSender),
-            other => other.deny_kind(),
-        }
-    }
-
-    /// The echoed target address an address-bearing denial arm carries.
-    /// `MissingSender` and `BodyTooLarge` carry none; a caller substitutes the
-    /// original publish target.
-    pub fn denied_address(&self) -> Option<&str> {
-        match self {
-            Self::MalformedAddress(addr) | Self::UnknownChannel(addr) | Self::AclDenied(addr) => {
-                Some(addr)
-            }
-            _ => None,
-        }
-    }
-}
-
 impl EphemeralBus {
-    /// Construct the bus from the resolved `ephemeral:` channel entries. Panics
-    /// on sanity-cap violations — boot-time operator config, fail fast.
-    pub fn new(entries: Vec<ChannelEntry>, source: Arc<str>, max_body_bytes: usize) -> Arc<Self> {
-        Self::with_broadcast_capacity(
-            entries,
-            source,
-            max_body_bytes,
-            EPHEMERAL_BROADCAST_CAPACITY,
-        )
+    /// Construct the bus over the process's non-durable stores, one fan-out per
+    /// transportable (`ephemeral:`) channel. `local:` stores are skipped: a
+    /// confined channel never crosses the process boundary.
+    pub fn new(stores: &RingStores, source: Arc<str>, max_body_bytes: usize) -> Arc<Self> {
+        Self::with_broadcast_capacity(stores, source, max_body_bytes, EPHEMERAL_BROADCAST_CAPACITY)
     }
 
     /// The same bus with a chosen fan-out ring size.
@@ -250,38 +146,26 @@ impl EphemeralBus {
     /// lag-and-drop behaviour can overrun a small ring instead of publishing
     /// hundreds of real messages through the rate gate to overrun the real one.
     pub fn with_broadcast_capacity(
-        entries: Vec<ChannelEntry>,
+        stores: &RingStores,
         source: Arc<str>,
         max_body_bytes: usize,
         broadcast_capacity: u32,
     ) -> Arc<Self> {
-        let mut channels = HashMap::with_capacity(entries.len());
+        let mut channels = HashMap::with_capacity(stores.len());
         // One epoch across every channel of the bus: they are all lost together
-        // on restart.
-        let epoch = Uuid::new_v4();
+        // on restart, so the registry stamps them all alike.
+        let epoch = stores.epoch();
 
-        for entry in entries {
-            assert_eq!(
-                entry.transport_type,
-                ChannelScheme::Ephemeral,
-                "EphemeralBus given non-ephemeral channel {:?}",
-                entry.address,
-            );
-            let name = entry
-                .address
+        for store in stores.iter() {
+            if !store.capabilities().transportable {
+                continue; // confined (`local:`) — no wire to fan out to
+            }
+            let name = store
+                .address()
                 .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
-                .expect("ephemeral entry address carries the ephemeral: prefix")
+                .expect("transportable ring store must carry the ephemeral: prefix")
                 .to_owned();
-            // Retention bounds (unbounded rejected, sanity cap) are the store's
-            // to enforce — it owns the allocation.
-            let store = Arc::new(RingStore::with_epoch(
-                entry.uuid,
-                entry.address.clone(),
-                entry.resolved_channel.retain_depth,
-                epoch,
-            ));
-
-            let address = entry.address.clone();
+            let address = store.address().to_owned();
             // The initial receiver is dropped: a publish with zero attached
             // subscribers is contract-conformant (best-effort), so `tx.send`
             // erroring on no-receivers is expected and ignored at publish time.
@@ -289,7 +173,7 @@ impl EphemeralBus {
             let displaced = channels.insert(
                 name.clone(),
                 EphemeralChannel {
-                    store,
+                    store: Arc::clone(store),
                     address,
                     tx,
                     fan_out_gate: Mutex::new(()),
@@ -307,12 +191,9 @@ impl EphemeralBus {
             source,
             max_body_bytes,
             channels,
-            sender_buckets: Mutex::new(HashMap::new()),
             metrics: Arc::new(EphemeralMetrics {
-                rate_limited: Mutex::new(HashMap::new()),
                 drops: Mutex::new(HashMap::new()),
                 delivery_denied: Mutex::new(HashMap::new()),
-                publish_denied: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -336,17 +217,6 @@ impl EphemeralBus {
             .unwrap_or(0)
     }
 
-    /// Rate-limited (denied) publish count for a sender.
-    pub fn rate_limited_count(&self, sender: &str) -> u64 {
-        *self
-            .metrics
-            .rate_limited
-            .lock()
-            .expect("ephemeral: rate_limited lock poisoned")
-            .get(sender)
-            .unwrap_or(&0)
-    }
-
     /// Overflow-dropped message count for a `(channel, participant)` pair.
     /// `name` is the bare channel name (matching `publish_count`).
     pub fn drop_count(&self, name: &str, participant: &str) -> u64 {
@@ -356,152 +226,6 @@ impl EphemeralBus {
     /// Delivery-time ACL-denial count for a `(channel, participant)` pair.
     pub fn delivery_denied_count(&self, name: &str, participant: &str) -> u64 {
         EphemeralMetrics::get_pair(&self.metrics.delivery_denied, name, participant)
-    }
-
-    /// Denied-publish count for a `(sender, kind)` pair, where `kind` is a
-    /// `EphemeralPublishResult::deny_kind()` tag.
-    pub fn publish_denied_count(&self, sender: &str, kind: &str) -> u64 {
-        EphemeralMetrics::get_pair(&self.metrics.publish_denied, sender, kind)
-    }
-
-    /// Record a denied publish under `(sender, deny_kind)` and return the
-    /// result unchanged. A no-op for non-denial results (`deny_kind() == None`).
-    fn record_denial(
-        &self,
-        sender: &str,
-        result: EphemeralPublishResult,
-    ) -> EphemeralPublishResult {
-        if let Some(kind) = result.deny_kind() {
-            EphemeralMetrics::bump_pair(&self.metrics.publish_denied, sender, kind.as_str(), 1);
-        }
-        result
-    }
-
-    /// Publish a message on an `ephemeral:` channel. The sender arrives already
-    /// resolved (identity + policy). Synchronous: no DB, no await points.
-    ///
-    /// Gate order (validate before consuming a rate token): address shape →
-    /// channel resolves → publish ACL → body size → per-sender rate limit.
-    ///
-    /// Caller invariant: `sender` and `policy` MUST both be derived from the
-    /// same config-resolved principal, never from client-supplied data. `sender`
-    /// becomes the rate-limit key, the envelope `sender` delivered to
-    /// subscribers, and the attribution in logs/counters; a caller pairing one
-    /// principal's identity with another's policy — or deriving the identity
-    /// from client input — defeats rate limiting and forges attribution.
-    ///
-    /// Denial contract: the four denial arms (`MalformedAddress`,
-    /// `UnknownChannel`, `AclDenied`, `BodyTooLarge`) bump the per-`(sender,
-    /// kind)` `publish_denied` counter (read via `publish_denied_count`) before
-    /// returning; they consume no rate token. The bus does NOT log denials: it
-    /// lacks the boundary context to tell an attack from a server bug (the same
-    /// arms are "impossible, panic" for the surface caller). Any caller passing
-    /// an attacker-influenceable address owns boundary-appropriate security
-    /// signaling.
-    pub fn publish(
-        &self,
-        sender: &ParticipantId,
-        policy: &AppPolicy,
-        addr: &str,
-        body: &str,
-        urgency: Urgency,
-    ) -> EphemeralPublishResult {
-        // Gate 1: address shape. Yields the bare channel name.
-        let name = match well_formed_name(addr, ChannelScheme::Ephemeral) {
-            Some(name) => name,
-            None => {
-                return self.record_denial(
-                    sender.as_str(),
-                    EphemeralPublishResult::MalformedAddress(addr.to_string()),
-                );
-            }
-        };
-
-        // Gate 2: channel resolves.
-        let channel = match self.channels.get(name) {
-            Some(c) => c,
-            None => {
-                return self.record_denial(
-                    sender.as_str(),
-                    EphemeralPublishResult::UnknownChannel(addr.to_string()),
-                );
-            }
-        };
-
-        // Gate 3: layer-2 publish ACL (grant is checked inside
-        // `allows_ephemeral_publish`; deny-by-default for direct callers).
-        if !publish_acl_allows(policy, ChannelScheme::Ephemeral, name) {
-            return self.record_denial(
-                sender.as_str(),
-                EphemeralPublishResult::AclDenied(addr.to_string()),
-            );
-        }
-
-        // Gate 4: body size (before the rate gate — a rejected publish consumes
-        // no rate token, mirroring the durable "validate before budget").
-        if let Err(e) = check_body_size(body, self.max_body_bytes) {
-            return self.record_denial(
-                sender.as_str(),
-                EphemeralPublishResult::BodyTooLarge {
-                    len: e.len,
-                    max: e.max,
-                },
-            );
-        }
-
-        // Gate 5: per-sender rate limit.
-        {
-            let mut buckets = self
-                .sender_buckets
-                .lock()
-                .expect("ephemeral: sender_buckets lock poisoned");
-            // Probe borrowed first: after a sender's first publish the bucket
-            // already exists, so the common path avoids allocating an owned key.
-            let outcome = match buckets.get_mut(sender.as_str()) {
-                Some(bucket) => bucket.try_consume(),
-                None => buckets
-                    .entry(sender.as_str().to_owned())
-                    .or_insert_with(|| {
-                        TokenBucket::new(
-                            EPHEMERAL_SENDER_BURST,
-                            EPHEMERAL_SENDER_REFILL_INTERVAL,
-                            EPHEMERAL_SENDER_REFILL_AMOUNT,
-                        )
-                    })
-                    .try_consume(),
-            };
-            drop(buckets);
-            match outcome {
-                TokenBucketOutcome::Granted => {}
-                TokenBucketOutcome::GrantedAfterSuppression { suppressed } => {
-                    warn!(
-                        sender = sender.as_str(),
-                        suppressed, "ephemeral: sender rate limit lifted"
-                    );
-                }
-                TokenBucketOutcome::Denied { first } => {
-                    *self
-                        .metrics
-                        .rate_limited
-                        .lock()
-                        .expect("ephemeral: rate_limited lock poisoned")
-                        .entry(sender.as_str().to_owned())
-                        .or_insert(0) += 1;
-                    if first {
-                        warn!(sender = sender.as_str(), "ephemeral: rate-limiting sender");
-                    }
-                    return EphemeralPublishResult::RateLimited;
-                }
-            }
-        }
-
-        let (message_id, seq) = self.append_and_fan_out(channel, sender, body, urgency, Utc::now());
-
-        EphemeralPublishResult::Ok {
-            message_id,
-            address: channel.address.clone(),
-            seq,
-        }
     }
 
     /// Apply one entry of an activation flush that is **already paid for**.
@@ -569,43 +293,85 @@ impl EphemeralBus {
             );
         }
 
-        self.append_and_fan_out(channel, sender, body, urgency, publish_ts);
+        self.commit(
+            channel,
+            MessageEnvelope {
+                message_id: Uuid::new_v4(),
+                source: self.source.as_ref().into(),
+                channel: channel.address.clone(),
+                sender: sender.as_str().into(),
+                publish_ts,
+                body: body.to_string(),
+                reply_to: None,
+                delivery_deadline: None,
+                deliver_after: None,
+                urgency,
+                envelope_type: ChannelScheme::Ephemeral,
+            },
+        );
     }
 
-    /// The effects half of a publish, shared by the metered and prepaid entry
-    /// points: mint the envelope, then append it to the channel's store (which
-    /// assigns the seq) and broadcast it — the last two atomically under the
-    /// channel's fan-out gate, so a concurrent subscribe sees a message either
-    /// entirely in its replay or entirely on its receiver.
+    /// Commit an already-gated message into a channel's retention and fan it out
+    /// to attached receivers, atomically.
     ///
-    /// Returns `(message_id, seq)`.
-    fn append_and_fan_out(
-        &self,
-        channel: &EphemeralChannel,
-        sender: &ParticipantId,
-        body: &str,
-        urgency: Urgency,
-        publish_ts: DateTime<Utc>,
-    ) -> (Uuid, u64) {
-        // Built outside the fan-out gate: it depends on nothing the gate covers
-        // (seq lives in `EphemeralDelivery`, not the envelope), so the critical
-        // section stays O(1) rather than scaling with body size.
-        let message_id = Uuid::new_v4();
-        let envelope = MessageEnvelope {
-            message_id,
-            source: self.source.as_ref().into(),
-            channel: channel.address.clone(),
-            sender: sender.as_str().into(),
-            publish_ts,
-            body: body.to_string(),
-            reply_to: None,
-            delivery_deadline: None,
-            deliver_after: None,
-            urgency,
-            envelope_type: ChannelScheme::Ephemeral,
-        };
+    /// `name` is the bare channel name; the caller resolved it through the
+    /// directory, so an unknown one is the directory and this bus disagreeing
+    /// about which channels exist.
+    pub fn append_and_fan_out(&self, name: &str, envelope: MessageEnvelope) -> RetainedMessage {
+        let channel = self.channels.get(name).unwrap_or_else(|| {
+            panic!(
+                "ephemeral: channel {name:?} resolved in the directory but is not a channel of \
+                 this bus"
+            )
+        });
+        self.commit(channel, envelope)
+    }
 
-        let seq = {
+    /// Release every message on `name` whose `deliver_after` is due at or before
+    /// `now` into retention, and fan each out to attached receivers — release and
+    /// broadcast held under the same fan-out gate as [`EphemeralBus::commit`], so
+    /// an attaching subscriber sees each released message either entirely in its
+    /// replay or entirely on its receiver. Returns the released count.
+    ///
+    /// `name` is the bare channel name; an unknown one is the dispatcher and this
+    /// bus disagreeing about which channels exist.
+    pub fn release_due_and_fan_out(&self, name: &str, now: DateTime<Utc>) -> usize {
+        let channel = self.channels.get(name).unwrap_or_else(|| {
+            panic!(
+                "ephemeral: channel {name:?} resolved for release but is not a channel of this bus"
+            )
+        });
+        let _gate = channel
+            .fan_out_gate
+            .lock()
+            .expect("ephemeral: channel fan-out gate poisoned");
+        let released = channel.store.release_due(now);
+        let count = released.len();
+        for retained in released {
+            // A released message becomes observable here, so this is where it
+            // counts as a publish — keeping `publish_count` reconcilable with
+            // what subscribers actually receive.
+            channel.publishes.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                channel = %channel.address,
+                sender = %retained.envelope.sender,
+                seq = retained.seq,
+                message_id = %retained.envelope.message_id,
+                "ephemeral deferred release"
+            );
+            // `send` errs only when no receiver is attached; the message is
+            // already retained for a later fresh subscribe.
+            let _ = channel.tx.send(Arc::new(retained));
+        }
+        count
+    }
+
+    /// Append to the channel's store (which assigns the seq) and broadcast, both
+    /// under the channel's fan-out gate, so a concurrent subscribe sees a message
+    /// either entirely in its replay or entirely on its receiver.
+    fn commit(&self, channel: &EphemeralChannel, envelope: MessageEnvelope) -> RetainedMessage {
+        let message_id = envelope.message_id;
+        let retained = {
             let _gate = channel
                 .fan_out_gate
                 .lock()
@@ -614,21 +380,23 @@ impl EphemeralBus {
             // Best-effort fan-out: `send` errs exactly when no receiver is
             // attached, which for a best-effort bus is contract-conformant. The
             // store still retains, so a later fresh subscribe sees this message.
-            let seq = retained.seq;
-            let _ = channel.tx.send(retained);
-            seq
+            let _ = channel.tx.send(Arc::clone(&retained));
+            retained
         };
 
         channel.publishes.fetch_add(1, Ordering::Relaxed);
         debug!(
             channel = %channel.address,
-            sender = sender.as_str(),
-            seq,
+            sender = %retained.envelope.sender,
+            seq = retained.seq,
             %message_id,
             "ephemeral publish"
         );
 
-        (message_id, seq)
+        RetainedMessage {
+            seq: retained.seq,
+            envelope: Arc::clone(&retained.envelope),
+        }
     }
 
     /// Attach a subscriber to an `ephemeral:` channel. Returns the retained-ring
@@ -870,6 +638,7 @@ mod tests {
     use super::*;
     use crate::access::AppCapability;
     use crate::access::acl::ChannelMatcher;
+    use crate::messaging::ChannelEntry;
     use crate::messaging::store::ring::MAX_RING_RETAIN_DEPTH;
     use crate::messaging::testutils::ephemeral_channel_entry;
 
@@ -880,21 +649,40 @@ mod tests {
     }
 
     fn bus_with(entries: Vec<ChannelEntry>, max_body_bytes: usize) -> Arc<EphemeralBus> {
-        EphemeralBus::new(entries, Arc::from(SOURCE), max_body_bytes)
+        EphemeralBus::new(
+            &RingStores::build(&entries),
+            Arc::from(SOURCE),
+            max_body_bytes,
+        )
     }
 
     fn one_channel_bus(max_body_bytes: usize) -> Arc<EphemeralBus> {
         bus_with(vec![entry("protobar", 8)], max_body_bytes)
     }
 
-    fn publisher_policy(channel: &str) -> AppPolicy {
-        let mut p = AppPolicy::with_grants(&[AppCapability::EphemeralPublish]);
-        p.acls.ephemeral_publish = vec![ChannelMatcher::Exact(channel.to_string())];
-        p
-    }
-
     fn pid(slug: &str) -> ParticipantId {
         ParticipantId::for_app(slug, SOURCE)
+    }
+
+    /// Commit one message on a channel, bypassing the publish gates.
+    fn commit_one(bus: &EphemeralBus, name: &str, sender: &ParticipantId, body: &str) -> u64 {
+        bus.append_and_fan_out(
+            name,
+            MessageEnvelope {
+                message_id: Uuid::new_v4(),
+                source: SOURCE.into(),
+                channel: format!("{EPHEMERAL_ADDRESS_PREFIX}{name}"),
+                sender: sender.as_str().into(),
+                publish_ts: Utc::now(),
+                body: body.to_string(),
+                reply_to: None,
+                delivery_deadline: None,
+                deliver_after: None,
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Ephemeral,
+            },
+        )
+        .seq
     }
 
     #[test]
@@ -914,34 +702,21 @@ mod tests {
         assert!(bus.store("nonexistent").is_none());
     }
 
-    /// The bus has no retention of its own — a published message is retained in
+    /// The bus has no retention of its own — a committed message is retained in
     /// the channel's store, under the seq the store assigned.
     #[test]
-    fn publish_retains_in_the_channel_store() {
+    fn commit_retains_in_the_channel_store() {
         let bus = one_channel_bus(1024);
-        let policy = publisher_policy("protobar");
         let sender = pid("pub");
-        let result = bus.publish(
-            &sender,
-            &policy,
-            "ephemeral:protobar",
-            "hi",
-            Urgency::Normal,
-        );
-        let EphemeralPublishResult::Ok {
-            message_id, seq, ..
-        } = result
-        else {
-            panic!("publish rejected: {result:?}");
-        };
+        let seq = commit_one(&bus, "protobar", &sender, "hi");
 
         let store = bus.store("protobar").unwrap();
         let retained = store.retained_tail(10);
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].seq, seq);
-        assert_eq!(retained[0].envelope.message_id, message_id);
         assert_eq!(retained[0].envelope.body, "hi");
         assert_eq!(store.newest_seq(), seq);
+        assert_eq!(bus.publish_count("protobar"), 1);
     }
 
     #[test]
@@ -953,14 +728,9 @@ mod tests {
     #[test]
     fn retain_depth_at_sanity_cap_accepted() {
         // The boundary value (`<=` in the assert) must be accepted: construct at
-        // the cap and confirm a publish succeeds.
+        // the cap and confirm a commit succeeds.
         let bus = bus_with(vec![entry("x", MAX_RING_RETAIN_DEPTH)], 1024);
-        let policy = publisher_policy("x");
-        let sender = pid("pub");
-        assert!(matches!(
-            bus.publish(&sender, &policy, "ephemeral:x", "hi", Urgency::Normal),
-            EphemeralPublishResult::Ok { .. },
-        ));
+        assert_eq!(commit_one(&bus, "x", &pid("pub"), "hi"), 1);
         assert_eq!(bus.publish_count("x"), 1);
     }
 
@@ -970,391 +740,11 @@ mod tests {
         bus_with(vec![entry("x", 8), entry("x", 4)], 1024);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn publish_ok_assigns_dense_ascending_seq() {
-        let bus = one_channel_bus(1024);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-
-        let mut seqs = Vec::new();
-        for _ in 0..5 {
-            match bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "hi",
-                Urgency::Normal,
-            ) {
-                EphemeralPublishResult::Ok {
-                    message_id,
-                    seq,
-                    address,
-                } => {
-                    assert_ne!(message_id, Uuid::nil());
-                    assert_eq!(address, "ephemeral:protobar");
-                    seqs.push(seq);
-                }
-                other => panic!("expected Ok, got {other:?}"),
-            }
-        }
-        assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
-        assert_eq!(bus.publish_count("protobar"), 5);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn malformed_address_rejected() {
-        let bus = one_channel_bus(1024);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        // Wrong scheme, missing prefix, and empty name all fail shape.
-        for addr in ["brenn:protobar", "protobar", "ephemeral:", "ephemeral:a b"] {
-            assert_eq!(
-                bus.publish(&sender, &policy, addr, "hi", Urgency::Normal),
-                EphemeralPublishResult::MalformedAddress(addr.to_string()),
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unknown_channel_rejected() {
-        let bus = one_channel_bus(1024);
-        let policy = publisher_policy("other");
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:other", "hi", Urgency::Normal),
-            EphemeralPublishResult::UnknownChannel("ephemeral:other".to_string()),
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn acl_denied_without_matcher() {
-        let bus = one_channel_bus(1024);
-        // Grant held, but no ephemeral_publish matcher covers the channel.
-        let policy = AppPolicy::with_grants(&[AppCapability::EphemeralPublish]);
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "hi",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::AclDenied("ephemeral:protobar".to_string()),
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn acl_denied_without_grant() {
-        let bus = one_channel_bus(1024);
-        // ACL matcher present but no grant → deny-by-default.
-        let mut policy = AppPolicy::with_grants(&[]);
-        policy.acls.ephemeral_publish = vec![ChannelMatcher::Exact("protobar".to_string())];
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "hi",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::AclDenied("ephemeral:protobar".to_string()),
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn body_too_large_rejected() {
-        let bus = one_channel_bus(4);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "abcde",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::BodyTooLarge { len: 5, max: 4 },
-        );
-        // len == max is allowed.
-        assert!(matches!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "abcd",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::Ok { .. },
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn oversized_body_consumes_no_rate_token() {
-        let bus = one_channel_bus(4);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        // Flood well past the burst with oversized bodies: every one is
-        // BodyTooLarge and none consumes a rate token.
-        for _ in 0..(EPHEMERAL_SENDER_BURST + 10) {
-            assert_eq!(
-                bus.publish(
-                    &sender,
-                    &policy,
-                    "ephemeral:protobar",
-                    "abcde",
-                    Urgency::Normal
-                ),
-                EphemeralPublishResult::BodyTooLarge { len: 5, max: 4 },
-            );
-        }
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 0);
-        // The bucket is still full: a valid publish succeeds.
-        assert!(matches!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "ok",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::Ok { .. },
-        ));
-    }
-
     #[test]
-    fn deny_kind_maps_denial_arms_only() {
-        use DenialKind as K;
-        use EphemeralPublishResult as R;
-        assert_eq!(
-            R::MalformedAddress("x".into()).deny_kind(),
-            Some(K::MalformedAddress)
-        );
-        assert_eq!(
-            R::UnknownChannel("x".into()).deny_kind(),
-            Some(K::UnknownChannel)
-        );
-        assert_eq!(R::AclDenied("x".into()).deny_kind(), Some(K::AclDenied));
-        assert_eq!(
-            R::BodyTooLarge { len: 5, max: 4 }.deny_kind(),
-            Some(K::BodyTooLarge)
-        );
-        // Non-bus-denial results carry no kind.
-        assert_eq!(
-            R::Ok {
-                message_id: Uuid::nil(),
-                address: "ephemeral:x".into(),
-                seq: 1
-            }
-            .deny_kind(),
-            None
-        );
-        assert_eq!(R::RateLimited.deny_kind(), None);
-        assert_eq!(R::MissingSender.deny_kind(), None);
-        assert_eq!(R::UnsupportedOption { field: "reply_to" }.deny_kind(), None);
-    }
-
-    #[test]
-    fn signal_kind_supersets_deny_kind_with_missing_sender() {
-        use DenialKind as K;
-        use EphemeralPublishResult as R;
-        // The four bus-produced arms share their tag with `deny_kind()`.
-        assert_eq!(
-            R::MalformedAddress("x".into()).signal_kind(),
-            Some(K::MalformedAddress)
-        );
-        assert_eq!(
-            R::UnknownChannel("x".into()).signal_kind(),
-            Some(K::UnknownChannel)
-        );
-        assert_eq!(R::AclDenied("x".into()).signal_kind(), Some(K::AclDenied));
-        assert_eq!(
-            R::BodyTooLarge { len: 5, max: 4 }.signal_kind(),
-            Some(K::BodyTooLarge)
-        );
-        // `MissingSender` gets a signal tag even though the bus never counts it.
-        assert_eq!(R::MissingSender.signal_kind(), Some(K::MissingSender));
-        // No-signal results stay `None`.
-        assert_eq!(R::RateLimited.signal_kind(), None);
-        assert_eq!(
-            R::UnsupportedOption { field: "reply_to" }.signal_kind(),
-            None
-        );
-        assert_eq!(
-            R::Ok {
-                message_id: Uuid::nil(),
-                address: "ephemeral:x".into(),
-                seq: 1
-            }
-            .signal_kind(),
-            None
-        );
-    }
-
-    #[test]
-    fn denied_address_echoes_only_address_bearing_arms() {
-        use EphemeralPublishResult as R;
-        assert_eq!(R::UnknownChannel("a".into()).denied_address(), Some("a"));
-        assert_eq!(R::MalformedAddress("b".into()).denied_address(), Some("b"));
-        assert_eq!(R::AclDenied("c".into()).denied_address(), Some("c"));
-        assert_eq!(R::MissingSender.denied_address(), None);
-        assert_eq!(R::BodyTooLarge { len: 5, max: 4 }.denied_address(), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn malformed_address_bumps_denied_counter_no_rate_token() {
-        let bus = one_channel_bus(1024);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:", "hi", Urgency::Normal),
-            EphemeralPublishResult::MalformedAddress("ephemeral:".to_string()),
-        );
-        assert_eq!(
-            bus.publish_denied_count(sender.as_str(), "malformed_address"),
-            1
-        );
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unknown_channel_bumps_denied_counter_no_rate_token() {
-        let bus = one_channel_bus(1024);
-        let policy = publisher_policy("other");
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:other", "hi", Urgency::Normal),
-            EphemeralPublishResult::UnknownChannel("ephemeral:other".to_string()),
-        );
-        assert_eq!(
-            bus.publish_denied_count(sender.as_str(), "unknown_channel"),
-            1
-        );
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn acl_denied_bumps_denied_counter_no_rate_token() {
-        let bus = one_channel_bus(1024);
-        // Grant held, but no matcher covers the channel.
-        let policy = AppPolicy::with_grants(&[AppCapability::EphemeralPublish]);
-        let sender = pid("pub");
-        assert_eq!(
-            bus.publish(
-                &sender,
-                &policy,
-                "ephemeral:protobar",
-                "hi",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::AclDenied("ephemeral:protobar".to_string()),
-        );
-        assert_eq!(bus.publish_denied_count(sender.as_str(), "acl_denied"), 1);
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn body_too_large_bumps_denied_counter_no_rate_token() {
-        let bus = one_channel_bus(4);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        for i in 1..=(EPHEMERAL_SENDER_BURST + 10) {
-            assert_eq!(
-                bus.publish(
-                    &sender,
-                    &policy,
-                    "ephemeral:protobar",
-                    "abcde",
-                    Urgency::Normal
-                ),
-                EphemeralPublishResult::BodyTooLarge { len: 5, max: 4 },
-            );
-            // Every oversized publish bumps the denied counter (unbounded by the
-            // rate gate) and never consumes a rate token.
-            assert_eq!(
-                bus.publish_denied_count(sender.as_str(), "body_too_large"),
-                i as u64
-            );
-        }
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ok_and_rate_limited_leave_denied_untouched() {
-        let bus = bus_with(vec![entry("protobar", 0)], 1024);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-        // A successful publish bumps no denied counter.
-        assert!(matches!(
-            bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-            EphemeralPublishResult::Ok { .. },
-        ));
-        // Exhaust the burst, then drive one RateLimited.
-        for _ in 1..EPHEMERAL_SENDER_BURST {
-            let _ = bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal);
-        }
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-            EphemeralPublishResult::RateLimited,
-        );
-        // RateLimited bumps only `rate_limited`, never `publish_denied`.
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 1);
-        for kind in [
-            "malformed_address",
-            "unknown_channel",
-            "acl_denied",
-            "body_too_large",
-        ] {
-            assert_eq!(bus.publish_denied_count(sender.as_str(), kind), 0);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn rate_gate_floods_then_refills() {
-        // retain_depth 0 keeps memory flat under the flood; capacity is
-        // irrelevant with no attached receivers (a zero-subscriber `send`
-        // buffers nothing).
-        let bus = bus_with(vec![entry("protobar", 0)], 1024);
-        let policy = publisher_policy("protobar");
-        let sender = pid("pub");
-
-        // Exhaust the burst.
-        for _ in 0..EPHEMERAL_SENDER_BURST {
-            assert!(matches!(
-                bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-                EphemeralPublishResult::Ok { .. },
-            ));
-        }
-        // Next is denied.
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-            EphemeralPublishResult::RateLimited,
-        );
-        assert_eq!(bus.rate_limited_count(sender.as_str()), 1);
-
-        // After a whole refill interval, `refill_amount` tokens are back.
-        tokio::time::advance(EPHEMERAL_SENDER_REFILL_INTERVAL).await;
-        for _ in 0..EPHEMERAL_SENDER_REFILL_AMOUNT {
-            assert!(matches!(
-                bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-                EphemeralPublishResult::Ok { .. },
-            ));
-        }
-        assert_eq!(
-            bus.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal),
-            EphemeralPublishResult::RateLimited,
-        );
-    }
-
-    #[test]
-    fn concurrent_publishers_get_dense_unique_seqs() {
+    fn concurrent_committers_get_dense_unique_seqs() {
         // Real OS-thread contention on one channel: the seq-assignment /
         // ring-append / broadcast-send critical section must stay atomic, so the
         // union of all assigned seqs is exactly `1..=N` with no gaps or dupes.
-        // Each thread uses a distinct sender so PER_THREAD stays under the
-        // per-sender burst (no rate-limit denials during the test window).
         const THREADS: u64 = 4;
         const PER_THREAD: u64 = 200;
         let bus = bus_with(vec![entry("protobar", 8)], 1024);
@@ -1363,22 +753,10 @@ mod tests {
             .map(|t| {
                 let bus = Arc::clone(&bus);
                 std::thread::spawn(move || {
-                    let policy = publisher_policy("protobar");
                     let sender = pid(&format!("pub{t}"));
-                    let mut seqs = Vec::with_capacity(PER_THREAD as usize);
-                    for _ in 0..PER_THREAD {
-                        match bus.publish(
-                            &sender,
-                            &policy,
-                            "ephemeral:protobar",
-                            "x",
-                            Urgency::Normal,
-                        ) {
-                            EphemeralPublishResult::Ok { seq, .. } => seqs.push(seq),
-                            other => panic!("expected Ok, got {other:?}"),
-                        }
-                    }
-                    seqs
+                    (0..PER_THREAD)
+                        .map(|_| commit_one(&bus, "protobar", &sender, "x"))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -1393,47 +771,11 @@ mod tests {
         assert_eq!(bus.publish_count("protobar"), THREADS * PER_THREAD);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn rate_gate_is_per_sender() {
-        let bus = bus_with(vec![entry("protobar", 0)], 1024);
-        let policy = publisher_policy("protobar");
-        let sender_a = pid("a");
-        let sender_b = pid("b");
-
-        // Exhaust A.
-        for _ in 0..EPHEMERAL_SENDER_BURST {
-            assert!(matches!(
-                bus.publish(
-                    &sender_a,
-                    &policy,
-                    "ephemeral:protobar",
-                    "x",
-                    Urgency::Normal
-                ),
-                EphemeralPublishResult::Ok { .. },
-            ));
-        }
-        assert_eq!(
-            bus.publish(
-                &sender_a,
-                &policy,
-                "ephemeral:protobar",
-                "x",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::RateLimited,
-        );
-        // B has its own full bucket.
-        assert!(matches!(
-            bus.publish(
-                &sender_b,
-                &policy,
-                "ephemeral:protobar",
-                "x",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::Ok { .. },
-        ));
+    #[test]
+    #[should_panic(expected = "is not a channel of this bus")]
+    fn committing_to_an_unknown_channel_panics() {
+        let bus = one_channel_bus(1024);
+        commit_one(&bus, "nonexistent", &pid("pub"), "x");
     }
 
     // --- Subscribe / attach / detach ---
@@ -1444,13 +786,10 @@ mod tests {
         Arc::new(p)
     }
 
-    /// Publish `n` messages, panicking on any non-`Ok`.
-    fn publish_n(bus: &EphemeralBus, sender: &ParticipantId, policy: &AppPolicy, n: usize) {
+    /// Commit `n` messages on `protobar`.
+    fn publish_n(bus: &EphemeralBus, sender: &ParticipantId, n: usize) {
         for _ in 0..n {
-            match bus.publish(sender, policy, "ephemeral:protobar", "x", Urgency::Normal) {
-                EphemeralPublishResult::Ok { .. } => {}
-                other => panic!("expected Ok, got {other:?}"),
-            }
+            commit_one(bus, "protobar", sender, "x");
         }
     }
 
@@ -1503,7 +842,7 @@ mod tests {
         // retain_depth 8 ≥ 5 published: the whole history replays, seq ascending.
         let bus = one_channel_bus(1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
+        publish_n(&bus, &sender, 5);
 
         let sub = bus
             .subscribe(
@@ -1522,7 +861,7 @@ mod tests {
     async fn fresh_retain_depth_zero_replays_nothing() {
         let bus = bus_with(vec![entry("protobar", 0)], 1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 3);
+        publish_n(&bus, &sender, 3);
 
         let sub = bus
             .subscribe(
@@ -1540,7 +879,7 @@ mod tests {
     async fn fresh_retain_depth_one_replays_only_newest() {
         let bus = bus_with(vec![entry("protobar", 1)], 1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 4);
+        publish_n(&bus, &sender, 4);
 
         let sub = bus
             .subscribe(
@@ -1558,7 +897,7 @@ mod tests {
     async fn resume_exact_replays_only_after_last_seen() {
         let bus = one_channel_bus(1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
+        publish_n(&bus, &sender, 5);
 
         let resume = Some(EphemeralResume {
             epoch: bus.epoch(),
@@ -1581,7 +920,7 @@ mod tests {
     async fn resume_up_to_date_replays_nothing() {
         let bus = one_channel_bus(1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
+        publish_n(&bus, &sender, 5);
 
         let resume = Some(EphemeralResume {
             epoch: bus.epoch(),
@@ -1605,7 +944,7 @@ mod tests {
         // (2..=3) predates the ring (holds 4,5) → gap + full ring.
         let bus = bus_with(vec![entry("protobar", 2)], 1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
+        publish_n(&bus, &sender, 5);
 
         let resume = Some(EphemeralResume {
             epoch: bus.epoch(),
@@ -1628,7 +967,7 @@ mod tests {
     async fn resume_epoch_changed_gaps() {
         let bus = one_channel_bus(1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 3);
+        publish_n(&bus, &sender, 3);
 
         // A different epoch (as if from a prior boot / other instance).
         let resume = Some(EphemeralResume {
@@ -1652,7 +991,7 @@ mod tests {
     async fn resume_ahead_gaps() {
         let bus = one_channel_bus(1024);
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 3);
+        publish_n(&bus, &sender, 3);
 
         let resume = Some(EphemeralResume {
             epoch: bus.epoch(),
@@ -1687,16 +1026,7 @@ mod tests {
         let mut receiver = sub.receiver;
 
         let sender = pid("pub");
-        assert!(matches!(
-            bus.publish(
-                &sender,
-                &publisher_policy("protobar"),
-                "ephemeral:protobar",
-                "hello",
-                Urgency::Normal
-            ),
-            EphemeralPublishResult::Ok { seq: 1, .. },
-        ));
+        assert_eq!(commit_one(&bus, "protobar", &sender, "hello"), 1);
 
         match receiver.recv().await {
             Some(EphemeralEvent::Delivery(d)) => {
@@ -1734,7 +1064,7 @@ mod tests {
         }
 
         let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), MSGS as usize);
+        publish_n(&bus, &sender, MSGS as usize);
 
         for mut receiver in receivers {
             let mut seqs = Vec::new();
@@ -1757,7 +1087,7 @@ mod tests {
         const OVERSHOOT: u64 = 3;
         let flood = CAPACITY as u64 + OVERSHOOT;
         let bus = EphemeralBus::with_broadcast_capacity(
-            vec![entry("protobar", 0)],
+            &RingStores::build(&[entry("protobar", 0)]),
             Arc::from(SOURCE),
             1024,
             CAPACITY,
@@ -1773,12 +1103,7 @@ mod tests {
             .expect("subscribe")
             .receiver;
 
-        publish_n(
-            &bus,
-            &pid("pub"),
-            &publisher_policy("protobar"),
-            flood as usize,
-        );
+        publish_n(&bus, &pid("pub"), flood as usize);
 
         // First recv surfaces the lag as an exact drop count.
         match receiver.recv().await {
@@ -1805,10 +1130,8 @@ mod tests {
         // exercise the belt-and-suspenders re-check branch that boot-static
         // policies cannot reach through `subscribe`.
         let metrics = Arc::new(EphemeralMetrics {
-            rate_limited: Mutex::new(HashMap::new()),
             drops: Mutex::new(HashMap::new()),
             delivery_denied: Mutex::new(HashMap::new()),
-            publish_denied: Mutex::new(HashMap::new()),
         });
         let (tx, rx) = broadcast::channel(4);
         let subscriber = pid("s");
@@ -1856,25 +1179,78 @@ mod tests {
         })
     }
 
+    /// A message parked on a channel's store is released and fanned out to an
+    /// attached receiver by `release_due_and_fan_out`, and only once its release
+    /// time is reached.
+    #[tokio::test]
+    async fn release_due_and_fan_out_delivers_released_messages_live() {
+        let bus = one_channel_bus(1024);
+        let mut receiver = bus
+            .subscribe(
+                pid("s"),
+                subscriber_policy("protobar"),
+                "ephemeral:protobar",
+                None,
+            )
+            .expect("subscribe")
+            .receiver;
+
+        let store = bus.store("protobar").unwrap();
+        let base = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let release_at = base + chrono::Duration::seconds(30);
+        store
+            .park(
+                MessageEnvelope {
+                    message_id: Uuid::new_v4(),
+                    source: SOURCE.into(),
+                    channel: "ephemeral:protobar".into(),
+                    sender: "app:pub@test-source".into(),
+                    publish_ts: base,
+                    body: "later".to_string(),
+                    reply_to: None,
+                    delivery_deadline: None,
+                    deliver_after: None,
+                    urgency: Urgency::Normal,
+                    envelope_type: ChannelScheme::Ephemeral,
+                },
+                release_at,
+            )
+            .expect("park");
+
+        // Not due — parked message is not yet observable, so not counted.
+        assert_eq!(
+            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(15)),
+            0
+        );
+        assert!(store.retained_tail(10).is_empty());
+        assert_eq!(bus.publish_count("protobar"), 0);
+
+        // Due — released and now counted as a publish.
+        assert_eq!(
+            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(45)),
+            1
+        );
+        assert_eq!(store.retained_tail(10).len(), 1);
+        assert_eq!(bus.publish_count("protobar"), 1);
+        match receiver.recv().await {
+            Some(EphemeralEvent::Delivery(d)) => assert_eq!(d.envelope.body, "later"),
+            other => panic!("expected the released message, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn attach_boundary_no_loss_no_duplication() {
         // A publisher thread races an attach: every seq in 1..=N appears exactly
         // once across (replay ∪ live) — the atomicity guarantee. retain_depth and
-        // capacity both exceed N so nothing is evicted or overflowed, and N stays
-        // under the per-sender burst so no publish is rate-limited.
+        // capacity both exceed N so nothing is evicted or overflowed.
         const N: u64 = 200;
         let bus = bus_with(vec![entry("protobar", 256)], 1024);
 
         let bus_pub = Arc::clone(&bus);
         let handle = std::thread::spawn(move || {
             let sender = pid("pub");
-            let policy = publisher_policy("protobar");
             for _ in 0..N {
-                match bus_pub.publish(&sender, &policy, "ephemeral:protobar", "x", Urgency::Normal)
-                {
-                    EphemeralPublishResult::Ok { .. } => {}
-                    other => panic!("publish failed: {other:?}"),
-                }
+                commit_one(&bus_pub, "protobar", &sender, "x");
                 std::thread::yield_now();
             }
         });

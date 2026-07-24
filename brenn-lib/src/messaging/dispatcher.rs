@@ -353,7 +353,8 @@ async fn dispatcher_loop(
 
     let mut fired_wakes = false;
     loop {
-        // Compute sleep target: min(earliest_pending_release, earliest_pending_deadline).
+        // Compute sleep target: the earliest of the durable pending-push release,
+        // the durable deadline, and the non-durable (ring) deferred release.
         let (next_release, next_deadline) = {
             let conn = db.lock().await;
             (
@@ -361,12 +362,14 @@ async fn dispatcher_loop(
                 earliest_pending_deadline(&conn),
             )
         };
-        let next_due = match (next_release, next_deadline) {
-            (Some(r), Some(d)) => Some(r.min(d)),
-            (Some(r), None) => Some(r),
-            (None, Some(d)) => Some(d),
-            (None, None) => None,
-        };
+        let next_due = [
+            next_release,
+            next_deadline,
+            messenger.earliest_ring_release(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let sleep_dur = match next_due {
             Some(dt) => {
                 let now = Utc::now();
@@ -409,7 +412,12 @@ async fn dispatcher_loop(
             register_released_pushes(&messenger, &db, &released_ids).await;
         }
 
-        // Load all currently-dispatchable rows (global scan, design §2.3 D-b).
+        let ring_released = messenger.release_due_ring_messages(now);
+        if ring_released > 0 {
+            tracing::debug!(ring_released, "dispatcher released ring-parked messages");
+        }
+
+        // Load all currently-dispatchable rows.
         // Predicate: delivered_at IS NULL AND release_after IS NULL AND
         //   (wake_kind='immediate' OR (delivery_deadline IS NOT NULL AND deadline <= now))
         let due_rows = {
@@ -864,6 +872,13 @@ pub async fn run_deliver_after_pass(
     delivered
 }
 
+/// Test-only helper: release every ring-parked message due at `Utc::now()`,
+/// returning the released count.
+#[cfg(any(test, feature = "testutils"))]
+pub fn run_ring_release_pass(messenger: &Arc<Messenger>) -> usize {
+    messenger.release_due_ring_messages(Utc::now())
+}
+
 /// Test-only helper: do one pass of the deadline scan synchronously.
 ///
 /// Mirrors the production `dispatcher_loop` body for deadline rows: for each
@@ -1025,6 +1040,7 @@ mod tests {
             address: canonical_address("test"),
             description: None,
             resolved_channel: crate::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: crate::messaging::config::Depth::Unbounded,
                 retain_depth: crate::messaging::config::Depth::Unbounded,
                 standing_retain_depth: crate::messaging::config::Depth::Unbounded,
@@ -1218,6 +1234,7 @@ mod tests {
             address: canonical_address("test"),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Bounded(push_depth),
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -1269,6 +1286,7 @@ mod tests {
             address: canonical_address("test"),
             description: None,
             resolved_channel: ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Bounded(push_depth),
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -1876,6 +1894,7 @@ mod tests {
             address: canonical_address("wasm-deliver-after-ch"),
             description: None,
             resolved_channel: crate::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,

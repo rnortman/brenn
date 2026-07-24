@@ -168,6 +168,7 @@ async fn err_outcome_acks_push_row_at_activation_start() {
         address: channel_addr.clone(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,
@@ -479,5 +480,73 @@ async fn chaining_wake_dispatch_row_fires_eager_wake_for_downstream_subscriber()
         "dispatch_row must call spawn_eager_wake for the downstream WASM subscriber {:?}; \
          got woken={woken:?}",
         out_sub.as_str()
+    );
+}
+
+/// `publish_deferred` end-to-end: the guest computes an absolute
+/// `deliver_after` from the host-stamped `now`, and the message parks rather
+/// than committing immediately. A parked row with a future release time proves
+/// the host stamp was live (the guest traps on a missing `now`).
+#[tokio::test]
+async fn guest_publish_deferred_parks_with_a_host_stamped_now() {
+    let slug = "e2e-defer";
+    let out_slug = "e2e-defer-out-sub";
+    let (messenger, in_entry, _out_entry, wasm_sub, out_sub, cfg, _alert_handle, _db) =
+        build_two_channel_setup(slug, out_slug).await;
+
+    let wh_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__defer__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    let wh_body = serde_json::to_string(&wh_env).unwrap();
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &wh_body,
+        ChannelScheme::Webhook,
+    )
+    .await;
+
+    let before = Utc::now();
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let in_rows_after = messenger.load_pending_pushes(&wasm_sub).await;
+    assert!(in_rows_after.is_empty(), "WASM input row must be delivered");
+
+    {
+        let conn = messenger.db().lock().await;
+        let (body, deliver_after): (String, Option<String>) = conn
+            .query_row(
+                "SELECT m.body, m.deliver_after \
+                 FROM messaging_messages m \
+                 JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+                 WHERE c.address = 'brenn:e2e-out' \
+                 ORDER BY m.publish_ts_ns DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the deferred self-publish produced a parked message row");
+        assert_eq!(body, "deferred-payload");
+        let da = deliver_after.expect("a parked message row carries deliver_after");
+        let parsed = chrono::DateTime::parse_from_rfc3339(&da)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| panic!("deliver_after {da:?} is not a parseable timestamp"));
+        assert!(
+            parsed > before,
+            "deliver_after {parsed} must be after drain start {before} — proves the guest \
+             computed it from a real host-stamped now",
+        );
+    }
+
+    let out_rows = messenger.load_pending_pushes(&out_sub).await;
+    assert!(
+        out_rows.is_empty(),
+        "a parked deferred publish delivers nothing before its release time",
     );
 }

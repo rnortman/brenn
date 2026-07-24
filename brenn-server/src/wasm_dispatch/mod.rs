@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
+
 use brenn_lib::messaging::config::{ActivationPacing, WasmInputPort};
 use brenn_lib::messaging::{Messenger, ParticipantId, Urgency, WasmBatchFailure, WasmPublish};
 use brenn_lib::obs::alerting::{AlertDispatcher, AlertSeverity};
@@ -432,7 +434,13 @@ pub(in crate::wasm_dispatch) async fn drain_step(
         "drain_step: all_push_ids empty — snapshot Some but no triggering rows"
     );
 
-    let activation = ProcessorActivation { ports };
+    // A guest has no clock; it computes deliver_after from this value.
+    let now_ms = u64::try_from(Utc::now().timestamp_millis())
+        .expect("system clock is before the Unix epoch");
+    let activation = ProcessorActivation {
+        ports,
+        now: Some(now_ms),
+    };
 
     // Step 3 (ack-at-activation-start): mark all push rows across all triggering ports
     // delivered BEFORE the guest executes. At-most-once; crash between here and guest
@@ -486,6 +494,17 @@ pub(in crate::wasm_dispatch) async fn drain_step(
                         body: &p.payload,
                         urgency: processor_urgency_to_messaging(p.urgency),
                         reply_to: p.reply_to.as_deref(),
+                        // Representability was validated at buffer time
+                        // (`do_publish`), where the guest still held the error
+                        // channel, so a non-representable value here is a host
+                        // invariant violation, not guest input.
+                        deliver_after: p.deliver_after.map(|ms| {
+                            DateTime::<Utc>::from_timestamp_millis(
+                                i64::try_from(ms)
+                                    .expect("deliver_after was range-validated at buffer time"),
+                            )
+                            .expect("deliver_after was range-validated at buffer time")
+                        }),
                     })
                     .collect();
                 cfg.messenger

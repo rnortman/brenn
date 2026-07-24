@@ -174,6 +174,11 @@ impl RingStore {
         &self.address
     }
 
+    /// The channel's capability set, resolved once at construction.
+    pub fn capabilities(&self) -> ChannelCapabilities {
+        self.capabilities
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, RingState> {
         self.state
             .lock()

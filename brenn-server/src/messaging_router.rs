@@ -893,6 +893,7 @@ mod tests {
 
         let bare = channel_addr.strip_prefix("brenn:").expect("brenn: address");
         let raw = ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(Uuid::new_v4().to_string()),
             address: bare.to_string(),
             description: None,

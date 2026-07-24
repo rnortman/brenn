@@ -107,12 +107,20 @@ pub trait Processor {
 /// (`new_from == envelopes.len()`).
 pub struct Activation {
     windows: Vec<PortWindow>,
+    now: Option<u64>,
 }
 
 impl Activation {
     /// Iterate over all port windows in config order.
     pub fn port_windows(&self) -> impl Iterator<Item = &PortWindow> {
         self.windows.iter()
+    }
+
+    /// The host's wall clock at drain, epoch milliseconds UTC. Use it to compute
+    /// an absolute `deliver_after` for [`publish_deferred`] without holding a
+    /// clock. `None` when the host exposes no UTC clock (the surface kernel).
+    pub fn now(&self) -> Option<u64> {
+        self.now
     }
 }
 
@@ -199,7 +207,10 @@ pub fn build_activation(raw: bindings::Activation) -> Result<Activation, Error> 
             new_from,
         });
     }
-    Ok(Activation { windows })
+    Ok(Activation {
+        windows,
+        now: raw.now,
+    })
 }
 
 /// Export glue macro: implements the WIT `Guest` trait for a shim that
@@ -299,6 +310,20 @@ pub fn publish_json<T: serde::Serialize>(port: &str, value: &T) -> Result<(), Er
 pub fn publish_with_urgency(port: &str, payload: &str, urgency: Urgency) -> Result<(), Error> {
     let wit_urgency = urgency_to_wit(urgency);
     bindings::brenn::processor::ports::publish_with_urgency(port, payload, wit_urgency)
+        .map_err(|e| publish_error(port, e))
+}
+
+/// Buffer a message on the named output port to become observable only at
+/// `deliver_after` (epoch milliseconds UTC). A `deliver_after` at or before the
+/// activation's `now` publishes immediately. This is the timer idiom: schedule
+/// a message to yourself at a future instant, most often to wake yourself again.
+///
+/// **Requires grant:** `"ports"` in `[[wasm_consumer]]` grants.
+///
+/// Compute `deliver_after` from [`Activation::now`] plus your delay; a guest has
+/// no clock of its own.
+pub fn publish_deferred(port: &str, payload: &str, deliver_after: u64) -> Result<(), Error> {
+    bindings::brenn::processor::ports::publish_deferred(port, payload, deliver_after)
         .map_err(|e| publish_error(port, e))
 }
 

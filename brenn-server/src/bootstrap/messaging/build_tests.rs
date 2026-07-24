@@ -344,6 +344,7 @@ fn webhook_channel_and_directory(
         address: address.clone(),
         description: None,
         resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
             push_depth: Depth::Unbounded,
             retain_depth: Depth::Unbounded,
             standing_retain_depth: Depth::Unbounded,
@@ -692,6 +693,7 @@ async fn build_messaging_reconstructs_runtime_created_mqtt_channel() {
             description: None,
             transport_type: ChannelScheme::Mqtt,
             resolved_channel: brenn_lib::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -821,6 +823,7 @@ async fn build_messaging_does_not_reconstruct_orphan_channel() {
             description: None,
             transport_type: ChannelScheme::Mqtt,
             resolved_channel: brenn_lib::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -920,6 +923,7 @@ async fn build_messaging_revokes_then_resumes_dynamic_mqtt_subscription_across_r
             description: None,
             transport_type: ChannelScheme::Mqtt,
             resolved_channel: brenn_lib::messaging::config::ResolvedChannel {
+                send_rate: Default::default(),
                 push_depth: Depth::Unbounded,
                 retain_depth: Depth::Unbounded,
                 standing_retain_depth: Depth::Unbounded,
@@ -1066,6 +1070,7 @@ fn config_with_one_brenn_channel(address: &str) -> (brenn_lib::config::BrennConf
     let uuid = uuid::Uuid::new_v4();
     let config = brenn_lib::config::BrennConfig {
         channels: vec![ChannelConfigRaw {
+            send_rate: None,
             uuid: Some(uuid.to_string()),
             address: address.to_string(),
             description: None,
@@ -1227,6 +1232,7 @@ async fn build_messaging_panics_on_static_wasm_sub_without_covering_policy() {
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1292,6 +1298,7 @@ async fn build_messaging_panics_on_wasm_mqtt_matcher_undeclared_client() {
         grants: vec![WasmGrant::Mqtt],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
         }],
@@ -1361,6 +1368,7 @@ async fn build_messaging_panics_on_wasm_mqtt_publish_acl_without_mqtt_grant() {
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
         }],
@@ -1429,6 +1437,7 @@ async fn build_messaging_panics_on_static_wasm_sub_channel_outside_subscribe_acl
         // a different channel, so allows_channel_access("brenn:secret-channel") is false.
         subscribe_acl: vec![ChannelMatcherRaw::Exact("allowed-channel".to_string())],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1495,6 +1504,7 @@ async fn build_messaging_accepts_static_wasm_sub_with_covering_subscribe_acl() {
         grants: vec![],
         subscribe_acl: vec![ChannelMatcherRaw::Exact(subscribed.to_string())],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1599,6 +1609,7 @@ async fn build_messaging_panics_on_wasm_mqtt_subscribe_matcher_undeclared_client
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
             client: "home".to_string(),
@@ -1660,6 +1671,7 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
         publish_acl: vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
             "wasm-demo-out".to_string(),
         )],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![brenn_lib::access::raw::WebhookMatcherRaw {
@@ -1745,6 +1757,7 @@ async fn build_messaging_panics_on_wasm_webhook_sub_without_covering_acl() {
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         // Empty webhook_acl ⇒ no Webhook grant ⇒ allows_webhook_delivery is false.
@@ -1826,6 +1839,7 @@ async fn build_messaging_accepts_wasm_mqtt_sub_with_covering_acl() {
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
             client: "home".to_string(),
@@ -1929,6 +1943,7 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
         grants: vec![],
         subscribe_acl: vec![],
         publish_acl: vec![],
+        ephemeral_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         // Empty mqtt_subscribe_acl ⇒ no MqttSubscribe grant ⇒ delivery denied.
         mqtt_subscribe_acl: vec![],
@@ -1987,6 +2002,7 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
 
     let config = BrennConfig {
         channels: vec![ChannelConfigRaw {
+            send_rate: None,
             uuid: None,
             address: "ephemeral:protobar-demo".to_string(),
             description: None,
@@ -2047,43 +2063,23 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
         "ephemeral:protobar-demo"
     );
 
-    // Prove the config-resolved channel is actually wired into the
-    // Messenger's `EphemeralBus` — not just present in the intermediate
-    // `nondurable_channels` vec. A publish must resolve the channel; the
-    // empty `Messenger::new` default bus would return `UnknownChannel`.
-    use brenn_lib::access::acl::ChannelMatcher;
-    use brenn_lib::access::{AppCapability, AppPolicy};
-    use brenn_lib::messaging::{EphemeralPublishResult, ParticipantId, Urgency};
-
+    // Prove the config-resolved channel is actually wired into the Messenger's
+    // `EphemeralBus` — not just present in the intermediate
+    // `nondurable_channels` vec. The empty `Messenger::new` default bus carries
+    // no channel at all, so a resolvable store here is the wiring.
     let bus = result.messenger.as_ref().unwrap().ephemeral_bus();
-    let mut policy = AppPolicy::default();
-    policy.grants.insert(AppCapability::EphemeralPublish);
-    policy.acls.ephemeral_publish = vec![ChannelMatcher::Exact("protobar-demo".to_string())];
-    let sender = ParticipantId::for_app("deskbar", "brenn://test");
-    let outcome = bus.publish(
-        &sender,
-        &policy,
-        "ephemeral:protobar-demo",
-        "hi",
-        Urgency::Normal,
-    );
-    assert!(
-        matches!(outcome, EphemeralPublishResult::Ok { .. }),
-        "config-resolved ephemeral channel must be wired into the Messenger's \
-             bus; got {outcome:?}"
-    );
-    assert_eq!(bus.publish_count("protobar-demo"), 1);
+    let store = bus
+        .store("protobar-demo")
+        .expect("config-resolved ephemeral channel must be wired into the Messenger's bus");
+    assert_eq!(store.address(), "ephemeral:protobar-demo");
+    assert_eq!(store.epoch(), bus.epoch());
 }
 
-/// A backend `local:` `[[channel]]` block resolves and validates like any other
-/// non-durable channel, and stops there: it carries no store, no bus, and no
-/// participant, so nothing can publish to it or subscribe to it yet.
-///
-/// This pins the deliberate intermediate state rather than the end state. When
-/// `local:` gets its store, this is the test that changes — the assertion that
-/// the address is unknown to the bus is the one that must flip.
+/// Every non-durable `[[channel]]` block joins the one directory and gets one
+/// retention store. A `local:` channel additionally gets no wire fan-out: it is
+/// confined to this process, so the ephemeral bus does not carry it.
 #[tokio::test]
-async fn build_messaging_resolves_local_channels_without_wiring_them() {
+async fn build_messaging_registers_nondurable_channels_with_stores() {
     use brenn_lib::config::BrennConfig;
     use brenn_lib::db::init_db_memory;
     use brenn_lib::messaging::config::{ChannelConfigRaw, Depth};
@@ -2091,6 +2087,7 @@ async fn build_messaging_resolves_local_channels_without_wiring_them() {
 
     fn nondurable(address: &str) -> ChannelConfigRaw {
         ChannelConfigRaw {
+            send_rate: None,
             uuid: None,
             address: address.to_string(),
             description: None,
@@ -2109,6 +2106,7 @@ async fn build_messaging_resolves_local_channels_without_wiring_them() {
     };
 
     let db = init_db_memory();
+    let db_probe = db.clone();
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
     let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
     let webhook_endpoints: IndexMap<String, Arc<ResolvedWebhookEndpoint>> = IM::new();
@@ -2127,6 +2125,19 @@ async fn build_messaging_resolves_local_channels_without_wiring_them() {
     )
     .await;
 
+    {
+        let conn = db_probe.lock().await;
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messaging_channels WHERE address LIKE 'ephemeral:%' \
+                 OR address LIKE 'local:%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count non-durable channel rows");
+        assert_eq!(rows, 0, "a non-durable channel is never persisted");
+    }
+
     let addresses: Vec<&str> = result
         .nondurable_channels
         .iter()
@@ -2134,33 +2145,50 @@ async fn build_messaging_resolves_local_channels_without_wiring_them() {
         .collect();
     assert_eq!(addresses, vec!["ephemeral:wired", "local:inert"]);
 
-    use brenn_lib::access::acl::ChannelMatcher;
-    use brenn_lib::access::{AppCapability, AppPolicy};
-    use brenn_lib::messaging::{EphemeralPublishResult, ParticipantId, Urgency};
-
     let bus = result.messenger.as_ref().unwrap().ephemeral_bus();
-    let mut policy = AppPolicy::default();
-    policy.grants.insert(AppCapability::EphemeralPublish);
-    policy.acls.ephemeral_publish = vec![
-        ChannelMatcher::Exact("wired".to_string()),
-        ChannelMatcher::Exact("inert".to_string()),
-    ];
-    let sender = ParticipantId::for_app("deskbar", "brenn://test");
-
     assert!(
-        matches!(
-            bus.publish(&sender, &policy, "ephemeral:wired", "hi", Urgency::Normal),
-            EphemeralPublishResult::Ok { .. }
-        ),
+        bus.store("wired").is_some(),
         "the ephemeral channel is wired into the bus"
     );
     assert!(
-        matches!(
-            bus.publish(&sender, &policy, "local:inert", "hi", Urgency::Normal),
-            EphemeralPublishResult::MalformedAddress(_)
-        ),
-        "a local: channel resolves at boot but has no substrate behind it yet: the \
-         ephemeral bus does not even accept its address"
+        bus.store("inert").is_none(),
+        "a local: channel is confined to this process, so the wire-facing bus does not \
+         carry it"
+    );
+
+    let messenger = result.messenger.as_ref().unwrap();
+    for address in ["ephemeral:wired", "local:inert"] {
+        let entry = messenger
+            .directory()
+            .resolve(address)
+            .unwrap_or_else(|| panic!("{address} must be registered in the one directory"));
+        let store = messenger.store_for(&entry);
+        assert_eq!(store.address(), address);
+        assert!(!store.capabilities().durable);
+        assert_eq!(
+            store.channel_uuid(),
+            entry.uuid,
+            "the directory entry and its store name the same channel"
+        );
+    }
+    assert_eq!(
+        messenger.ring_stores().epoch(),
+        bus.epoch(),
+        "the bus fans out over the registry's stores, so they share one incarnation"
+    );
+
+    // The non-durable channels are directory members, not database rows.
+    let durable: Vec<String> = messenger
+        .directory()
+        .list_durable()
+        .iter()
+        .map(|e| e.address.clone())
+        .collect();
+    assert!(
+        !durable
+            .iter()
+            .any(|a| a.starts_with("ephemeral:") || a.starts_with("local:")),
+        "list_durable is the database's view of the directory, got {durable:?}"
     );
 }
 
@@ -2349,6 +2377,7 @@ async fn boot_description_publish_is_pullable_by_a_non_subscriber_latest_wins() 
     use indexmap::IndexMap as IM;
 
     let retained_channel = |uuid: &str, address: &str| ChannelConfigRaw {
+        send_rate: None,
         uuid: Some(uuid.to_string()),
         address: address.to_string(),
         description: None,
@@ -2478,6 +2507,7 @@ async fn boot_disconnected_stamp_written_per_surface_and_pullable() {
     use indexmap::IndexMap as IM;
 
     let bounded_channel = |uuid: &str, address: &str| ChannelConfigRaw {
+        send_rate: None,
         uuid: Some(uuid.to_string()),
         address: address.to_string(),
         description: None,
