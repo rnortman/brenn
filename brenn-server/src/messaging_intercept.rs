@@ -3257,8 +3257,8 @@ mod tests {
     // the intercept-layer serialization (`ok` shape + error strings).
     // -----------------------------------------------------------------------
 
-    fn eph_entry(name: &str) -> brenn_lib::messaging::config::EphemeralChannelEntry {
-        brenn_lib::messaging::testutils::ephemeral_channel_entry(name, 8, 16)
+    fn eph_entry(name: &str) -> brenn_lib::messaging::ChannelEntry {
+        brenn_lib::messaging::testutils::ephemeral_channel_entry(name, 8)
     }
 
     /// A `Messenger` with a two-channel ephemeral bus (`protobar` + `locked`).

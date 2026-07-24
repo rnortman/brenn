@@ -1066,7 +1066,7 @@ fn config_with_one_brenn_channel(address: &str) -> (brenn_lib::config::BrennConf
     let uuid = uuid::Uuid::new_v4();
     let config = brenn_lib::config::BrennConfig {
         channels: vec![ChannelConfigRaw {
-            uuid: uuid.to_string(),
+            uuid: Some(uuid.to_string()),
             address: address.to_string(),
             description: None,
             push_depth: None,
@@ -1971,8 +1971,8 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
     .await;
 }
 
-/// A config carrying only `[[surface]]` + `[[ephemeral_channel]]` blocks
-/// (no `[[channel]]`, webhook, mqtt-ingress, or `[[wasm_consumer]]`) must
+/// A config carrying only `[[surface]]` + an `ephemeral:` `[[channel]]`
+/// (no durable channel, webhook, mqtt-ingress, or `[[wasm_consumer]]`) must
 /// still bring messaging up and carry both resolved lists — exercises the
 /// `messaging_configured` gate end-to-end (paired with `run_server`'s
 /// `any_messaging`), which every `resolve_surfaces`-direct test bypasses.
@@ -1982,16 +1982,20 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
     use brenn_lib::access::raw::ChannelMatcherRaw;
     use brenn_lib::config::BrennConfig;
     use brenn_lib::db::init_db_memory;
-    use brenn_lib::messaging::config::{EphemeralChannelConfigRaw, SurfaceConfigRaw, SurfaceGrant};
+    use brenn_lib::messaging::config::{ChannelConfigRaw, SurfaceConfigRaw, SurfaceGrant};
     use indexmap::IndexMap as IM;
 
     let config = BrennConfig {
-        ephemeral_channels: vec![EphemeralChannelConfigRaw {
-            name: "protobar-demo".to_string(),
+        channels: vec![ChannelConfigRaw {
+            uuid: None,
+            address: "ephemeral:protobar-demo".to_string(),
+            description: None,
             push_depth: None,
-            retain_depth: None,
+            retain_depth: Some(brenn_lib::messaging::config::Depth::Bounded(0)),
+            standing_retain_depth: None,
             noise: None,
-            capacity: None,
+            sink: None,
+            wake_min: None,
         }],
         surfaces: vec![SurfaceConfigRaw {
             grants: vec![SurfaceGrant::EphemeralSubscribe],
@@ -2030,8 +2034,11 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
         result.messenger.is_some(),
         "a surface/ephemeral-only config must bring messaging up"
     );
-    assert_eq!(result.ephemeral_channels.len(), 1);
-    assert_eq!(result.ephemeral_channels[0].name, "protobar-demo");
+    assert_eq!(result.nondurable_channels.len(), 1);
+    assert_eq!(
+        result.nondurable_channels[0].address,
+        "ephemeral:protobar-demo"
+    );
     assert_eq!(result.surfaces.len(), 1);
     assert_eq!(result.surfaces[0].slug, "deskbar");
     assert_eq!(result.surfaces[0].subscriptions.len(), 1);
@@ -2042,7 +2049,7 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
 
     // Prove the config-resolved channel is actually wired into the
     // Messenger's `EphemeralBus` — not just present in the intermediate
-    // `ephemeral_channels` vec. A publish must resolve the channel; the
+    // `nondurable_channels` vec. A publish must resolve the channel; the
     // empty `Messenger::new` default bus would return `UnknownChannel`.
     use brenn_lib::access::acl::ChannelMatcher;
     use brenn_lib::access::{AppCapability, AppPolicy};
@@ -2066,6 +2073,95 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
              bus; got {outcome:?}"
     );
     assert_eq!(bus.publish_count("protobar-demo"), 1);
+}
+
+/// A backend `local:` `[[channel]]` block resolves and validates like any other
+/// non-durable channel, and stops there: it carries no store, no bus, and no
+/// participant, so nothing can publish to it or subscribe to it yet.
+///
+/// This pins the deliberate intermediate state rather than the end state. When
+/// `local:` gets its store, this is the test that changes — the assertion that
+/// the address is unknown to the bus is the one that must flip.
+#[tokio::test]
+async fn build_messaging_resolves_local_channels_without_wiring_them() {
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::config::{ChannelConfigRaw, Depth};
+    use indexmap::IndexMap as IM;
+
+    fn nondurable(address: &str) -> ChannelConfigRaw {
+        ChannelConfigRaw {
+            uuid: None,
+            address: address.to_string(),
+            description: None,
+            push_depth: None,
+            retain_depth: Some(Depth::Bounded(4)),
+            standing_retain_depth: None,
+            noise: None,
+            sink: None,
+            wake_min: None,
+        }
+    }
+
+    let config = BrennConfig {
+        channels: vec![nondurable("ephemeral:wired"), nondurable("local:inert")],
+        ..BrennConfig::default()
+    };
+
+    let db = init_db_memory();
+    let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
+    let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
+    let webhook_endpoints: IndexMap<String, Arc<ResolvedWebhookEndpoint>> = IM::new();
+
+    let result = build_messaging(
+        &config,
+        db,
+        &apps,
+        ActiveBridges::new(),
+        alert_dispatcher,
+        Some(Arc::from("brenn://test")),
+        &webhook_endpoints,
+        &[],
+        &brenn_lib::mqtt::config::resolve_clients(&config.mqtt_clients),
+        &empty_tool_registry(),
+    )
+    .await;
+
+    let addresses: Vec<&str> = result
+        .nondurable_channels
+        .iter()
+        .map(|e| e.address.as_str())
+        .collect();
+    assert_eq!(addresses, vec!["ephemeral:wired", "local:inert"]);
+
+    use brenn_lib::access::acl::ChannelMatcher;
+    use brenn_lib::access::{AppCapability, AppPolicy};
+    use brenn_lib::messaging::{EphemeralPublishResult, ParticipantId, Urgency};
+
+    let bus = result.messenger.as_ref().unwrap().ephemeral_bus();
+    let mut policy = AppPolicy::default();
+    policy.grants.insert(AppCapability::EphemeralPublish);
+    policy.acls.ephemeral_publish = vec![
+        ChannelMatcher::Exact("wired".to_string()),
+        ChannelMatcher::Exact("inert".to_string()),
+    ];
+    let sender = ParticipantId::for_app("deskbar", "brenn://test");
+
+    assert!(
+        matches!(
+            bus.publish(&sender, &policy, "ephemeral:wired", "hi", Urgency::Normal),
+            EphemeralPublishResult::Ok { .. }
+        ),
+        "the ephemeral channel is wired into the bus"
+    );
+    assert!(
+        matches!(
+            bus.publish(&sender, &policy, "local:inert", "hi", Urgency::Normal),
+            EphemeralPublishResult::MalformedAddress(_)
+        ),
+        "a local: channel resolves at boot but has no substrate behind it yet: the \
+         ephemeral bus does not even accept its address"
+    );
 }
 
 /// `messaging_configured` must fire on a config whose only messaging content
@@ -2253,7 +2349,7 @@ async fn boot_description_publish_is_pullable_by_a_non_subscriber_latest_wins() 
     use indexmap::IndexMap as IM;
 
     let retained_channel = |uuid: &str, address: &str| ChannelConfigRaw {
-        uuid: uuid.to_string(),
+        uuid: Some(uuid.to_string()),
         address: address.to_string(),
         description: None,
         push_depth: None,
@@ -2382,7 +2478,7 @@ async fn boot_disconnected_stamp_written_per_surface_and_pullable() {
     use indexmap::IndexMap as IM;
 
     let bounded_channel = |uuid: &str, address: &str| ChannelConfigRaw {
-        uuid: uuid.to_string(),
+        uuid: Some(uuid.to_string()),
         address: address.to_string(),
         description: None,
         push_depth: None,

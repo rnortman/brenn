@@ -5,8 +5,8 @@ use std::sync::Arc;
 use brenn_lib::config::{AppConfig, BrennConfig};
 use brenn_lib::messaging;
 use brenn_lib::messaging::config::{
-    Depth, EphemeralChannelEntry, NoiseLevel, ResolvedMessagingConfig, ResolvedSubscription,
-    ResolvedSurface, ResolvedSurfaceSubscription, ResolvedWasmConsumer,
+    Depth, NoiseLevel, ResolvedMessagingConfig, ResolvedSubscription, ResolvedSurface,
+    ResolvedSurfaceSubscription, ResolvedWasmConsumer,
 };
 use brenn_lib::messaging::{
     ChannelEntry, ChannelScheme, MessagingDirectory, webhook_channel_uuid_from_slug,
@@ -239,10 +239,10 @@ pub(crate) struct MessagingResult {
     /// endpoint); the only reader today is the boot-time observability log in
     /// `bootstrap/mod.rs`. Empty when no `[[surface]]` blocks are configured.
     pub(crate) surfaces: Vec<ResolvedSurface>,
-    /// Resolved `[[ephemeral_channel]]` directory, in declaration
-    /// order. Carried for later consumers' `EphemeralBus`; the only reader today is the boot log.
-    /// Empty when no `[[ephemeral_channel]]` blocks are configured.
-    pub(crate) ephemeral_channels: Vec<EphemeralChannelEntry>,
+    /// Resolved non-durable `[[channel]]` entries (`ephemeral:` and `local:`),
+    /// in declaration order. Carried for later consumers' `EphemeralBus`; the
+    /// only other reader today is the boot log.
+    pub(crate) nondurable_channels: Vec<ChannelEntry>,
     /// Collected system participant specs. The caller registers a parked-notify
     /// delivery binding (and spawns a drain task) for each spec with
     /// subscriptions. Empty when messaging is unconfigured or no system
@@ -396,16 +396,14 @@ pub(crate) fn messaging_configured(
         || !mqtt_ingress_channels.is_empty()
         || !config.wasm_consumers.is_empty()
         || !config.surfaces.is_empty()
-        || !config.ephemeral_channels.is_empty()
 }
 
 /// Build the channel directory, upsert configured channels, rebuild
 /// subscriptions, and construct the messenger + wake router.
 ///
 /// Returns `None` values when `messaging_configured` is false (no `[[channel]]`,
-/// `[[webhook_endpoint]]`, mqtt-ingress, `[[wasm_consumer]]`, `[[surface]]`, or
-/// `[[ephemeral_channel]]` blocks — messaging effectively disabled, no DB rows
-/// touched).
+/// `[[webhook_endpoint]]`, mqtt-ingress, `[[wasm_consumer]]`, or `[[surface]]`
+/// blocks — messaging effectively disabled, no DB rows touched).
 ///
 /// `server_origin` must be the value resolved once at bootstrap entry (via
 /// `resolve_source`) and shared with `build_pwa_push` so both publish paths
@@ -438,7 +436,7 @@ pub(crate) async fn build_messaging(
             wasm_consumers: vec![],
             dynamic_mqtt_ingress: vec![],
             surfaces: vec![],
-            ephemeral_channels: vec![],
+            nondurable_channels: vec![],
             system_participants: vec![],
         };
     }
@@ -507,9 +505,15 @@ pub(crate) async fn build_messaging(
     // --- Build apps_with_messaging, merging webhook subscriptions ---
     let apps_with_messaging = build_apps_with_messaging(apps, global_defaults);
 
-    // Build channel entries: brenn: channels first, then webhook:, then mqtt:.
-    let mut all_entries =
-        messaging::config::build_channel_entries(&config.channels, global_defaults);
+    // Build channel entries: `[[channel]]` first, then webhook:, then mqtt:.
+    // The `[[channel]]` table declares every pub/sub scheme, so split the
+    // non-durable entries off here — they carry no DB row and are wired to the
+    // in-memory substrate rather than the durable directory.
+    let (nondurable_channels, durable_channels): (Vec<ChannelEntry>, Vec<ChannelEntry>) =
+        messaging::config::build_channel_entries(&config.channels, global_defaults)
+            .into_iter()
+            .partition(|e| !e.capabilities().durable);
+    let mut all_entries = durable_channels;
     all_entries.extend(webhook_channel_entries);
     all_entries.extend(mqtt_channel_entries);
 
@@ -538,7 +542,7 @@ pub(crate) async fn build_messaging(
             })
             .collect();
 
-    // Resolve `[[ephemeral_channel]]` + `[[surface]]` blocks *before* finalizing
+    // Resolve the `[[surface]]` blocks *before* finalizing
     // the directory: a `brenn:` surface subscription resolves to a
     // `SubscriberEntryKind::Surface` directory entry, so its durable subscriptions
     // must be ready for `finalize_directory_with_subscribers`. `resolve_surfaces`
@@ -547,10 +551,11 @@ pub(crate) async fn build_messaging(
     // resolution needs only channel identity/transport) and the ephemeral-channel
     // set (fail-fast on any dead / mis-scheme / policy-uncovered binding), exactly
     // as `resolve_wasm_consumers` does above.
-    let ephemeral_channels = messaging::config::build_ephemeral_channel_entries(
-        &config.ephemeral_channels,
-        global_defaults,
-    );
+    let ephemeral_channels: Vec<ChannelEntry> = nondurable_channels
+        .iter()
+        .filter(|e| e.transport_type == ChannelScheme::Ephemeral)
+        .cloned()
+        .collect();
     let mut resolved_surfaces = resolve_surfaces(
         &config.surfaces,
         &pre_directory,
@@ -929,7 +934,7 @@ pub(crate) async fn build_messaging(
     // Build the config-resolved ephemeral bus and attach it to the Messenger,
     // replacing the empty default installed by `Messenger::new`.
     let ephemeral_bus = messaging::EphemeralBus::new(
-        ephemeral_channels.clone(),
+        ephemeral_channels,
         source.clone(),
         config.messaging.max_body_bytes,
     );
@@ -963,7 +968,7 @@ pub(crate) async fn build_messaging(
         wasm_consumers: resolved_wasm_consumers,
         dynamic_mqtt_ingress,
         surfaces: resolved_surfaces,
-        ephemeral_channels,
+        nondurable_channels,
         system_participants,
     }
 }

@@ -325,7 +325,7 @@ async fn session_loop(params: SurfaceSessionParams) {
                         ));
                     }
                     if let FrameOutcome::Disconnect = send_multi_deliver(
-                        &ctx, sub.channel.clone(), item.delivery.envelope.clone(), targets, &mut counters,
+                        &ctx, sub.channel.clone(), item.delivery.envelope.as_ref().clone(), targets, &mut counters,
                     ).await {
                         break;
                     }
@@ -1786,7 +1786,7 @@ async fn handle_subscribe(
             ctx,
             spans,
             &sub,
-            delivery.envelope.clone(),
+            delivery.envelope.as_ref().clone(),
             0,
             kind,
             counters,
@@ -3241,9 +3241,9 @@ mod tests {
     /// key on (the scheme prefix is stripped before matching).
     const CHANNEL_NAME: &str = "protobar";
 
-    fn bus(retain_depth: u64, capacity: u32) -> Arc<EphemeralBus> {
+    fn bus(retain_depth: u64) -> Arc<EphemeralBus> {
         EphemeralBus::new(
-            vec![ephemeral_channel_entry("protobar", retain_depth, capacity)],
+            vec![ephemeral_channel_entry("protobar", retain_depth)],
             Arc::from("test-source"),
             1024,
         )
@@ -3290,7 +3290,7 @@ mod tests {
 
     #[tokio::test]
     async fn undropped_deliveries_carry_zero_dropped_in_seq_order() {
-        let bus = bus(8, 16);
+        let bus = bus(8);
         let mut stream = stream_for(&bus);
         publish_n(&bus, 3);
 
@@ -3303,19 +3303,27 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_count_rides_the_next_delivery() {
-        // capacity 2, flood 5 with no interleaved poll: the receiver lags by 3
-        // (seqs 1..3 overwritten), retaining the 2 newest (4, 5). The fold never
-        // yields the drop alone — it rides the first surviving delivery.
-        let bus = bus(0, 2);
+        // Overrun the broadcast ring by 3 with no interleaved poll: the receiver
+        // lags by 3 (the 3 oldest seqs overwritten). The fold never yields the
+        // drop alone — it rides the first surviving delivery.
+        const CAPACITY: u32 = 4;
+        const OVERSHOOT: u64 = 3;
+        let flood = CAPACITY as usize + OVERSHOOT as usize;
+        let bus = EphemeralBus::with_broadcast_capacity(
+            vec![ephemeral_channel_entry("protobar", 0)],
+            Arc::from("test-source"),
+            1024,
+            CAPACITY,
+        );
         let mut stream = stream_for(&bus);
-        publish_n(&bus, 5);
+        publish_n(&bus, flood);
 
         let first = stream.next().await.expect("delivery");
-        assert_eq!(first.delivery.seq, 4);
-        assert_eq!(first.dropped, 3);
+        assert_eq!(first.delivery.seq, OVERSHOOT + 1);
+        assert_eq!(first.dropped, OVERSHOOT);
 
         let second = stream.next().await.expect("delivery");
-        assert_eq!(second.delivery.seq, 5);
+        assert_eq!(second.delivery.seq, OVERSHOOT + 2);
         assert_eq!(second.dropped, 0);
     }
 
@@ -3325,7 +3333,7 @@ mod tests {
         // behind a lag), so drive the fold directly with synthetic events to pin
         // the accumulation arithmetic. Reuse a real delivery Arc to avoid
         // hand-building an envelope.
-        let bus = bus(1, 8);
+        let bus = bus(1);
         let mut seed = stream_for(&bus);
         publish_n(&bus, 1);
         let delivery = seed.next().await.expect("delivery").delivery;
@@ -3344,7 +3352,7 @@ mod tests {
 
     #[tokio::test]
     async fn bus_closure_ends_the_stream() {
-        let bus = bus(8, 16);
+        let bus = bus(8);
         let mut stream = stream_for(&bus);
         publish_n(&bus, 2);
 
@@ -3631,7 +3639,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
-            uuid: Uuid::new_v4().to_string(),
+            uuid: Some(Uuid::new_v4().to_string()),
             address: "durable-demo".to_string(),
             description: None,
             push_depth: None,
@@ -3720,7 +3728,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
-            uuid: Uuid::new_v4().to_string(),
+            uuid: Some(Uuid::new_v4().to_string()),
             address: "surface-errors".to_string(),
             description: None,
             push_depth: None,
@@ -5075,7 +5083,7 @@ mod tests {
         };
 
         let raw = ChannelConfigRaw {
-            uuid: Uuid::new_v4().to_string(),
+            uuid: Some(Uuid::new_v4().to_string()),
             address: "batch-out".to_string(),
             description: None,
             push_depth: None,
@@ -5136,7 +5144,7 @@ mod tests {
             .output("ephemeral:batch-eph", "protobar", "eph")
             .policy(policy)
             .build();
-        let bus = fixture_bus(vec![ephemeral_channel_entry("batch-eph", 4, 16)]);
+        let bus = fixture_bus(vec![ephemeral_channel_entry("batch-eph", 4)]);
         let runtime = SurfaceRuntime::build(
             resolved,
             bus,

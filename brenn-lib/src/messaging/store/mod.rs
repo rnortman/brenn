@@ -1,0 +1,285 @@
+//! Per-channel retention stores: where a channel's messages live between
+//! publish and delivery.
+//!
+//! A channel's store holds its retained window, its per-subscriber positions,
+//! and its parked (deferred) messages. Which store a channel gets is decided
+//! once, at registration, from the channel's
+//! [`ChannelCapabilities`](brenn_envelope::ChannelCapabilities): a durable
+//! channel's data lives in the database, a non-durable channel's lives in
+//! memory. The contract either one implements is identical — bounded
+//! drop-oldest retention, replay with typed gaps, per-subscriber cursors and
+//! their overflow accounting, and park/release/view/edit/cancel of deferred
+//! messages.
+//!
+//! [`RingStore`] is the in-memory implementation, backed by the host-agnostic
+//! mechanics in `brenn-queue`. It serves both non-durable schemes: `ephemeral:`
+//! and `local:` channels differ only in transportability, which is a property
+//! of the channel entry, not of where its messages sit.
+
+pub mod db;
+pub mod ring;
+
+#[cfg(test)]
+mod parity_tests;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope, Urgency};
+use brenn_queue::QuotaExceeded;
+
+use crate::messaging::ParticipantId;
+use crate::messaging::config::Depth;
+
+pub use db::DbStore;
+pub use ring::RingStore;
+
+/// A message on its way into a channel, before the store has given it an
+/// identity or a position.
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    /// Node identity of the publishing process.
+    pub source: String,
+    pub sender: String,
+    pub body: String,
+    pub urgency: Urgency,
+    /// The address scheme recorded on the envelope. Follows the channel except
+    /// on ingress-bridged channels, where it names the originating transport.
+    pub envelope_type: ChannelScheme,
+    /// Durable-only; non-durable channels reject it in the publish ladder, so a
+    /// non-durable store treats a populated value as a gate bug and panics.
+    pub reply_to_uuid: Option<Uuid>,
+    /// Durable-only, same rule as `reply_to_uuid`.
+    pub delivery_deadline: Option<DateTime<Utc>>,
+    pub publish_ts_ns: i64,
+}
+
+/// One subscriber a message is being committed for.
+///
+/// Stores that keep a per-subscriber delivery record (the durable one) create
+/// one row per target; stores whose subscribers carry their own cursor use the
+/// list only to know who was in scope at publish time.
+#[derive(Debug, Clone)]
+pub struct DeliveryTarget {
+    pub subscriber: ParticipantId,
+    pub app_slug: String,
+    /// Resolved at publish time from the subscriber's wake economics and the
+    /// message's urgency.
+    pub eager_wake: bool,
+    pub delivery_deadline: Option<DateTime<Utc>>,
+}
+
+/// A store-assigned position, ascending within the store's lifetime. Comparable
+/// only against other sequence numbers from the same store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MessageSeq(pub u64);
+
+/// A store's handle on one subscriber's copy of a message. Meaningful only to
+/// the store that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetRecord(pub i64);
+
+/// What a store did with a committed message.
+#[derive(Debug, Clone)]
+pub struct Committed {
+    pub message_uuid: Uuid,
+    pub seq: MessageSeq,
+    /// One per [`DeliveryTarget`] passed in, same order. Empty for stores that
+    /// track subscriber positions by cursor rather than by record.
+    pub target_records: Vec<TargetRecord>,
+}
+
+/// What a store did with a parked message.
+///
+/// No sequence number: a parked message holds no position in retention until it
+/// releases, and the position it will get then is not knowable now.
+#[derive(Debug, Clone)]
+pub struct Parked {
+    pub message_uuid: Uuid,
+    /// One per [`DeliveryTarget`] passed in, same order. Empty for stores that
+    /// track subscriber positions by cursor rather than by record.
+    pub target_records: Vec<TargetRecord>,
+}
+
+/// A message that has just crossed from parked to retained.
+#[derive(Debug, Clone)]
+pub struct Released {
+    pub seq: MessageSeq,
+    pub envelope: Arc<MessageEnvelope>,
+    /// The delivery records that came due with it, for the stores that keep
+    /// them. Empty for cursor-tracked stores.
+    pub target_records: Vec<TargetRecord>,
+}
+
+/// One of a sender's parked messages, as the sender-scoped view shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredMessage {
+    pub release_at: DateTime<Utc>,
+    pub envelope: Arc<MessageEnvelope>,
+}
+
+impl DeferredMessage {
+    pub fn message_uuid(&self) -> Uuid {
+        self.envelope.message_id
+    }
+}
+
+/// Result of an edit or cancel naming a message from a deferred view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferralOutcome {
+    Applied,
+    /// The message is no longer parked — it released between the view the
+    /// caller acted on and this call. Inherent to scheduling, so it is a
+    /// reportable no-op rather than a failure.
+    NotDeferred,
+}
+
+/// Where a channel's messages live between publish and delivery.
+///
+/// One implementation per durability class, chosen once at channel
+/// registration. The contract is identical either way: bounded drop-oldest
+/// retention, parking of `deliver_after` messages that no read may observe
+/// before release, and a sender-scoped view of those parked messages with edit
+/// and cancel over it.
+///
+/// Authorization on the deferred surface is *structural*. A caller reaches a
+/// parked message only by naming one the sender-scoped view handed it, so an
+/// implementation that finds the named message under a different sender must
+/// panic: the scoping was bypassed, which is a wiring bug, not a state to
+/// tolerate.
+///
+/// Time enters as a parameter everywhere it matters: a store never reads an
+/// ambient clock, so one caller's notion of `now` decides the deferred surface
+/// it applies to — which messages a sender may still see, edit, or cancel, and
+/// which ones release — and two calls in one pass cannot disagree about it. A
+/// message is *parked* exactly while its release time is after the caller's
+/// `now`.
+///
+/// Release itself is a state, not a comparison. Retention reads and the cap
+/// take no clock at all: a message joins the retained window and frees its cap
+/// slot when [`RetentionStore::release_due`] moves it, not when its instant
+/// passes. Deciding those by clock instead would make a durable channel and a
+/// ring-backed one answer differently in the window between a release time and
+/// the loop that acts on it.
+#[async_trait]
+pub trait RetentionStore: Send + Sync + std::fmt::Debug {
+    fn channel_uuid(&self) -> Uuid;
+
+    /// Canonical scheme-prefixed address of the channel this store serves.
+    fn address(&self) -> &str;
+
+    fn capabilities(&self) -> ChannelCapabilities;
+
+    /// Commit a message into retention, immediately deliverable.
+    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> Committed;
+
+    /// Park a message until `release_at`, invisible to every read until then.
+    ///
+    /// Rejects at the channel-wide cap rather than evicting the oldest parked
+    /// message: silently cancelling scheduled work is worse than refusing to
+    /// schedule more. Takes no clock: the cap counts unreleased messages, and
+    /// whether `release_at` is far enough ahead to be worth parking at all is
+    /// the publish ladder's decision, not the store's.
+    async fn park(
+        &self,
+        msg: NewMessage,
+        release_at: DateTime<Utc>,
+        targets: &[DeliveryTarget],
+    ) -> Result<Parked, QuotaExceeded>;
+
+    /// The most recent retained messages, oldest first, capped by `limit` — the
+    /// channel's ambience, independent of any subscriber's position.
+    ///
+    /// Parked messages are absent regardless of the clock: a message enters this
+    /// window when a release pass moves it there, not when its release instant
+    /// passes, so neither store needs a `now` to answer and both answer the
+    /// same.
+    async fn retained_tail(&self, limit: Depth) -> Vec<Arc<MessageEnvelope>>;
+
+    /// When this channel's next unreleased message comes due, or `None` when
+    /// nothing is parked.
+    ///
+    /// Takes no clock, and a deadline already in the past is reported like any
+    /// other. A release loop asking "when next" must be told about work it has
+    /// not yet done: filtering due entries out would hide an entry that matured
+    /// between the loop's release pass and its next sleep from both calls, and
+    /// on a single-publisher timer channel nothing else ever comes along to
+    /// wake it.
+    async fn next_release(&self) -> Option<DateTime<Utc>>;
+
+    /// Move every message due at or before `now` into retention, in release
+    /// order. Every due message is reported, including one that was parked with
+    /// no delivery targets.
+    async fn release_due(&self, now: DateTime<Utc>) -> Vec<Released>;
+
+    /// One sender's parked messages on this channel, soonest release first.
+    async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage>;
+
+    /// How many unreleased messages this channel holds, channel-wide — the
+    /// quantity the deferred cap bounds, and the one [`RetentionStore::park`]
+    /// admits against.
+    ///
+    /// Clock-free, and deliberately not the size of the sender views: a message
+    /// that has come due but that no release pass has taken yet is out of the
+    /// deferred *view* (it can no longer be cancelled or edited) while still
+    /// holding its cap slot, because the resources the cap bounds are still
+    /// held. Both stores count it the same way, which is what keeps a park
+    /// admitted on one class from being refused on the other.
+    async fn deferred_len(&self) -> u64;
+
+    async fn cancel_deferred(
+        &self,
+        sender: &str,
+        message_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> DeferralOutcome;
+
+    /// Replace a parked message's body, its release time, or both. `None`
+    /// leaves that field alone.
+    async fn edit_deferred(
+        &self,
+        sender: &str,
+        message_uuid: Uuid,
+        body: Option<String>,
+        release_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> DeferralOutcome;
+}
+
+/// Convert a wall-clock instant to the epoch-millisecond form `brenn-queue`
+/// works in.
+///
+/// Panics before 1970. A release time that far outside the representable range
+/// is a corrupt value, not a schedule anyone meant.
+pub fn release_time_of(ts: DateTime<Utc>) -> u64 {
+    u64::try_from(ts.timestamp_millis())
+        .unwrap_or_else(|_| panic!("messaging store: release time precedes the Unix epoch: {ts}"))
+}
+
+/// Inverse of [`release_time_of`].
+pub fn instant_of(release_time: u64) -> DateTime<Utc> {
+    let millis = i64::try_from(release_time).expect("messaging store: release time out of range");
+    DateTime::from_timestamp_millis(millis)
+        .unwrap_or_else(|| panic!("messaging store: release time out of range: {release_time}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_time_round_trips() {
+        let ts = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+        assert_eq!(release_time_of(ts), 1_700_000_000_123);
+        assert_eq!(instant_of(1_700_000_000_123), ts);
+    }
+
+    #[test]
+    #[should_panic(expected = "precedes the Unix epoch")]
+    fn pre_epoch_release_time_panics() {
+        release_time_of(DateTime::from_timestamp_millis(-1).unwrap());
+    }
+}

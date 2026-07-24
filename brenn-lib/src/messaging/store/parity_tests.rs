@@ -1,0 +1,736 @@
+//! One battery run against every [`RetentionStore`] implementation.
+//!
+//! The point of the trait is that a caller cannot tell which store it holds, so
+//! the tests that matter most are the ones neither implementation gets its own
+//! copy of. Store-specific behaviour (restart survival, epoch gaps, cursor
+//! accounting) is tested next to its implementation; what lives here is the
+//! shared contract.
+//!
+//! The one exception is the last section: the durable store keeps a second,
+//! per-subscriber grain (push rows) that the shared contract cannot see, and a
+//! regression there is silent non-delivery. Those checks read the tables
+//! directly and live here because they use these fixtures.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use uuid::Uuid;
+
+use brenn_envelope::{ChannelScheme, Urgency};
+
+use crate::db::init_db_memory;
+use crate::messaging::ParticipantId;
+use crate::messaging::config::Depth;
+use crate::messaging::db::{upsert_channels, utc_to_ns};
+use crate::messaging::store::{
+    DbStore, DeferralOutcome, DeliveryTarget, NewMessage, RetentionStore, RingStore,
+};
+use crate::messaging::testutils::test_channel_entry;
+
+/// Retain depth every case uses unless it is testing the cap itself.
+const DEPTH: u64 = 8;
+
+/// Build both stores for one channel at `retain_depth`, so a case body runs
+/// twice without knowing which it holds.
+async fn stores(retain_depth: u64) -> Vec<Arc<dyn RetentionStore>> {
+    let (db_store, _) = durable_store(retain_depth).await;
+    vec![
+        Arc::new(db_store),
+        Arc::new(RingStore::new(
+            Uuid::new_v4(),
+            "ephemeral:parity",
+            Depth::Bounded(retain_depth),
+        )),
+    ]
+}
+
+/// The durable store alone, with the database behind it, for the cases that
+/// assert on the push-row grain the trait does not expose.
+async fn durable_store(retain_depth: u64) -> (DbStore, crate::db::Db) {
+    let db = init_db_memory();
+    let entry = test_channel_entry("parity", vec![]);
+    {
+        let conn = db.lock().await;
+        upsert_channels(&conn, std::slice::from_ref(&entry));
+    }
+    let store = DbStore::new(
+        db.clone(),
+        entry.uuid,
+        entry.address.clone(),
+        Depth::Bounded(retain_depth),
+    );
+    (store, db)
+}
+
+fn message(sender: &str, body: &str) -> NewMessage {
+    NewMessage {
+        source: "node".to_string(),
+        sender: sender.to_string(),
+        body: body.to_string(),
+        urgency: Urgency::Normal,
+        envelope_type: ChannelScheme::Brenn,
+        reply_to_uuid: None,
+        delivery_deadline: None,
+        publish_ts_ns: utc_to_ns(Utc::now()),
+    }
+}
+
+/// A ring-backed store stamps its own channel address on the envelope, so the
+/// scheme a case passes in must match the store it is running against.
+fn message_for(store: &dyn RetentionStore, sender: &str, body: &str) -> NewMessage {
+    let mut msg = message(sender, body);
+    if !store.capabilities().durable {
+        msg.envelope_type = ChannelScheme::Ephemeral;
+    }
+    msg
+}
+
+fn target(slug: &str) -> DeliveryTarget {
+    DeliveryTarget {
+        subscriber: ParticipantId::for_wasm(slug),
+        app_slug: slug.to_string(),
+        eager_wake: true,
+        delivery_deadline: None,
+    }
+}
+
+/// The instant every case passes as the deferred surface's `now`.
+///
+/// Chosen freely, not anchored to the wall clock: no store reads a clock, so a
+/// case's `now` is the only one that decides what is parked. On a whole second
+/// because that is the granularity the durable side persists.
+fn now() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_800_000_000, 0).expect("representable")
+}
+
+/// A release time a minute past [`now`], on a whole second: the durable store
+/// persists timestamps at second granularity, so sub-second release times are
+/// not a property either store promises.
+fn soon() -> DateTime<Utc> {
+    now() + Duration::seconds(60)
+}
+
+async fn retained_bodies(store: &dyn RetentionStore) -> Vec<String> {
+    store
+        .retained_tail(Depth::Unbounded)
+        .await
+        .iter()
+        .map(|e| e.body.clone())
+        .collect()
+}
+
+async fn deferred_bodies(store: &dyn RetentionStore, sender: &str) -> Vec<String> {
+    store
+        .deferred_for_sender(sender, now())
+        .await
+        .iter()
+        .map(|d| d.envelope.body.clone())
+        .collect()
+}
+
+// ── Identity ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn address_and_capabilities_agree_with_the_scheme() {
+    for store in stores(DEPTH).await {
+        let (scheme, _) = ChannelScheme::split(store.address()).expect("canonical address");
+        assert_eq!(
+            store.capabilities(),
+            scheme.capabilities().expect("pub/sub scheme"),
+            "{}",
+            store.address()
+        );
+    }
+}
+
+// ── Retention ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn appended_messages_are_retained_oldest_first() {
+    for store in stores(DEPTH).await {
+        for body in ["a", "b", "c"] {
+            let msg = message_for(&*store, "alice", body);
+            store.append(msg, &[target("proc")]).await;
+        }
+        assert_eq!(
+            retained_bodies(&*store).await,
+            vec!["a", "b", "c"],
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn retained_tail_is_capped_by_the_requested_limit() {
+    for store in stores(DEPTH).await {
+        for body in ["a", "b", "c"] {
+            let msg = message_for(&*store, "alice", body);
+            store.append(msg, &[]).await;
+        }
+        let tail: Vec<String> = store
+            .retained_tail(Depth::Bounded(2))
+            .await
+            .iter()
+            .map(|e| e.body.clone())
+            .collect();
+        assert_eq!(tail, vec!["b", "c"], "{}", store.address());
+    }
+}
+
+#[tokio::test]
+async fn append_reports_the_uuid_the_envelope_carries() {
+    for store in stores(DEPTH).await {
+        let msg = message_for(&*store, "alice", "a");
+        let committed = store.append(msg, &[]).await;
+        let retained = store.retained_tail(Depth::Unbounded).await;
+        assert_eq!(
+            retained[0].message_id,
+            committed.message_uuid,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+// ── Deferral ──────────────────────────────────────────────────────────────
+
+/// The load-bearing invariant of `deliver_after`: a parked message is in no
+/// retention read until it releases, on every scheme.
+#[tokio::test]
+async fn parked_messages_are_not_observable_before_release() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let msg = message_for(&*store, "alice", "later");
+        store
+            .park(msg, release_at, &[target("proc")])
+            .await
+            .expect("within cap");
+
+        assert!(
+            retained_bodies(&*store).await.is_empty(),
+            "{}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 1, "{}", store.address());
+        assert_eq!(
+            store.next_release().await.map(|t| t.timestamp_millis()),
+            Some(release_at.timestamp_millis()),
+            "{}",
+            store.address()
+        );
+        assert!(
+            store
+                .release_due(release_at - Duration::seconds(1))
+                .await
+                .is_empty(),
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn released_messages_enter_retention_and_are_reported() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let msg = message_for(&*store, "alice", "later");
+        let parked = store
+            .park(msg, release_at, &[target("proc")])
+            .await
+            .expect("within cap");
+
+        let released = store.release_due(release_at).await;
+        assert_eq!(released.len(), 1, "{}", store.address());
+        assert_eq!(
+            released[0].envelope.message_id,
+            parked.message_uuid,
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            retained_bodies(&*store).await,
+            vec!["later"],
+            "{}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 0, "{}", store.address());
+        assert!(store.next_release().await.is_none(), "{}", store.address());
+    }
+}
+
+/// A message parked with nobody to deliver it to still enters retention at its
+/// release time, so it is still part of the released batch the caller accounts
+/// for. Reporting only the messages that had targets would make the two stores
+/// disagree about what a release did.
+#[tokio::test]
+async fn release_reports_messages_parked_without_targets() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let lonely = store
+            .park(message_for(&*store, "alice", "lonely"), release_at, &[])
+            .await
+            .expect("within cap");
+        store
+            .park(
+                message_for(&*store, "alice", "watched"),
+                release_at,
+                &[target("proc")],
+            )
+            .await
+            .expect("within cap");
+
+        let released = store.release_due(release_at).await;
+        let bodies: Vec<String> = released.iter().map(|r| r.envelope.body.clone()).collect();
+        assert_eq!(bodies, vec!["lonely", "watched"], "{}", store.address());
+        assert!(
+            released[0].envelope.message_id.eq(&lonely.message_uuid),
+            "{}",
+            store.address()
+        );
+        assert!(released[0].target_records.is_empty(), "{}", store.address());
+        assert_eq!(
+            retained_bodies(&*store).await,
+            vec!["lonely", "watched"],
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn deferred_view_is_sender_scoped_and_release_ordered() {
+    for store in stores(DEPTH).await {
+        let base = soon();
+        for (sender, body, offset) in [
+            ("alice", "a-late", 30),
+            ("bob", "b", 20),
+            ("alice", "a-soon", 10),
+        ] {
+            let msg = message_for(&*store, sender, body);
+            store
+                .park(msg, base + Duration::seconds(offset), &[target("proc")])
+                .await
+                .expect("within cap");
+        }
+
+        assert_eq!(
+            deferred_bodies(&*store, "alice").await,
+            vec!["a-soon", "a-late"],
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            deferred_bodies(&*store, "bob").await,
+            vec!["b"],
+            "{}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 3, "{}", store.address());
+    }
+}
+
+/// The cap is the channel's `retain_depth`, shared across senders — a channel
+/// holds at most as much parked future as retained past.
+#[tokio::test]
+async fn deferred_cap_is_channel_wide_and_shared_across_senders() {
+    for store in stores(2).await {
+        for sender in ["alice", "bob"] {
+            let msg = message_for(&*store, sender, "parked");
+            store
+                .park(msg, soon(), &[target("proc")])
+                .await
+                .expect("within cap");
+        }
+        let over = message_for(&*store, "alice", "over");
+        let err = store
+            .park(over, soon(), &[target("proc")])
+            .await
+            .expect_err("cap reached");
+        assert_eq!(err.cap, 2, "{}", store.address());
+        assert_eq!(store.deferred_len().await, 2, "{}", store.address());
+    }
+}
+
+/// The cap counts what is held, not what is still in the future. Between a
+/// message's release time and the pass that acts on it, its slot is still
+/// occupied — on both stores, or a park admitted on one class is refused on the
+/// other exactly when a lagging release loop makes it matter.
+#[tokio::test]
+async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
+    for store in stores(1).await {
+        let release_at = soon();
+        store
+            .park(
+                message_for(&*store, "alice", "parked"),
+                release_at,
+                &[target("proc")],
+            )
+            .await
+            .expect("within cap");
+
+        // Time passes, but nothing calls `release_due`.
+        let after = release_at + Duration::seconds(1);
+        assert_eq!(store.deferred_len().await, 1, "{}", store.address());
+        assert!(
+            store.deferred_for_sender("alice", after).await.is_empty(),
+            "a matured message is out of the sender view: {}",
+            store.address()
+        );
+        let err = store
+            .park(
+                message_for(&*store, "alice", "over"),
+                after + Duration::seconds(60),
+                &[target("proc")],
+            )
+            .await
+            .expect_err("the matured message still holds the only slot");
+        assert_eq!(err.cap, 1, "{}", store.address());
+
+        // Releasing it is what frees the slot, on both stores.
+        assert_eq!(
+            store.release_due(after).await.len(),
+            1,
+            "{}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 0, "{}", store.address());
+        store
+            .park(
+                message_for(&*store, "alice", "next"),
+                after + Duration::seconds(60),
+                &[target("proc")],
+            )
+            .await
+            .expect("slot freed by the release");
+    }
+}
+
+/// A deadline already in the past is still reported. A release loop that
+/// computes its sleep after its release pass must be told about the entry that
+/// matured in between, or nothing ever wakes it for that entry.
+#[tokio::test]
+async fn next_release_reports_a_deadline_already_past() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        store
+            .park(
+                message_for(&*store, "alice", "overdue"),
+                release_at,
+                &[target("proc")],
+            )
+            .await
+            .expect("within cap");
+
+        // The entry matured long ago and no pass has taken it; the deadline is
+        // reported all the same, so a loop waking on it releases immediately.
+        assert_eq!(
+            store.next_release().await.map(|t| t.timestamp_millis()),
+            Some(release_at.timestamp_millis()),
+            "{}",
+            store.address()
+        );
+        store.release_due(release_at + Duration::seconds(5)).await;
+        assert!(store.next_release().await.is_none(), "{}", store.address());
+    }
+}
+
+#[tokio::test]
+async fn zero_retain_depth_parks_nothing() {
+    for store in stores(0).await {
+        let msg = message_for(&*store, "alice", "a");
+        let err = store
+            .park(msg, soon(), &[target("proc")])
+            .await
+            .expect_err("cap of zero");
+        assert_eq!(err.cap, 0, "{}", store.address());
+    }
+}
+
+#[tokio::test]
+async fn cancel_removes_the_parked_message_entirely() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let msg = message_for(&*store, "alice", "a");
+        let parked = store
+            .park(msg, release_at, &[target("proc")])
+            .await
+            .expect("within cap");
+
+        assert_eq!(
+            store
+                .cancel_deferred("alice", parked.message_uuid, now())
+                .await,
+            DeferralOutcome::Applied,
+            "{}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 0, "{}", store.address());
+        // A cancelled message must not resurface as retained ambience when its
+        // release time passes.
+        assert!(
+            store.release_due(release_at).await.is_empty(),
+            "{}",
+            store.address()
+        );
+        assert!(
+            retained_bodies(&*store).await.is_empty(),
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// A message that released between the view the caller acted on and the call is
+/// a reportable no-op, not a failure.
+#[tokio::test]
+async fn cancel_after_release_is_a_no_op() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let msg = message_for(&*store, "alice", "a");
+        let parked = store
+            .park(msg, release_at, &[target("proc")])
+            .await
+            .expect("within cap");
+        store.release_due(release_at).await;
+
+        assert_eq!(
+            store
+                .cancel_deferred("alice", parked.message_uuid, now())
+                .await,
+            DeferralOutcome::NotDeferred,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_of_an_unknown_message_is_a_no_op() {
+    for store in stores(DEPTH).await {
+        assert_eq!(
+            store.cancel_deferred("alice", Uuid::new_v4(), now()).await,
+            DeferralOutcome::NotDeferred,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_replaces_the_body_and_reschedules() {
+    for store in stores(DEPTH).await {
+        let base = soon();
+        let msg = message_for(&*store, "alice", "original");
+        let parked = store
+            .park(msg, base + Duration::seconds(30), &[target("proc")])
+            .await
+            .expect("within cap");
+        let moved_to = base + Duration::seconds(5);
+
+        assert_eq!(
+            store
+                .edit_deferred(
+                    "alice",
+                    parked.message_uuid,
+                    Some("edited".to_string()),
+                    Some(moved_to),
+                    now(),
+                )
+                .await,
+            DeferralOutcome::Applied,
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            deferred_bodies(&*store, "alice").await,
+            vec!["edited"],
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            store.next_release().await.map(|t| t.timestamp_millis()),
+            Some(moved_to.timestamp_millis()),
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            store.release_due(moved_to).await.len(),
+            1,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// The mirror of rescheduling earlier, and the half that pins the write rather
+/// than the ordering: a message moved *later* must not release at the time it
+/// was originally parked for.
+#[tokio::test]
+async fn edit_can_push_a_release_further_out() {
+    for store in stores(DEPTH).await {
+        let originally = soon();
+        let msg = message_for(&*store, "alice", "a");
+        let parked = store
+            .park(msg, originally, &[target("proc")])
+            .await
+            .expect("within cap");
+        let moved_to = originally + Duration::seconds(60);
+
+        assert_eq!(
+            store
+                .edit_deferred("alice", parked.message_uuid, None, Some(moved_to), now())
+                .await,
+            DeferralOutcome::Applied,
+            "{}",
+            store.address()
+        );
+        assert!(
+            store.release_due(originally).await.is_empty(),
+            "the original release time must no longer be due: {}",
+            store.address()
+        );
+        assert_eq!(store.deferred_len().await, 1, "{}", store.address());
+        assert_eq!(
+            store.release_due(moved_to).await.len(),
+            1,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_after_release_is_a_no_op() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        let msg = message_for(&*store, "alice", "a");
+        let parked = store
+            .park(msg, release_at, &[target("proc")])
+            .await
+            .expect("within cap");
+        store.release_due(release_at).await;
+
+        assert_eq!(
+            store
+                .edit_deferred(
+                    "alice",
+                    parked.message_uuid,
+                    Some("edited".into()),
+                    None,
+                    now()
+                )
+                .await,
+            DeferralOutcome::NotDeferred,
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// Structural authorization: a component only ever names ids its own
+/// sender-scoped view gave it, so reaching another sender's message means the
+/// scoping was bypassed.
+async fn cancel_across_senders(index: usize) {
+    let store = stores(DEPTH).await.remove(index);
+    let msg = message_for(&*store, "bob", "b");
+    let parked = store
+        .park(msg, soon(), &[target("proc")])
+        .await
+        .expect("within cap");
+    store
+        .cancel_deferred("alice", parked.message_uuid, now())
+        .await;
+}
+
+/// Two cases rather than a loop because the assertion is a panic.
+#[tokio::test]
+#[should_panic(expected = "a sender-scoped view was bypassed")]
+async fn touching_another_senders_parked_message_panics_on_db() {
+    cancel_across_senders(0).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a sender-scoped view was bypassed")]
+async fn touching_another_senders_parked_message_panics_on_ring() {
+    cancel_across_senders(1).await;
+}
+
+// ── The durable store's second grain ──────────────────────────────────────
+//
+// Every shared-contract read above joins through `messaging_messages`, so a
+// regression in the push-row half of a deferral write passes the battery and
+// then loses a delivery in production. These cases count the rows.
+
+/// Undelivered push rows on this channel, whatever their release state.
+async fn push_row_count(db: &crate::db::Db) -> i64 {
+    let conn = db.lock().await;
+    conn.query_row(
+        "SELECT COUNT(*) FROM messaging_pending_pushes WHERE delivered_at IS NULL",
+        [],
+        |row| row.get(0),
+    )
+    .expect("count pending pushes")
+}
+
+/// Cancelling erases the delivery records too. A leftover push row is one the
+/// dispatcher's global release loop can still pick up — delivering the message
+/// its sender explicitly cancelled.
+#[tokio::test]
+async fn cancel_deletes_the_durable_push_rows() {
+    let (store, db) = durable_store(DEPTH).await;
+    let cancelled = store
+        .park(message("alice", "a"), soon(), &[target("proc")])
+        .await
+        .expect("within cap");
+    // A second parked message keeps the count from being trivially zero.
+    store
+        .park(message("alice", "b"), soon(), &[target("other")])
+        .await
+        .expect("within cap");
+    assert_eq!(push_row_count(&db).await, 2);
+
+    assert_eq!(
+        store
+            .cancel_deferred("alice", cancelled.message_uuid, now())
+            .await,
+        DeferralOutcome::Applied
+    );
+    assert_eq!(
+        push_row_count(&db).await,
+        1,
+        "the cancelled message's push rows must go with it"
+    );
+}
+
+/// Rescheduling moves both grains. If only the message row moved, the message
+/// would enter retention on time while its push row kept the stale, later hold
+/// — released with nothing to wake, so the rescheduled timer never fires.
+#[tokio::test]
+async fn edit_reschedules_the_durable_push_rows() {
+    let (store, _db) = durable_store(DEPTH).await;
+    let base = soon();
+    let parked = store
+        .park(
+            message("alice", "a"),
+            base + Duration::seconds(60),
+            &[target("proc")],
+        )
+        .await
+        .expect("within cap");
+    let moved_to = base + Duration::seconds(5);
+
+    assert_eq!(
+        store
+            .edit_deferred("alice", parked.message_uuid, None, Some(moved_to), now())
+            .await,
+        DeferralOutcome::Applied
+    );
+    let released = store.release_due(moved_to).await;
+    assert_eq!(released.len(), 1);
+    assert_eq!(
+        released[0].target_records.len(),
+        1,
+        "the push row must come due with the message it delivers"
+    );
+}

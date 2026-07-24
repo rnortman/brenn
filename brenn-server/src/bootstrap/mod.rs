@@ -297,9 +297,9 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
         }
     }
 
-    // Observability: log the boot-resolved surfaces and ephemeral
+    // Observability: log the boot-resolved surfaces and non-durable
     // channels. Skipped when empty so a config with no `[[surface]]` /
-    // `[[ephemeral_channel]]` blocks emits no new log line (upholding the
+    // non-durable `[[channel]]` blocks emits no new log line (upholding the
     // bit-for-bit-unchanged guarantee); the emptiness check is also the field read
     // that keeps these `pub(crate)` `MessagingResult` fields off the `dead_code`
     // lint until later consumers use them.
@@ -315,16 +315,16 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
             "boot: resolved [[surface]] blocks",
         );
     }
-    if !messaging_result.ephemeral_channels.is_empty() {
-        let names: Vec<&str> = messaging_result
-            .ephemeral_channels
+    if !messaging_result.nondurable_channels.is_empty() {
+        let addresses: Vec<&str> = messaging_result
+            .nondurable_channels
             .iter()
-            .map(|c| c.name.as_str())
+            .map(|c| c.address.as_str())
             .collect();
         tracing::info!(
-            count = messaging_result.ephemeral_channels.len(),
-            channels = ?names,
-            "boot: resolved [[ephemeral_channel]] blocks",
+            count = messaging_result.nondurable_channels.len(),
+            channels = ?addresses,
+            "boot: resolved non-durable [[channel]] blocks",
         );
     }
 

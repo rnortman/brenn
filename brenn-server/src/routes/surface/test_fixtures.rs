@@ -21,7 +21,7 @@ use brenn_lib::messaging::config::{
 };
 use brenn_lib::messaging::testutils::ephemeral_channel_entry;
 use brenn_lib::messaging::{
-    EphemeralBus, EphemeralChannelEntry, EphemeralPublishResult, ParticipantId, Urgency,
+    ChannelEntry, EphemeralBus, EphemeralPublishResult, ParticipantId, Urgency,
 };
 use brenn_lib::obs::alerting::AlertDispatcher;
 
@@ -95,7 +95,7 @@ pub(crate) fn deskbar_context_feed() -> ResolvedSurface {
 /// A fixture `EphemeralBus` carrying the given channels, with the shared test
 /// origin and body cap. Single construction site so every surface test exercises
 /// the same bus configuration.
-pub(crate) fn fixture_bus(entries: Vec<EphemeralChannelEntry>) -> Arc<EphemeralBus> {
+pub(crate) fn fixture_bus(entries: Vec<ChannelEntry>) -> Arc<EphemeralBus> {
     EphemeralBus::new(entries, Arc::from(TEST_ORIGIN), TEST_MAX_BODY_BYTES)
 }
 
@@ -110,7 +110,7 @@ pub(crate) fn directory_with_standing(
     standing_retain_depth: Option<Depth>,
 ) -> MessagingDirectory {
     let raw = ChannelConfigRaw {
-        uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+        uuid: Some("11111111-1111-4111-8111-111111111111".to_string()),
         address: bare_address.to_string(),
         description: None,
         push_depth: None,
@@ -189,7 +189,7 @@ pub(crate) struct SurfaceTestHarness {
 pub(crate) fn surface_harness(
     db: &db::Db,
     surface: ResolvedSurface,
-    entries: Vec<EphemeralChannelEntry>,
+    entries: Vec<ChannelEntry>,
 ) -> SurfaceTestHarness {
     let (mut state, alerts, _handle) = test_state_with_capturing_alerter(db);
     let flusher = state.alert_dispatcher.clone();
@@ -211,16 +211,12 @@ pub(crate) fn surface_harness(
 }
 
 /// The dominant pattern in both suites: a `deskbar_sub` surface over a bus whose
-/// single channel has the given retain depth and capacity.
-pub(crate) fn subscribe_harness(
-    db: &db::Db,
-    retain_depth: u64,
-    capacity: u32,
-) -> SurfaceTestHarness {
+/// single channel has the given retain depth.
+pub(crate) fn subscribe_harness(db: &db::Db, retain_depth: u64) -> SurfaceTestHarness {
     surface_harness(
         db,
         deskbar_sub(),
-        vec![ephemeral_channel_entry(EPH_NAME, retain_depth, capacity)],
+        vec![ephemeral_channel_entry(EPH_NAME, retain_depth)],
     )
 }
 

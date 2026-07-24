@@ -978,6 +978,54 @@ pub fn load_channel_messages_after(
     out
 }
 
+/// The newest `limit` released messages on `channel_uuid`, oldest first — the
+/// channel's retained ambience as a `DbStore` serves it.
+///
+/// "Released" is a state, not a comparison: a row carrying a `deliver_after` is
+/// still parked, whatever the clock says, and becomes retained when a release
+/// pass clears the column. That is what lets a durable channel and a ring-backed
+/// one answer a retention read identically without either of them consulting an
+/// ambient clock.
+pub fn load_channel_retained_tail(
+    conn: &Connection,
+    channel_uuid: Uuid,
+    limit: crate::messaging::config::Depth,
+) -> Vec<(i64, MessageEnvelope)> {
+    // Column layout matches query::row_to_envelope (0-12); m.id is column 13.
+    let limit: i64 = match limit {
+        crate::messaging::config::Depth::Unbounded => -1, // SQLite: no limit
+        crate::messaging::config::Depth::Bounded(n) => n as i64,
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
+                    m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
+                    c.address, rc.address, m.envelope_type, m.id
+             FROM messaging_messages m
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid
+             LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
+             WHERE m.channel_uuid = ?1 AND m.deliver_after IS NULL
+             ORDER BY m.id DESC LIMIT ?2",
+        )
+        .expect("prepare load_channel_retained_tail");
+    let rows = stmt
+        .query_map(
+            rusqlite::params![channel_uuid.as_bytes().to_vec(), limit],
+            |row| {
+                let envelope = crate::messaging::query::row_to_envelope(row)?;
+                let id: i64 = row.get(13)?;
+                Ok((id, envelope))
+            },
+        )
+        .expect("query load_channel_retained_tail");
+    let mut out: Vec<(i64, MessageEnvelope)> = rows
+        .map(|r| r.expect("read retained channel message"))
+        .collect();
+    // Query returned newest-first; the tail is delivered oldest-first.
+    out.reverse();
+    out
+}
+
 /// Smallest `messaging_messages.id` still retained for `channel_uuid`, or `None`
 /// when the channel holds no messages. GC evicts oldest-first, so this is the
 /// oldest surviving message; the durable-resume gap rule compares a client's
@@ -1046,8 +1094,15 @@ pub fn earliest_pending_release(conn: &Connection) -> Option<DateTime<Utc>> {
     })
 }
 
-/// Atomically clear `release_after` for rows where `release_after <= now`,
-/// returning the affected push ids. Used by the deliver-after task.
+/// Atomically release every push row due at `now`, returning the affected push
+/// ids. Used by the deliver-after task.
+///
+/// Release clears both grains of the hold: the push rows' `release_after`,
+/// which is what makes them dispatchable, and their messages' `deliver_after`,
+/// which is what hides the message from a store's retention read. Clearing only
+/// the push grain would leave the message row asserting it is still parked
+/// forever, so a channel-scoped release running later would report the same
+/// message as freshly released and dispatch it twice.
 pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
     let now_str = format_ts_for_db(now);
     let tx = conn
@@ -1080,6 +1135,12 @@ pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
             rusqlite::params![now_str],
         )
         .expect("messaging: clear release_after");
+        tx.execute(
+            "UPDATE messaging_messages SET deliver_after = NULL
+             WHERE deliver_after IS NOT NULL AND deliver_after <= ?1",
+            rusqlite::params![now_str],
+        )
+        .expect("messaging: clear deliver_after");
     }
     tx.commit().expect("commit release_due_pushes");
     affected
@@ -1713,7 +1774,9 @@ pub fn update_message_and_pending_pushes(
 /// Deserialize a `MessageEnvelope` from a row with columns:
 /// 0:uuid, 1:source, 2:sender, 3:body, 4:urgency, 5:delivery_deadline,
 /// 6:deliver_after, 7:publish_ts_ns, 8:channel_address, 9:reply_to, 10:envelope_type.
-fn row_to_message_envelope(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageEnvelope> {
+pub(super) fn row_to_message_envelope(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<MessageEnvelope> {
     let msg_uuid_bytes: Vec<u8> = row.get(0)?;
     let source: String = row.get(1)?;
     let sender: String = row.get(2)?;

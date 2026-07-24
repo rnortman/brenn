@@ -13,7 +13,7 @@ use super::{
     ChannelEntry, ChannelScheme, MessagingDirectory, Messenger, ParticipantId, SubscriberEntry,
     SubscriberEntryKind, SubscriberRegistration, Urgency, WakeEconomics, WakeMin, WakeRouter,
     canonical_address,
-    config::{self, Depth, EphemeralChannelEntry, MessagingGlobalConfig, NoiseLevel},
+    config::{self, Depth, MessagingGlobalConfig, NoiseLevel},
     db::{self, PendingPushInsert, insert_message_with_pushes, upsert_channels},
     ephemeral_channel_uuid_from_name,
     query::NoopWakeRouter,
@@ -168,22 +168,26 @@ pub fn test_channel_entry(name: &str, subscribers: Vec<SubscriberEntry>) -> Chan
     }
 }
 
-/// Build an `EphemeralChannelEntry` with the deterministic name-derived uuid.
-pub fn ephemeral_channel_entry(
-    name: &str,
-    retain_depth: u64,
-    capacity: u32,
-) -> EphemeralChannelEntry {
-    EphemeralChannelEntry {
+/// Build an `ephemeral:` `ChannelEntry` with the deterministic name-derived uuid.
+///
+/// The channel rung is transparent to global: an ephemeral binding that states
+/// no push_depth/noise inherits these.
+pub fn ephemeral_channel_entry(name: &str, retain_depth: u64) -> ChannelEntry {
+    ChannelEntry {
         uuid: ephemeral_channel_uuid_from_name(name),
-        name: name.to_string(),
-        // The channel rung transparent to global: an ephemeral binding that
-        // states no push_depth/noise inherits these, matching the pre-rung
-        // behavior where the binding inherited straight from global.
-        push_depth: Depth::Unbounded,
-        retain_depth,
-        noise: NoiseLevel::Silent,
-        capacity,
+        address: format!("ephemeral:{name}"),
+        description: None,
+        resolved_channel: config::ResolvedChannel {
+            push_depth: Depth::Unbounded,
+            retain_depth: Depth::Bounded(retain_depth),
+            standing_retain_depth: Depth::Bounded(retain_depth),
+            noise: NoiseLevel::Silent,
+            sink: config::Sink::Drop,
+            wake_min: WakeMin::Normal,
+        },
+        subscribers: vec![],
+        transport_type: ChannelScheme::Ephemeral,
+        mount: None,
     }
 }
 

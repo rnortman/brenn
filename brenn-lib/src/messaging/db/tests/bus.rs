@@ -327,6 +327,25 @@ fn release_due_pushes_clears_and_returns_ids() {
     // Second call returns nothing.
     let released = release_due_pushes(&conn, now);
     assert!(released.is_empty());
+    // Release clears the message grain too, so the row stops claiming it is
+    // parked. A channel-scoped release running later must not find it due
+    // again and dispatch it a second time.
+    let still_parked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messaging_messages
+             WHERE id = ?1 AND deliver_after IS NOT NULL",
+            rusqlite::params![inserted.id],
+            |row| row.get(0),
+        )
+        .expect("count parked");
+    assert_eq!(
+        still_parked, 0,
+        "a released message must not keep its deliver_after"
+    );
+    assert!(
+        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now).is_empty(),
+        "the channel-scoped release must not re-release what the global loop released"
+    );
 }
 
 #[test]

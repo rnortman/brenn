@@ -165,13 +165,13 @@ fn deskbar_two_sub() -> ResolvedSurface {
 /// Like `subscribe_harness`, but the `deskbar` surface binds both ephemeral
 /// channels (`EPH_ADDR` and `EPH_ADDR_B`) over a bus carrying both, so the test
 /// can seed each channel's retain ring in-process.
-fn subscribe_state_two(db: &db::Db, retain_depth: u64, capacity: u32) -> SurfaceTestHarness {
+fn subscribe_state_two(db: &db::Db, retain_depth: u64) -> SurfaceTestHarness {
     surface_harness(
         db,
         deskbar_two_sub(),
         vec![
-            ephemeral_channel_entry(EPH_NAME, retain_depth, capacity),
-            ephemeral_channel_entry(EPH_NAME_B, retain_depth, capacity),
+            ephemeral_channel_entry(EPH_NAME, retain_depth),
+            ephemeral_channel_entry(EPH_NAME_B, retain_depth),
         ],
     )
 }
@@ -285,7 +285,7 @@ async fn client_connect_attach_receives_published_message() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 4, 16);
+    } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
     // Publish before the client connects: the retained ring (depth 4) holds it,
     // so the client's fresh Subscribe replays it deterministically — no
@@ -363,7 +363,7 @@ async fn client_fresh_attach_replays_full_retained_ring() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 4, 16);
+    } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
 
     let bodies = ["one", "two", "three"];
@@ -423,7 +423,7 @@ async fn client_reattach_replays_latest_retained_value() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 1, 16);
+    } = subscribe_harness(&db, 1);
     let (token, _) = setup_authenticated_user(&db).await;
 
     publish(&bus, "v1");
@@ -503,7 +503,7 @@ async fn client_stale_build_reloads_and_does_not_reconnect() {
         alerts,
         flusher,
         ..
-    } = subscribe_harness(&db, 4, 16);
+    } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
     // Front the backend with the relay so its accept counter can prove the client
     // makes exactly one connection — no reconnect after the terminal close.
@@ -686,7 +686,7 @@ async fn client_reconnects_and_resumes_in_ring() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 4, 16);
+    } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
 
     // "m1" into the ring, then start the backend and the severable relay in
@@ -763,7 +763,7 @@ async fn client_reconnect_past_ring_gaps() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 1, 16);
+    } = subscribe_harness(&db, 1);
     let (token, _) = setup_authenticated_user(&db).await;
 
     // "m1" into the ring, then start the backend and the severable relay.
@@ -855,7 +855,7 @@ async fn client_kiosk_restart_drops_binding_without_violation() {
         alerts: alerts1,
         flusher: flusher1,
         bus: bus1,
-    } = subscribe_state_two(&db, 1, 16);
+    } = subscribe_state_two(&db, 1);
     publish_as(&bus1, "publisher", EPH_ADDR, EPH_NAME, "a1", 1);
     publish_as(&bus1, "publisher", EPH_ADDR_B, EPH_NAME_B, "b1", 1);
     let (backend1_base, _sd1) = spawn_test_server(state1).await;
@@ -900,7 +900,7 @@ async fn client_kiosk_restart_drops_binding_without_violation() {
         alerts: alerts2,
         flusher: flusher2,
         bus: bus2,
-    } = subscribe_harness(&db, 1, 16);
+    } = subscribe_harness(&db, 1);
     publish(&bus2, "a2");
     let (backend2_base, _sd2) = spawn_test_server(state2).await;
 
@@ -986,7 +986,7 @@ fn publish_state(db: &db::Db, publish_burst: u32, publish_per_sec: u32) -> Surfa
     surface_harness(
         db,
         deskbar_pub(publish_burst, publish_per_sec),
-        vec![ephemeral_channel_entry(EPH_NAME, 0, 16)],
+        vec![ephemeral_channel_entry(EPH_NAME, 0)],
     )
 }
 
@@ -1215,7 +1215,7 @@ async fn client_report_path_stays_healthy() {
         alerts,
         flusher,
         bus,
-    } = subscribe_harness(&db, 1, 16);
+    } = subscribe_harness(&db, 1);
     let (token, _) = setup_authenticated_user(&db).await;
     // Seed the ring so the post-report attach confirms the session is live.
     publish(&bus, "hello");

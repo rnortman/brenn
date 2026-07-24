@@ -7,8 +7,7 @@ use crate::access::AppCapability;
 use crate::access::acl::ChannelMatcher;
 use crate::db::init_db_memory;
 use crate::messaging::config::{
-    Depth, EphemeralChannelEntry, MessagingGlobalConfig, NoiseLevel, ResolvedChannel,
-    ResolvedMessagingConfig, Sink,
+    Depth, MessagingGlobalConfig, NoiseLevel, ResolvedChannel, ResolvedMessagingConfig, Sink,
 };
 use crate::messaging::testutils::ephemeral_channel_entry;
 use crate::messaging::{
@@ -24,8 +23,8 @@ const SOURCE: &str = "test-source";
 /// channel-resolve gate to the layer-1 sender gate.
 const DURABLE_CHANNEL: &str = "durable-chan";
 
-fn eph_entry(name: &str) -> EphemeralChannelEntry {
-    ephemeral_channel_entry(name, 8, 16)
+fn eph_entry(name: &str) -> crate::messaging::ChannelEntry {
+    ephemeral_channel_entry(name, 8)
 }
 
 /// App with `EphemeralPublish` grant + an `ephemeral_publish` matcher for

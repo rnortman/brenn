@@ -2,18 +2,18 @@
 //! `ephemeral:` channels.
 //!
 //! Unlike the durable publish pipeline (`publish/mod.rs`), ephemeral messages
-//! have no DB row: each channel carries a bounded retained ring plus a
+//! have no DB row: each channel's retention is a [`RingStore`] plus a
 //! `tokio::sync::broadcast` fan-out to currently-attached subscribers. Loss is
 //! detectable via `(epoch, seq)` — a per-boot `epoch` and a dense per-channel
 //! `seq`. Delivery is best-effort: a publish with no attached subscribers still
-//! assigns a seq and retains in the ring, so a later fresh subscribe sees it.
+//! assigns a seq and retains in the store, so a later fresh subscribe sees it.
 //!
 //! This module holds construction, the publish pipeline, and the
-//! subscribe/attach/detach API (retained-ring replay + live broadcast fan-out).
+//! subscribe/attach/detach API (store replay + live broadcast fan-out).
 //! The two pipelines share only the building-block gate helpers in `gates.rs`;
 //! orchestration is separate.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,10 +25,13 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelScheme, MessageEnvelope, Urgency};
+use brenn_queue::{ReplayDecision, Resume};
 
 use crate::access::AppPolicy;
-use crate::messaging::config::EphemeralChannelEntry;
+use crate::messaging::ChannelEntry;
 use crate::messaging::gates::{check_body_size, publish_acl_allows, well_formed_name};
+use crate::messaging::store::RingStore;
+use crate::messaging::store::ring::RetainedMessage;
 use crate::messaging::{EPHEMERAL_ADDRESS_PREFIX, ParticipantId};
 use crate::obs::security::DenialKind;
 use crate::token_bucket::{TokenBucket, TokenBucketOutcome};
@@ -37,23 +40,13 @@ use crate::token_bucket::{TokenBucket, TokenBucketOutcome};
 // Sanity caps (memory) and rate-gate tuning
 // ---------------------------------------------------------------------------
 
-/// Maximum per-channel retained-ring depth accepted at construction.
+/// Per-channel broadcast-ring capacity.
 ///
-/// A sanity cap against absurd config, not a memory budget: the config layer
-/// (`build_ephemeral_channel_entries`) already rejects unbounded retention, but
-/// a `Bounded(u64::MAX)` would still pass there. `EphemeralBus::new` owns the
-/// allocation, so it bounds the depth. Worst-case live retention at this cap is
-/// `depth × max_body_bytes` per channel — visible and reached only by
-/// deliberately extreme config.
-pub const EPHEMERAL_MAX_RETAIN_DEPTH: u64 = 4_096;
-
-/// Maximum per-channel broadcast-ring capacity accepted at construction.
-///
-/// `tokio::sync::broadcast::channel` pre-allocates its ring, so an absurd
-/// capacity (e.g. `u32::MAX`) would OOM at channel construction. This caps it:
-/// preallocation at the cap is ≈ `capacity × size_of::<slot>` ≈ a few MiB per
-/// channel.
-pub const EPHEMERAL_MAX_CAPACITY: u32 = 65_536;
+/// `tokio::sync::broadcast::channel` pre-allocates its ring, so this is an
+/// allocation: ≈ `capacity × size_of::<slot>` per channel. It bounds how far a
+/// slow attached receiver may lag before it is charged a typed gap; it is not
+/// an operator knob.
+pub const EPHEMERAL_BROADCAST_CAPACITY: u32 = 256;
 
 /// Per-sender rate-gate burst capacity (tokens available before refill matters).
 pub const EPHEMERAL_SENDER_BURST: u32 = 240;
@@ -69,40 +62,26 @@ pub const EPHEMERAL_SENDER_REFILL_AMOUNT: u32 = 30;
 // ---------------------------------------------------------------------------
 
 /// A single ephemeral message plus its per-channel sequence number. Shared by
-/// the retained ring and the broadcast fan-out as one `Arc` — one allocation
-/// per message regardless of subscriber count.
-#[derive(Debug, Clone)]
-pub struct EphemeralDelivery {
-    /// Per-channel sequence number, dense and starting at 1. Travels alongside
-    /// the envelope (never inside it).
-    pub seq: u64,
-    /// The message envelope (`envelope_type: Ephemeral`, `channel:
-    /// "ephemeral:<name>"`).
-    pub envelope: MessageEnvelope,
-}
+/// the channel's retention store and the broadcast fan-out as one `Arc` — one
+/// allocation per message regardless of subscriber count.
+pub type EphemeralDelivery = RetainedMessage;
 
-/// Per-channel mutable state.
-///
-/// Invariant: seq assignment, ring append, and broadcast send happen atomically
-/// under this lock; subscriber attach takes the same lock around
-/// `tx.subscribe()` + ring snapshot. So for any attach, every message is either
-/// entirely before the snapshot (replay-eligible) or entirely after (delivered
-/// via the receiver) — no loss, no duplication at the attach boundary.
-struct ChannelState {
-    /// Next seq to assign; starts at 1, so assigned seqs are `1..`.
-    next_seq: u64,
-    /// Retained ring, oldest-first, length `≤ retain_depth`.
-    ring: VecDeque<Arc<EphemeralDelivery>>,
-}
-
-/// One ephemeral channel: its resolved config entry, precomputed address, live
-/// state, broadcast sender, and successful-publish counter.
+/// One ephemeral channel: its retention store, precomputed address, broadcast
+/// sender, and successful-publish counter.
 struct EphemeralChannel {
-    entry: EphemeralChannelEntry,
+    /// Per-channel retention and seq assignment.
+    store: Arc<RingStore>,
     /// `"ephemeral:<name>"`, precomputed at construction.
     address: String,
-    state: Mutex<ChannelState>,
     tx: broadcast::Sender<Arc<EphemeralDelivery>>,
+    /// Held across store-append + broadcast-send on publish, and across
+    /// `tx.subscribe()` + replay on attach.
+    ///
+    /// The store has its own lock, but it cannot cover the broadcast handle, and
+    /// the attach boundary needs both under one critical section: with this gate
+    /// a message is either entirely in an attaching subscriber's replay or
+    /// entirely on its receiver — never lost, never delivered twice.
+    fan_out_gate: Mutex<()>,
     /// Successful-publish count; lock-free increment on the already-resolved
     /// channel (no parallel map to keep in sync).
     publishes: AtomicU64,
@@ -253,55 +232,67 @@ impl EphemeralPublishResult {
 }
 
 impl EphemeralBus {
-    /// Construct the bus from resolved config entries. Panics on sanity-cap
-    /// violations — boot-time operator config, fail fast.
-    pub fn new(
-        entries: Vec<EphemeralChannelEntry>,
+    /// Construct the bus from the resolved `ephemeral:` channel entries. Panics
+    /// on sanity-cap violations — boot-time operator config, fail fast.
+    pub fn new(entries: Vec<ChannelEntry>, source: Arc<str>, max_body_bytes: usize) -> Arc<Self> {
+        Self::with_broadcast_capacity(
+            entries,
+            source,
+            max_body_bytes,
+            EPHEMERAL_BROADCAST_CAPACITY,
+        )
+    }
+
+    /// The same bus with a chosen fan-out ring size.
+    ///
+    /// The size is not an operator knob — production always takes
+    /// [`EPHEMERAL_BROADCAST_CAPACITY`]. It is settable so that a test of
+    /// lag-and-drop behaviour can overrun a small ring instead of publishing
+    /// hundreds of real messages through the rate gate to overrun the real one.
+    pub fn with_broadcast_capacity(
+        entries: Vec<ChannelEntry>,
         source: Arc<str>,
         max_body_bytes: usize,
+        broadcast_capacity: u32,
     ) -> Arc<Self> {
         let mut channels = HashMap::with_capacity(entries.len());
+        // One epoch across every channel of the bus: they are all lost together
+        // on restart.
+        let epoch = Uuid::new_v4();
 
         for entry in entries {
-            assert!(
-                entry.retain_depth <= EPHEMERAL_MAX_RETAIN_DEPTH,
-                "ephemeral channel {:?} retain_depth {} exceeds sanity cap {}",
-                entry.name,
-                entry.retain_depth,
-                EPHEMERAL_MAX_RETAIN_DEPTH,
+            assert_eq!(
+                entry.transport_type,
+                ChannelScheme::Ephemeral,
+                "EphemeralBus given non-ephemeral channel {:?}",
+                entry.address,
             );
-            assert!(
-                entry.capacity <= EPHEMERAL_MAX_CAPACITY,
-                "ephemeral channel {:?} capacity {} exceeds sanity cap {}",
-                entry.name,
-                entry.capacity,
-                EPHEMERAL_MAX_CAPACITY,
-            );
-            // A zero-capacity broadcast ring is rejected by tokio with an opaque
-            // internal panic; assert here so the failure names the channel and
-            // Brenn's config contract, symmetric with the upper caps.
-            assert!(
-                entry.capacity != 0,
-                "ephemeral channel {:?} capacity must be non-zero",
-                entry.name,
-            );
+            let name = entry
+                .address
+                .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
+                .expect("ephemeral entry address carries the ephemeral: prefix")
+                .to_owned();
+            // Retention bounds (unbounded rejected, sanity cap) are the store's
+            // to enforce — it owns the allocation.
+            let store = Arc::new(RingStore::with_epoch(
+                entry.uuid,
+                entry.address.clone(),
+                entry.resolved_channel.retain_depth,
+                epoch,
+            ));
 
-            let address = format!("{EPHEMERAL_ADDRESS_PREFIX}{}", entry.name);
+            let address = entry.address.clone();
             // The initial receiver is dropped: a publish with zero attached
             // subscribers is contract-conformant (best-effort), so `tx.send`
             // erroring on no-receivers is expected and ignored at publish time.
-            let (tx, _rx) = broadcast::channel(entry.capacity as usize);
-            let name = entry.name.clone();
+            let (tx, _rx) = broadcast::channel(broadcast_capacity as usize);
             let displaced = channels.insert(
                 name.clone(),
                 EphemeralChannel {
-                    entry,
+                    store,
                     address,
-                    state: Mutex::new(ChannelState {
-                        next_seq: 1,
-                        ring: VecDeque::new(),
-                    }),
                     tx,
+                    fan_out_gate: Mutex::new(()),
                     publishes: AtomicU64::new(0),
                 },
             );
@@ -312,7 +303,7 @@ impl EphemeralBus {
         }
 
         Arc::new(Self {
-            epoch: Uuid::new_v4(),
+            epoch,
             source,
             max_body_bytes,
             channels,
@@ -329,6 +320,12 @@ impl EphemeralBus {
     /// The per-boot epoch.
     pub fn epoch(&self) -> Uuid {
         self.epoch
+    }
+
+    /// The retention store backing a channel, by bare name (`None` for an
+    /// unknown name).
+    pub fn store(&self, name: &str) -> Option<&Arc<RingStore>> {
+        self.channels.get(name).map(|c| &c.store)
     }
 
     /// Successful-publish count for a channel (0 for an unknown name).
@@ -576,10 +573,10 @@ impl EphemeralBus {
     }
 
     /// The effects half of a publish, shared by the metered and prepaid entry
-    /// points: mint the envelope, then assign seq, append to the retained ring,
-    /// and broadcast — the last three atomically under the channel state lock, so
-    /// a concurrent subscribe sees a message either entirely in its replay or
-    /// entirely on its receiver.
+    /// points: mint the envelope, then append it to the channel's store (which
+    /// assigns the seq) and broadcast it — the last two atomically under the
+    /// channel's fan-out gate, so a concurrent subscribe sees a message either
+    /// entirely in its replay or entirely on its receiver.
     ///
     /// Returns `(message_id, seq)`.
     fn append_and_fan_out(
@@ -590,9 +587,9 @@ impl EphemeralBus {
         urgency: Urgency,
         publish_ts: DateTime<Utc>,
     ) -> (Uuid, u64) {
-        // Built outside the channel state lock: it depends on none of the locked
-        // state (seq lives in `EphemeralDelivery`, not the envelope), so the
-        // critical section stays O(1) rather than scaling with body size.
+        // Built outside the fan-out gate: it depends on nothing the gate covers
+        // (seq lives in `EphemeralDelivery`, not the envelope), so the critical
+        // section stays O(1) rather than scaling with body size.
         let message_id = Uuid::new_v4();
         let envelope = MessageEnvelope {
             message_id,
@@ -609,27 +606,16 @@ impl EphemeralBus {
         };
 
         let seq = {
-            let mut state = channel
-                .state
+            let _gate = channel
+                .fan_out_gate
                 .lock()
-                .expect("ephemeral: channel state lock poisoned");
-            let seq = state.next_seq;
-            state.next_seq += 1;
-
-            let delivery = Arc::new(EphemeralDelivery { seq, envelope });
-
-            let retain_depth = channel.entry.retain_depth;
-            if retain_depth > 0 {
-                state.ring.push_back(delivery.clone());
-                if state.ring.len() as u64 > retain_depth {
-                    state.ring.pop_front();
-                }
-            }
-
+                .expect("ephemeral: channel fan-out gate poisoned");
+            let retained = Arc::new(channel.store.append(envelope));
             // Best-effort fan-out: `send` errs exactly when no receiver is
             // attached, which for a best-effort bus is contract-conformant. The
-            // ring still retains, so a later fresh subscribe sees this message.
-            let _ = channel.tx.send(delivery);
+            // store still retains, so a later fresh subscribe sees this message.
+            let seq = retained.seq;
+            let _ = channel.tx.send(retained);
             seq
         };
 
@@ -653,8 +639,8 @@ impl EphemeralBus {
     /// checked once here via `allows_channel_access`; the receiver re-checks it on each
     /// live delivery (belt-and-suspenders symmetry with the durable path).
     ///
-    /// Attach atomicity: `tx.subscribe()` and the ring snapshot happen under the
-    /// same channel state lock that publish holds, so every message is either
+    /// Attach atomicity: `tx.subscribe()` and the store replay happen under the
+    /// same fan-out gate that publish holds, so every message is either
     /// entirely in the replay or entirely on the receiver — no loss, no
     /// duplication at the boundary.
     ///
@@ -690,18 +676,26 @@ impl EphemeralBus {
             return Err(EphemeralSubscribeError::AclDenied(addr.to_string()));
         }
 
-        // Under the state lock: subscribe + snapshot the ring, so the split
+        // Under the fan-out gate: subscribe + replay the store, so the split
         // between replay and live stream is exact.
         let (rx, replay, decision) = {
-            let state = channel
-                .state
+            let _gate = channel
+                .fan_out_gate
                 .lock()
-                .expect("ephemeral: channel state lock poisoned");
+                .expect("ephemeral: channel fan-out gate poisoned");
             let rx = channel.tx.subscribe();
-            // Highest assigned seq, or 0 if none (next_seq starts at 1).
-            let newest = state.next_seq - 1;
-            let (replay, decision) = compute_replay(&state.ring, newest, self.epoch, resume);
-            (rx, replay, decision)
+            let replay = channel.store.replay(resume);
+            let messages = replay
+                .messages
+                .into_iter()
+                .map(|m| {
+                    Arc::new(EphemeralDelivery {
+                        seq: m.seq,
+                        envelope: m.message,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (rx, messages, replay.decision)
         };
 
         if let Replay::Gap(GapReason::ResumeAhead) = decision {
@@ -740,60 +734,13 @@ impl EphemeralBus {
     }
 }
 
-/// Compute the replay set and decision for an attach, given the retained ring
-/// (oldest-first), the highest assigned seq (`newest`, 0 if none), the bus
-/// epoch, and the client's optional resume position.
-fn compute_replay(
-    ring: &VecDeque<Arc<EphemeralDelivery>>,
-    newest: u64,
-    epoch: Uuid,
-    resume: Option<EphemeralResume>,
-) -> (Vec<Arc<EphemeralDelivery>>, Replay) {
-    let full_ring = || ring.iter().cloned().collect::<Vec<_>>();
-
-    let Some(resume) = resume else {
-        // No resume: full ring, no gap.
-        return (full_ring(), Replay::Fresh);
-    };
-
-    if resume.epoch != epoch {
-        // Different epoch (server restart or another instance): guaranteed gap.
-        return (full_ring(), Replay::Gap(GapReason::EpochChanged));
-    }
-
-    let last_seen = resume.seq;
-    if last_seen > newest {
-        // Matching epoch but a never-assigned seq.
-        return (full_ring(), Replay::Gap(GapReason::ResumeAhead));
-    }
-    if last_seen == newest {
-        // Caught up: nothing to replay, no gap.
-        return (Vec::new(), Replay::UpToDate);
-    }
-
-    // last_seen < newest: some messages are owed. The ring covers the hole iff
-    // its oldest retained seq is at or before the first owed seq (last_seen + 1).
-    match ring.front() {
-        Some(oldest) if oldest.seq <= last_seen + 1 => {
-            let replay = ring.iter().filter(|d| d.seq > last_seen).cloned().collect();
-            (replay, Replay::Exact)
-        }
-        // Empty ring (incl. retain_depth 0) or a hole older than the ring covers.
-        _ => (full_ring(), Replay::Gap(GapReason::HoleExceedsRing)),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Subscribe / attach / detach
 // ---------------------------------------------------------------------------
 
 /// A client's resume position: the epoch and last seq it has already seen on a
 /// channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EphemeralResume {
-    pub epoch: Uuid,
-    pub seq: u64,
-}
+pub type EphemeralResume = Resume<Uuid>;
 
 /// Why an `EphemeralBus::subscribe` was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,30 +755,13 @@ pub enum EphemeralSubscribeError {
 }
 
 /// Why a replay carries a gap (a discontinuity the client must be told about).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GapReason {
-    /// Resume epoch differs from the bus epoch — server restarted, or the resume
-    /// came from another instance.
-    EpochChanged,
-    /// Messages between the client's last-seen seq and the ring's oldest are gone.
-    HoleExceedsRing,
-    /// Client claims a seq this epoch never assigned. Logged `warn!`; a
-    /// transport fronting the bus can escalate it as a protocol violation.
-    ResumeAhead,
-}
+///
+/// `ResumeAhead` is not reachable for an honest client; the bus warns on it and
+/// a transport fronting the bus can escalate it as a protocol violation.
+pub use brenn_queue::GapReason;
 
 /// The replay decision for an attach, alongside the replayed messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Replay {
-    /// No resume: the full ring was replayed, no gap.
-    Fresh,
-    /// Resume matched the newest seq: nothing replayed, no gap.
-    UpToDate,
-    /// Replay is exactly the messages with `seq > last_seen`, no gap.
-    Exact,
-    /// A discontinuity: the full ring was replayed and a gap is signaled.
-    Gap(GapReason),
-}
+pub type Replay = ReplayDecision;
 
 /// The result of a successful attach: the replay set (oldest-first, seq
 /// ascending), the replay decision, and the live receiver.
@@ -940,20 +870,21 @@ mod tests {
     use super::*;
     use crate::access::AppCapability;
     use crate::access::acl::ChannelMatcher;
+    use crate::messaging::store::ring::MAX_RING_RETAIN_DEPTH;
     use crate::messaging::testutils::ephemeral_channel_entry;
 
     const SOURCE: &str = "test-source";
 
-    fn entry(name: &str, retain_depth: u64, capacity: u32) -> EphemeralChannelEntry {
-        ephemeral_channel_entry(name, retain_depth, capacity)
+    fn entry(name: &str, retain_depth: u64) -> ChannelEntry {
+        ephemeral_channel_entry(name, retain_depth)
     }
 
-    fn bus_with(entries: Vec<EphemeralChannelEntry>, max_body_bytes: usize) -> Arc<EphemeralBus> {
+    fn bus_with(entries: Vec<ChannelEntry>, max_body_bytes: usize) -> Arc<EphemeralBus> {
         EphemeralBus::new(entries, Arc::from(SOURCE), max_body_bytes)
     }
 
     fn one_channel_bus(max_body_bytes: usize) -> Arc<EphemeralBus> {
-        bus_with(vec![entry("protobar", 8, 16)], max_body_bytes)
+        bus_with(vec![entry("protobar", 8)], max_body_bytes)
     }
 
     fn publisher_policy(channel: &str) -> AppPolicy {
@@ -974,23 +905,56 @@ mod tests {
         assert_eq!(bus.publish_count("nonexistent"), 0);
     }
 
+    /// Every channel of one bus shares the bus epoch.
     #[test]
-    #[should_panic(expected = "exceeds sanity cap")]
-    fn retain_depth_over_sanity_cap_panics() {
-        bus_with(vec![entry("x", EPHEMERAL_MAX_RETAIN_DEPTH + 1, 16)], 1024);
+    fn every_channel_store_carries_the_bus_epoch() {
+        let bus = bus_with(vec![entry("a", 4), entry("b", 4)], 1024);
+        assert_eq!(bus.store("a").unwrap().epoch(), bus.epoch());
+        assert_eq!(bus.store("b").unwrap().epoch(), bus.epoch());
+        assert!(bus.store("nonexistent").is_none());
+    }
+
+    /// The bus has no retention of its own — a published message is retained in
+    /// the channel's store, under the seq the store assigned.
+    #[test]
+    fn publish_retains_in_the_channel_store() {
+        let bus = one_channel_bus(1024);
+        let policy = publisher_policy("protobar");
+        let sender = pid("pub");
+        let result = bus.publish(
+            &sender,
+            &policy,
+            "ephemeral:protobar",
+            "hi",
+            Urgency::Normal,
+        );
+        let EphemeralPublishResult::Ok {
+            message_id, seq, ..
+        } = result
+        else {
+            panic!("publish rejected: {result:?}");
+        };
+
+        let store = bus.store("protobar").unwrap();
+        let retained = store.retained_tail(10);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].seq, seq);
+        assert_eq!(retained[0].envelope.message_id, message_id);
+        assert_eq!(retained[0].envelope.body, "hi");
+        assert_eq!(store.newest_seq(), seq);
     }
 
     #[test]
-    #[should_panic(expected = "exceeds sanity cap")]
-    fn capacity_over_sanity_cap_panics() {
-        bus_with(vec![entry("x", 8, EPHEMERAL_MAX_CAPACITY + 1)], 1024);
+    #[should_panic(expected = "exceeds the sanity cap")]
+    fn retain_depth_over_sanity_cap_panics() {
+        bus_with(vec![entry("x", MAX_RING_RETAIN_DEPTH + 1)], 1024);
     }
 
     #[test]
     fn retain_depth_at_sanity_cap_accepted() {
         // The boundary value (`<=` in the assert) must be accepted: construct at
         // the cap and confirm a publish succeeds.
-        let bus = bus_with(vec![entry("x", EPHEMERAL_MAX_RETAIN_DEPTH, 16)], 1024);
+        let bus = bus_with(vec![entry("x", MAX_RING_RETAIN_DEPTH)], 1024);
         let policy = publisher_policy("x");
         let sender = pid("pub");
         assert!(matches!(
@@ -1001,15 +965,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "capacity must be non-zero")]
-    fn zero_capacity_panics() {
-        bus_with(vec![entry("x", 8, 0)], 1024);
-    }
-
-    #[test]
     #[should_panic(expected = "declared twice")]
     fn duplicate_channel_name_panics() {
-        bus_with(vec![entry("x", 8, 16), entry("x", 4, 32)], 1024);
+        bus_with(vec![entry("x", 8), entry("x", 4)], 1024);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1325,7 +1283,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ok_and_rate_limited_leave_denied_untouched() {
-        let bus = bus_with(vec![entry("protobar", 0, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 0)], 1024);
         let policy = publisher_policy("protobar");
         let sender = pid("pub");
         // A successful publish bumps no denied counter.
@@ -1358,7 +1316,7 @@ mod tests {
         // retain_depth 0 keeps memory flat under the flood; capacity is
         // irrelevant with no attached receivers (a zero-subscriber `send`
         // buffers nothing).
-        let bus = bus_with(vec![entry("protobar", 0, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 0)], 1024);
         let policy = publisher_policy("protobar");
         let sender = pid("pub");
 
@@ -1399,7 +1357,7 @@ mod tests {
         // per-sender burst (no rate-limit denials during the test window).
         const THREADS: u64 = 4;
         const PER_THREAD: u64 = 200;
-        let bus = bus_with(vec![entry("protobar", 8, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 8)], 1024);
 
         let handles: Vec<_> = (0..THREADS)
             .map(|t| {
@@ -1437,7 +1395,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn rate_gate_is_per_sender() {
-        let bus = bus_with(vec![entry("protobar", 0, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 0)], 1024);
         let policy = publisher_policy("protobar");
         let sender_a = pid("a");
         let sender_b = pid("b");
@@ -1562,7 +1520,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fresh_retain_depth_zero_replays_nothing() {
-        let bus = bus_with(vec![entry("protobar", 0, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 0)], 1024);
         let sender = pid("pub");
         publish_n(&bus, &sender, &publisher_policy("protobar"), 3);
 
@@ -1580,7 +1538,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fresh_retain_depth_one_replays_only_newest() {
-        let bus = bus_with(vec![entry("protobar", 1, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 1)], 1024);
         let sender = pid("pub");
         publish_n(&bus, &sender, &publisher_policy("protobar"), 4);
 
@@ -1645,7 +1603,7 @@ mod tests {
     async fn resume_hole_exceeds_ring_gaps_and_replays_full_ring() {
         // retain_depth 2 but resume from seq 1 with newest 5: the hole
         // (2..=3) predates the ring (holds 4,5) → gap + full ring.
-        let bus = bus_with(vec![entry("protobar", 2, 16)], 1024);
+        let bus = bus_with(vec![entry("protobar", 2)], 1024);
         let sender = pid("pub");
         publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
 
@@ -1759,7 +1717,7 @@ mod tests {
     async fn fan_out_all_subscribers_receive_all_in_order() {
         const SUBS: usize = 3;
         const MSGS: u64 = 10;
-        let bus = bus_with(vec![entry("protobar", 4, 64)], 1024);
+        let bus = bus_with(vec![entry("protobar", 4)], 1024);
 
         let mut receivers = Vec::new();
         for _ in 0..SUBS {
@@ -1792,9 +1750,18 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_reports_exact_drop_count_then_resumes() {
-        // capacity 2, flood 5 with no interleaved recv: the receiver lags by 3
-        // (seqs 1..3 overwritten), retaining the 2 newest (4, 5).
-        let bus = bus_with(vec![entry("protobar", 0, 2)], 1024);
+        // Flood the broadcast ring by 3 with no interleaved recv: the receiver
+        // lags by 3 (the 3 oldest seqs overwritten), retaining the newest
+        // `CAPACITY`.
+        const CAPACITY: u32 = 4;
+        const OVERSHOOT: u64 = 3;
+        let flood = CAPACITY as u64 + OVERSHOOT;
+        let bus = EphemeralBus::with_broadcast_capacity(
+            vec![entry("protobar", 0)],
+            Arc::from(SOURCE),
+            1024,
+            CAPACITY,
+        );
         let subscriber = pid("s");
         let mut receiver = bus
             .subscribe(
@@ -1806,25 +1773,30 @@ mod tests {
             .expect("subscribe")
             .receiver;
 
-        let sender = pid("pub");
-        publish_n(&bus, &sender, &publisher_policy("protobar"), 5);
+        publish_n(
+            &bus,
+            &pid("pub"),
+            &publisher_policy("protobar"),
+            flood as usize,
+        );
 
         // First recv surfaces the lag as an exact drop count.
         match receiver.recv().await {
-            Some(EphemeralEvent::Dropped(n)) => assert_eq!(n, 3),
-            other => panic!("expected Dropped(3), got {other:?}"),
+            Some(EphemeralEvent::Dropped(n)) => assert_eq!(n, OVERSHOOT),
+            other => panic!("expected Dropped({OVERSHOOT}), got {other:?}"),
         }
-        assert_eq!(bus.drop_count("protobar", subscriber.as_str()), 3);
+        assert_eq!(bus.drop_count("protobar", subscriber.as_str()), OVERSHOOT,);
 
-        // Delivery resumes with the retained newest messages.
+        // Delivery resumes with the retained newest messages: the oldest
+        // surviving seq is the one right after the dropped run.
         let mut resumed = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..CAPACITY {
             match receiver.recv().await {
                 Some(EphemeralEvent::Delivery(d)) => resumed.push(d.seq),
                 other => panic!("expected Delivery, got {other:?}"),
             }
         }
-        assert_eq!(resumed, vec![4, 5]);
+        assert_eq!(resumed, (OVERSHOOT + 1..=flood).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -1868,7 +1840,7 @@ mod tests {
     fn make_delivery(seq: u64) -> Arc<EphemeralDelivery> {
         Arc::new(EphemeralDelivery {
             seq,
-            envelope: MessageEnvelope {
+            envelope: Arc::new(MessageEnvelope {
                 message_id: Uuid::new_v4(),
                 source: SOURCE.into(),
                 channel: "ephemeral:protobar".into(),
@@ -1880,7 +1852,7 @@ mod tests {
                 deliver_after: None,
                 urgency: Urgency::Normal,
                 envelope_type: ChannelScheme::Ephemeral,
-            },
+            }),
         })
     }
 
@@ -1891,7 +1863,7 @@ mod tests {
         // capacity both exceed N so nothing is evicted or overflowed, and N stays
         // under the per-sender burst so no publish is rate-limited.
         const N: u64 = 200;
-        let bus = bus_with(vec![entry("protobar", 256, 512)], 1024);
+        let bus = bus_with(vec![entry("protobar", 256)], 1024);
 
         let bus_pub = Arc::clone(&bus);
         let handle = std::thread::spawn(move || {

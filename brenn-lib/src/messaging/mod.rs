@@ -23,6 +23,7 @@ pub mod identity;
 pub mod ingress;
 pub mod publish;
 pub mod query;
+pub mod store;
 pub mod subscribe;
 pub mod system;
 
@@ -43,16 +44,16 @@ use uuid::Uuid;
 use crate::config::{AppConfig, ServerConfig};
 use crate::db::{Db, format_ts_for_db};
 pub use config::{
-    ChannelConfigRaw, DEFAULT_EPHEMERAL_CAPACITY, Depth, EphemeralChannelConfigRaw,
-    EphemeralChannelEntry, MessagingConfigRaw, MessagingGlobalConfig, MessagingSubscriptionRaw,
+    ChannelConfigRaw, Depth, MessagingConfigRaw, MessagingGlobalConfig, MessagingSubscriptionRaw,
     NoiseLevel, ResolvedChannel, ResolvedMessagingConfig, ResolvedSubscription, Sink,
     WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw, WasmInputPort,
 };
 pub use edit::{CancelResult, EditFields, EditResult};
 pub use ephemeral::{
-    EPHEMERAL_SENDER_BURST, EPHEMERAL_SENDER_REFILL_AMOUNT, EPHEMERAL_SENDER_REFILL_INTERVAL,
-    EphemeralBus, EphemeralDelivery, EphemeralEvent, EphemeralPublishResult, EphemeralReceiver,
-    EphemeralResume, EphemeralSubscribeError, EphemeralSubscription, GapReason, Replay,
+    EPHEMERAL_BROADCAST_CAPACITY, EPHEMERAL_SENDER_BURST, EPHEMERAL_SENDER_REFILL_AMOUNT,
+    EPHEMERAL_SENDER_REFILL_INTERVAL, EphemeralBus, EphemeralDelivery, EphemeralEvent,
+    EphemeralPublishResult, EphemeralReceiver, EphemeralResume, EphemeralSubscribeError,
+    EphemeralSubscription, GapReason, Replay,
 };
 pub use identity::{ParticipantId, SubscriberKind};
 pub use ingress::{
@@ -117,9 +118,8 @@ pub fn mqtt_channel_uuid_from_address(address: &str) -> Uuid {
 /// Derive a deterministic UUIDv5 for an `ephemeral:` channel from its bare name.
 ///
 /// Ephemeral channels have no DB row, but a stable UUID keeps their identity
-/// uniform with the durable/webhook/MQTT channel spaces (`EphemeralChannelEntry`
-/// carries it for the `EphemeralBus`). Deterministic across calls, processes,
-/// and restarts so every derivation agrees on the same name.
+/// uniform with the durable/webhook/MQTT channel spaces. Deterministic across
+/// calls, processes, and restarts so every derivation agrees on the same name.
 ///
 /// The namespace seed (`"brenn.ephemeral-channel"`) is deliberately
 /// distinct from the webhook and MQTT seeds so the same string yields a
@@ -131,6 +131,30 @@ pub fn ephemeral_channel_uuid_from_name(name: &str) -> Uuid {
     // channel UUID = UUIDv5(namespace, name)
     let ns = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"brenn.ephemeral-channel");
     Uuid::new_v5(&ns, name.as_bytes())
+}
+
+/// Derive a deterministic UUIDv5 for a `local:` channel from its bare name.
+///
+/// Own namespace seed, so `local:foo` and `ephemeral:foo` are distinct
+/// identities — they are distinct channels (a `local:` channel never leaves the
+/// process) and must never collide in the directory.
+pub fn local_channel_uuid_from_name(name: &str) -> Uuid {
+    let ns = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"brenn.local-channel");
+    Uuid::new_v5(&ns, name.as_bytes())
+}
+
+/// Deterministic UUID for a non-durable channel, dispatching on its scheme.
+///
+/// # Panics
+///
+/// On a durable or non-pub/sub scheme — those channels carry an operator or
+/// transport-derived UUID instead.
+pub fn nondurable_channel_uuid(scheme: ChannelScheme, name: &str) -> Uuid {
+    match scheme {
+        ChannelScheme::Ephemeral => ephemeral_channel_uuid_from_name(name),
+        ChannelScheme::Local => local_channel_uuid_from_name(name),
+        other => panic!("nondurable_channel_uuid called with durable scheme {other:?}"),
+    }
 }
 
 /// Derive a deterministic UUIDv5 for a tool-substrate channel from its full
@@ -279,6 +303,25 @@ pub struct ChannelEntry {
 }
 
 impl ChannelEntry {
+    /// The channel's capability set, derived from its transport scheme.
+    ///
+    /// This is the class-dependent behavior expressed once: `durable` selects
+    /// the retention store, `transportable` gates the wire and egress adapters.
+    /// Call sites consume capabilities, not the scheme discriminant.
+    ///
+    /// # Panics
+    ///
+    /// If the entry's transport is egress-only (`pwa_push:`) — such an address
+    /// never becomes a directory entry.
+    pub fn capabilities(&self) -> brenn_envelope::ChannelCapabilities {
+        self.transport_type.capabilities().unwrap_or_else(|| {
+            panic!(
+                "channel entry {:?} has egress-only transport {:?} — not a pub/sub channel",
+                self.address, self.transport_type,
+            )
+        })
+    }
+
     /// The reap frontier for this channel: the highest row index that must be
     /// retained.
     ///

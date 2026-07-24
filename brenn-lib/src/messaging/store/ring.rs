@@ -1,0 +1,976 @@
+//! `RingStore` — the in-memory retention store for non-durable channels.
+//!
+//! One store per `ephemeral:` or `local:` channel. It owns three things, all of
+//! them `brenn-queue` mechanics wrapped in the backend's identity and locking:
+//! a bounded drop-oldest retained ring, one cursor per attached subscriber, and
+//! a release-time-ordered set of parked messages.
+//!
+//! The store holds no policy. Whether a subscriber's fresh cursor is primed
+//! with the retained tail, whether a publish is allowed at all, and what a
+//! reported drop count escalates to on the noise ladder are all decided by the
+//! callers that know the subscriber kind and the channel's config; the store's
+//! job is to make those decisions enactable identically to the durable path.
+//!
+//! Contents are lost on restart, by construction: a new store means a new
+//! epoch, which is exactly the typed gap a resuming subscriber already knows
+//! how to read.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope};
+use brenn_queue::{
+    Deferred, DeferredId, DeferredSet, NoSuchDeferred, QuotaExceeded, Replay, Resume, RetainedRing,
+    SubscriberCursor, Take,
+};
+
+use crate::messaging::ParticipantId;
+use crate::messaging::config::Depth;
+use crate::messaging::db::ns_to_utc;
+use crate::messaging::store::{
+    Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage, Parked,
+    Released, RetentionStore, instant_of, release_time_of,
+};
+
+/// Maximum retained-ring depth accepted at construction.
+///
+/// A sanity cap against absurd config, not a memory budget. Upstream validation
+/// may reject some values, but this store owns the allocation and must bound it
+/// independently. Worst-case live retention at the cap is
+/// `depth × max_body_bytes` per channel.
+pub const MAX_RING_RETAIN_DEPTH: u64 = 4_096;
+
+/// A message that has entered retention, with the sequence number the ring
+/// assigned it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedMessage {
+    /// Dense and ascending from 1 within the store's epoch. Travels alongside
+    /// the envelope, never inside it.
+    pub seq: u64,
+    pub envelope: Arc<MessageEnvelope>,
+}
+
+/// Whether a subscriber's cursor already existed when it attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attached {
+    /// The queue came into existence on this attach. The caller's priming
+    /// choice took effect, and a primed queue is owed the retained tail.
+    Created,
+    /// The subscriber was already attached; its position carried over and only
+    /// its push depth was retuned.
+    Existing,
+}
+
+/// Where a subscriber's cursor starts when its queue comes into existence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priming {
+    /// Owed the channel's retained tail, capped by the subscriber's push depth
+    /// — attach is a delivery point. The rule for component queues.
+    Retained,
+    /// Owed only what is published from now on. The rule for subscriber kinds
+    /// that get their attach history by another route, or none at all.
+    Head,
+}
+
+/// Per-channel mutable state. One lock covers all three structures, so seq
+/// assignment, ring append, and cursor bookkeeping are atomic with respect to
+/// an attach: for any attach, a message is either entirely before the cursor's
+/// starting position or entirely after it.
+#[derive(Debug)]
+struct RingState {
+    ring: RetainedRing<Arc<MessageEnvelope>, Uuid>,
+    deferred: DeferredSet<Arc<MessageEnvelope>>,
+    cursors: HashMap<ParticipantId, SubscriberCursor>,
+}
+
+/// The in-memory retention store for one non-durable channel.
+#[derive(Debug)]
+pub struct RingStore {
+    /// Minted per store instance. A resume carrying a different epoch is a
+    /// guaranteed gap, which is how restart loss becomes visible rather than
+    /// silent.
+    epoch: Uuid,
+    channel_uuid: Uuid,
+    /// Canonical `ephemeral:<name>` / `local:<name>` form.
+    address: String,
+    /// Resolved once from the address scheme at construction: non-durable
+    /// either way, transportable only for `ephemeral:`.
+    capabilities: ChannelCapabilities,
+    state: Mutex<RingState>,
+}
+
+impl RingStore {
+    /// A store for a channel retaining at most `retain_depth` messages.
+    ///
+    /// `retain_depth` also caps the deferred set: a channel may hold at most as
+    /// much parked future as it holds retained past. `Depth::Unbounded` is
+    /// rejected — an unbounded in-memory ring is a memory leak with a config
+    /// knob in front of it.
+    pub fn new(channel_uuid: Uuid, address: impl Into<String>, retain_depth: Depth) -> Self {
+        Self::with_epoch(channel_uuid, address, retain_depth, Uuid::new_v4())
+    }
+
+    /// A store whose incarnation identity is supplied rather than minted.
+    ///
+    /// Every non-durable channel in a process dies together, so a host that
+    /// stamps one boot epoch across all of them passes that epoch here and gets
+    /// the same restart-visible gap on every channel at once.
+    pub fn with_epoch(
+        channel_uuid: Uuid,
+        address: impl Into<String>,
+        retain_depth: Depth,
+        epoch: Uuid,
+    ) -> Self {
+        let address = address.into();
+        // A ring-backed durable channel would be a mis-wiring that loses data on
+        // restart, so it is rejected here rather than at the first read.
+        let capabilities = match ChannelScheme::split(&address).map(|(scheme, _)| scheme) {
+            Some(ChannelScheme::Ephemeral) => ChannelCapabilities::TRANSPORTABLE,
+            Some(ChannelScheme::Local) => ChannelCapabilities::CONFINED,
+            other => panic!(
+                "messaging store: {address} is ring-backed but its scheme {other:?} is not a \
+                 non-durable pub/sub scheme"
+            ),
+        };
+        let depth = match retain_depth {
+            Depth::Bounded(n) => n,
+            Depth::Unbounded => panic!(
+                "messaging store: channel {address} is non-durable and cannot retain an unbounded \
+                 window; give it a bounded retain_depth"
+            ),
+        };
+        assert!(
+            depth <= MAX_RING_RETAIN_DEPTH,
+            "messaging store: channel {address} retain_depth {depth} exceeds the sanity cap of \
+             {MAX_RING_RETAIN_DEPTH}"
+        );
+
+        Self {
+            epoch,
+            channel_uuid,
+            address,
+            capabilities,
+            state: Mutex::new(RingState {
+                ring: RetainedRing::new(epoch, depth),
+                deferred: DeferredSet::new(Some(depth)),
+                cursors: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn epoch(&self) -> Uuid {
+        self.epoch
+    }
+
+    pub fn channel_uuid(&self) -> Uuid {
+        self.channel_uuid
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, RingState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|_| panic!("messaging store: {} state lock poisoned", self.address))
+    }
+
+    // ── Retention ─────────────────────────────────────────────────────────
+
+    /// Commit a message into retention and return it with the sequence number
+    /// the ring assigned.
+    ///
+    /// The returned `Arc` is the retained one, so a caller that also fans the
+    /// message out live shares the store's allocation instead of copying it.
+    ///
+    /// Eviction of the oldest retained entries is not loss to report here: the
+    /// subscribers that were owed an evicted message account for it themselves,
+    /// on their own cursors, which is what makes overflow attributable.
+    pub fn append(&self, envelope: MessageEnvelope) -> RetainedMessage {
+        let envelope = Arc::new(envelope);
+        let seq = self.state().ring.append(Arc::clone(&envelope)).seq;
+        RetainedMessage { seq, envelope }
+    }
+
+    /// The most recent `n` retained messages, oldest first — the channel's
+    /// ambience, independent of any subscriber's position.
+    pub fn retained_tail(&self, n: u64) -> Vec<RetainedMessage> {
+        self.state()
+            .ring
+            .tail(n)
+            .map(|e| RetainedMessage {
+                seq: e.seq,
+                envelope: Arc::clone(&e.message),
+            })
+            .collect()
+    }
+
+    /// Number of retained messages.
+    pub fn retained_len(&self) -> usize {
+        self.state().ring.len()
+    }
+
+    /// The highest sequence number this epoch ever assigned, or 0 if none.
+    pub fn newest_seq(&self) -> u64 {
+        self.state().ring.newest_seq()
+    }
+
+    /// What a subscriber resuming at `resume` is owed, and whether its
+    /// continuity broke. The whole retained window plus a typed gap when it did.
+    pub fn replay(&self, resume: Option<Resume<Uuid>>) -> Replay<Arc<MessageEnvelope>> {
+        self.state().ring.replay(resume)
+    }
+
+    // ── Subscribers ───────────────────────────────────────────────────────
+
+    /// Register `subscriber`'s position on this channel, or retune an existing
+    /// one's push depth.
+    ///
+    /// `priming` applies only when the queue comes into existence; a subscriber
+    /// that is already attached keeps its position, because re-registering the
+    /// same queue is not a new attach.
+    pub fn attach(
+        &self,
+        subscriber: &ParticipantId,
+        push_depth: u64,
+        priming: Priming,
+    ) -> Attached {
+        let mut state = self.state();
+        if let Some(cursor) = state.cursors.get_mut(subscriber) {
+            cursor.set_push_depth(push_depth);
+            return Attached::Existing;
+        }
+        let cursor = match priming {
+            Priming::Retained => SubscriberCursor::primed(&state.ring, push_depth),
+            Priming::Head => SubscriberCursor::at_head(&state.ring, push_depth),
+        };
+        state.cursors.insert(subscriber.clone(), cursor);
+        Attached::Created
+    }
+
+    /// Drop a subscriber's position. Its unread obligations go with it — the
+    /// messages themselves stay retained for whoever else is owed them.
+    pub fn detach(&self, subscriber: &ParticipantId) {
+        self.state().cursors.remove(subscriber);
+    }
+
+    pub fn is_attached(&self, subscriber: &ParticipantId) -> bool {
+        self.state().cursors.contains_key(subscriber)
+    }
+
+    /// Every attached subscriber, in no particular order.
+    pub fn attached(&self) -> Vec<ParticipantId> {
+        self.state().cursors.keys().cloned().collect()
+    }
+
+    /// Whether this subscriber has retained messages it is owed and can still
+    /// be delivered — the dispatcher's "is there work here" question.
+    ///
+    /// Panics for a subscriber that is not attached: asking about a queue that
+    /// does not exist is a wiring bug, not a state to tolerate.
+    pub fn has_deliverable(&self, subscriber: &ParticipantId) -> bool {
+        let state = self.state();
+        self.cursor(&state, subscriber).has_deliverable(&state.ring)
+    }
+
+    /// Take up to this subscriber's push depth of owed messages, oldest first,
+    /// and report how many owed messages were retired undelivered since its
+    /// previous take.
+    ///
+    /// The drop count is the noise ladder's input, and it is per subscriber
+    /// precisely so an escalation names the party that fell behind.
+    ///
+    /// Panics for a subscriber that is not attached.
+    pub fn take(&self, subscriber: &ParticipantId) -> Take<Arc<MessageEnvelope>> {
+        let mut state = self.state();
+        let RingState { ring, cursors, .. } = &mut *state;
+        cursors
+            .get_mut(subscriber)
+            .unwrap_or_else(|| Self::unattached(&self.address, subscriber))
+            .take(ring)
+    }
+
+    /// Lifetime drop count for one subscriber, including drops a take has not
+    /// yet reported.
+    ///
+    /// Panics for a subscriber that is not attached.
+    pub fn dropped_total(&self, subscriber: &ParticipantId) -> u64 {
+        let state = self.state();
+        self.cursor(&state, subscriber).dropped_total()
+    }
+
+    fn cursor<'a>(&self, state: &'a RingState, subscriber: &ParticipantId) -> &'a SubscriberCursor {
+        state
+            .cursors
+            .get(subscriber)
+            .unwrap_or_else(|| Self::unattached(&self.address, subscriber))
+    }
+
+    fn unattached(address: &str, subscriber: &ParticipantId) -> ! {
+        panic!(
+            "messaging store: {} has no queue for subscriber {}",
+            address,
+            subscriber.as_str()
+        )
+    }
+
+    // ── Deferral ──────────────────────────────────────────────────────────
+
+    /// Park a message until `release_at`.
+    ///
+    /// A parked message is in no subscriber's owed set, no replay, and no
+    /// retained tail until it is released. Both store implementations must
+    /// enforce this not-observable-before-release invariant.
+    ///
+    /// Rejects at the channel-wide cap rather than dropping the oldest parked
+    /// message: silently cancelling scheduled work is worse than refusing to
+    /// schedule more.
+    pub fn park(
+        &self,
+        envelope: MessageEnvelope,
+        release_at: DateTime<Utc>,
+    ) -> Result<Uuid, QuotaExceeded> {
+        let sender = envelope.sender.clone();
+        let message_uuid = envelope.message_id;
+        self.state()
+            .deferred
+            .park(sender, Arc::new(envelope), release_time_of(release_at))?;
+        Ok(message_uuid)
+    }
+
+    /// When this channel's next unreleased message comes due, or `None` when
+    /// nothing is parked. The release loop's deadline for this channel.
+    ///
+    /// An entry that is already due reports its own past release time rather
+    /// than being skipped: a loop that computed its sleep from a fresher `now`
+    /// than its release pass used would otherwise never hear about the entry
+    /// that matured in between.
+    pub fn next_release(&self) -> Option<DateTime<Utc>> {
+        // The set is release-ordered, so the head is the earliest deadline.
+        self.state().deferred.next_release().map(instant_of)
+    }
+
+    /// Release every message due at or before `now` into retention, in release
+    /// order, and return them with the sequence numbers they were assigned.
+    pub fn release_due(&self, now: DateTime<Utc>) -> Vec<RetainedMessage> {
+        let mut state = self.state();
+        let due = state.deferred.release_due(release_time_of(now));
+        due.into_iter()
+            .map(|entry| {
+                let envelope = Arc::clone(&entry.message);
+                let seq = state.ring.append(entry.message).seq;
+                RetainedMessage { seq, envelope }
+            })
+            .collect()
+    }
+
+    /// One sender's messages still parked at `now`, ordered by release time.
+    ///
+    /// The sender filter is the whole authorization story: a caller scoped to a
+    /// sender can never observe another sender's parked message, so an edit or
+    /// cancel naming an id from this view needs no further identity check.
+    pub fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage> {
+        let cutoff = release_time_of(now);
+        self.state()
+            .deferred
+            .for_sender(sender)
+            .filter(|e| e.release_at > cutoff)
+            .map(Self::view)
+            .collect()
+    }
+
+    /// Every message still parked at `now`, release order. Operator-facing; not
+    /// a per-sender view.
+    pub fn deferred(&self, now: DateTime<Utc>) -> Vec<DeferredMessage> {
+        let cutoff = release_time_of(now);
+        self.state()
+            .deferred
+            .iter()
+            .filter(|e| e.release_at > cutoff)
+            .map(Self::view)
+            .collect()
+    }
+
+    /// Number of unreleased messages held channel-wide — the deferred set's
+    /// occupancy against its cap.
+    ///
+    /// A message whose release time has arrived is out of the sender views
+    /// (there is nothing left to cancel or edit) but still occupies its slot
+    /// until the release loop takes it, because it is still held in memory.
+    /// That is what the cap bounds, so that is what this counts.
+    pub fn deferred_len(&self) -> usize {
+        self.state().deferred.len()
+    }
+
+    /// Cancel one of `sender`'s parked messages.
+    ///
+    /// `false` means the entry is no longer parked — it released between the
+    /// view the caller acted on and this call. That race is inherent to
+    /// scheduling, so it is a reportable no-op rather than a failure.
+    ///
+    /// Panics if the entry exists under a different sender: the caller obtained
+    /// the id from a sender-scoped view, so reaching another sender's entry
+    /// means the scoping was bypassed.
+    pub fn cancel_deferred(&self, sender: &str, message_uuid: Uuid, now: DateTime<Utc>) -> bool {
+        let mut state = self.state();
+        let Some(id) = self.owned_id(&state, sender, message_uuid, now) else {
+            return false;
+        };
+        state.deferred.cancel(id).is_some()
+    }
+
+    /// Replace one of `sender`'s parked messages' body, release time, or both.
+    /// Same race semantics and same authorization rule as
+    /// [`RingStore::cancel_deferred`].
+    pub fn edit_deferred(
+        &self,
+        sender: &str,
+        message_uuid: Uuid,
+        body: Option<String>,
+        release_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let mut state = self.state();
+        let Some(id) = self.owned_id(&state, sender, message_uuid, now) else {
+            return false;
+        };
+        let edited = body.map(|body| {
+            let mut envelope = (*state.deferred.get(id).expect("checked above").message).clone();
+            envelope.body = body;
+            Arc::new(envelope)
+        });
+        let release_at = release_at.map(release_time_of);
+        match state.deferred.edit(id, edited, release_at) {
+            Ok(()) => true,
+            Err(NoSuchDeferred(_)) => false,
+        }
+    }
+
+    /// The parking slot holding `message_uuid`, if it is still parked at `now`
+    /// and belongs to `sender`. Absent is the benign release race; present under
+    /// another sender means a sender-scoped view was bypassed, and panics.
+    ///
+    /// The scan is bounded by the deferred cap, which is the channel's
+    /// `retain_depth`.
+    fn owned_id(
+        &self,
+        state: &RingState,
+        sender: &str,
+        message_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<DeferredId> {
+        let cutoff = release_time_of(now);
+        let entry = state
+            .deferred
+            .iter()
+            .find(|e| e.message.message_id == message_uuid && e.release_at > cutoff)?;
+        assert!(
+            entry.sender == sender,
+            "messaging store: {} message {message_uuid} belongs to {}, not {sender} — a \
+             sender-scoped view was bypassed",
+            self.address,
+            entry.sender
+        );
+        Some(entry.id)
+    }
+
+    fn view(entry: &Deferred<Arc<MessageEnvelope>>) -> DeferredMessage {
+        DeferredMessage {
+            release_at: instant_of(entry.release_at),
+            envelope: Arc::clone(&entry.message),
+        }
+    }
+
+    /// Turn a publish-time record into the envelope the ring retains.
+    ///
+    /// The durable-only options are rejected for non-durable channels by the
+    /// publish ladder, so seeing one here means the gate was bypassed.
+    fn envelope_of(&self, msg: NewMessage) -> MessageEnvelope {
+        assert!(
+            msg.reply_to_uuid.is_none(),
+            "messaging store: {} is non-durable and cannot carry reply_to",
+            self.address
+        );
+        assert!(
+            msg.delivery_deadline.is_none(),
+            "messaging store: {} is non-durable and cannot carry delivery_deadline",
+            self.address
+        );
+        MessageEnvelope {
+            message_id: Uuid::new_v4(),
+            source: msg.source,
+            channel: self.address.clone(),
+            sender: msg.sender,
+            publish_ts: ns_to_utc(msg.publish_ts_ns),
+            body: msg.body,
+            reply_to: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            urgency: msg.urgency,
+            envelope_type: msg.envelope_type,
+        }
+    }
+}
+
+#[async_trait]
+impl RetentionStore for RingStore {
+    fn channel_uuid(&self) -> Uuid {
+        self.channel_uuid
+    }
+
+    fn address(&self) -> &str {
+        &self.address
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        self.capabilities
+    }
+
+    /// Subscribers on a ring-backed channel carry their own cursors, so the
+    /// target list names who was in scope at publish time and nothing is
+    /// recorded per target.
+    async fn append(&self, msg: NewMessage, _targets: &[DeliveryTarget]) -> Committed {
+        let envelope = self.envelope_of(msg);
+        let message_uuid = envelope.message_id;
+        Committed {
+            message_uuid,
+            seq: MessageSeq(RingStore::append(self, envelope).seq),
+            target_records: vec![],
+        }
+    }
+
+    async fn park(
+        &self,
+        msg: NewMessage,
+        release_at: DateTime<Utc>,
+        _targets: &[DeliveryTarget],
+    ) -> Result<Parked, QuotaExceeded> {
+        let envelope = self.envelope_of(msg);
+        let message_uuid = RingStore::park(self, envelope, release_at)?;
+        Ok(Parked {
+            message_uuid,
+            target_records: vec![],
+        })
+    }
+
+    async fn retained_tail(&self, limit: Depth) -> Vec<Arc<MessageEnvelope>> {
+        let n = match limit {
+            Depth::Bounded(n) => n,
+            Depth::Unbounded => u64::MAX,
+        };
+        RingStore::retained_tail(self, n)
+            .into_iter()
+            .map(|m| m.envelope)
+            .collect()
+    }
+
+    async fn next_release(&self) -> Option<DateTime<Utc>> {
+        RingStore::next_release(self)
+    }
+
+    async fn release_due(&self, now: DateTime<Utc>) -> Vec<Released> {
+        RingStore::release_due(self, now)
+            .into_iter()
+            .map(|m| Released {
+                seq: MessageSeq(m.seq),
+                envelope: m.envelope,
+                target_records: vec![],
+            })
+            .collect()
+    }
+
+    async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage> {
+        RingStore::deferred_for_sender(self, sender, now)
+    }
+
+    async fn deferred_len(&self) -> u64 {
+        u64::try_from(RingStore::deferred_len(self))
+            .expect("messaging store: deferred set larger than u64")
+    }
+
+    async fn cancel_deferred(
+        &self,
+        sender: &str,
+        message_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> DeferralOutcome {
+        match RingStore::cancel_deferred(self, sender, message_uuid, now) {
+            true => DeferralOutcome::Applied,
+            false => DeferralOutcome::NotDeferred,
+        }
+    }
+
+    async fn edit_deferred(
+        &self,
+        sender: &str,
+        message_uuid: Uuid,
+        body: Option<String>,
+        release_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> DeferralOutcome {
+        match RingStore::edit_deferred(self, sender, message_uuid, body, release_at, now) {
+            true => DeferralOutcome::Applied,
+            false => DeferralOutcome::NotDeferred,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brenn_envelope::{ChannelScheme, Urgency};
+
+    fn store(retain_depth: u64) -> RingStore {
+        RingStore::new(
+            Uuid::new_v4(),
+            "ephemeral:room",
+            Depth::Bounded(retain_depth),
+        )
+    }
+
+    fn envelope(sender: &str, body: &str) -> MessageEnvelope {
+        MessageEnvelope {
+            message_id: Uuid::new_v4(),
+            source: "node".to_string(),
+            channel: "ephemeral:room".to_string(),
+            sender: sender.to_string(),
+            publish_ts: DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            body: body.to_string(),
+            reply_to: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            urgency: Urgency::Normal,
+            envelope_type: ChannelScheme::Ephemeral,
+        }
+    }
+
+    fn at(millis: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(millis).unwrap()
+    }
+
+    /// The reading instant every deferral case uses: before every release time
+    /// in this module, so nothing is due unless a case released it.
+    fn now() -> DateTime<Utc> {
+        at(0)
+    }
+
+    fn sub(slug: &str) -> ParticipantId {
+        ParticipantId::for_wasm(slug)
+    }
+
+    fn bodies(take: &Take<Arc<MessageEnvelope>>) -> Vec<String> {
+        take.messages.iter().map(|m| m.body.clone()).collect()
+    }
+
+    fn publish(store: &RingStore, sender: &str, bodies: &[&str]) {
+        for body in bodies {
+            store.append(envelope(sender, body));
+        }
+    }
+
+    // ── Construction ──────────────────────────────────────────────────────
+
+    /// A ring-backed durable channel would lose data on restart, so the mismatch
+    /// is a boot panic rather than a latent one at the first capability read.
+    #[test]
+    #[should_panic(expected = "not a non-durable pub/sub scheme")]
+    fn a_durable_scheme_is_rejected_at_construction() {
+        RingStore::new(Uuid::new_v4(), "brenn:room", Depth::Bounded(4));
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot retain an unbounded window")]
+    fn unbounded_retention_panics() {
+        RingStore::new(Uuid::new_v4(), "ephemeral:room", Depth::Unbounded);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the sanity cap")]
+    fn retain_depth_over_sanity_cap_panics() {
+        store(MAX_RING_RETAIN_DEPTH + 1);
+    }
+
+    #[test]
+    fn retain_depth_at_sanity_cap_accepted() {
+        assert_eq!(store(MAX_RING_RETAIN_DEPTH).retained_len(), 0);
+    }
+
+    #[test]
+    fn distinct_stores_get_distinct_epochs() {
+        assert_ne!(store(4).epoch(), store(4).epoch());
+    }
+
+    // ── Retention ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn append_assigns_dense_seqs_from_one() {
+        let s = store(8);
+        assert_eq!(s.append(envelope("alice", "a")).seq, 1);
+        assert_eq!(s.append(envelope("alice", "b")).seq, 2);
+        assert_eq!(s.newest_seq(), 2);
+    }
+
+    #[test]
+    fn append_returns_the_retained_allocation() {
+        let s = store(8);
+        let appended = s.append(envelope("alice", "a"));
+        let retained = s.retained_tail(1);
+        assert!(Arc::ptr_eq(&appended.envelope, &retained[0].envelope));
+    }
+
+    #[test]
+    fn with_epoch_stamps_the_supplied_incarnation() {
+        let epoch = Uuid::new_v4();
+        let s = RingStore::with_epoch(Uuid::new_v4(), "ephemeral:room", Depth::Bounded(4), epoch);
+        assert_eq!(s.epoch(), epoch);
+        s.append(envelope("alice", "a"));
+        let replay = s.replay(Some(brenn_queue::Resume { epoch, seq: 1 }));
+        assert_eq!(replay.decision, brenn_queue::ReplayDecision::UpToDate);
+    }
+
+    #[test]
+    fn retention_is_bounded_drop_oldest() {
+        let s = store(2);
+        publish(&s, "alice", &["a", "b", "c"]);
+        let tail: Vec<String> = s
+            .retained_tail(10)
+            .iter()
+            .map(|m| m.envelope.body.clone())
+            .collect();
+        assert_eq!(tail, vec!["b", "c"]);
+        assert_eq!(s.newest_seq(), 3);
+    }
+
+    // ── Subscribers ───────────────────────────────────────────────────────
+
+    #[test]
+    fn head_priming_owes_nothing_already_published() {
+        let s = store(8);
+        publish(&s, "alice", &["old"]);
+        assert_eq!(s.attach(&sub("proc"), 4, Priming::Head), Attached::Created);
+        assert!(bodies(&s.take(&sub("proc"))).is_empty());
+
+        publish(&s, "alice", &["new"]);
+        assert_eq!(bodies(&s.take(&sub("proc"))), vec!["new"]);
+    }
+
+    /// Attach is a delivery point: what was published before the queue existed
+    /// is new to it, capped by the queue's push depth.
+    #[test]
+    fn retained_priming_delivers_the_tail_as_new() {
+        let s = store(8);
+        publish(&s, "alice", &["a", "b", "c"]);
+        s.attach(&sub("proc"), 2, Priming::Retained);
+
+        let take = s.take(&sub("proc"));
+        assert_eq!(bodies(&take), vec!["b", "c"]);
+        assert_eq!(take.dropped, 0);
+    }
+
+    #[test]
+    fn reattach_keeps_position_and_retunes_depth() {
+        let s = store(8);
+        s.attach(&sub("proc"), 4, Priming::Head);
+        publish(&s, "alice", &["a"]);
+        assert_eq!(bodies(&s.take(&sub("proc"))), vec!["a"]);
+
+        publish(&s, "alice", &["b", "c"]);
+        assert_eq!(
+            s.attach(&sub("proc"), 1, Priming::Retained),
+            Attached::Existing
+        );
+        // Position carried over, so `b` is still owed — and the retuned depth of
+        // 1 clamps the take to the newest, charging the older as a drop.
+        let take = s.take(&sub("proc"));
+        assert_eq!(bodies(&take), vec!["c"]);
+        assert_eq!(take.dropped, 1);
+    }
+
+    #[test]
+    fn overflow_is_charged_per_subscriber() {
+        let s = store(8);
+        s.attach(&sub("fast"), 8, Priming::Head);
+        s.attach(&sub("slow"), 1, Priming::Head);
+        publish(&s, "alice", &["a", "b", "c"]);
+
+        let fast = s.take(&sub("fast"));
+        assert_eq!(bodies(&fast), vec!["a", "b", "c"]);
+        assert_eq!(fast.dropped, 0);
+
+        let slow = s.take(&sub("slow"));
+        assert_eq!(bodies(&slow), vec!["c"]);
+        assert_eq!(slow.dropped, 2);
+        assert_eq!(s.dropped_total(&sub("slow")), 2);
+        assert_eq!(s.dropped_total(&sub("fast")), 0);
+    }
+
+    #[test]
+    fn eviction_of_owed_messages_is_charged_to_the_laggard() {
+        let s = store(2);
+        s.attach(&sub("proc"), 8, Priming::Head);
+        publish(&s, "alice", &["a", "b", "c", "d"]);
+
+        let take = s.take(&sub("proc"));
+        assert_eq!(bodies(&take), vec!["c", "d"]);
+        assert_eq!(take.dropped, 2);
+    }
+
+    #[test]
+    fn has_deliverable_tracks_owed_work() {
+        let s = store(4);
+        s.attach(&sub("proc"), 4, Priming::Head);
+        assert!(!s.has_deliverable(&sub("proc")));
+        publish(&s, "alice", &["a"]);
+        assert!(s.has_deliverable(&sub("proc")));
+        s.take(&sub("proc"));
+        assert!(!s.has_deliverable(&sub("proc")));
+    }
+
+    #[test]
+    fn detach_drops_the_queue_but_not_the_messages() {
+        let s = store(4);
+        s.attach(&sub("proc"), 4, Priming::Head);
+        publish(&s, "alice", &["a"]);
+        s.detach(&sub("proc"));
+        assert!(!s.is_attached(&sub("proc")));
+        assert_eq!(s.retained_len(), 1);
+        assert!(s.attached().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "has no queue for subscriber")]
+    fn take_for_unattached_subscriber_panics() {
+        store(4).take(&sub("proc"));
+    }
+
+    // ── Deferral ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn parked_messages_are_not_observable_before_release() {
+        let s = store(4);
+        s.attach(&sub("proc"), 4, Priming::Head);
+        s.park(envelope("alice", "later"), at(2_000)).unwrap();
+
+        assert_eq!(s.retained_len(), 0);
+        assert!(!s.has_deliverable(&sub("proc")));
+        assert!(s.retained_tail(10).is_empty());
+        assert_eq!(s.next_release(), Some(at(2_000)));
+
+        assert!(s.release_due(at(1_999)).is_empty());
+        let released = s.release_due(at(2_000));
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].seq, 1);
+        assert_eq!(bodies(&s.take(&sub("proc"))), vec!["later"]);
+        assert_eq!(s.next_release(), None);
+    }
+
+    #[test]
+    fn releases_are_ordered_by_release_time() {
+        let s = store(4);
+        s.park(envelope("alice", "third"), at(3_000)).unwrap();
+        s.park(envelope("alice", "first"), at(1_000)).unwrap();
+        s.park(envelope("alice", "second"), at(2_000)).unwrap();
+
+        let released: Vec<String> = s
+            .release_due(at(9_000))
+            .iter()
+            .map(|m| m.envelope.body.clone())
+            .collect();
+        assert_eq!(released, vec!["first", "second", "third"]);
+    }
+
+    /// The deferred cap is the channel's `retain_depth`, shared across senders:
+    /// a channel may hold at most as much parked future as retained past.
+    #[test]
+    fn deferred_cap_is_channel_wide_and_shared() {
+        let s = store(2);
+        s.park(envelope("alice", "a"), at(1_000)).unwrap();
+        s.park(envelope("bob", "b"), at(1_000)).unwrap();
+        assert_eq!(
+            s.park(envelope("alice", "c"), at(1_000)),
+            Err(QuotaExceeded { cap: 2 })
+        );
+        assert_eq!(s.deferred_len(), 2);
+    }
+
+    #[test]
+    fn zero_retain_depth_parks_nothing() {
+        let s = store(0);
+        assert_eq!(
+            s.park(envelope("alice", "a"), at(1_000)),
+            Err(QuotaExceeded { cap: 0 })
+        );
+    }
+
+    #[test]
+    fn deferred_view_is_sender_scoped_and_release_ordered() {
+        let s = store(8);
+        s.park(envelope("alice", "a-late"), at(3_000)).unwrap();
+        s.park(envelope("bob", "b"), at(2_000)).unwrap();
+        s.park(envelope("alice", "a-soon"), at(1_000)).unwrap();
+
+        let alice: Vec<String> = s
+            .deferred_for_sender("alice", now())
+            .iter()
+            .map(|d| d.envelope.body.clone())
+            .collect();
+        assert_eq!(alice, vec!["a-soon", "a-late"]);
+        assert_eq!(s.deferred_for_sender("bob", now()).len(), 1);
+        assert_eq!(s.deferred(now()).len(), 3);
+    }
+
+    #[test]
+    fn cancel_removes_the_entry_and_reports_the_release_race() {
+        let s = store(4);
+        let id = s.park(envelope("alice", "a"), at(1_000)).unwrap();
+        assert!(s.cancel_deferred("alice", id, now()));
+        assert_eq!(s.deferred_len(), 0);
+        // Second cancel names an entry that is gone: a reportable no-op.
+        assert!(!s.cancel_deferred("alice", id, now()));
+    }
+
+    #[test]
+    fn cancel_after_release_is_a_no_op() {
+        let s = store(4);
+        let id = s.park(envelope("alice", "a"), at(1_000)).unwrap();
+        assert_eq!(s.release_due(at(1_000)).len(), 1);
+        assert!(!s.cancel_deferred("alice", id, now()));
+    }
+
+    #[test]
+    fn edit_replaces_body_and_reschedules() {
+        let s = store(4);
+        let late = s.park(envelope("alice", "late"), at(3_000)).unwrap();
+        s.park(envelope("alice", "soon"), at(1_000)).unwrap();
+
+        assert!(s.edit_deferred("alice", late, Some("edited".into()), Some(at(500)), now()));
+        let view = s.deferred_for_sender("alice", now());
+        assert_eq!(view[0].envelope.body, "edited");
+        assert_eq!(view[0].release_at, at(500));
+        assert_eq!(view[1].envelope.body, "soon");
+        assert_eq!(s.next_release(), Some(at(500)));
+    }
+
+    #[test]
+    fn edit_after_release_is_a_no_op() {
+        let s = store(4);
+        let id = s.park(envelope("alice", "a"), at(1_000)).unwrap();
+        s.release_due(at(1_000));
+        assert!(!s.edit_deferred("alice", id, Some("edited".into()), None, now()));
+    }
+
+    /// A component may only reach the ids a sender-scoped view gave it, so an
+    /// id belonging to someone else means that scoping was bypassed.
+    #[test]
+    #[should_panic(expected = "a sender-scoped view was bypassed")]
+    fn touching_another_senders_deferred_message_panics() {
+        let s = store(4);
+        let id = s.park(envelope("bob", "b"), at(1_000)).unwrap();
+        s.cancel_deferred("alice", id, now());
+    }
+}

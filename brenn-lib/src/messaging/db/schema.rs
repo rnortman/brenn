@@ -19,7 +19,8 @@ use rusqlite::Connection;
 /// After the DDL, [`assert_messaging_schema_current`] fails the boot fast if the
 /// DB predates the urgency redesign (pre-2026-06); no migration path exists for
 /// such DBs, so the guard aborts with an actionable message rather than letting a
-/// raw SQLite error kill the dispatcher later.
+/// raw SQLite error kill the dispatcher later. [`normalize_released_messages`]
+/// then converges the one data shape an earlier release path could leave behind.
 pub fn run_messaging_migrations(conn: &Connection) {
     conn.execute_batch(
         "
@@ -220,6 +221,38 @@ pub fn run_messaging_migrations(conn: &Connection) {
         ",
     )
     .expect("failed to create idx_messaging_pending_pushes_dispatchable");
+
+    normalize_released_messages(conn);
+}
+
+/// Clear the message-row half of the deferral hold on messages whose push rows
+/// were released without it.
+///
+/// A message is parked while `messaging_messages.deliver_after` is set, and
+/// released when a release pass clears it along with its push rows'
+/// `release_after`. An earlier release path cleared only the push grain, so a
+/// database can carry due messages that still assert they are parked: they
+/// would never appear in a retention read and would occupy a deferred-cap slot
+/// forever.
+///
+/// The predicate is what makes this safe to run at every boot: a message still
+/// holding an undelivered, unreleased push row is genuinely parked and is left
+/// alone, and a future `deliver_after` is left alone. Under the current release
+/// paths nothing matches.
+fn normalize_released_messages(conn: &Connection) {
+    conn.execute(
+        "UPDATE messaging_messages SET deliver_after = NULL
+         WHERE deliver_after IS NOT NULL
+           AND deliver_after <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM messaging_pending_pushes pp
+               WHERE pp.message_id = messaging_messages.id
+                 AND pp.delivered_at IS NULL
+                 AND pp.release_after IS NOT NULL
+           )",
+        rusqlite::params![crate::db::format_ts_for_db(chrono::Utc::now())],
+    )
+    .expect("failed to normalize released messaging_messages rows");
 }
 
 /// Fail fast if the messaging schema predates the urgency redesign (pre-2026-06).
@@ -263,6 +296,47 @@ mod tests {
     // -----------------------------------------------------------------------
     // Smoke test
     // -----------------------------------------------------------------------
+
+    /// The convergence pass clears the message-row hold only where nothing is
+    /// still waiting on it: a due message whose parked push rows were released
+    /// without it, never a message that is genuinely still parked.
+    #[test]
+    fn boot_normalizes_only_the_messages_nothing_still_holds() {
+        use chrono::{Duration, Utc};
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let past = crate::db::format_ts_for_db(Utc::now() - Duration::hours(1));
+        let future = crate::db::format_ts_for_db(Utc::now() + Duration::hours(1));
+        conn.execute_batch(&format!(
+            "INSERT INTO messaging_messages
+                 (id, uuid, source, sender, body, urgency, deliver_after, publish_ts_ns, created_at)
+             VALUES (1, X'01', 's', 'a', 'stale', 'normal', '{past}', 0, '{past}'),
+                    (2, X'02', 's', 'a', 'held', 'normal', '{past}', 0, '{past}'),
+                    (3, X'03', 's', 'a', 'future', 'normal', '{future}', 0, '{past}');
+             INSERT INTO messaging_pending_pushes
+                 (message_id, target_subscriber, target_app_slug, eager_wake, release_after,
+                  created_at)
+             VALUES (2, 'conv:1', 'app', 1, '{past}', '{past}');"
+        ))
+        .expect("seed rows");
+
+        super::normalize_released_messages(&conn);
+
+        let parked: Vec<i64> = conn
+            .prepare(
+                "SELECT id FROM messaging_messages WHERE deliver_after IS NOT NULL ORDER BY id",
+            )
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .map(|r| r.expect("read"))
+            .collect();
+        assert_eq!(
+            parked,
+            vec![2, 3],
+            "only the message whose pushes were released without it is converged"
+        );
+    }
 
     #[test]
     fn migrations_create_messaging_tables() {
