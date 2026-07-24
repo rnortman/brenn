@@ -37,6 +37,11 @@ fn publisher(slug: &str) -> crate::config::AppConfig {
         .acls
         .ephemeral_publish
         .push(ChannelMatcher::Prefix(String::new()));
+    cfg.policy.grants.insert(AppCapability::LocalPublish);
+    cfg.policy
+        .acls
+        .local_publish
+        .push(ChannelMatcher::Prefix(String::new()));
     cfg
 }
 
@@ -140,53 +145,41 @@ async fn an_ephemeral_publish_lands_in_the_ring_and_fans_out() {
     assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 1);
 }
 
-/// `local:` has no publish ACL vocabulary yet, so the ladder denies every
-/// `local:` publish at layer-2.
-/// TODO(substrate-local-publish-acl): give `local:` its own publish ACL list;
-/// this test should then assert the confined commit instead of the denial.
+/// A `local:` publish runs the one ladder and, under a covering
+/// `local_publish` ACL, commits to the channel's confined ring — never handed
+/// to the bus (a confined channel has no wire).
 #[tokio::test]
-async fn a_local_publish_is_acl_denied_until_local_acl_exists() {
+async fn a_local_publish_commits_to_the_confined_ring() {
     let m = parity_messenger(SendRate::default()).await;
     let result = send(&m, "pub-app", "local:local-chan", "hi").await;
-    assert!(
-        matches!(result, PublishResult::AclDenied(ref a) if a == "local:local-chan"),
-        "got {result:?}",
-    );
-    // The bus never sees a confined channel regardless of the denial.
-    assert!(m.ephemeral_bus().store("local-chan").is_none());
-}
+    let PublishResult::Ok { address, .. } = result else {
+        panic!("expected Ok, got {result:?}");
+    };
+    assert_eq!(address, "local:local-chan");
 
-/// A confined immediate publish appends to its own ring and is never handed to
-/// the bus. Exercised directly (bypassing the ladder) because `local:` has no
-/// publish ACL yet.
-#[tokio::test]
-async fn a_confined_immediate_publish_appends_straight_to_the_ring() {
-    let m = parity_messenger(SendRate::default()).await;
     let entry = m
         .directory()
         .resolve("local:local-chan")
         .expect("local channel resolves in the directory");
-
-    let envelope = brenn_envelope::MessageEnvelope {
-        message_id: uuid::Uuid::new_v4(),
-        source: SOURCE.into(),
-        channel: entry.address.clone(),
-        sender: "app:pub-app@test-source".into(),
-        publish_ts: chrono::Utc::now(),
-        body: "confined".to_string(),
-        reply_to: None,
-        delivery_deadline: None,
-        deliver_after: None,
-        urgency: Urgency::Normal,
-        envelope_type: ChannelScheme::Local,
-    };
-    m.commit_nondurable(&entry, envelope, None)
-        .expect("immediate commit never hits the deferred cap");
-
     let retained = m.ring_store_for(&entry).retained_tail(10);
     assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].envelope.body, "confined");
+    assert_eq!(retained[0].envelope.body, "hi");
+    assert_eq!(retained[0].envelope.sender, "app:pub-app@test-source");
     // Confined channels have no bus wire — the bus must not see the channel.
+    assert!(m.ephemeral_bus().store("local-chan").is_none());
+}
+
+/// A `local:` publish from a sender without the `LocalPublish` grant is denied
+/// at layer-1, exactly like every other scheme's grant gate.
+#[tokio::test]
+async fn a_local_publish_without_grant_is_denied() {
+    let m = parity_messenger(SendRate::default()).await;
+    let result = send(&m, "no-grants", "local:local-chan", "hi").await;
+    assert!(
+        matches!(result, PublishResult::MissingSender),
+        "got {result:?}",
+    );
+    // The bus never sees a confined channel regardless of the denial.
     assert!(m.ephemeral_bus().store("local-chan").is_none());
 }
 

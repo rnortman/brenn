@@ -919,6 +919,8 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
                     panic!("wasm_dispatch bootstrap: slug {slug:?} not in wasm_consumers")
                 });
             let inputs: Vec<brenn_lib::messaging::config::WasmInputPort> = consumer.inputs.clone();
+            let outputs: Vec<brenn_lib::messaging::config::WasmOutputPort> =
+                consumer.outputs.clone();
             drop(crate::wasm_dispatch::spawn_wasm_consumer_task(
                 crate::wasm_dispatch::WasmConsumerConfig {
                     slug: slug.clone(),
@@ -927,6 +929,7 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
                     messenger: messenger.clone(),
                     alert_dispatcher: state.alert_dispatcher.clone(),
                     inputs,
+                    outputs,
                     activation_pacing: consumer.activation_pacing,
                 },
             ));

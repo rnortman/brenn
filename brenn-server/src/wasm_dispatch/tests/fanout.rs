@@ -276,6 +276,7 @@ async fn always_trap_consumer_quarantines_batch_and_alerts() {
             },
             amplification_mt: 1000,
         }],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 

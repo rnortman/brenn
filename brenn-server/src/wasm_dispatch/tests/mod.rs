@@ -231,6 +231,7 @@ pub(super) fn build_cfg(
             },
             amplification_mt: 1000,
         }],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
     (cfg, alert_handle, db)
@@ -321,6 +322,7 @@ pub(super) async fn build_multi_channel_setup(
         messenger: Arc::clone(&messenger),
         alert_dispatcher,
         inputs,
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
     (
@@ -476,6 +478,7 @@ pub(super) async fn build_multiport_setup_with_depths(
         messenger: Arc::clone(&messenger),
         alert_dispatcher,
         inputs,
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 
@@ -665,6 +668,16 @@ pub(super) async fn build_two_channel_setup(
                 wake_min: WakeMin::Normal,
             },
             amplification_mt: 1000,
+        }],
+        outputs: vec![brenn_lib::messaging::config::WasmOutputPort {
+            port: "out".to_string(),
+            channel_uuid: out_uuid,
+            channel_address: out_addr,
+            default_urgency: brenn_lib::messaging::Urgency::Normal,
+            budget: brenn_lib::messaging::config::WasmSinkBudget {
+                fill_mt: 1_000_000,
+                capacity_mt: 1_000_000,
+            },
         }],
         activation_pacing: unthrottled_pacing(),
     };

@@ -264,6 +264,7 @@ async fn err_outcome_acks_push_row_at_activation_start() {
             },
             amplification_mt: 1000,
         }],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 
@@ -548,5 +549,386 @@ async fn guest_publish_deferred_parks_with_a_host_stamped_now() {
     assert!(
         out_rows.is_empty(),
         "a parked deferred publish delivers nothing before its release time",
+    );
+}
+
+/// The output-port deferred view, end-to-end: after the guest schedules a
+/// deferred self-publish, a later activation carries a deferred-window for that
+/// output port, and the guest reads its own parked message back — payload,
+/// `deliver_after`, and index-ordered — proving `drain_step` builds the view
+/// from the store and lowers it across the WIT boundary.
+#[tokio::test]
+async fn output_port_deferred_view_reflects_the_guests_own_parked_message() {
+    let slug = "e2e-view";
+    let out_slug = "e2e-view-out-sub";
+    let (messenger, in_entry, _out_entry, wasm_sub, _out_sub, cfg, _alert_handle, _db) =
+        build_two_channel_setup(slug, out_slug).await;
+
+    // First activation: __defer__ parks a message on the "out" channel.
+    let defer_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__defer__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&defer_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    // Read the parked message's deliver_after so we can assert the guest saw it.
+    let parked_da: String = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT m.deliver_after FROM messaging_messages m \
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+             WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL \
+             ORDER BY m.publish_ts_ns DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the deferred self-publish produced a parked row")
+    };
+    let parked_ms = chrono::DateTime::parse_from_rfc3339(&parked_da)
+        .unwrap()
+        .with_timezone(&Utc)
+        .timestamp_millis();
+
+    // Second activation: __viewcount__ makes the guest read its deferred view
+    // for port "out" and publish a summary of it immediately.
+    let view_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__viewcount__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&view_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    // The immediate summary the guest published reports its own parked message.
+    let summary: String = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT m.body FROM messaging_messages m \
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+             WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NULL \
+             ORDER BY m.publish_ts_ns DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the __viewcount__ activation published an immediate summary")
+    };
+    assert_eq!(
+        summary,
+        format!("view=1 first=deferred-payload at={parked_ms}"),
+        "the guest's deferred view carries its own parked payload and release time"
+    );
+}
+
+/// The output-port `defer-cancel`, end-to-end: after the guest schedules a
+/// deferred self-publish, a later `__cancel__` activation cancels it by its view
+/// index. The buffered cancel is applied at flush against the identity captured in
+/// the activation snapshot, so the parked row is gone afterward and never releases.
+#[tokio::test]
+async fn output_port_defer_cancel_removes_the_guests_own_parked_message() {
+    let slug = "e2e-cancel";
+    let out_slug = "e2e-cancel-out-sub";
+    let (messenger, in_entry, _out_entry, wasm_sub, _out_sub, cfg, _alert_handle, _db) =
+        build_two_channel_setup(slug, out_slug).await;
+
+    // First activation: __defer__ parks a message on the "out" channel.
+    let defer_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__defer__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&defer_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let parked_before: i64 = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT COUNT(*) FROM messaging_messages m \
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+             WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(parked_before, 1, "the deferred self-publish parked one row");
+
+    // Second activation: __cancel__ cancels the parked message by its view index.
+    let cancel_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__cancel__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&cancel_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let parked_after: i64 = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT COUNT(*) FROM messaging_messages m \
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+             WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        parked_after, 0,
+        "the buffered defer-cancel erased the parked message at flush"
+    );
+}
+
+/// The output-port `defer-edit`, end-to-end: after the guest schedules a
+/// deferred self-publish (release at `now + 60s`), a later `__reschedule__`
+/// activation edits it by its view index to `now + 1h`. The parked row
+/// survives (not cancelled) with its release pushed further out.
+#[tokio::test]
+async fn output_port_defer_edit_reschedules_the_guests_own_parked_message() {
+    let slug = "e2e-edit";
+    let out_slug = "e2e-edit-out-sub";
+    let (messenger, in_entry, _out_entry, wasm_sub, _out_sub, cfg, _alert_handle, _db) =
+        build_two_channel_setup(slug, out_slug).await;
+
+    // First activation: __defer__ parks a message on the "out" channel at now+60s.
+    let defer_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__defer__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&defer_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let before_ms: i64 = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT m.deliver_after FROM messaging_messages m \
+             JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+             WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL \
+             ORDER BY m.publish_ts_ns DESC LIMIT 1",
+            [],
+            |row| {
+                let da: String = row.get(0)?;
+                Ok(chrono::DateTime::parse_from_rfc3339(&da)
+                    .unwrap()
+                    .with_timezone(&Utc)
+                    .timestamp_millis())
+            },
+        )
+        .expect("the deferred self-publish produced a parked row")
+    };
+
+    // Second activation: __reschedule__ edits the parked message's release to
+    // now + 1h by its view index.
+    let edit_env = WebhookEnvelope {
+        headers: vec![],
+        key_id: "k".into(),
+        client_ip: "127.0.0.1".into(),
+        received_at: Utc::now(),
+        body: "__reschedule__".into(),
+        endpoint_slug: "e2e-in".into(),
+    };
+    testutils::insert_wasm_push(
+        &messenger,
+        &in_entry,
+        &wasm_sub,
+        &serde_json::to_string(&edit_env).unwrap(),
+        ChannelScheme::Webhook,
+    )
+    .await;
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let (after_ms, still_parked): (i64, i64) = {
+        let conn = messenger.db().lock().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messaging_messages m \
+                 JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+                 WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let da: String = conn
+            .query_row(
+                "SELECT m.deliver_after FROM messaging_messages m \
+                 JOIN messaging_channels c ON c.uuid = m.channel_uuid \
+                 WHERE c.address = 'brenn:e2e-out' AND m.deliver_after IS NOT NULL \
+                 ORDER BY m.publish_ts_ns DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let ms = chrono::DateTime::parse_from_rfc3339(&da)
+            .unwrap()
+            .with_timezone(&Utc)
+            .timestamp_millis();
+        (ms, count)
+    };
+
+    assert_eq!(
+        still_parked, 1,
+        "the edit rescheduled the one parked message, it did not cancel or re-park"
+    );
+    assert!(
+        after_ms > before_ms,
+        "the defer-edit pushed the release further out: {after_ms} !> {before_ms}"
+    );
+}
+
+/// Ring-backed (`ephemeral:`) input through `drain_step` end to end.
+/// Ephemeral rows carry no push id (the snapshot-time cursor take is their
+/// ack), so this is also the regression guard for the triggering-rows
+/// invariant: an ephemeral-only activation must not trip the debug assert.
+#[tokio::test]
+async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
+    use brenn_lib::messaging::Urgency;
+    use brenn_lib::messaging::store::{NewMessage, RingStores, ring::Priming};
+
+    let slug = "e2e-ring";
+    let entry = testutils::ephemeral_channel_entry("e2e-ring-in", 8);
+    let uuid = entry.uuid;
+
+    let db = init_db_memory();
+    let wasm_sub = ParticipantId::for_wasm(slug);
+    let directory = Arc::new(MessagingDirectory::with_entries(vec![entry.clone()]));
+    let ring_stores = Arc::new(RingStores::build(std::slice::from_ref(&entry)));
+    let messenger = brenn_lib::messaging::Messenger::new(
+        db,
+        directory,
+        Arc::from("test"),
+        Arc::new(IndexMap::new()),
+        Arc::new(NoopWakeRouter) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig::default(),
+    )
+    .with_ring_stores(Arc::clone(&ring_stores));
+
+    // Attach the WASM consumer's cursor at the ring head (a fresh consumer), then
+    // append one message it is thereby owed.
+    messenger.attach_ring_subscriber(&uuid, &wasm_sub, u64::MAX, Priming::Head);
+    messenger
+        .store_for(&entry)
+        .append(
+            NewMessage {
+                source: "test".to_string(),
+                sender: "publisher".to_string(),
+                body: serde_json::json!({ "channel": "ephemeral:e2e-ring-in" }).to_string(),
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Ephemeral,
+                reply_to_uuid: None,
+                delivery_deadline: None,
+                publish_ts_ns: Utc::now().timestamp_nanos_opt().unwrap(),
+            },
+            &[],
+        )
+        .await;
+
+    let ring = ring_stores.get(&uuid).expect("registered ring store");
+    assert!(
+        ring.has_deliverable(&wasm_sub),
+        "the consumer is owed the appended ring message before draining"
+    );
+
+    let (alert_dispatcher, _alert_handle) = noop_alert_dispatcher();
+    let component = Arc::new(ProcessorComponent::load(ProcessorLoadSpec {
+        component_path: std::path::Path::new(DEMO_WASM),
+        slug,
+        output_ports: std::collections::HashMap::new(),
+        input_amplification_mt: test_amp_map(),
+        mqtt_sinks: std::collections::HashMap::new(),
+        config: std::collections::HashMap::new(),
+        grants: [Capability::Ports].into_iter().collect(),
+        store_path: None,
+        max_page_count: DEFAULT_MAX_PAGE_COUNT,
+        max_payload_bytes: 1024 * 1024,
+        alerter: noop_proc_alerter(),
+        output_acl: allow_all(),
+        mqtt_publish: None,
+        tool_host: None,
+    }));
+    let cfg = WasmConsumerConfig {
+        slug: slug.to_string(),
+        component,
+        notify: Arc::new(Notify::new()),
+        messenger: Arc::clone(&messenger),
+        alert_dispatcher,
+        inputs: vec![WasmInputPort {
+            port: "in".to_string(),
+            sub: ResolvedSubscription {
+                channel_uuid: uuid,
+                channel_address: entry.address.clone(),
+                push_depth: Depth::Unbounded,
+                retain_depth: Depth::Unbounded,
+                noise: NoiseLevel::Silent,
+                wake_min: WakeMin::Normal,
+            },
+            amplification_mt: 1000,
+        }],
+        outputs: vec![],
+        activation_pacing: unthrottled_pacing(),
+    };
+
+    // The drain must consume the ring-triggered activation without panicking
+    // (an ephemeral-only trigger delivers rows with no push ids).
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    assert!(
+        !ring.has_deliverable(&wasm_sub),
+        "the drain's snapshot-time take advanced the cursor past the message"
     );
 }

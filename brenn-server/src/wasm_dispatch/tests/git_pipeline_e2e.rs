@@ -340,6 +340,7 @@ async fn build_pipeline() -> Pipeline {
                 amplification_mt: 1000,
             },
         ],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 
@@ -413,6 +414,7 @@ async fn build_pipeline() -> Pipeline {
             },
             inbox_input_port(CONSUMER_SLUG),
         ],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 

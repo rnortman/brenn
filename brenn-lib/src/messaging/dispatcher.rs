@@ -417,6 +417,13 @@ async fn dispatcher_loop(
             tracing::debug!(ring_released, "dispatcher released ring-parked messages");
         }
 
+        // Wake any WASM consumer owed messages on a ring-backed channel. Ring
+        // publishes and released deferrals leave no durable pending-push row, so
+        // the durable-row scan below never sees them — this is their wake source.
+        // Runs every pass, before the durable early-continue, so an immediate
+        // ephemeral publish (which kicks this loop) reaches its consumer.
+        messenger.wake_ring_consumers();
+
         // Load all currently-dispatchable rows.
         // Predicate: delivered_at IS NULL AND release_after IS NULL AND
         //   (wake_kind='immediate' OR (delivery_deadline IS NOT NULL AND deadline <= now))

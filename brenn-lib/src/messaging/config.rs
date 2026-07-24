@@ -107,6 +107,15 @@ impl Depth {
             Depth::Bounded(_) | Depth::Unbounded => true,
         }
     }
+
+    /// Collapses this depth to a concrete count bounded by `max`: `Unbounded`
+    /// becomes `max`, a bounded depth is capped at `max`.
+    pub fn clamped_to(self, max: u64) -> u64 {
+        match self {
+            Depth::Unbounded => max,
+            Depth::Bounded(n) => n.min(max),
+        }
+    }
 }
 
 /// Noise level for push_depth-overflow events (per-subscriber).
@@ -470,6 +479,15 @@ pub struct WasmConsumerConfigRaw {
     /// `webhook_acl` / `mqtt_subscribe_acl` respectively.
     #[serde(default)]
     pub subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
+    /// Layer-2 ephemeral subscribe ACL: channel matchers narrowing which
+    /// `ephemeral:` channels this component may hold a (static) subscription to.
+    /// Same flat shape as `subscribe_acl`, scoped to the `ephemeral:` scheme
+    /// (matchers are scheme-stripped names). Non-empty derives the
+    /// `EphemeralSubscribe` transport grant; empty means deny-by-default. A
+    /// ring-backed input's authorization is decided here at boot — ring delivery
+    /// reads the subscriber cursor directly and never re-runs a delivery ACL gate.
+    #[serde(default)]
+    pub ephemeral_subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Layer-2 publish ACL: channel matchers narrowing which `brenn:` channels this
     /// component's output ports may publish to. Same flat-`Vec` shape as
     /// `subscribe_acl`; deny-by-default when empty.
@@ -482,6 +500,12 @@ pub struct WasmConsumerConfigRaw {
     /// empty means deny-by-default.
     #[serde(default)]
     pub ephemeral_publish_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
+    /// Layer-2 local publish ACL: channel matchers narrowing which `local:`
+    /// (confined) channels this component's output ports may publish to. Same
+    /// shape as `ephemeral_publish_acl`, scoped to the `local:` scheme. Non-empty
+    /// derives the `LocalPublish` capability; empty means deny-by-default.
+    #[serde(default)]
+    pub local_publish_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Layer-2 MQTT publish ACL: per-client allowlist narrowing which
     /// `[[mqtt_client]]` slugs this component's `mqtt-publish` host call may target
     /// (mqtt-egress-unify design §2.5). Reuses the **same** `client`-keyed
@@ -585,8 +609,10 @@ impl WasmConsumerConfigRaw {
                 .collect(),
             outputs: vec![],
             subscribe_acl: vec![],
+            ephemeral_subscribe_acl: vec![],
             publish_acl: vec![],
             ephemeral_publish_acl: vec![],
+            local_publish_acl: vec![],
             mqtt_publish_acl: vec![],
             mqtt_subscribe_acl: vec![],
             webhook_acl: vec![],

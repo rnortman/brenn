@@ -97,6 +97,7 @@ pub fn build_app_policy(
             | AppCapability::MessagingSubscribe
             | AppCapability::DynamicSubscribe
             | AppCapability::EphemeralPublish
+            | AppCapability::LocalPublish
             | AppCapability::MqttPublish
             | AppCapability::MqttSubscribe
             | AppCapability::Webhook
@@ -163,6 +164,11 @@ pub fn build_app_policy(
             .ephemeral_publish
             .iter()
             .map(|m| resolve_channel(&owner, "ephemeral_publish", m))
+            .collect(),
+        local_publish: acl
+            .local_publish
+            .iter()
+            .map(|m| resolve_channel(&owner, "local_publish", m))
             .collect(),
         webhook: acl
             .webhook
@@ -259,8 +265,10 @@ pub fn build_wasm_policy(
 
     let crate::access::raw::WasmAclsRaw {
         subscribe: subscribe_acl,
+        ephemeral_subscribe: ephemeral_subscribe_acl,
         publish: publish_acl,
         ephemeral_publish: ephemeral_publish_acl,
+        local_publish: local_publish_acl,
         mqtt_publish: mqtt_publish_acl,
         mqtt_subscribe: mqtt_subscribe_acl,
         webhook: webhook_acl,
@@ -327,12 +335,24 @@ pub fn build_wasm_policy(
     if !ephemeral_publish_acl.is_empty() {
         grant_set.insert(AppCapability::EphemeralPublish);
     }
+    if !local_publish_acl.is_empty() {
+        grant_set.insert(AppCapability::LocalPublish);
+    }
+    // No `WasmGrant` maps to `EphemeralSubscribe` (inputs are static config,
+    // not host calls); the non-empty ACL is the authorization signal.
+    if !ephemeral_subscribe_acl.is_empty() {
+        grant_set.insert(AppCapability::EphemeralSubscribe);
+    }
 
     let owner = format!("wasm consumer {slug:?}");
     let acls = AclSet {
         brenn_subscribe: subscribe_acl
             .iter()
             .map(|m| resolve_channel(&owner, "subscribe_acl", m))
+            .collect(),
+        ephemeral_subscribe: ephemeral_subscribe_acl
+            .iter()
+            .map(|m| resolve_channel(&owner, "ephemeral_subscribe_acl", m))
             .collect(),
         brenn_publish: publish_acl
             .iter()
@@ -341,6 +361,10 @@ pub fn build_wasm_policy(
         ephemeral_publish: ephemeral_publish_acl
             .iter()
             .map(|m| resolve_channel(&owner, "ephemeral_publish_acl", m))
+            .collect(),
+        local_publish: local_publish_acl
+            .iter()
+            .map(|m| resolve_channel(&owner, "local_publish_acl", m))
             .collect(),
         // MQTT publish ACL: the same `client`-keyed `MqttClientMatcher` the LLM
         // side resolves into. Charset-validate the client slug here; the
@@ -402,7 +426,6 @@ pub fn build_wasm_policy(
                 }
             })
             .collect(),
-        ..AclSet::default()
     };
 
     AppPolicy {
@@ -610,6 +633,7 @@ mod tests {
             ],
             brenn_publish: vec![ChannelMatcherRaw::Exact("outbox".to_string())],
             ephemeral_publish: vec![ChannelMatcherRaw::Exact("protobar-demo".to_string())],
+            local_publish: vec![],
             webhook: vec![WebhookMatcherRaw {
                 endpoint: "github".to_string(),
             }],
@@ -909,6 +933,69 @@ mod tests {
         assert!(policy.allows_ephemeral_publish("bar.high"));
         // Unlisted channel ⇒ deny-by-default.
         assert!(!policy.allows_ephemeral_publish("other"));
+    }
+
+    #[test]
+    fn local_publish_acl_resolves_and_authorizes() {
+        let grants = vec![AppCapability::LocalPublish];
+        let acl = AppAclRaw {
+            local_publish: vec![
+                ChannelMatcherRaw::Exact("tick".to_string()),
+                ChannelMatcherRaw::Prefix("timer.".to_string()),
+            ],
+            ..AppAclRaw::default()
+        };
+        let policy = build_app_policy("home", &grants, &acl, &clients(&[]));
+        assert_eq!(
+            policy.acls.local_publish,
+            vec![
+                ChannelMatcher::Exact("tick".to_string()),
+                ChannelMatcher::Prefix("timer.".to_string()),
+            ]
+        );
+        assert!(policy.allows_local_publish("tick"));
+        assert!(policy.allows_local_publish("timer.fire"));
+        assert!(!policy.allows_local_publish("other"));
+    }
+
+    #[test]
+    fn wasm_local_publish_acl_derives_grant_and_resolves() {
+        let local_acl = [ChannelMatcherRaw::Exact("tick".to_string())];
+        let policy = build_wasm_policy(
+            "ticker",
+            [WasmGrant::Ports],
+            WasmAclsRaw {
+                local_publish: &local_acl,
+                ..Default::default()
+            },
+        );
+        assert!(policy.has_grant(AppCapability::LocalPublish));
+        assert!(policy.allows_local_publish("tick"));
+        assert!(!policy.allows_local_publish("other"));
+    }
+
+    #[test]
+    fn wasm_ephemeral_subscribe_acl_derives_grant_and_resolves() {
+        let eph_acl = [ChannelMatcherRaw::Exact("sensors".to_string())];
+        let policy = build_wasm_policy(
+            "watcher",
+            [],
+            WasmAclsRaw {
+                ephemeral_subscribe: &eph_acl,
+                ..Default::default()
+            },
+        );
+        assert!(policy.has_grant(AppCapability::EphemeralSubscribe));
+        assert!(policy.allows_ephemeral_delivery("sensors"));
+        assert!(!policy.allows_ephemeral_delivery("other"));
+    }
+
+    #[test]
+    fn wasm_empty_ephemeral_subscribe_acl_holds_no_grant() {
+        let policy = build_wasm_policy("watcher", [], WasmAclsRaw::default());
+        assert!(!policy.has_grant(AppCapability::EphemeralSubscribe));
+        assert!(policy.acls.ephemeral_subscribe.is_empty());
+        assert!(!policy.allows_ephemeral_delivery("sensors"));
     }
 
     #[test]

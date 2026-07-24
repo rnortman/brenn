@@ -528,18 +528,35 @@ pub(crate) async fn build_messaging(
     // `finalize_directory_with_subscribers` then re-uses `all_entries` to build
     // the final directory with subscribers populated.
     let pre_directory = MessagingDirectory::with_entries(all_entries.clone());
+    // WASM inputs may target non-durable (ephemeral:/local:) channels, so
+    // resolve them against a directory that includes the non-durable set. The
+    // surface pre_directory must stay durable-only (surface binding resolution
+    // takes the ephemeral set as a separate argument).
+    let nondurable_uuids: std::collections::HashSet<uuid::Uuid> =
+        nondurable_channels.iter().map(|e| e.uuid).collect();
+    let wasm_pre_directory = {
+        let mut wasm_dir_entries = all_entries.clone();
+        wasm_dir_entries.extend(nondurable_channels.iter().cloned());
+        MessagingDirectory::with_entries(wasm_dir_entries)
+    };
     let mut resolved_wasm_consumers = resolve_wasm_consumers(
         &config.wasm_consumers,
-        &pre_directory,
+        &wasm_pre_directory,
         &config.wasm.store_size_limit,
         resolved_mqtt_clients,
     );
-    // Strip to slug+subs for `finalize_directory_with_subscribers` (directory only needs these).
+    // Only durable inputs get a messaging_subscriptions row; ring-backed inputs
+    // are attached as in-memory cursors after the Messenger is built (below).
     let mut wasm_consumers_for_dir: Vec<(String, Vec<ResolvedSubscription>)> =
         resolved_wasm_consumers
             .iter()
             .map(|c| {
-                let subs = c.inputs.iter().map(|inp| inp.sub.clone()).collect();
+                let subs = c
+                    .inputs
+                    .iter()
+                    .filter(|inp| !nondurable_uuids.contains(&inp.sub.channel_uuid))
+                    .map(|inp| inp.sub.clone())
+                    .collect();
                 (c.slug.clone(), subs)
             })
             .collect();
@@ -980,6 +997,32 @@ pub(crate) async fn build_messaging(
     )
     .with_ring_stores(ring_stores)
     .with_ephemeral_bus(ephemeral_bus);
+
+    // Primes on creation: the retained tail (capped by push_depth) is seeded as
+    // NEW, so a component wired to a warm ephemeral channel wakes on the tail
+    // rather than only on the next publish.
+    for c in &resolved_wasm_consumers {
+        let subscriber = brenn_lib::messaging::ParticipantId::for_wasm(&c.slug);
+        for inp in &c.inputs {
+            if !nondurable_uuids.contains(&inp.sub.channel_uuid) {
+                continue;
+            }
+            // TODO(substrate-ring-push-depth-single-authority): the cursor's push
+            // depth is seeded here from the config value, but the sampled/triggering
+            // checks re-read the config value at snapshot time. They agree only
+            // because both derive from this source; a retune path would split them.
+            let push_depth = inp
+                .sub
+                .push_depth
+                .clamped_to(brenn_lib::messaging::WASM_WINDOW_MAX_NEW);
+            messenger.attach_ring_subscriber(
+                &inp.sub.channel_uuid,
+                &subscriber,
+                push_depth,
+                messaging::store::ring::Priming::Retained,
+            );
+        }
+    }
 
     MessagingResult {
         messenger: Some(messenger),

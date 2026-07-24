@@ -102,6 +102,49 @@ fn wasm_consumer_resolves_with_non_empty_acl() {
     assert!(c.policy.acls.webhook.is_empty());
 }
 
+/// A WASM consumer subscribing to an `ephemeral:` channel resolves the input
+/// when `ephemeral_subscribe_acl` covers it.
+#[test]
+fn wasm_consumer_resolves_ephemeral_input_with_covering_acl() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    let entry = brenn_lib::messaging::testutils::ephemeral_channel_entry("sensors", 8);
+    let addr = entry.address.clone();
+    let dir = dir_of(vec![entry]);
+    let mut raw = minimal_wasm_consumer_raw("watcher", "/tmp/a.wasm", &addr);
+    raw.ephemeral_subscribe_acl = vec![ChannelMatcherRaw::Exact("sensors".to_string())];
+
+    let resolved = resolve(&[raw], &dir);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].inputs.len(), 1);
+    assert_eq!(resolved[0].inputs[0].sub.channel_address, addr);
+    assert!(resolved[0].policy.allows_ephemeral_delivery("sensors"));
+}
+
+/// An `ephemeral:` input with no covering `ephemeral_subscribe_acl` is
+/// silently-dead config — ring delivery is authorized only at boot — so it must
+/// fail fast rather than boot into a subscription that could never receive.
+#[test]
+#[should_panic(expected = "not covered by ephemeral_subscribe_acl")]
+fn wasm_consumer_ephemeral_input_without_acl_panics() {
+    let entry = brenn_lib::messaging::testutils::ephemeral_channel_entry("sensors", 8);
+    let addr = entry.address.clone();
+    let dir = dir_of(vec![entry]);
+    let raw = minimal_wasm_consumer_raw("watcher", "/tmp/a.wasm", &addr);
+    resolve(&[raw], &dir);
+}
+
+/// A backend `local:` input is not wired for WASM consumption yet (no local
+/// subscribe authorization vocabulary) → fail fast at boot.
+#[test]
+#[should_panic(expected = "not yet wired")]
+fn wasm_consumer_local_input_rejected() {
+    let entry = brenn_lib::messaging::testutils::local_channel_entry("scratch", 8);
+    let addr = entry.address.clone();
+    let dir = dir_of(vec![entry]);
+    let raw = minimal_wasm_consumer_raw("watcher", "/tmp/a.wasm", &addr);
+    resolve(&[raw], &dir);
+}
+
 /// A `[[wasm_consumer.tool_grant]]` table resolves into the consumer's
 /// `AppPolicy.tool_grants`, the same map an LLM app carries.
 #[test]
@@ -503,12 +546,46 @@ fn ephemeral_output_without_acl_panics() {
     resolve(&raw, &dir);
 }
 
-/// A bound `local:` output panics at boot — `local:` has no publish ACL yet.
-/// TODO(substrate-local-publish-acl): should resolve once `local:` has a
-/// publish ACL.
+/// A `local:` output resolves when the consumer carries a covering
+/// `local_publish_acl`.
 #[test]
-#[should_panic(expected = "bound local: output port")]
-fn local_output_panics_until_local_acl_exists() {
+fn local_output_resolves_with_local_publish_acl() {
+    let in_e = brenn_entry("brenn:in-ch");
+    let loc = ChannelEntry {
+        uuid: uuid::Uuid::new_v4(),
+        transport_type: ChannelScheme::Local,
+        ..brenn_entry("local:loc-out")
+    };
+    let dir = dir_of(vec![in_e, loc]);
+    let raw = vec![WasmConsumerConfigRaw {
+        slug: "loc-pub".to_string(),
+        component_path: "/tmp/a.wasm".into(),
+        grants: vec![WasmGrant::Ports],
+        local_publish_acl: vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
+            "loc-out".to_string(),
+        )],
+        subscriptions: vec![sub_raw("brenn:in-ch", "in")],
+        outputs: vec![out_raw("out", "local:loc-out")],
+        ..minimal_wasm_consumer()
+    }];
+    let resolved = resolve(&raw, &dir);
+    let c = &resolved[0];
+    assert_eq!(c.outputs[0].channel_address, "local:loc-out");
+    assert!(
+        c.policy.allows_local_publish("loc-out"),
+        "the resolved policy must authorize the bound local output"
+    );
+    assert!(
+        !c.policy.allows_local_publish("other"),
+        "authorization is scoped to the authored matcher"
+    );
+}
+
+/// A bound `local:` output with no `local_publish_acl` panics at boot —
+/// under deny-by-default it could never publish to its own bound channel.
+#[test]
+#[should_panic(expected = "local_publish_acl is empty")]
+fn local_output_without_acl_panics() {
     let loc = ChannelEntry {
         uuid: uuid::Uuid::new_v4(),
         transport_type: ChannelScheme::Local,
@@ -516,7 +593,7 @@ fn local_output_panics_until_local_acl_exists() {
     };
     let dir = dir_of(vec![brenn_entry("brenn:in-ch"), loc]);
     let raw = vec![WasmConsumerConfigRaw {
-        slug: "loc-out".to_string(),
+        slug: "loc-noacl".to_string(),
         component_path: "/tmp/a.wasm".into(),
         grants: vec![WasmGrant::Ports],
         subscriptions: vec![sub_raw("brenn:in-ch", "in")],

@@ -273,6 +273,19 @@ impl RingStore {
         self.state().cursors.keys().cloned().collect()
     }
 
+    /// Every attached subscriber that currently has owed, deliverable messages,
+    /// resolved under a single lock hold — the dispatcher's ring-wake source.
+    /// Empty when the channel has no attached subscribers or none are owed work.
+    pub fn deliverable_subscribers(&self) -> Vec<ParticipantId> {
+        let state = self.state();
+        state
+            .cursors
+            .iter()
+            .filter(|(_, cursor)| cursor.has_deliverable(&state.ring))
+            .map(|(subscriber, _)| subscriber.clone())
+            .collect()
+    }
+
     /// Whether this subscriber has retained messages it is owed and can still
     /// be delivered — the dispatcher's "is there work here" question.
     ///
@@ -834,6 +847,23 @@ mod tests {
         assert!(s.has_deliverable(&sub("proc")));
         s.take(&sub("proc"));
         assert!(!s.has_deliverable(&sub("proc")));
+    }
+
+    #[test]
+    fn deliverable_subscribers_lists_only_the_owed() {
+        let s = store(4);
+        s.attach(&sub("owed"), 4, Priming::Head);
+        s.attach(&sub("caught-up"), 4, Priming::Head);
+        // Nothing published yet: neither is owed.
+        assert!(s.deliverable_subscribers().is_empty());
+        publish(&s, "alice", &["a"]);
+        // Both are owed the new message.
+        let mut owed = s.deliverable_subscribers();
+        owed.sort_by_key(|p| p.as_str().to_string());
+        assert_eq!(owed, vec![sub("caught-up"), sub("owed")]);
+        // One drains; only the other remains owed.
+        s.take(&sub("caught-up"));
+        assert_eq!(s.deliverable_subscribers(), vec![sub("owed")]);
     }
 
     #[test]

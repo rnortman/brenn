@@ -178,6 +178,7 @@ fn instantiation_fail_trap_arm_fires_on_memory_limit() {
     // the limit immediately. The trap fires inside processor_pre.instantiate.
     let activation = ProcessorActivation {
         ports: vec![],
+        deferred: vec![],
         now: None,
     };
     let outcome = comp.handle_with_memory_limit(activation, 1);

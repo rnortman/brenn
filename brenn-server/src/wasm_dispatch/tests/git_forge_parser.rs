@@ -180,6 +180,7 @@ async fn build_parser_setup(
                 amplification_mt: 1000,
             },
         ],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 

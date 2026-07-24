@@ -2145,8 +2145,13 @@ impl ClientCore {
         ReadyActivation {
             instance,
             // The page kernel has no UTC wall clock (only a monotonic
-            // performance.now() timer), so no honest value to give.
-            activation: Activation { ports, now: None },
+            // performance.now() timer), so no honest value to give. Output-port
+            // deferral is backend scope; the surface carries no deferred view.
+            activation: Activation {
+                ports,
+                deferred: vec![],
+                now: None,
+            },
             buffer,
             effects: loud_effects,
         }

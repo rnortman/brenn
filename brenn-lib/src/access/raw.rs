@@ -44,6 +44,12 @@ pub struct AppAclRaw {
     /// neither can exist without the other.
     #[serde(default)]
     pub ephemeral_publish: Vec<ChannelMatcherRaw>,
+    /// `[[app.acl.local_publish]]` entries: confined (`local:`) channel matchers.
+    ///
+    /// Bare channel names, no scheme — same convention as `ephemeral_publish`.
+    /// Non-empty derives the `LocalPublish` grant in `build_app_policy`.
+    #[serde(default)]
+    pub local_publish: Vec<ChannelMatcherRaw>,
     /// `[[app.acl.webhook]]` entries: endpoint slugs.
     #[serde(default)]
     pub webhook: Vec<WebhookMatcherRaw>,
@@ -94,7 +100,7 @@ pub struct WebhookMatcherRaw {
     pub endpoint: String,
 }
 
-/// Borrowed view of a WASM consumer's five ACL lists, passed as one argument to
+/// Borrowed view of a WASM consumer's ACL lists, passed as one argument to
 /// [`build_wasm_policy`](crate::access::resolve::build_wasm_policy).
 ///
 /// Named fields prevent transposing the two same-typed slices (`subscribe` and
@@ -106,10 +112,14 @@ pub struct WebhookMatcherRaw {
 pub struct WasmAclsRaw<'a> {
     /// `brenn:` subscribe matchers (non-empty derives the `MessagingSubscribe` grant).
     pub subscribe: &'a [ChannelMatcherRaw],
+    /// `ephemeral:` subscribe matchers (non-empty derives the `EphemeralSubscribe` grant).
+    pub ephemeral_subscribe: &'a [ChannelMatcherRaw],
     /// `brenn:` publish matchers.
     pub publish: &'a [ChannelMatcherRaw],
     /// `ephemeral:` publish matchers (non-empty derives the `EphemeralPublish` grant).
     pub ephemeral_publish: &'a [ChannelMatcherRaw],
+    /// `local:` publish matchers (non-empty derives the `LocalPublish` grant).
+    pub local_publish: &'a [ChannelMatcherRaw],
     /// MQTT publish matchers (client-scoped).
     pub mqtt_publish: &'a [MqttClientMatcherRaw],
     /// MQTT subscribe matchers (non-empty derives the `MqttSubscribe` grant).

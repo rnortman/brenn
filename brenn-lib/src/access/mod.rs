@@ -231,6 +231,16 @@ impl AppPolicy {
             && Self::acl_covers(&self.acls.ephemeral_publish, channel)
     }
 
+    /// May this app publish to `local:` `channel`? Requires the `LocalPublish`
+    /// grant **and** a covering `local_publish` matcher. `channel` is the
+    /// `local:`-stripped bare channel name (matcher values carry no scheme).
+    /// Publish analogue, so — like `allows_brenn_publish` — it does NOT compose
+    /// into `allows_channel_access`.
+    pub fn allows_local_publish(&self, channel: &str) -> bool {
+        self.grants.has(AppCapability::LocalPublish)
+            && Self::acl_covers(&self.acls.local_publish, channel)
+    }
+
     /// May this app publish to MQTT `client`? Requires the `MqttPublish` grant
     /// **and** a `mqtt_publish` matcher for the client. Client-scoped only — there
     /// is no topic dimension on the publish side (`MqttClientMatcher` carries no
@@ -328,6 +338,11 @@ pub enum AppCapability {
     /// delivery class explicitly. LLM-app-unauthorable in v1 (no ephemeral
     /// delivery path to a conversation); `build_app_policy` boot-panics on it.
     EphemeralSubscribe,
+    /// Publish to a confined `local:` channel. A distinct transport grant from
+    /// `MessagingPublish`/`EphemeralPublish`: each delivery class is gated
+    /// separately. A `local:` channel is process-local and non-transportable,
+    /// but a backend publisher still needs authorization to reach one.
+    LocalPublish,
     // external transports
     /// Publish to MQTT.
     MqttPublish,
@@ -404,6 +419,7 @@ mod tests {
         AppCapability::DynamicSubscribe,
         AppCapability::EphemeralPublish,
         AppCapability::EphemeralSubscribe,
+        AppCapability::LocalPublish,
         AppCapability::MqttPublish,
         AppCapability::MqttSubscribe,
         AppCapability::Webhook,
@@ -426,6 +442,7 @@ mod tests {
             | AppCapability::DynamicSubscribe
             | AppCapability::EphemeralPublish
             | AppCapability::EphemeralSubscribe
+            | AppCapability::LocalPublish
             | AppCapability::MqttPublish
             | AppCapability::MqttSubscribe
             | AppCapability::Webhook
@@ -500,6 +517,7 @@ mod tests {
             ("messaging_subscribe", AppCapability::MessagingSubscribe),
             ("dynamic_subscribe", AppCapability::DynamicSubscribe),
             ("ephemeral_publish", AppCapability::EphemeralPublish),
+            ("local_publish", AppCapability::LocalPublish),
             ("mqtt_publish", AppCapability::MqttPublish),
             ("mqtt_subscribe", AppCapability::MqttSubscribe),
             ("webhook", AppCapability::Webhook),
@@ -804,6 +822,30 @@ mod tests {
         assert!(!granted.allows_ephemeral_publish("nope"));
         assert!(granted.allows_ephemeral_publish("status.ready"));
         assert!(!granted.allows_ephemeral_publish("status.ready.extra"));
+    }
+
+    #[test]
+    fn local_publish_requires_grant_and_matcher() {
+        let acls = AclSet {
+            local_publish: vec![
+                ChannelMatcher::Prefix("tick".to_string()),
+                ChannelMatcher::Exact("timer.fire".to_string()),
+            ],
+            ..AclSet::default()
+        };
+        // Covering matcher present, but missing the LocalPublish grant ⇒ deny.
+        // A different publish grant must not authorize local publish.
+        let wrong_grant = policy(&[AppCapability::EphemeralPublish], acls.clone());
+        assert!(!wrong_grant.allows_local_publish("tick.a"));
+        // Grant held but empty publish list ⇒ deny-by-default.
+        let no_matcher = policy(&[AppCapability::LocalPublish], AclSet::default());
+        assert!(!no_matcher.allows_local_publish("tick.a"));
+        // Grant + covering matcher ⇒ allow; each arm's happy and deny path.
+        let granted = policy(&[AppCapability::LocalPublish], acls);
+        assert!(granted.allows_local_publish("tick.a"));
+        assert!(!granted.allows_local_publish("nope"));
+        assert!(granted.allows_local_publish("timer.fire"));
+        assert!(!granted.allows_local_publish("timer.fire.extra"));
     }
 
     #[test]

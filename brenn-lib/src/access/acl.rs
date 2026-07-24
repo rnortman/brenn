@@ -34,6 +34,10 @@ pub struct AclSet {
     /// `ephemeral:` publish allowlist. Same bare-name convention as
     /// `ephemeral_subscribe`.
     pub ephemeral_publish: Vec<ChannelMatcher>,
+    /// `local:` publish allowlist. Same bare-name convention as
+    /// `ephemeral_publish`; scopes which confined channels a principal may
+    /// publish to.
+    pub local_publish: Vec<ChannelMatcher>,
     /// Inbound webhook allowlist.
     pub webhook: Vec<WebhookMatcher>,
 }

@@ -1231,8 +1231,10 @@ async fn build_messaging_panics_on_static_wasm_sub_without_covering_policy() {
         component_path: "/tmp/deadwasm.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1297,8 +1299,10 @@ async fn build_messaging_panics_on_wasm_mqtt_matcher_undeclared_client() {
         component_path: "/tmp/undeclared.wasm".into(),
         grants: vec![WasmGrant::Mqtt],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
         }],
@@ -1367,8 +1371,10 @@ async fn build_messaging_panics_on_wasm_mqtt_publish_acl_without_mqtt_grant() {
         component_path: "/tmp/aclless.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttClientMatcherRaw {
             client: "home".to_string(),
         }],
@@ -1436,8 +1442,10 @@ async fn build_messaging_panics_on_static_wasm_sub_channel_outside_subscribe_acl
         // Non-empty ⇒ MessagingSubscribe grant is derived, but the matcher names
         // a different channel, so allows_channel_access("brenn:secret-channel") is false.
         subscribe_acl: vec![ChannelMatcherRaw::Exact("allowed-channel".to_string())],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1503,8 +1511,10 @@ async fn build_messaging_accepts_static_wasm_sub_with_covering_subscribe_acl() {
         component_path: "/tmp/covered-wasm.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![ChannelMatcherRaw::Exact(subscribed.to_string())],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![],
@@ -1608,8 +1618,10 @@ async fn build_messaging_panics_on_wasm_mqtt_subscribe_matcher_undeclared_client
         component_path: "/tmp/undeclared-sub.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
             client: "home".to_string(),
@@ -1668,10 +1680,12 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
         component_path: "/tmp/brenn_processor_demo.wasm".into(),
         grants: vec![WasmGrant::Ports],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
             "wasm-demo-out".to_string(),
         )],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         webhook_acl: vec![brenn_lib::access::raw::WebhookMatcherRaw {
@@ -1756,8 +1770,10 @@ async fn build_messaging_panics_on_wasm_webhook_sub_without_covering_acl() {
         component_path: "/tmp/brenn_processor_demo.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![],
         // Empty webhook_acl ⇒ no Webhook grant ⇒ allows_webhook_delivery is false.
@@ -1838,8 +1854,10 @@ async fn build_messaging_accepts_wasm_mqtt_sub_with_covering_acl() {
         component_path: "/tmp/consume-mqtt.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttSubMatcherRaw {
             client: "home".to_string(),
@@ -1942,8 +1960,10 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
         component_path: "/tmp/consume-mqtt.wasm".into(),
         grants: vec![],
         subscribe_acl: vec![],
+        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![],
         ephemeral_publish_acl: vec![],
+        local_publish_acl: vec![],
         mqtt_publish_acl: vec![],
         // Empty mqtt_subscribe_acl ⇒ no MqttSubscribe grant ⇒ delivery denied.
         mqtt_subscribe_acl: vec![],
@@ -2189,6 +2209,96 @@ async fn build_messaging_registers_nondurable_channels_with_stores() {
             .iter()
             .any(|a| a.starts_with("ephemeral:") || a.starts_with("local:")),
         "list_durable is the database's view of the directory, got {durable:?}"
+    );
+}
+
+/// A WASM consumer subscribing to an `ephemeral:` channel registers as an
+/// in-memory ring cursor (not a `messaging_subscriptions` row) and writes no
+/// durable subscription row.
+#[tokio::test]
+async fn build_messaging_wires_wasm_ephemeral_consumer_to_a_ring_cursor() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::ParticipantId;
+    use brenn_lib::messaging::config::{
+        ChannelConfigRaw, Depth, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
+    };
+    use indexmap::IndexMap as IM;
+
+    let channel = ChannelConfigRaw {
+        send_rate: None,
+        uuid: None,
+        address: "ephemeral:sensors".to_string(),
+        description: None,
+        push_depth: Some(Depth::Bounded(4)),
+        retain_depth: Some(Depth::Bounded(8)),
+        standing_retain_depth: None,
+        noise: None,
+        sink: None,
+        wake_min: None,
+    };
+    let consumer = WasmConsumerConfigRaw {
+        slug: "watcher".to_string(),
+        component_path: "/tmp/watcher.wasm".into(),
+        subscriptions: vec![WasmConsumerSubscriptionRaw {
+            channel: "ephemeral:sensors".to_string(),
+            port: "in".to_string(),
+            push_depth: None,
+            retain_depth: None,
+            noise: None,
+            wake_min: None,
+            amplification: None,
+        }],
+        ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact("sensors".to_string())],
+        ..minimal_wasm_consumer()
+    };
+    let config = BrennConfig {
+        channels: vec![channel],
+        wasm_consumers: vec![consumer],
+        ..BrennConfig::default()
+    };
+
+    let db = init_db_memory();
+    let db_probe = db.clone();
+    let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
+    let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
+    let webhook_endpoints: IndexMap<String, Arc<ResolvedWebhookEndpoint>> = IM::new();
+
+    let result = build_messaging(
+        &config,
+        db,
+        &apps,
+        ActiveBridges::new(),
+        alert_dispatcher,
+        Some(Arc::from("brenn://test")),
+        &webhook_endpoints,
+        &[],
+        &brenn_lib::mqtt::config::resolve_clients(&config.mqtt_clients),
+        &empty_tool_registry(),
+    )
+    .await;
+
+    let messenger = result.messenger.as_ref().unwrap();
+    let uuid = brenn_lib::messaging::ephemeral_channel_uuid_from_name("sensors");
+    let store = messenger
+        .ring_stores()
+        .get(&uuid)
+        .expect("the ephemeral channel has a ring store");
+    assert!(
+        store.is_attached(&ParticipantId::for_wasm("watcher")),
+        "the WASM consumer's ephemeral input is registered as an in-memory ring cursor"
+    );
+
+    let conn = db_probe.lock().await;
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messaging_subscriptions", [], |r| {
+            r.get(0)
+        })
+        .expect("count subscription rows");
+    assert_eq!(
+        rows, 0,
+        "a ring-backed input's registration is the in-memory cursor, not a durable row"
     );
 }
 

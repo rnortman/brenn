@@ -186,10 +186,11 @@ fn subset_grants_loads_and_invokes() {
     // An empty activation (no new envelopes) returns Ok from the log fixture.
     let outcome = comp.handle(ProcessorActivation {
         ports: vec![],
+        deferred: vec![],
         now: None,
     });
     assert!(
-        matches!(outcome, brenn_wasm::ProcessorOutcome::Ok(_)),
+        matches!(outcome, brenn_wasm::ProcessorOutcome::Ok { .. }),
         "subset-granted component must invoke ok; got {outcome:?}"
     );
 }
@@ -272,10 +273,11 @@ fn degenerate_empty_grants_invoke_succeeds() {
     // Empty activation: no new envelopes → exhaust returns Ok (no spin).
     let outcome = comp.handle(ProcessorActivation {
         ports: vec![],
+        deferred: vec![],
         now: None,
     });
     assert!(
-        matches!(outcome, brenn_wasm::ProcessorOutcome::Ok(_)),
+        matches!(outcome, brenn_wasm::ProcessorOutcome::Ok { .. }),
         "zero-grant component with empty activation must invoke ok; got {outcome:?}"
     );
 }

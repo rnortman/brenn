@@ -61,6 +61,7 @@ async fn activation_scoped_failure_quarantines_all_ports_and_fires_one_alert() {
         messenger: Arc::clone(&messenger),
         alert_dispatcher,
         inputs: cfg.inputs.clone(),
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 
@@ -653,6 +654,7 @@ async fn multiport_err_outcome_quarantines_both_channels() {
         messenger: Arc::clone(&messenger),
         alert_dispatcher,
         inputs: cfg.inputs.clone(),
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 
@@ -1138,6 +1140,7 @@ async fn processor_dual_multi_port_activation_per_port_publish_resolution() {
                 amplification_mt: 1000,
             },
         ],
+        outputs: vec![],
         activation_pacing: unthrottled_pacing(),
     };
 

@@ -220,7 +220,12 @@ pub struct PortSnapshot {
     /// Clamped new rows `(push_id, envelope)` in scan order. Empty for sampled
     /// ports (`push_depth = Bounded(0)`) and for triggering ports that had no
     /// pending rows this step.
-    pub new_rows: Vec<(i64, MessageEnvelope)>,
+    ///
+    /// The push id is `Some` for a durable (`brenn:`) port — the
+    /// `messaging_pending_pushes` row acked after the guest runs — and `None`
+    /// for a ring-backed (`ephemeral:`/`local:`) port, whose rows were taken
+    /// from the subscriber's cursor at snapshot time and have no DB row to ack.
+    pub new_rows: Vec<(Option<i64>, MessageEnvelope)>,
     /// Retained context in ASC order (oldest first), deduped against `new_rows`.
     /// Empty when `retain_depth = Bounded(0)`.
     pub context: Vec<MessageEnvelope>,
@@ -1279,6 +1284,15 @@ pub struct Messenger {
     /// timer a health check can surface. Keyed by config-resolved principals, so
     /// the key set stays bounded.
     pub(crate) dropped_deferred: Mutex<HashMap<(String, String), u64>>,
+
+    /// Per-`(consumer, channel)` count of deferred-control ops (defer-cancel /
+    /// defer-edit) that were no-ops at flush because the target released between
+    /// the activation snapshot and flush — the benign drain-vs-release race. Like
+    /// `dropped_deferred`, the flush has no error channel back to the guest, so
+    /// this counter is the only observable evidence a component's cancels/edits
+    /// chronically lose the race (release times set too close to its own cadence).
+    /// Keyed by config-resolved principals, so the key set stays bounded.
+    pub(crate) deferred_control_races: Mutex<HashMap<(String, String), u64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,10 +1357,7 @@ fn clamp_and_fetch_context(
     let raw_len = raw_rows.len();
 
     // Clamp new-rows portion.
-    let max_new: usize = match push_depth {
-        Depth::Unbounded => WASM_WINDOW_MAX_NEW as usize,
-        Depth::Bounded(n) => n.min(WASM_WINDOW_MAX_NEW) as usize,
-    };
+    let max_new: usize = push_depth.clamped_to(WASM_WINDOW_MAX_NEW) as usize;
     let new_rows_clamped: Vec<(i64, MessageEnvelope)> =
         raw_rows.into_iter().take(max_new).collect();
     let clamped_leftover = raw_len - new_rows_clamped.len();
@@ -1369,10 +1380,7 @@ fn clamp_and_fetch_context(
     // individually delivered (see the WIT doc on `new-from`). That is the documented
     // contract — the retained context is best-effort channel ambience, not a
     // per-subscriber delivered log.
-    let effective_limit: i64 = match retain_depth {
-        Depth::Unbounded => WASM_WINDOW_MAX_RETAIN as i64,
-        Depth::Bounded(n) => n.min(WASM_WINDOW_MAX_RETAIN) as i64,
-    };
+    let effective_limit: i64 = retain_depth.clamped_to(WASM_WINDOW_MAX_RETAIN) as i64;
 
     let mut stmt = conn
         .prepare(&format!(
@@ -1468,6 +1476,7 @@ impl Messenger {
             publish_rate_limited: Mutex::new(HashMap::new()),
             publish_denied: Mutex::new(HashMap::new()),
             dropped_deferred: Mutex::new(HashMap::new()),
+            deferred_control_races: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1490,6 +1499,30 @@ impl Messenger {
             .dropped_deferred
             .lock()
             .expect("messaging: dropped_deferred lock poisoned")
+            .get(&(consumer.to_owned(), channel.to_owned()))
+            .unwrap_or(&0)
+    }
+
+    /// Count one deferred-control op (defer-cancel / defer-edit) that was a no-op
+    /// at flush for `(consumer, channel)` because its target released between the
+    /// activation snapshot and flush.
+    pub fn record_deferred_control_race(&self, consumer: &str, channel: &str) {
+        *self
+            .deferred_control_races
+            .lock()
+            .expect("messaging: deferred_control_races lock poisoned")
+            .entry((consumer.to_owned(), channel.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Count of deferred-control ops that were no-ops at flush for a
+    /// `(consumer, channel)` pair — cancels/edits that lost the drain-vs-release
+    /// race.
+    pub fn deferred_control_race_count(&self, consumer: &str, channel: &str) -> u64 {
+        *self
+            .deferred_control_races
+            .lock()
+            .expect("messaging: deferred_control_races lock poisoned")
             .get(&(consumer.to_owned(), channel.to_owned()))
             .unwrap_or(&0)
     }
@@ -1671,6 +1704,104 @@ impl Messenger {
             .clone()
     }
 
+    /// One sender's parked (deferred) messages on `channel_address`, soonest
+    /// release first — the substrate half of a WASM output port's deferred view.
+    ///
+    /// Resolves the channel's store (durable or ring-backed, via [`store_for`])
+    /// and reads its sender-scoped deferred surface. Authorization is structural:
+    /// only messages whose recorded sender equals `sender` are returned, so a
+    /// caller passing a component's own `wasm:<slug>` identity can see only that
+    /// component's schedule, even on a channel other components also publish to.
+    /// A message that has matured but not yet been taken by a release pass is out
+    /// of the view (it can no longer be cancelled or edited); `now` is the instant
+    /// that boundary is judged against.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel — the caller resolved it from
+    /// a bound output port, so an unknown address is a boot-validation gap.
+    pub async fn deferred_view_for_sender(
+        &self,
+        channel_address: &str,
+        sender: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<store::DeferredMessage> {
+        self.store_for_bound_output(channel_address)
+            .deferred_for_sender(sender, now)
+            .await
+    }
+
+    /// Resolves a bound WASM output port's channel address to its retention store.
+    ///
+    /// The caller must have resolved `channel_address` from a bound output port;
+    /// an address not in the directory is a boot-validation gap, not a runtime
+    /// condition.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel.
+    fn store_for_bound_output(&self, channel_address: &str) -> Arc<dyn store::RetentionStore> {
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: deferred operation requested for channel {channel_address:?} not in \
+                 the directory — a bound output port must resolve"
+            )
+        });
+        self.store_for(&entry)
+    }
+
+    /// Cancel one of `sender`'s parked messages on `channel_address`, named by its
+    /// message uuid — the substrate half of a WASM output port's `defer-cancel`.
+    ///
+    /// Resolves the channel's store and applies the cancel on its sender-scoped
+    /// deferred surface. Authorization is structural: the store cancels only a
+    /// message whose recorded sender equals `sender`. Returns [`NotDeferred`] when
+    /// the message already released between the caller's view and this call — a
+    /// benign race, not a failure.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel (a bound output port must
+    /// resolve).
+    ///
+    /// [`NotDeferred`]: store::DeferralOutcome::NotDeferred
+    pub async fn cancel_deferred_for_sender(
+        &self,
+        channel_address: &str,
+        sender: &str,
+        message_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> store::DeferralOutcome {
+        self.store_for_bound_output(channel_address)
+            .cancel_deferred(sender, message_uuid, now)
+            .await
+    }
+
+    /// Edit one of `sender`'s parked messages on `channel_address`, named by its
+    /// message uuid — the substrate half of a WASM output port's `defer-edit`.
+    /// `body` and `release_at` are each `Some` to change, `None` to leave alone.
+    ///
+    /// Same resolution, structural authorization, and race semantics as
+    /// [`cancel_deferred_for_sender`].
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel (a bound output port must
+    /// resolve).
+    pub async fn edit_deferred_for_sender(
+        &self,
+        channel_address: &str,
+        sender: &str,
+        message_uuid: Uuid,
+        body: Option<String>,
+        release_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> store::DeferralOutcome {
+        self.store_for_bound_output(channel_address)
+            .edit_deferred(sender, message_uuid, body, release_at, now)
+            .await
+    }
+
     /// The ring behind a non-durable channel, for the publish path that needs
     /// the store's own allocation back rather than the trait's committed record.
     ///
@@ -1736,6 +1867,55 @@ impl Messenger {
         Ok(())
     }
 
+    /// Register `subscriber`'s cursor on a ring-backed channel, or retune an
+    /// existing one's push depth. Returns whether a new cursor was created.
+    ///
+    /// A ring-backed channel holds its subscriber registrations in memory (they
+    /// are meaningless after the restart that empties the ring), so this is the
+    /// non-durable analogue of a `messaging_subscriptions` row: it is the
+    /// consumer's position from which [`Messenger::load_activation_snapshot`]
+    /// draws its ring-backed NEW rows.
+    ///
+    /// `push_depth` bounds how many owed messages one activation takes; the
+    /// caller applies any per-participant clamp (e.g. `WASM_WINDOW_MAX_NEW`)
+    /// before calling. `priming` is honored only when the cursor is created.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_uuid` names no ring-backed channel — the directory and the
+    /// store registry disagree, or the caller passed a durable channel.
+    pub fn attach_ring_subscriber(
+        &self,
+        channel_uuid: &Uuid,
+        subscriber: &ParticipantId,
+        push_depth: u64,
+        priming: store::ring::Priming,
+    ) -> store::ring::Attached {
+        self.ring_store(channel_uuid)
+            .attach(subscriber, push_depth, priming)
+    }
+
+    /// Drop `subscriber`'s cursor on a ring-backed channel. The retained
+    /// messages stay for whoever else is owed them.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_uuid` names no ring-backed channel.
+    pub fn detach_ring_subscriber(&self, channel_uuid: &Uuid, subscriber: &ParticipantId) {
+        self.ring_store(channel_uuid).detach(subscriber);
+    }
+
+    /// The ring store for a non-durable channel uuid, panicking if there is
+    /// none — the shared lookup behind the ring-subscriber and snapshot paths.
+    fn ring_store(&self, channel_uuid: &Uuid) -> &Arc<store::RingStore> {
+        self.ring_stores.get(channel_uuid).unwrap_or_else(|| {
+            panic!(
+                "messaging: channel {channel_uuid} has no ring store — it is durable or the \
+                 directory and the store registry disagree"
+            )
+        })
+    }
+
     /// The earliest due-time across every non-durable channel's deferred set, or
     /// `None` when nothing is parked.
     pub fn earliest_ring_release(&self) -> Option<DateTime<Utc>> {
@@ -1774,6 +1954,23 @@ impl Messenger {
             }
         }
         released
+    }
+
+    /// Wake every WASM consumer owed messages on a ring-backed channel.
+    ///
+    /// Ring publishes and released deferrals leave no durable pending-push row,
+    /// so the dispatcher calls this each pass as their wake source. Idempotent
+    /// (`Notify` coalesces) and self-limiting (a subscriber stops being owed
+    /// once it drains).
+    pub fn wake_ring_consumers(&self) {
+        for store in self.ring_stores.iter() {
+            for subscriber in store.deliverable_subscribers() {
+                if let SubscriberKind::Wasm(slug) = subscriber.kind() {
+                    self.router
+                        .spawn_eager_wake(&SubscriberEntryKind::Wasm(slug), &subscriber);
+                }
+            }
+        }
     }
 
     pub fn directory(&self) -> &Arc<MessagingDirectory> {
@@ -2594,14 +2791,31 @@ impl Messenger {
         // queries. This avoids executing up-to-K×1000-row context reads on the
         // None path (no-op drain steps after a burst), which would hold the
         // global db mutex for no useful work (efficiency-1).
-        struct PerPortRaw {
-            raw_rows: Vec<(i64, MessageEnvelope)>,
+        //
+        // A ring-backed (`ephemeral:`/`local:`) port has no DB rows: its
+        // triggering-ness is the subscriber's cursor having deliverable messages,
+        // read (non-destructively) here so the None early-return never consumes
+        // ring state. The actual take happens in pass 2, on the committed path.
+        enum PerPort {
+            Durable(Vec<(i64, MessageEnvelope)>),
+            Ring,
         }
         let mut any_triggering = false;
-        let mut per_port_raw: Vec<PerPortRaw> = Vec::with_capacity(inputs.len());
+        let mut per_port: Vec<PerPort> = Vec::with_capacity(inputs.len());
 
         for input in inputs {
             let sub = &input.sub;
+
+            if let Some(store) = self.ring_stores.get(&sub.channel_uuid) {
+                // A sampled (push_depth = 0) port never triggers; otherwise
+                // the cursor decides.
+                let triggers = !matches!(sub.push_depth, Depth::Bounded(0))
+                    && store.has_deliverable(subscriber);
+                any_triggering |= triggers;
+                per_port.push(PerPort::Ring);
+                continue;
+            }
+
             let channel_rows = by_channel.remove(&sub.channel_address);
 
             // Case b: config residue — push_depth was lowered to Bounded(0) but
@@ -2620,7 +2834,7 @@ impl Messenger {
                 );
                 retire_push_rows(&conn, &now, &ids);
                 // Port produces a pure-context window; rows were retired, not triggering.
-                per_port_raw.push(PerPortRaw { raw_rows: vec![] });
+                per_port.push(PerPort::Durable(vec![]));
                 continue;
             }
 
@@ -2628,7 +2842,7 @@ impl Messenger {
             if !raw_rows.is_empty() {
                 any_triggering = true;
             }
-            per_port_raw.push(PerPortRaw { raw_rows });
+            per_port.push(PerPort::Durable(raw_rows));
         }
 
         // Early-return before any context queries when nothing is triggering.
@@ -2650,25 +2864,35 @@ impl Messenger {
 
         let snapshots: Vec<PortSnapshot> = inputs
             .iter()
-            .zip(per_port_raw)
+            .zip(per_port)
             .map(|(input, pr)| {
                 let sub = &input.sub;
-                let clamped = clamp_and_fetch_context(
-                    &conn,
-                    sub.channel_uuid,
-                    pr.raw_rows,
-                    sub.push_depth,
-                    sub.retain_depth,
-                );
-                let key = (sub.channel_address.clone(), subscriber.as_str().to_string());
-                let drop_counter_snapshot = drop_counters_guard.get(&key).copied().unwrap_or(0);
-                PortSnapshot {
-                    port: input.port.clone(),
-                    channel_address: sub.channel_address.clone(),
-                    new_rows: clamped.new_rows,
-                    context: clamped.context,
-                    drop_counter_snapshot,
-                    clamped_leftover: clamped.clamped_leftover,
+                match pr {
+                    PerPort::Durable(raw_rows) => {
+                        let clamped = clamp_and_fetch_context(
+                            &conn,
+                            sub.channel_uuid,
+                            raw_rows,
+                            sub.push_depth,
+                            sub.retain_depth,
+                        );
+                        let key = (sub.channel_address.clone(), subscriber.as_str().to_string());
+                        let drop_counter_snapshot =
+                            drop_counters_guard.get(&key).copied().unwrap_or(0);
+                        PortSnapshot {
+                            port: input.port.clone(),
+                            channel_address: sub.channel_address.clone(),
+                            new_rows: clamped
+                                .new_rows
+                                .into_iter()
+                                .map(|(id, env)| (Some(id), env))
+                                .collect(),
+                            context: clamped.context,
+                            drop_counter_snapshot,
+                            clamped_leftover: clamped.clamped_leftover,
+                        }
+                    }
+                    PerPort::Ring => self.ring_port_snapshot(subscriber, input),
                 }
             })
             .collect();
@@ -2676,6 +2900,63 @@ impl Messenger {
         drop(drop_counters_guard);
 
         Some(snapshots)
+    }
+
+    /// Assemble one ring-backed input port's [`PortSnapshot`].
+    ///
+    /// The take advances the subscriber's cursor — for a ring channel that *is*
+    /// the ack, so the returned `new_rows` carry no push id. Context is the
+    /// channel's retained tail (capped by `retain_depth`) deduped against the
+    /// NEW set, matching the durable path's channel-ambience contract. The drop
+    /// counter is the cursor's lifetime overflow total, deltaed by the caller
+    /// against its per-channel `last_seen` exactly like the durable counter.
+    fn ring_port_snapshot(
+        &self,
+        subscriber: &ParticipantId,
+        input: &WasmInputPort,
+    ) -> PortSnapshot {
+        let sub = &input.sub;
+        let store = self.ring_store(&sub.channel_uuid);
+
+        // Sampled (push_depth = 0) ports never take; they carry pure context.
+        let take = if matches!(sub.push_depth, Depth::Bounded(0)) {
+            None
+        } else {
+            Some(store.take(subscriber))
+        };
+        let new_rows: Vec<(Option<i64>, MessageEnvelope)> = take
+            .map(|t| {
+                t.messages
+                    .into_iter()
+                    .map(|env| (None, (*env).clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Retained ambience, oldest first, deduped against the NEW set — the
+        // ring analogue of `clamp_and_fetch_context`'s channel-wide read.
+        let retain_limit: u64 = sub.retain_depth.clamped_to(WASM_WINDOW_MAX_RETAIN);
+        let new_ids: std::collections::HashSet<Uuid> =
+            new_rows.iter().map(|(_, e)| e.message_id).collect();
+        let context: Vec<MessageEnvelope> = store
+            .retained_tail(retain_limit)
+            .into_iter()
+            .filter(|rm| !new_ids.contains(&rm.envelope.message_id))
+            .map(|rm| (*rm.envelope).clone())
+            .collect();
+
+        // `clamped_leftover` is a presence flag for a ring port: whether more
+        // owed messages remain past this take's push-depth window.
+        let clamped_leftover = usize::from(store.has_deliverable(subscriber));
+
+        PortSnapshot {
+            port: input.port.clone(),
+            channel_address: sub.channel_address.clone(),
+            new_rows,
+            context,
+            drop_counter_snapshot: store.dropped_total(subscriber),
+            clamped_leftover,
+        }
     }
 
     /// Mark a set of pending-push rows delivered. Idempotent.
@@ -2688,7 +2969,7 @@ impl Messenger {
     }
 
     /// Record a failed multi-port WASM activation and retire all push rows, in
-    /// **one transaction** across all failing ports (design §2.5).
+    /// **one transaction** across all failing ports.
     ///
     /// Writes one `messaging_wasm_consume_failures` row per entry in `failures`
     /// (one per triggering port that contributed new rows), then marks all
@@ -3681,6 +3962,171 @@ mod tests {
         assert_eq!(messenger.directory().list().len(), 2);
     }
 
+    /// The deferred view a WASM output port draws from: it shows one sender its
+    /// own parked messages, release-ordered, and never a peer's — the structural
+    /// scoping that authorizes a component's view of its output port.
+    #[tokio::test]
+    async fn deferred_view_for_sender_is_sender_scoped_and_release_ordered() {
+        use std::sync::Arc;
+
+        use chrono::Duration;
+
+        use crate::messaging::store::NewMessage;
+
+        let ephemeral = crate::messaging::testutils::ephemeral_channel_entry("timers", 8);
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&ephemeral)));
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![ephemeral.clone()])),
+            Arc::from("node"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            crate::messaging::config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+
+        let alice = ParticipantId::for_wasm("proc-alice");
+        let bob = ParticipantId::for_wasm("proc-bob");
+        let now = Utc::now();
+        let store = messenger.store_for(&ephemeral);
+
+        let park = |sender: &str, body: &str, offset: i64| {
+            let store = Arc::clone(&store);
+            let msg = NewMessage {
+                source: "node".to_string(),
+                sender: sender.to_string(),
+                body: body.to_string(),
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Ephemeral,
+                reply_to_uuid: None,
+                delivery_deadline: None,
+                publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+            };
+            async move {
+                store
+                    .park(msg, now + Duration::seconds(offset), &[])
+                    .await
+                    .expect("under the cap");
+            }
+        };
+
+        // Alice parks two (out of release order); Bob parks one between them.
+        park(alice.as_str(), "alice-late", 60).await;
+        park(alice.as_str(), "alice-soon", 30).await;
+        park(bob.as_str(), "bob-mid", 45).await;
+
+        let alice_view = messenger
+            .deferred_view_for_sender(&ephemeral.address, alice.as_str(), now)
+            .await;
+        let bodies: Vec<&str> = alice_view
+            .iter()
+            .map(|d| d.envelope.body.as_str())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec!["alice-soon", "alice-late"],
+            "alice sees only her own parked messages, soonest release first"
+        );
+
+        let bob_view = messenger
+            .deferred_view_for_sender(&ephemeral.address, bob.as_str(), now)
+            .await;
+        assert_eq!(bob_view.len(), 1);
+        assert_eq!(bob_view[0].envelope.body, "bob-mid");
+    }
+
+    /// The substrate half of a WASM output port's `defer-cancel` / `defer-edit`:
+    /// cancel by uuid erases one sender's parked message (and not a peer's on the
+    /// same channel), edit reschedules it, and a uuid no longer parked reports the
+    /// benign `NotDeferred` race rather than failing.
+    #[tokio::test]
+    async fn cancel_and_edit_deferred_for_sender_target_by_uuid() {
+        use std::sync::Arc;
+
+        use chrono::Duration;
+
+        use crate::messaging::store::{DeferralOutcome, NewMessage};
+
+        let ephemeral = crate::messaging::testutils::ephemeral_channel_entry("timers", 8);
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&ephemeral)));
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![ephemeral.clone()])),
+            Arc::from("node"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            crate::messaging::config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+
+        let alice = ParticipantId::for_wasm("proc-alice");
+        let bob = ParticipantId::for_wasm("proc-bob");
+        // Ring release times round-trip through epoch-ms, so anchor `now` to
+        // millisecond precision to compare an edited release exactly.
+        let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+        let store = messenger.store_for(&ephemeral);
+
+        let park = |sender: &str, body: &str, offset: i64| {
+            let store = Arc::clone(&store);
+            let msg = NewMessage {
+                source: "node".to_string(),
+                sender: sender.to_string(),
+                body: body.to_string(),
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Ephemeral,
+                reply_to_uuid: None,
+                delivery_deadline: None,
+                publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+            };
+            async move {
+                store
+                    .park(msg, now + Duration::seconds(offset), &[])
+                    .await
+                    .expect("under the cap")
+                    .message_uuid
+            }
+        };
+
+        let alice_uuid = park(alice.as_str(), "alice-soon", 30).await;
+        let bob_uuid = park(bob.as_str(), "bob-mid", 45).await;
+
+        let outcome = messenger
+            .edit_deferred_for_sender(
+                &ephemeral.address,
+                alice.as_str(),
+                alice_uuid,
+                Some("alice-rescheduled".to_string()),
+                Some(now + Duration::seconds(90)),
+                now,
+            )
+            .await;
+        assert_eq!(outcome, DeferralOutcome::Applied);
+        let alice_view = messenger
+            .deferred_view_for_sender(&ephemeral.address, alice.as_str(), now)
+            .await;
+        assert_eq!(alice_view.len(), 1);
+        assert_eq!(alice_view[0].envelope.body, "alice-rescheduled");
+        assert_eq!(alice_view[0].release_at, now + Duration::seconds(90));
+
+        let outcome = messenger
+            .cancel_deferred_for_sender(&ephemeral.address, bob.as_str(), bob_uuid, now)
+            .await;
+        assert_eq!(outcome, DeferralOutcome::Applied);
+        assert!(
+            messenger
+                .deferred_view_for_sender(&ephemeral.address, bob.as_str(), now)
+                .await
+                .is_empty()
+        );
+
+        // Cancelling bob's message again — it is no longer parked — is the benign
+        // race, reported as NotDeferred rather than a failure.
+        let outcome = messenger
+            .cancel_deferred_for_sender(&ephemeral.address, bob.as_str(), bob_uuid, now)
+            .await;
+        assert_eq!(outcome, DeferralOutcome::NotDeferred);
+    }
+
     /// A non-durable channel in the directory with no store is the two halves of
     /// the registry disagreeing — a wiring bug, not a state to serve traffic on.
     #[tokio::test]
@@ -4411,7 +4857,9 @@ mod tests {
         );
 
         // Ack the delivered row, reload: leftover shrinks by exactly one.
-        let delivered_id = snap.new_rows[0].0;
+        let delivered_id = snap.new_rows[0]
+            .0
+            .expect("durable port row carries a push id");
         messenger.mark_pushes_delivered(&[delivered_id]).await;
 
         let snapshots2 = messenger
@@ -4425,7 +4873,351 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // record_wasm_activation_failure unit tests (§5 test 15, third bullet)
+    // load_activation_snapshot — ring-backed input ports
+    // -----------------------------------------------------------------------
+
+    /// Build a `Messenger` whose single channel is ring-backed (`ephemeral:` or
+    /// `local:`), with a WASM subscriber id. The cursor is not attached here.
+    fn build_ring_wasm_messenger(
+        slug: &str,
+        channel: ChannelEntry,
+    ) -> (Arc<Messenger>, Arc<ChannelEntry>, ParticipantId) {
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
+            Arc::from("test"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+        (messenger, Arc::new(channel), ParticipantId::for_wasm(slug))
+    }
+
+    /// Captures the `SubscriberEntryKind`s a wake targeted, for the ring-wake test.
+    #[derive(Default)]
+    struct RecordingWakeRouter {
+        wakes: std::sync::Mutex<Vec<SubscriberEntryKind>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WakeRouter for RecordingWakeRouter {
+        async fn deliver(
+            &self,
+            _key: &SubscriberEntryKind,
+            _subscriber: &ParticipantId,
+            _envelope: &MessageEnvelope,
+            _push_id: i64,
+            _seq: i64,
+        ) -> Result<bool, String> {
+            unreachable!("ring-backed WASM delivery never routes inline through deliver")
+        }
+        async fn deliver_ingress(
+            &self,
+            _key: &SubscriberEntryKind,
+            _subscriber: &ParticipantId,
+            _event: &ingress::Event,
+        ) -> Result<bool, String> {
+            unreachable!("ring-backed WASM delivery never routes through deliver_ingress")
+        }
+        fn spawn_eager_wake(&self, key: &SubscriberEntryKind, _subscriber: &ParticipantId) {
+            self.wakes.lock().unwrap().push(key.clone());
+        }
+        fn delivery_shape(&self, key: &SubscriberEntryKind) -> DeliveryShape {
+            crate::messaging::default_delivery_shape(key)
+        }
+        fn alarm(&self, _channel: &str, _subscriber: &ParticipantId) {}
+    }
+
+    /// The dispatcher's ring-wake fires an eager wake for a WASM subscriber owed
+    /// ring messages, and only once it is owed — the wake source ring publishes
+    /// and released deferrals depend on (no durable push row exists for them).
+    #[tokio::test]
+    async fn wake_ring_consumers_wakes_only_owed_wasm_subscribers() {
+        let channel = crate::messaging::testutils::ephemeral_channel_entry("wake-ch", 8);
+        let router = Arc::new(RecordingWakeRouter::default());
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
+        let messenger = Messenger::new(
+            crate::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
+            Arc::from("test"),
+            Arc::new(indexmap::IndexMap::new()),
+            router.clone() as Arc<dyn WakeRouter>,
+            config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+        let wasm_sub = ParticipantId::for_wasm("waker");
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+
+        // Nothing owed yet → no wake.
+        messenger.wake_ring_consumers();
+        assert!(router.wakes.lock().unwrap().is_empty());
+
+        // A publish leaves the subscriber owed → woken with its Wasm key.
+        messenger.ring_store_for(&channel).append(ring_envelope(
+            &channel.address,
+            ChannelScheme::Ephemeral,
+            "hi",
+        ));
+        messenger.wake_ring_consumers();
+        assert_eq!(
+            *router.wakes.lock().unwrap(),
+            vec![SubscriberEntryKind::Wasm("waker".to_string())]
+        );
+    }
+
+    fn ring_envelope(channel: &str, scheme: ChannelScheme, body: &str) -> MessageEnvelope {
+        MessageEnvelope {
+            message_id: Uuid::new_v4(),
+            source: "node".to_string(),
+            channel: channel.to_string(),
+            sender: "test-sender".to_string(),
+            publish_ts: Utc::now(),
+            body: body.to_string(),
+            reply_to: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            urgency: Urgency::Normal,
+            envelope_type: scheme,
+        }
+    }
+
+    fn ring_input(channel: &ChannelEntry, push_depth: Depth, retain_depth: Depth) -> WasmInputPort {
+        WasmInputPort {
+            port: "in".to_string(),
+            sub: config::ResolvedSubscription {
+                channel_uuid: channel.uuid,
+                channel_address: channel.address.clone(),
+                push_depth,
+                retain_depth,
+                noise: config::NoiseLevel::Silent,
+                wake_min: WakeMin::Normal,
+            },
+            amplification_mt: 1000,
+        }
+    }
+
+    /// A ring-backed port draws its NEW rows from the subscriber's cursor. When
+    /// more than push_depth are owed the cursor delivers the newest and charges
+    /// the older as drops (the drop-oldest rule); the dropped-but-still-retained
+    /// message remains channel ambience in context. NEW rows carry no push id.
+    #[tokio::test]
+    async fn load_activation_snapshot_ring_port_takes_newest_and_keeps_dropped_as_context() {
+        let (messenger, channel, wasm_sub) = build_ring_wasm_messenger(
+            "ring-take",
+            crate::messaging::testutils::ephemeral_channel_entry("ring-take-ch", 8),
+        );
+        // Attach at head: only messages published after attach are owed.
+        assert_eq!(
+            messenger.attach_ring_subscriber(
+                &channel.uuid,
+                &wasm_sub,
+                2,
+                store::ring::Priming::Head
+            ),
+            store::ring::Attached::Created
+        );
+
+        let store = messenger.ring_store_for(&channel);
+        let mids: Vec<Uuid> = (0..3)
+            .map(|i| {
+                let env =
+                    ring_envelope(&channel.address, ChannelScheme::Ephemeral, &format!("m{i}"));
+                let mid = env.message_id;
+                store.append(env);
+                mid
+            })
+            .collect();
+
+        let inputs = vec![ring_input(&channel, Depth::Bounded(2), Depth::Bounded(8))];
+        let snapshots = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("ring cursor has deliverable messages");
+        assert_eq!(snapshots.len(), 1);
+        let snap = &snapshots[0];
+
+        // push_depth 2, three owed → the newest two, oldest first; m0 is dropped.
+        let new_ids: Vec<Uuid> = snap.new_rows.iter().map(|(_, e)| e.message_id).collect();
+        assert_eq!(new_ids, vec![mids[1], mids[2]]);
+        assert!(
+            snap.new_rows.iter().all(|(id, _)| id.is_none()),
+            "ring rows carry no push id"
+        );
+        assert_eq!(
+            snap.drop_counter_snapshot, 1,
+            "m0 dropped by the push clamp"
+        );
+        // A ring take drains all currently-owed messages, so nothing is left.
+        assert_eq!(snap.clamped_leftover, 0);
+        // The dropped m0 is still retained → channel ambience in context.
+        let context_ids: Vec<Uuid> = snap.context.iter().map(|e| e.message_id).collect();
+        assert_eq!(context_ids, vec![mids[0]]);
+    }
+
+    /// Nothing owed → the ring port is non-triggering and the whole snapshot is
+    /// `None`, without consuming any ring state (a later publish still delivers).
+    #[tokio::test]
+    async fn load_activation_snapshot_ring_none_when_nothing_owed() {
+        let (messenger, channel, wasm_sub) = build_ring_wasm_messenger(
+            "ring-empty",
+            crate::messaging::testutils::local_channel_entry("ring-empty-ch", 8),
+        );
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+
+        let inputs = vec![ring_input(&channel, Depth::Bounded(4), Depth::Bounded(8))];
+        assert!(
+            messenger
+                .load_activation_snapshot(&wasm_sub, &inputs)
+                .await
+                .is_none(),
+            "an attached cursor with nothing owed does not trigger"
+        );
+
+        // A publish after the None call is still delivered — the earlier call
+        // consumed no ring state.
+        let env = ring_envelope(&channel.address, ChannelScheme::Local, "late");
+        let mid = env.message_id;
+        messenger.ring_store_for(&channel).append(env);
+        let snap = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("the late publish is owed");
+        assert_eq!(
+            snap[0]
+                .new_rows
+                .iter()
+                .map(|(_, e)| e.message_id)
+                .collect::<Vec<_>>(),
+            vec![mid]
+        );
+    }
+
+    /// A cursor that fell behind a bounded ring accounts the evicted messages as
+    /// its own drops; the snapshot reports the cumulative count the caller deltas.
+    #[tokio::test]
+    async fn load_activation_snapshot_ring_reports_cursor_drops() {
+        let (messenger, channel, wasm_sub) = build_ring_wasm_messenger(
+            "ring-drop",
+            crate::messaging::testutils::ephemeral_channel_entry("ring-drop-ch", 2),
+        );
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 8, store::ring::Priming::Head);
+
+        // Four publishes into a depth-2 ring: the oldest two are evicted before
+        // the cursor takes them → two accountable drops.
+        let store = messenger.ring_store_for(&channel);
+        for i in 0..4 {
+            store.append(ring_envelope(
+                &channel.address,
+                ChannelScheme::Ephemeral,
+                &format!("d{i}"),
+            ));
+        }
+
+        let inputs = vec![ring_input(&channel, Depth::Bounded(8), Depth::Bounded(2))];
+        let snap = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("the surviving two are owed");
+        assert_eq!(snap[0].new_rows.len(), 2, "only the two retained survive");
+        assert_eq!(
+            snap[0].drop_counter_snapshot, 2,
+            "two evicted-before-take messages are accountable drops"
+        );
+    }
+
+    /// A mixed durable + ring inputs list: the durable port triggers on its DB
+    /// rows and the ring port contributes pure context (nothing owed), proving the
+    /// per-port routing keeps each store's read independent.
+    #[tokio::test]
+    async fn load_activation_snapshot_mixes_durable_and_ring_ports() {
+        let durable = crate::messaging::testutils::wasm_channel_entry(
+            "mixed",
+            "mixed-durable",
+            Depth::Unbounded,
+            Depth::Unbounded,
+        );
+        let ring = crate::messaging::testutils::ephemeral_channel_entry("mixed-ring", 8);
+        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&ring)));
+        let db = crate::db::init_db_memory();
+        {
+            let conn = db.lock().await;
+            crate::messaging::db::upsert_channels(&conn, std::slice::from_ref(&*durable));
+        }
+        let messenger = Messenger::new(
+            db,
+            Arc::new(MessagingDirectory::with_entries(vec![
+                (*durable).clone(),
+                ring.clone(),
+            ])),
+            Arc::from("test"),
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(super::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            config::MessagingGlobalConfig::default(),
+        )
+        .with_ring_stores(ring_stores);
+        let wasm_sub = ParticipantId::for_wasm("mixed");
+
+        // Ring port: attach + one retained message that is not owed (context only).
+        messenger.attach_ring_subscriber(&ring.uuid, &wasm_sub, 4, store::ring::Priming::Head);
+        let ctx_env = ring_envelope(&ring.address, ChannelScheme::Ephemeral, "ring-ctx");
+        let ctx_mid = ctx_env.message_id;
+        messenger.ring_store_for(&ring).append(ctx_env);
+        // Take it so it becomes retained-only context, not owed.
+        messenger.ring_store_for(&ring).take(&wasm_sub);
+
+        // Durable port: one pending row → the activation trigger.
+        let (_pid, dmid) = super::testutils::insert_wasm_push(
+            &messenger,
+            &durable,
+            &wasm_sub,
+            "durable-new",
+            ChannelScheme::Brenn,
+        )
+        .await;
+
+        let inputs = vec![
+            ring_input(&ring, Depth::Bounded(4), Depth::Bounded(8)),
+            WasmInputPort {
+                port: "durable".to_string(),
+                sub: config::ResolvedSubscription {
+                    channel_uuid: durable.uuid,
+                    channel_address: durable.address.clone(),
+                    push_depth: Depth::Unbounded,
+                    retain_depth: Depth::Unbounded,
+                    noise: config::NoiseLevel::Silent,
+                    wake_min: WakeMin::Normal,
+                },
+                amplification_mt: 1000,
+            },
+        ];
+        let snaps = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("the durable port triggers the activation");
+        assert_eq!(snaps.len(), 2);
+        // Ring port: nothing owed, the earlier message is context.
+        assert!(snaps[0].new_rows.is_empty());
+        assert_eq!(
+            snaps[0]
+                .context
+                .iter()
+                .map(|e| e.message_id)
+                .collect::<Vec<_>>(),
+            vec![ctx_mid]
+        );
+        // Durable port: the pending row is a NEW row carrying a push id.
+        assert_eq!(snaps[1].new_rows.len(), 1);
+        assert_eq!(snaps[1].new_rows[0].1.message_id, dmid);
+        assert!(
+            snaps[1].new_rows[0].0.is_some(),
+            "durable rows carry a push id"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // record_wasm_activation_failure unit tests
     // -----------------------------------------------------------------------
 
     /// `record_wasm_activation_failure` writes one `messaging_wasm_consume_failures`

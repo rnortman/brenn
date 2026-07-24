@@ -17,18 +17,22 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use brenn_lib::messaging::config::{ActivationPacing, WasmInputPort};
+use brenn_lib::messaging::config::{ActivationPacing, WasmInputPort, WasmOutputPort};
+use brenn_lib::messaging::store::{DeferralOutcome, instant_of, release_time_of};
 use brenn_lib::messaging::{Messenger, ParticipantId, Urgency, WasmBatchFailure, WasmPublish};
 use brenn_lib::obs::alerting::{AlertDispatcher, AlertSeverity};
 use brenn_lib::obs::security::{SecurityEventType, log_component_security_event};
 use brenn_lib::token_bucket::{TokenBucket, TokenBucketOutcome};
+use brenn_wasm::ProcessorDeferredOp;
 use brenn_wasm::{
     GuestAlertSeverity, PROCESSOR_MAX_DIAG_BYTES, ProcessorActivation, ProcessorAlerter,
-    ProcessorComponent, ProcessorOutcome, ProcessorPortWindow, ProcessorUrgency,
+    ProcessorComponent, ProcessorDeferredEntry, ProcessorDeferredWindow, ProcessorOutcome,
+    ProcessorPortWindow, ProcessorUrgency,
 };
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 /// Map a `ProcessorUrgency` (from `brenn-wasm`) to the messaging `Urgency` type.
 ///
@@ -43,6 +47,86 @@ fn processor_urgency_to_messaging(u: ProcessorUrgency) -> Urgency {
     }
 }
 
+/// Apply an activation's buffered deferred-message control ops (defer-cancel /
+/// defer-edit).
+///
+/// Each op names a message by `(port, index)`. `index` resolves against
+/// `deferred_ids` — the identities captured in this activation's drain-time
+/// snapshot — so a message released between drain and flush is targeted by the
+/// identity the guest saw, never retargeted by index. The guest host validated
+/// the port binding and the index range at buffer time against the very window
+/// captured here, so an unbound port or an index outside the captured snapshot is
+/// a host invariant violation (the two disagree about the delivered window) and
+/// panics. A [`DeferralOutcome::NotDeferred`] is the benign drain-vs-release race:
+/// logged, not a failure.
+async fn apply_deferred_ops(
+    cfg: &WasmConsumerConfig,
+    sender: &str,
+    deferred_ids: &HashMap<String, Vec<Uuid>>,
+    ops: &[ProcessorDeferredOp],
+    now: DateTime<Utc>,
+) {
+    for op in ops {
+        let (port, index) = match op {
+            ProcessorDeferredOp::Cancel { port, index } => (port, *index),
+            ProcessorDeferredOp::Edit { port, index, .. } => (port, *index),
+        };
+        let out = cfg
+            .outputs
+            .iter()
+            .find(|o| &o.port == port)
+            .unwrap_or_else(|| {
+                panic!(
+                    "wasm_dispatch: deferred op names unbound port {port:?} — the guest host must \
+                 reject an unbound port at buffer time"
+                )
+            });
+        let uuid = *deferred_ids
+            .get(port)
+            .and_then(|ids| ids.get(index as usize))
+            .unwrap_or_else(|| {
+                panic!(
+                    "wasm_dispatch: deferred op index {index} out of range for port {port:?} \
+                     snapshot — the guest host validated it against this same window"
+                )
+            });
+        let outcome = match op {
+            ProcessorDeferredOp::Cancel { .. } => {
+                cfg.messenger
+                    .cancel_deferred_for_sender(&out.channel_address, sender, uuid, now)
+                    .await
+            }
+            ProcessorDeferredOp::Edit {
+                payload,
+                deliver_after,
+                ..
+            } => {
+                let release_at = deliver_after.map(instant_of);
+                cfg.messenger
+                    .edit_deferred_for_sender(
+                        &out.channel_address,
+                        sender,
+                        uuid,
+                        payload.clone(),
+                        release_at,
+                        now,
+                    )
+                    .await
+            }
+        };
+        if outcome == DeferralOutcome::NotDeferred {
+            cfg.messenger
+                .record_deferred_control_race(&cfg.slug, &out.channel_address);
+            info!(
+                slug = %cfg.slug,
+                port = %port,
+                "wasm_dispatch: deferred control op is a no-op — the message released between \
+                 the activation snapshot and flush"
+            );
+        }
+    }
+}
+
 /// Configuration for a single WASM consumer dispatch task.
 pub(crate) struct WasmConsumerConfig {
     pub slug: String,
@@ -52,18 +136,20 @@ pub(crate) struct WasmConsumerConfig {
     pub alert_dispatcher: AlertDispatcher,
     /// Resolved input ports for this consumer (one per subscribed channel).
     pub inputs: Vec<WasmInputPort>,
-    /// Per-component activation pacing (mqtt-wasm-republish-pacing design §2).
-    /// The consumer task builds its `ActivationPacer` (a `TokenBucket` over
-    /// activations) from this and gates every drain step through it.
+    /// Resolved output ports for this consumer (one per bound publish channel).
+    pub outputs: Vec<WasmOutputPort>,
+    /// Per-component activation pacing. The consumer task builds its
+    /// `ActivationPacer` (a `TokenBucket` over activations) from this and gates
+    /// every drain step through it.
     pub activation_pacing: ActivationPacing,
 }
 
-/// Per-consumer activation pacing gate (mqtt-wasm-republish-pacing design §2).
+/// Per-consumer activation pacing gate.
 ///
 /// Wraps a `TokenBucket` over *activations* (capacity = `burst`, one token
 /// refilled per `min_period`) plus episode-based throttle hysteresis owned here —
 /// not the bucket's own per-window signals, which would close and reopen on every
-/// single paced activation under a sustained flood and spam the logs (design §4).
+/// single paced activation under a sustained flood and spam the logs.
 ///
 /// The gate **delays** activations, it never drops them: when the bucket is empty
 /// `admit` sleeps one `min_period` and then proceeds. It is the sole owner of the
@@ -398,9 +484,12 @@ pub(in crate::wasm_dispatch) async fn drain_step(
                 .collect();
             let new_from = context_envelopes.len() as u32;
 
-            // Accumulate push_ids for the combined ack.
+            // Accumulate push_ids for the combined ack. A ring-backed port's rows
+            // were acked by the snapshot-time cursor take and carry no push id.
             for (id, _) in &snap.new_rows {
-                all_push_ids.push(*id);
+                if let Some(id) = id {
+                    all_push_ids.push(*id);
+                }
             }
 
             // Compute `dropped` delta: drop counter read inside load_activation_snapshot
@@ -408,7 +497,7 @@ pub(in crate::wasm_dispatch) async fn drain_step(
             // rather than a live read prevents a concurrent publish from evicting a row
             // that is present in this snapshot's new_rows while being counted as dropped
             // (correctness-1). Advance last_seen_drop at ack time (step 3) for EVERY
-            // included channel — defensive uniformity (design §2.4 notes).
+            // included channel — defensive uniformity.
             let current_drop = snap.drop_counter_snapshot;
             let last_seen = last_seen_drop
                 .get(&snap.channel_address)
@@ -429,16 +518,63 @@ pub(in crate::wasm_dispatch) async fn drain_step(
         })
         .collect();
 
+    // A snapshot is only Some when at least one port triggered. Ring-backed rows
+    // carry no push id (they were acked by the snapshot-time cursor take), so
+    // `all_push_ids` is empty for an ephemeral-only consumer — the invariant is
+    // "some port delivered rows", not "some port had push ids".
     debug_assert!(
-        !all_push_ids.is_empty(),
-        "drain_step: all_push_ids empty — snapshot Some but no triggering rows"
+        snapshots.iter().any(|s| !s.new_rows.is_empty()),
+        "drain_step: snapshot Some but no triggering rows on any port"
     );
 
+    // One clock read for both the deferred-view boundary and the guest's `now`,
+    // so a component's view of what is still deferred agrees with the clock it is
+    // handed to compute new release times against.
+    let now = Utc::now();
     // A guest has no clock; it computes deliver_after from this value.
-    let now_ms = u64::try_from(Utc::now().timestamp_millis())
-        .expect("system clock is before the Unix epoch");
+    let now_ms =
+        u64::try_from(now.timestamp_millis()).expect("system clock is before the Unix epoch");
+
+    // Scoped to this component's `wasm:<slug>` sender identity: a shared output
+    // channel still shows only this component's schedule.
+    let sender = subscriber.as_str();
+    let mut deferred: Vec<ProcessorDeferredWindow> = Vec::with_capacity(cfg.outputs.len());
+    // Per output port, the message identities behind each deferred-window entry,
+    // in the same index order the guest sees. Captured at drain so a
+    // `defer-cancel`/`defer-edit` names the identity the guest actually saw — a
+    // message that releases between here and flush cannot be retargeted by index.
+    let mut deferred_ids: HashMap<String, Vec<Uuid>> = HashMap::with_capacity(cfg.outputs.len());
+    // TODO(substrate-deferred-view-count-shortcut): this queries every bound
+    // output port's deferred view per activation; for a durable port that is a
+    // SQL read under the db mutex, paid even when nothing is parked. Short-circuit
+    // the empty case with a maintained per-channel deferred count.
+    for out in &cfg.outputs {
+        let parked = cfg
+            .messenger
+            .deferred_view_for_sender(&out.channel_address, sender, now)
+            .await;
+        let entries: Vec<ProcessorDeferredEntry> = parked
+            .iter()
+            .enumerate()
+            .map(|(i, dm)| ProcessorDeferredEntry {
+                index: i as u32,
+                payload: dm.envelope.body.clone(),
+                deliver_after: release_time_of(dm.release_at),
+            })
+            .collect();
+        deferred_ids.insert(
+            out.port.clone(),
+            parked.iter().map(|dm| dm.message_uuid()).collect(),
+        );
+        deferred.push(ProcessorDeferredWindow {
+            port: out.port.clone(),
+            entries,
+        });
+    }
+
     let activation = ProcessorActivation {
         ports,
+        deferred,
         now: Some(now_ms),
     };
 
@@ -484,8 +620,21 @@ pub(in crate::wasm_dispatch) async fn drain_step(
 
     // Step 5: disposition (activation-scoped). Push rows already acked above.
     match outcome {
-        ProcessorOutcome::Ok(publishes) => {
-            // Flush buffered publishes atomically (all-or-nothing, design §2.3).
+        ProcessorOutcome::Ok {
+            publishes,
+            deferred_ops,
+        } => {
+            // `now` is the same drain-time instant the deferred view was taken
+            // against, keeping the snapshot boundary consistent.
+            apply_deferred_ops(cfg, sender, &deferred_ids, &deferred_ops, now).await;
+            // A defer-edit can move a release time earlier than the dispatcher's
+            // current sleep target (computed before this flush); wake it so an
+            // edited-to-now message releases immediately rather than at the next
+            // unrelated kick or the poll interval. Kicks are cheap and coalesced,
+            // so an unconditional wake whenever any op ran is fine.
+            if !deferred_ops.is_empty() {
+                cfg.messenger.dispatch_kick();
+            }
             if !publishes.is_empty() {
                 let wasm_publishes: Vec<WasmPublish<'_>> = publishes
                     .iter()
@@ -656,7 +805,7 @@ fn collect_failure_backing(
                 channel: s.channel_address.clone(),
                 first_message_id: fid,
                 last_message_id: lid,
-                push_ids: s.new_rows.iter().map(|(id, _)| *id).collect(),
+                push_ids: s.new_rows.iter().filter_map(|(id, _)| *id).collect(),
             }
         })
         .collect()

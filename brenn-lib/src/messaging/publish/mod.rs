@@ -743,10 +743,11 @@ impl Messenger {
         //    block), `None` for the always-`System` surface arm.
         //
         //    The grant the layer-1 gate demands follows the target's scheme:
-        //    `ephemeral:` traffic is authorized by `EphemeralPublish`, every
-        //    other pub/sub scheme by `MessagingPublish`.
+        //    `ephemeral:` traffic is authorized by `EphemeralPublish`, `local:`
+        //    by `LocalPublish`, every other pub/sub scheme by `MessagingPublish`.
         let grant = match scheme {
             ChannelScheme::Ephemeral => AppCapability::EphemeralPublish,
+            ChannelScheme::Local => AppCapability::LocalPublish,
             _ => AppCapability::MessagingPublish,
         };
         let (policy, conversation_send_budget) = match principal {

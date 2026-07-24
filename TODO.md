@@ -723,18 +723,6 @@ Code site (`TODO(intercept-noop-shape)`):
 
 ---
 
-## `substrate-local-publish-acl`
-
-`local:` channels resolve in the directory and carry a store, but no principal
-can publish to one: the ACL vocabulary has `brenn_publish` and
-`ephemeral_publish` and nothing for confined channels, so
-`publish_acl_allows` denies every `local:` target. Done when a `local:` publish
-ACL list exists in config and a backend component can publish to a confined
-channel.
-
-Code site (`TODO(substrate-local-publish-acl)`):
-`brenn-lib/src/messaging/gates.rs` (`publish_acl_allows`).
-
 ## `substrate-nondurable-subscribe`
 
 `subscribe_dynamic` refuses `ephemeral:`/`local:` channels: a dynamic
@@ -746,3 +734,59 @@ non-durable channel registers an in-memory subscriber and delivers.
 
 Code site (`TODO(substrate-nondurable-subscribe)`):
 `brenn-lib/src/messaging/subscribe.rs` (`subscribe_dynamic`, step 2b).
+
+## `substrate-wasm-local-input`
+
+A WASM consumer's `ephemeral:` input is now wired end-to-end (resolved at boot,
+ring cursor attached, dispatcher ring-wake). A backend `local:` input is not: it
+resolves in the directory but has no delivery-authorization vocabulary — there
+is no `local_subscribe` ACL analogous to `ephemeral_subscribe`, and
+`AppPolicy::allows_channel_access` denies `local:` outright. Bootstrap rejects a
+`local:` WASM input fail-fast. Done when a `local_subscribe` ACL exists (mirror
+of `ephemeral_subscribe`, WASM + LLM authorable), `allows_channel_access` (or a
+dedicated `allows_local_delivery`) authorizes it, and a `local:` WASM input
+resolves + attaches its ring cursor like the `ephemeral:` one.
+
+Code site (`TODO(substrate-wasm-local-input)`):
+`brenn-server/src/bootstrap/messaging/wasm.rs` (input resolution, the `local:`
+rejection arm).
+
+## `substrate-deferred-view-count-shortcut`
+
+The WASM drain builds a deferred-window view per bound output port every
+activation. For a durable (`brenn:`) port that is a `DbStore::deferred_for_sender`
+SQL read under the global db mutex, paid even by the common case of a component
+that never parks a message. Short-circuit the empty case cheaply. The naive fix
+(a per-`DbStore` count) does not fit — `DbStore` is a throwaway handle minted per
+call in `Messenger::store_for` — so the count must live on the `Messenger`/registry,
+be seeded at boot, and be kept accurate across every park/cancel/release/quota
+site, including the durable park via `insert_pushes` that does not route through
+`DbStore::park`. A stale count is a correctness bug (a missed deferred view means a
+component cannot see or cancel its own parked message), so this needs a design
+decision about cache ownership and mutation routing. Done when the drain loop skips
+the query for a port with zero deferred messages.
+
+Code site (`TODO(substrate-deferred-view-count-shortcut)`):
+`brenn-server/src/wasm_dispatch/mod.rs` (the `for out in &cfg.outputs`
+deferred-view loop in `drain_step`).
+
+## `substrate-ring-push-depth-single-authority`
+
+A ring subscriber's push depth is authoritative in two places: the cursor, seeded
+at attach from a clamped copy of `ResolvedSubscription.push_depth`
+(`brenn-server/src/bootstrap/messaging/mod.rs`), and the config value itself,
+re-read by the sampled/triggering checks at snapshot time
+(`load_activation_snapshot` and `ring_port_snapshot` in
+`brenn-lib/src/messaging/mod.rs`). The take honors the cursor; the sampled decision
+honors the config struct. They agree today only because bootstrap derives one from
+the other — a future cursor-retune path (attach's documented "or retune an existing
+one's push depth"), a second attach site, or a one-sided clamp change would split
+them, yielding quiet delivery-window skew. Consolidate to one authority. Which of
+the two (snapshot reads the cursor's registered depth, vs. pass the config depth
+into `take` and drop the cursor copy) is the right one is entangled with the
+unbuilt retune feature, so decide it alongside that cycle. Done when the sampled/
+triggering checks and the take read the same depth source.
+
+Code site (`TODO(substrate-ring-push-depth-single-authority)`):
+`brenn-server/src/bootstrap/messaging/mod.rs` (the ring-subscriber attach that
+seeds the cursor push depth).

@@ -219,6 +219,9 @@ pub(crate) fn resolve_wasm_consumers(
         // Resolve input ports.
         let mut inputs = Vec::with_capacity(consumer.subscriptions.len());
         let mut seen_addresses: HashSet<String> = HashSet::new();
+        // Ring delivery has no runtime ACL gate — ephemeral_subscribe coverage
+        // must be asserted at boot (below) or the input is silently dead.
+        let mut ephemeral_inputs: Vec<String> = Vec::new();
 
         for sub in &consumer.subscriptions {
             validate_port_name(&sub.port, "subscription");
@@ -232,6 +235,26 @@ pub(crate) fn resolve_wasm_consumers(
                     sub.channel,
                 )
             });
+
+            // local: has no subscribe authorization vocabulary yet; reject it.
+            use brenn_lib::messaging::ChannelScheme;
+            match ChannelScheme::of(&entry.address) {
+                // TODO(substrate-wasm-local-input): local: consumption needs a
+                // local_subscribe ACL vocabulary before it can be authorized.
+                Some(ChannelScheme::Local) => panic!(
+                    "[[wasm_consumer]] {slug:?}: subscription.channel {:?} is a backend local: \
+                     channel — WASM consumption from confined local: channels is not yet wired \
+                     (no local subscribe authorization vocabulary); use an ephemeral: or brenn: \
+                     input",
+                    entry.address,
+                ),
+                Some(ChannelScheme::Ephemeral) => {
+                    if let Some((_, bare)) = ChannelScheme::split(&entry.address) {
+                        ephemeral_inputs.push(bare.to_string());
+                    }
+                }
+                _ => {}
+            }
             assert!(
                 seen_addresses.insert(entry.address.clone()),
                 "[[wasm_consumer]] {slug:?}: duplicate subscription for channel {:?}",
@@ -411,8 +434,7 @@ pub(crate) fn resolve_wasm_consumers(
 
         // 2b. Bound output + empty publish ACL for that scheme ⇒ every publish
         //      would deny at runtime. Panic now so the operator authors an
-        //      explicit ACL. `local:` has no publish ACL vocabulary yet
-        //      (TODO(substrate-local-publish-acl)), so it is not checked.
+        //      explicit ACL. One check per pub/sub scheme (brenn:/ephemeral:/local:).
         use brenn_lib::messaging::ChannelScheme;
         let has_brenn_output = outputs
             .iter()
@@ -437,25 +459,23 @@ pub(crate) fn resolve_wasm_consumers(
                  each bound channel (e.g. {{ exact = \"<name>\" }}) or remove the output bindings",
             );
         }
-        // `local:` has no publish ACL vocabulary yet — every publish would be
-        // denied at runtime. Reject the binding at boot instead.
-        // TODO(substrate-local-publish-acl): flip this to an ACL-coverage check
-        // once `local:` has a publish ACL.
         let has_local_output = outputs
             .iter()
             .any(|o| ChannelScheme::of(&o.channel_address) == Some(ChannelScheme::Local));
-        if has_local_output {
+        if has_local_output && consumer.local_publish_acl.is_empty() {
             panic!(
-                "[[wasm_consumer]] {slug:?}: has a bound local: output port, but local: has no \
-                 publish ACL vocabulary yet — every publish to it returns not-permitted at \
-                 runtime (a boot-clean config that can never publish); remove the local: output \
-                 binding until the local publish ACL lands",
+                "[[wasm_consumer]] {slug:?}: has a bound local: output port but \
+                 local_publish_acl is empty — under deny-by-default the component could never \
+                 publish to its own bound channels; add a local_publish_acl matcher covering \
+                 each bound channel (e.g. {{ exact = \"<name>\" }}) or remove the output bindings",
             );
         }
 
         // 2c. Non-empty publish ACL but Ports not granted → dead matchers.
         //      Without the `ports` interface the ACL can never authorize anything.
-        if (!consumer.publish_acl.is_empty() || !consumer.ephemeral_publish_acl.is_empty())
+        if (!consumer.publish_acl.is_empty()
+            || !consumer.ephemeral_publish_acl.is_empty()
+            || !consumer.local_publish_acl.is_empty())
             && !grants.contains(&WasmGrant::Ports)
         {
             panic!(
@@ -641,8 +661,10 @@ pub(crate) fn resolve_wasm_consumers(
             grants.iter().copied(),
             brenn_lib::access::raw::WasmAclsRaw {
                 subscribe: &consumer.subscribe_acl,
+                ephemeral_subscribe: &consumer.ephemeral_subscribe_acl,
                 publish: &consumer.publish_acl,
                 ephemeral_publish: &consumer.ephemeral_publish_acl,
+                local_publish: &consumer.local_publish_acl,
                 mqtt_publish: &consumer.mqtt_publish_acl,
                 mqtt_subscribe: &consumer.mqtt_subscribe_acl,
                 webhook: &consumer.webhook_acl,
@@ -657,6 +679,18 @@ pub(crate) fn resolve_wasm_consumers(
             &format!("wasm consumer {slug:?}"),
             &consumer.tool_grants,
         );
+
+        // Ring delivery has no runtime ACL gate, so an uncovered ephemeral:
+        // subscription would be silently dead. Fail-fast.
+        for bare in &ephemeral_inputs {
+            assert!(
+                policy.allows_ephemeral_delivery(bare),
+                "[[wasm_consumer]] {slug:?}: subscription on ephemeral:{bare} is not covered by \
+                 ephemeral_subscribe_acl — under deny-by-default the component could never receive \
+                 from it (ring delivery is authorized only at boot); add an ephemeral_subscribe_acl \
+                 matcher covering it (e.g. {{ exact = {bare:?} }}) or remove the subscription",
+            );
+        }
 
         result.push(ResolvedWasmConsumer {
             slug: slug.clone(),
