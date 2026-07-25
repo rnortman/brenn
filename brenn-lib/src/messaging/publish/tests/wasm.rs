@@ -704,7 +704,6 @@ async fn publish_from_wasm_two_publishes_correct_fields() {
 async fn build_wasm_mixed_output_messenger(
     consumer_slug: &str,
 ) -> (Arc<Messenger>, String, String) {
-    use crate::messaging::EphemeralBus;
     use crate::messaging::store::RingStores;
     use crate::messaging::testutils::ephemeral_channel_entry;
 
@@ -755,7 +754,6 @@ async fn build_wasm_mixed_output_messenger(
         ),
     );
     let stores = Arc::new(RingStores::build(&nondurable));
-    let bus = EphemeralBus::new(&stores, Arc::from("test"), 1024);
     let messenger = Messenger::new(
         db,
         directory,
@@ -767,8 +765,7 @@ async fn build_wasm_mixed_output_messenger(
     .with_subscriber_registrations(crate::messaging::testutils::wasm_registrations(
         wasm_delivery_policies(&[subscriber_slug]),
     ))
-    .with_ring_stores(stores)
-    .with_ephemeral_bus(bus);
+    .with_ring_stores(stores);
     (messenger, durable_addr, ephemeral_addr)
 }
 
@@ -793,9 +790,10 @@ async fn publish_from_wasm_ephemeral_output_lands_in_the_ring() {
     .await;
 
     let store = m
-        .ephemeral_bus()
-        .store("wasm-eph-out")
-        .expect("bus channel");
+        .ring_stores()
+        .get_by_address("ephemeral:wasm-eph-out")
+        .expect("registered ring channel")
+        .clone();
     let retained = store.retained_tail(10);
     assert_eq!(retained.len(), 1, "ephemeral publish must land in the ring");
     assert_eq!(retained[0].envelope.body, "eph-body");
@@ -860,9 +858,10 @@ async fn publish_from_wasm_mixed_batch_commits_both_halves() {
 
     // Ephemeral half: one ring entry, no DB row.
     let store = m
-        .ephemeral_bus()
-        .store("wasm-eph-out")
-        .expect("bus channel");
+        .ring_stores()
+        .get_by_address("ephemeral:wasm-eph-out")
+        .expect("registered ring channel")
+        .clone();
     let retained = store.retained_tail(10);
     assert_eq!(retained.len(), 1, "the ephemeral output lands in the ring");
     assert_eq!(retained[0].envelope.body, "eph-body");
@@ -890,9 +889,10 @@ async fn publish_from_wasm_ephemeral_deferred_parks_then_releases() {
     .await;
 
     let store = m
-        .ephemeral_bus()
-        .store("wasm-eph-out")
-        .expect("bus channel");
+        .ring_stores()
+        .get_by_address("ephemeral:wasm-eph-out")
+        .expect("registered ring channel")
+        .clone();
     // Parked: nothing retained yet, but a release deadline exists.
     assert!(
         store.retained_tail(10).is_empty(),
@@ -935,9 +935,10 @@ async fn publish_from_wasm_ephemeral_past_deliver_after_is_immediate() {
     .await;
 
     let store = m
-        .ephemeral_bus()
-        .store("wasm-eph-out")
-        .expect("bus channel");
+        .ring_stores()
+        .get_by_address("ephemeral:wasm-eph-out")
+        .expect("registered ring channel")
+        .clone();
     let retained = store.retained_tail(10);
     assert_eq!(
         retained.len(),

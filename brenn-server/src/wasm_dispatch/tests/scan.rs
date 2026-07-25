@@ -93,7 +93,7 @@ async fn order_preserving_partition_delivers_all_rows() {
         let got: Vec<i64> = snap
             .new_rows
             .iter()
-            .map(|(id, _)| id.expect("durable port row carries a push id"))
+            .map(|(record, _)| record.expect("durable port row carries a claim record").0)
             .collect();
         let expected = expected_order
             .get(&snap.channel_address)

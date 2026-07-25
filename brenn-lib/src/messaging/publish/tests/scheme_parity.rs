@@ -6,20 +6,30 @@ use super::{CountingRouter, test_app_config};
 use crate::access::AppCapability;
 use crate::access::acl::ChannelMatcher;
 use crate::db::init_db_memory;
-use crate::messaging::config::{MessagingGlobalConfig, ResolvedMessagingConfig, SendRate};
+use crate::messaging::config::{Depth, MessagingGlobalConfig, ResolvedMessagingConfig, SendRate};
 use crate::messaging::store::RingStores;
 use crate::messaging::testutils::{
     ephemeral_channel_entry, local_channel_entry, test_channel_entry,
 };
-use crate::messaging::{
-    EphemeralBus, MessagingDirectory, WakeRouter, canonical_address, db::upsert_channels,
-};
+use crate::messaging::{MessagingDirectory, WakeRouter, canonical_address, db::upsert_channels};
 use indexmap::IndexMap;
 use std::sync::Arc;
 
 const SOURCE: &str = "test-source";
 const DURABLE: &str = "durable-chan";
+/// A second durable channel, retention-bounded so its deferred cap is reachable
+/// — the fixture's main durable channel is `Unbounded` on both.
+const DURABLE_CAPPED: &str = "durable-capped";
+const CAPPED_DEPTH: u64 = 2;
 const CONVERSATION: i64 = 1;
+
+/// The ring store behind a non-durable channel of the parity fixture.
+fn ring_store(m: &Messenger, address: &str) -> Arc<crate::messaging::store::RingStore> {
+    m.ring_stores()
+        .get_by_address(address)
+        .unwrap_or_else(|| panic!("{address} is a registered non-durable channel"))
+        .clone()
+}
 
 /// The one sender used across the ladder tests: covered by every scheme's
 /// publish ACL, so a denial in these tests is always the gate under test.
@@ -51,6 +61,12 @@ fn publisher(slug: &str) -> crate::config::AppConfig {
 async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
     let db = init_db_memory();
     let durable = test_channel_entry(DURABLE, vec![]);
+    let capped = {
+        let mut entry = test_channel_entry(DURABLE_CAPPED, vec![]);
+        entry.resolved_channel.retain_depth = Depth::Bounded(CAPPED_DEPTH);
+        entry.resolved_channel.standing_retain_depth = Depth::Bounded(CAPPED_DEPTH);
+        entry
+    };
     let ephemeral = ephemeral_channel_entry("eph-chan", 8);
     let local = local_channel_entry("local-chan", 8);
     {
@@ -67,11 +83,13 @@ async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
             [],
         )
         .unwrap();
-        upsert_channels(&conn, std::slice::from_ref(&durable));
+        upsert_channels(&conn, &[durable.clone(), capped.clone()]);
     }
 
     let mut durable = durable;
     durable.resolved_channel.send_rate = rate;
+    let mut capped = capped;
+    capped.resolved_channel.send_rate = rate;
     let mut ephemeral = ephemeral;
     ephemeral.resolved_channel.send_rate = rate;
     let mut local = local;
@@ -79,7 +97,7 @@ async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
 
     let nondurable = [ephemeral.clone(), local.clone()];
     let directory = Arc::new(MessagingDirectory::with_entries(vec![
-        durable, ephemeral, local,
+        durable, capped, ephemeral, local,
     ]));
 
     let mut apps: IndexMap<String, crate::config::AppConfig> = IndexMap::new();
@@ -90,7 +108,6 @@ async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
     );
 
     let stores = Arc::new(RingStores::build(&nondurable));
-    let bus = EphemeralBus::new(&stores, Arc::from(SOURCE), 1024);
     Messenger::new(
         db,
         directory,
@@ -100,7 +117,6 @@ async fn parity_messenger(rate: SendRate) -> Arc<Messenger> {
         MessagingGlobalConfig::default(),
     )
     .with_ring_stores(stores)
-    .with_ephemeral_bus(bus)
 }
 
 async fn send(m: &Messenger, slug: &str, addr: &str, body: &str) -> PublishResult {
@@ -137,12 +153,12 @@ async fn an_ephemeral_publish_lands_in_the_ring_and_fans_out() {
     };
     assert_eq!(address, "ephemeral:eph-chan");
 
-    let store = m.ephemeral_bus().store("eph-chan").expect("bus channel");
+    let store = ring_store(&m, "ephemeral:eph-chan");
     let retained = store.retained_tail(10);
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].envelope.body, "hi");
     assert_eq!(retained[0].envelope.sender, "app:pub-app@test-source");
-    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 1);
+    assert_eq!(ring_store(&m, "ephemeral:eph-chan").publish_count(), 1);
 }
 
 /// A `local:` publish runs the one ladder and, under a covering
@@ -165,8 +181,9 @@ async fn a_local_publish_commits_to_the_confined_ring() {
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].envelope.body, "hi");
     assert_eq!(retained[0].envelope.sender, "app:pub-app@test-source");
-    // Confined channels have no bus wire — the bus must not see the channel.
-    assert!(m.ephemeral_bus().store("local-chan").is_none());
+    // The message landed on a channel that cannot leave the process: a confined
+    // store issues no live receiver, so no serializer can ever be handed it.
+    assert!(!m.ring_store_for(&entry).capabilities().transportable);
 }
 
 /// A `local:` publish from a sender without the `LocalPublish` grant is denied
@@ -179,8 +196,14 @@ async fn a_local_publish_without_grant_is_denied() {
         matches!(result, PublishResult::MissingSender),
         "got {result:?}",
     );
-    // The bus never sees a confined channel regardless of the denial.
-    assert!(m.ephemeral_bus().store("local-chan").is_none());
+    // A denial commits nothing: the ring must hold no message the gate refused.
+    let entry = m
+        .directory()
+        .resolve("local:local-chan")
+        .expect("local channel resolves in the directory");
+    let store = m.ring_store_for(&entry);
+    assert!(store.retained_tail(10).is_empty());
+    assert_eq!(store.publish_count(), 0);
 }
 
 /// An unauthorized sender attaching `reply_to` to an existing non-durable
@@ -361,7 +384,7 @@ async fn durable_only_options_are_rejected_on_a_nondurable_channel() {
         );
     }
     // Nothing was committed and no budget was spent.
-    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 0);
+    assert_eq!(ring_store(&m, "ephemeral:eph-chan").publish_count(), 0);
 }
 
 // --- deliver_after on non-durable channels (park + release) ---------------
@@ -404,8 +427,8 @@ async fn a_future_deliver_after_parks_and_then_releases_on_an_ephemeral_channel(
 
     // Parked, not committed: no publish counted, nothing retained, one in the
     // deferred set.
-    let store = m.ephemeral_bus().store("eph-chan").unwrap().clone();
-    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 0);
+    let store = ring_store(&m, "ephemeral:eph-chan");
+    assert_eq!(ring_store(&m, "ephemeral:eph-chan").publish_count(), 0);
     assert!(store.retained_tail(10).is_empty());
     assert_eq!(store.deferred_len(), 1);
     assert_eq!(m.next_deferred_release().await, Some(release_at));
@@ -589,8 +612,8 @@ async fn a_past_deliver_after_commits_immediately() {
         PublishResult::Ok { .. }
     ));
     // Committed immediately: counted and retained, nothing parked.
-    assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 1);
-    let store = m.ephemeral_bus().store("eph-chan").unwrap().clone();
+    assert_eq!(ring_store(&m, "ephemeral:eph-chan").publish_count(), 1);
+    let store = ring_store(&m, "ephemeral:eph-chan");
     assert_eq!(store.retained_tail(10).len(), 1);
     assert_eq!(store.deferred_len(), 0);
 }
@@ -609,8 +632,7 @@ async fn a_released_ephemeral_message_reaches_a_live_subscriber() {
     let mut policy = AppPolicy::with_grants(&[AppCapability::EphemeralSubscribe]);
     policy.acls.ephemeral_subscribe = vec![ChannelMatcher::Exact("eph-chan".to_string())];
     let mut receiver = m
-        .ephemeral_bus()
-        .subscribe(
+        .attach_live(
             ParticipantId::for_app("sub-app", SOURCE),
             Arc::new(policy),
             "ephemeral:eph-chan",
@@ -654,10 +676,65 @@ async fn deferred_quota_exceeded_at_the_channel_cap() {
         publish_deferred(&m, "ephemeral:eph-chan", "overflow", release_at).await,
         PublishResult::DeferredQuotaExceeded { cap: 8 }
     ));
+    assert_eq!(ring_store(&m, "ephemeral:eph-chan").deferred_len(), 8);
+}
+
+/// The cap is the channel's, not the class's: a durable channel refuses beyond
+/// its own `retain_depth` exactly as its ring-backed sibling does.
+#[tokio::test]
+async fn deferred_quota_exceeded_at_the_channel_cap_on_a_durable_channel() {
+    let m = parity_messenger(SendRate::default()).await;
+    let release_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+    let addr = canonical_address(DURABLE_CAPPED);
+
+    for i in 0..CAPPED_DEPTH {
+        assert!(matches!(
+            publish_deferred(&m, &addr, &format!("m{i}"), release_at).await,
+            PublishResult::Ok { .. }
+        ));
+    }
+    let before = send_budget(&m).await;
+    assert!(matches!(
+        publish_deferred(&m, &addr, "overflow", release_at).await,
+        PublishResult::DeferredQuotaExceeded { cap: CAPPED_DEPTH }
+    ));
     assert_eq!(
-        m.ephemeral_bus().store("eph-chan").unwrap().deferred_len(),
-        8
+        m.store_for_address(&addr).deferred_len().await,
+        CAPPED_DEPTH,
+        "the refused park added nothing"
     );
+    assert_eq!(
+        send_budget(&m).await,
+        before,
+        "a refused park costs the sender nothing — the draw is refunded"
+    );
+}
+
+/// The conversation's remaining send budget.
+async fn send_budget(m: &Messenger) -> u32 {
+    let conn = m.db().lock().await;
+    crate::messaging::db::read_send_budget(&conn, CONVERSATION).expect("the budget row exists")
+}
+
+/// A refused deferred publish on a ring-backed channel is equally free: the
+/// refusal is discovered after the budget draw on every scheme.
+#[tokio::test]
+async fn a_refused_deferred_publish_refunds_the_send_budget() {
+    let m = parity_messenger(SendRate::default()).await;
+    let release_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+
+    for i in 0..8 {
+        assert!(matches!(
+            publish_deferred(&m, "ephemeral:eph-chan", &format!("m{i}"), release_at).await,
+            PublishResult::Ok { .. }
+        ));
+    }
+    let before = send_budget(&m).await;
+    assert!(matches!(
+        publish_deferred(&m, "ephemeral:eph-chan", "overflow", release_at).await,
+        PublishResult::DeferredQuotaExceeded { cap: 8 }
+    ));
+    assert_eq!(send_budget(&m).await, before);
 }
 
 // --- Send-rate gate -------------------------------------------------------

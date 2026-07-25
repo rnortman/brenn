@@ -37,11 +37,20 @@ use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 use crate::messaging::db::ns_to_utc;
 use crate::messaging::store::{
-    AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget,
-    DropTally, MessageSeq, NewMessage, OverflowEvent, Parked, Priming, ReleaseOutcome,
-    ReleaseTarget, Released, ResumeCursor, RetentionStore, StoreReplay, TakenMessage, TakenWindow,
-    instant_of, release_time_of,
+    AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DropTally, MessageSeq,
+    NewMessage, OverflowEvent, Parked, Priming, ReleaseOutcome, Released, ResumeCursor,
+    RetentionStore, StoreReplay, TakenMessage, TakenWindow, TargetRecord, instant_of,
+    release_time_of,
 };
+
+/// A ring position as the record naming one subscriber's copy of the message
+/// sitting there.
+///
+/// The ring keeps no per-subscriber rows, so the position *is* the handle: a
+/// consumer settles by naming how far it got, and the cursor moves there.
+fn position_record(seq: u64) -> TargetRecord {
+    TargetRecord(i64::try_from(seq).expect("messaging store: ring position out of range"))
+}
 
 /// Maximum retained-ring depth accepted at construction.
 ///
@@ -132,6 +141,7 @@ impl RingState {
                 overflow.push(OverflowEvent {
                     subscriber: subscriber.clone(),
                     dropped,
+                    app_slug: None,
                 });
             }
         }
@@ -812,6 +822,67 @@ impl RetentionStore for RingStore {
         }
     }
 
+    /// The cursor stays where it is: each message carries its ring position as
+    /// its record, and only [`RingStore::settle`] moves the cursor past what
+    /// the consumer accepted. `limit` retunes the cursor's push depth first,
+    /// exactly as a take does, so the window read is the window a settle
+    /// accounts against.
+    ///
+    /// Panics for a subscriber with no cursor on this channel.
+    async fn peek_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow {
+        let mut state = self.state();
+        let RingState { ring, cursors, .. } = &mut *state;
+        let cursor = cursors
+            .get_mut(subscriber)
+            .unwrap_or_else(|| Self::unattached(&self.address, subscriber));
+        cursor.set_push_depth(limit);
+        if limit == 0 {
+            // A sampled subscriber is owed nothing it could be handed.
+            return TakenWindow {
+                messages: vec![],
+                dropped: 0,
+                dropped_total: cursor.dropped_total(),
+                clamped_leftover: 0,
+            };
+        }
+        let peeked = cursor.peek(ring);
+        TakenWindow {
+            messages: peeked
+                .messages
+                .into_iter()
+                .map(|entry| TakenMessage {
+                    record: Some(position_record(entry.seq)),
+                    envelope: entry.message,
+                })
+                .collect(),
+            dropped: 0,
+            dropped_total: cursor.dropped_total(),
+            clamped_leftover: usize::try_from(peeked.clamped)
+                .expect("messaging store: clamped window out of range"),
+        }
+    }
+
+    /// Moves the cursor to the newest settled position. Everything owed below
+    /// it that the consumer passed over is charged there and then — accepting a
+    /// clamped window is accepting that the older messages are gone — and that
+    /// charge is what this returns. Records above the newest settled one stay
+    /// owed, so a delivery that got partway through redelivers its remainder.
+    ///
+    /// Panics for a subscriber with no cursor on this channel.
+    async fn settle(&self, subscriber: &ParticipantId, records: &[TargetRecord]) -> u64 {
+        let Some(through) = records.iter().map(|r| r.0).max() else {
+            return 0;
+        };
+        let through = u64::try_from(through).expect("messaging store: negative ring position");
+        let delivered = u64::try_from(records.len()).expect("messaging store: settle batch size");
+        let mut state = self.state();
+        let RingState { ring, cursors, .. } = &mut *state;
+        cursors
+            .get_mut(subscriber)
+            .unwrap_or_else(|| Self::unattached(&self.address, subscriber))
+            .settle(ring, through, delivered)
+    }
+
     /// The cursor's own count, which already covers both ring drop sources (the
     /// push-depth clamp and eviction of an owed message). Answers `0` for an
     /// unattached subscriber, where the inherent method panics.
@@ -848,11 +919,11 @@ impl RetentionStore for RingStore {
         RingStore::detach(self, subscriber);
     }
 
-    /// Subscribers on a ring-backed channel carry their own cursors, so the
-    /// target list names who was in scope at publish time and nothing is
-    /// recorded per target. The bounded ring retires obligations as it commits,
-    /// so this is where its overflow is charged and reported.
-    async fn append(&self, msg: NewMessage, _targets: &[DeliveryTarget]) -> AppendOutcome {
+    /// Names no targets: subscribers on a ring-backed channel carry their own
+    /// cursors, so the attached set already is the target set and nothing is
+    /// recorded per subscriber. The bounded ring retires obligations as it
+    /// commits, so this is where its overflow is charged and reported.
+    async fn append(&self, msg: NewMessage) -> AppendOutcome {
         let envelope = self.envelope_of(msg);
         let message_uuid = envelope.message_id;
         let appended = RingStore::append(self, envelope);
@@ -903,9 +974,9 @@ impl RetentionStore for RingStore {
         RingStore::next_release(self)
     }
 
-    /// Ignores `targets`: every attached cursor is owed the released message the
+    /// Names no targets: every attached cursor is owed the released message the
     /// moment it enters the ring, so the attached set is already the target set.
-    async fn release_due(&self, now: DateTime<Utc>, _targets: &[ReleaseTarget]) -> ReleaseOutcome {
+    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome {
         let batch = RingStore::release_due(self, now);
         ReleaseOutcome {
             released: batch
@@ -1052,6 +1123,36 @@ mod tests {
         assert_eq!(s.newest_seq(), 2);
     }
 
+    /// Real OS-thread contention on one store: seq assignment and ring append
+    /// are one critical section, so the union of every assigned seq is exactly
+    /// `1..=N` — no duplicate (which makes a resume cursor ambiguous) and no
+    /// skip (which every attached consumer reads as a gap).
+    #[test]
+    fn concurrent_appends_get_dense_unique_seqs() {
+        const THREADS: u64 = 4;
+        const PER_THREAD: u64 = 200;
+        let s = Arc::new(store(8));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let s = Arc::clone(&s);
+                std::thread::spawn(move || {
+                    (0..PER_THREAD)
+                        .map(|_| s.append(envelope(&format!("pub{t}"), "x")).retained.seq)
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+
+        let mut all: Vec<u64> = handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("publisher thread"))
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, (1..=THREADS * PER_THREAD).collect::<Vec<u64>>());
+        assert_eq!(s.publish_count(), THREADS * PER_THREAD);
+    }
+
     #[test]
     fn append_returns_the_retained_allocation() {
         let s = store(8);
@@ -1137,6 +1238,68 @@ mod tests {
         let mut receiver = attach.receiver;
         s.append(envelope("alice", "c"));
         assert_eq!(receiver.recv().await.expect("delivery").seq, 3);
+    }
+
+    /// A publisher racing an attach: every seq appears exactly once across
+    /// (replay ∪ live). The fan-out gate covers both the subscribe and the
+    /// replay snapshot, so a message committed at the boundary is neither lost
+    /// between them nor delivered on both sides.
+    #[tokio::test]
+    async fn an_attach_racing_a_publisher_loses_and_duplicates_nothing() {
+        const N: u64 = 200;
+        // Retention and fan-out both exceed N, so nothing is evicted or lagged
+        // out and every seq must be accounted for on one side or the other.
+        let s = Arc::new(RingStore::with_fan_out_capacity(
+            Uuid::new_v4(),
+            "ephemeral:room",
+            Depth::Bounded(256),
+            Uuid::new_v4(),
+            1024,
+        ));
+
+        let publisher = Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..N {
+                publisher.append(envelope("alice", "x"));
+                std::thread::yield_now();
+            }
+        });
+
+        let attach = s.subscribe_live(None);
+        let mut seen: Vec<u64> = attach.replay.iter().map(|m| m.seq).collect();
+        let live_expected = N as usize - seen.len();
+        let mut receiver = attach.receiver;
+        for _ in 0..live_expected {
+            seen.push(receiver.recv().await.expect("delivery").seq);
+        }
+        handle.join().expect("publisher thread");
+
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=N).collect::<Vec<u64>>());
+    }
+
+    /// Fan-out is a fan-out: every attached consumer receives every message, in
+    /// retention order, independently of the others.
+    #[tokio::test]
+    async fn every_live_consumer_receives_every_message_in_order() {
+        const CONSUMERS: usize = 3;
+        const MSGS: u64 = 10;
+        let s = store(4);
+
+        let receivers: Vec<_> = (0..CONSUMERS)
+            .map(|_| s.subscribe_live(None).receiver)
+            .collect();
+        for i in 0..MSGS {
+            s.append(envelope("alice", &format!("m{i}")));
+        }
+
+        for mut receiver in receivers {
+            let mut seqs = Vec::new();
+            for _ in 0..MSGS {
+                seqs.push(receiver.recv().await.expect("delivery").seq);
+            }
+            assert_eq!(seqs, (1..=MSGS).collect::<Vec<u64>>());
+        }
     }
 
     /// Every entry into retention is counted where it becomes observable: a
@@ -1252,6 +1415,7 @@ mod tests {
             vec![OverflowEvent {
                 subscriber: sub("proc"),
                 dropped: 1,
+                app_slug: None,
             }]
         );
         s.append(envelope("alice", "d"));
@@ -1278,6 +1442,7 @@ mod tests {
             vec![OverflowEvent {
                 subscriber: sub("absent"),
                 dropped: 1,
+                app_slug: None,
             }]
         );
     }
@@ -1310,10 +1475,12 @@ mod tests {
                 OverflowEvent {
                     subscriber: sub("absent"),
                     dropped: 2,
+                    app_slug: None,
                 },
                 OverflowEvent {
                     subscriber: sub("partial"),
                     dropped: 1,
+                    app_slug: None,
                 },
             ]
         );

@@ -19,6 +19,7 @@
 pub mod db;
 pub mod registry;
 pub mod ring;
+pub mod targets;
 
 #[cfg(test)]
 mod parity_tests;
@@ -33,12 +34,13 @@ use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope, Urgenc
 use brenn_queue::{GapReason, QuotaExceeded, ReplayDecision, Resume, Retained};
 
 use crate::messaging::config::Depth;
-use crate::messaging::{ParticipantId, WakeMin};
+use crate::messaging::{ParticipantId, SubscriberEntryKind, WakeMin};
 
 pub use db::DbStore;
-pub(crate) use db::PushRetireParams;
+pub(crate) use db::{ClaimRetirement, PushRetireParams};
 pub use registry::RingStores;
 pub use ring::RingStore;
+pub use targets::{PushTarget, TargetResolver, eager_wake_for};
 
 /// A per-subscriber drop tally a store keeps in memory, keyed by subscriber id.
 ///
@@ -109,9 +111,9 @@ pub struct NewMessage {
 
 /// One subscriber a message is being committed for.
 ///
-/// Stores that keep a per-subscriber delivery record (the durable one) create
-/// one row per target; stores whose subscribers carry their own cursor use the
-/// list only to know who was in scope at publish time.
+/// Resolved by the store that records a per-subscriber delivery row, at the
+/// moment it commits. Stores whose subscribers carry their own cursor name no
+/// targets at all — their attached set already is the target set.
 #[derive(Debug, Clone)]
 pub struct DeliveryTarget {
     pub subscriber: ParticipantId,
@@ -120,6 +122,11 @@ pub struct DeliveryTarget {
     /// message's urgency.
     pub eager_wake: bool,
     pub delivery_deadline: Option<DateTime<Utc>>,
+    /// How many undelivered records this subscriber may hold on the channel.
+    /// A record-issuing store retires the oldest beyond it as the commit lands,
+    /// so the overflow is charged at the drop; a cursor-tracked store bounds the
+    /// same quantity with the cursor and ignores this.
+    pub push_depth: Depth,
 }
 
 /// One subscriber attached to the channel when a release pass runs.
@@ -159,8 +166,9 @@ pub struct TargetRecord(pub i64);
 pub struct Committed {
     pub message_uuid: Uuid,
     pub seq: MessageSeq,
-    /// One per [`DeliveryTarget`] passed in, same order. Empty for stores that
-    /// track subscriber positions by cursor rather than by record.
+    /// One per subscriber the store wrote a delivery record for, in the order it
+    /// resolved them. Empty for stores that track subscriber positions by cursor
+    /// rather than by record.
     pub target_records: Vec<TargetRecord>,
 }
 
@@ -199,6 +207,25 @@ pub enum Priming {
     /// Owed only what is published from now on. The rule for subscriber kinds
     /// that get their attach history by another route, or none at all.
     Head,
+}
+
+/// Where a subscriber of this kind starts when its queue comes into existence
+/// — the one site that decides priming.
+///
+/// A component queue is primed because attach is a delivery point for it: a
+/// message published before the component existed still reaches and still wakes
+/// it. No other kind is primed, and each for its own reason: a surface
+/// subscription's fresh-attach replay already delivers the retained tail, so
+/// seeding it here would deliver that tail twice; a conversation or a system
+/// subscriber reads channel ambience on demand and is not woken with old
+/// messages presented as new.
+pub fn priming_for_kind(kind: &SubscriberEntryKind) -> Priming {
+    match kind {
+        SubscriberEntryKind::Wasm(_) => Priming::Retained,
+        SubscriberEntryKind::App(_)
+        | SubscriberEntryKind::System(_)
+        | SubscriberEntryKind::Surface { .. } => Priming::Head,
+    }
 }
 
 /// One message handed to a subscriber by [`RetentionStore::take_new`].
@@ -243,15 +270,22 @@ pub struct TakenWindow {
 pub struct OverflowEvent {
     pub subscriber: ParticipantId,
     pub dropped: u64,
+    /// The application the retired delivery record was written under, for a
+    /// store that writes one. This is identity, not policy: an app's delivery
+    /// participant is a conversation, while the registration carrying its noise
+    /// rung is keyed by app, so naming the app is the only route from the event
+    /// back to the registration. `None` from a cursor-tracked store, which
+    /// records nothing per subscriber and whose subscribers are named by kind.
+    pub app_slug: Option<String>,
 }
 
 /// What a store did with an appended message, plus the overflow that append
 /// caused.
 ///
-/// A store that retires delivery obligations as it commits (a bounded ring
-/// overwriting an unread position) reports them here, so a subscriber that
-/// never runs still has its losses escalated. A store that retires them
-/// elsewhere reports none and accounts at that point instead.
+/// A commit retires the delivery obligations it displaces — a bounded ring
+/// overwriting an unread position, a record-issuing store retiring a
+/// subscriber's oldest claim to stay within its depth — and reports them here,
+/// so a subscriber that never runs still has its losses escalated.
 #[derive(Debug, Clone)]
 pub struct AppendOutcome {
     pub committed: Committed,
@@ -443,6 +477,46 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// empty window.
     async fn take_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow;
 
+    /// Read the same window [`RetentionStore::take_new`] would hand over,
+    /// without settling any of it.
+    ///
+    /// This is the read for a consumer that must prove delivery before its
+    /// queue advances — one that may be asleep, or whose far end can refuse the
+    /// message. It peeks, delivers, and settles exactly what was accepted, so a
+    /// delivery attempt that fails costs nothing. A consumer whose read is its
+    /// own acknowledgement takes instead.
+    ///
+    /// Every message carries the record naming this subscriber's copy of it,
+    /// whatever the store's own bookkeeping is — a per-message delivery record,
+    /// or a position — because the consumer settles by naming what it accepted
+    /// and nothing else.
+    ///
+    /// `limit`, the sampled (`limit = 0`) rule, and the missing-queue rule are
+    /// exactly [`RetentionStore::take_new`]'s. Nothing is charged: the overflow
+    /// this window leaves behind is charged by the settle that accepts it, so a
+    /// read that is never settled costs the subscriber nothing.
+    async fn peek_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow;
+
+    /// Settle records [`RetentionStore::peek_new`] handed over — the consumer's
+    /// statement that these reached their destination.
+    ///
+    /// The subscriber advances past them: a cursor-tracked store moves to the
+    /// newest settled position, charging as dropped every owed message the
+    /// consumer passed over; a record-issuing store settles exactly the records
+    /// named. Anything above the newest settled record stays owed, so a partial
+    /// delivery redelivers its remainder rather than losing it. Settling nothing
+    /// is a no-op — a delivery attempt that failed outright keeps every
+    /// obligation.
+    ///
+    /// Returns the drops this settle charged, on the same footing as
+    /// [`TakenWindow::dropped`]: the store counts, and the substrate decides
+    /// what the count is worth on the noise ladder.
+    ///
+    /// The records must be ones this store issued for this subscriber. They are
+    /// meaningless to any other store, and a caller reaches them only by having
+    /// been handed them.
+    async fn settle(&self, subscriber: &ParticipantId, records: &[TargetRecord]) -> u64;
+
     /// Lifetime count of messages this store dropped out from under
     /// `subscriber` before it could take them — the within-lifetime gap signal a
     /// consumer reads to know its stream is incomplete.
@@ -500,7 +574,13 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
 
     /// Commit a message into retention, immediately deliverable, and report any
     /// delivery obligations the commit retired.
-    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> AppendOutcome;
+    ///
+    /// The store names its own targets, as [`RetentionStore::release_due`] does:
+    /// a cursor-tracked store's attached set is already the target set, and a
+    /// record-issuing one resolves the channel's registrations as they stand
+    /// when the commit runs — under the same connection it writes on, so a
+    /// subscription cannot appear or vanish between the two.
+    async fn append(&self, msg: NewMessage) -> AppendOutcome;
 
     /// Park a message until `release_at`, invisible to every read until then.
     ///
@@ -568,15 +648,16 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     async fn next_release(&self) -> Option<DateTime<Utc>>;
 
     /// Move every message due at or before `now` into retention, in release
-    /// order, delivering it to `targets` — the subscribers attached now. Every
-    /// due message is reported, including one released to no target at all,
-    /// along with any overflow the batch caused.
+    /// order, delivering it to the subscribers attached now. Every due message
+    /// is reported, including one released to no subscriber at all, along with
+    /// any overflow the batch caused.
     ///
-    /// Targeting happens here rather than at park time, so a subscriber that
-    /// attached while the message was parked receives it and one that left does
-    /// not. Stores whose subscribers carry their own cursor ignore the list:
-    /// their attached set is already the target set.
-    async fn release_due(&self, now: DateTime<Utc>, targets: &[ReleaseTarget]) -> ReleaseOutcome;
+    /// The store names its own targets: a cursor-tracked store's attached set is
+    /// already the target set, and a record-issuing one resolves the channel's
+    /// registrations as they stand when the release runs. Targeting therefore
+    /// happens here rather than at park time, so a subscriber that attached
+    /// while the message was parked receives it and one that left does not.
+    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome;
 
     /// One sender's parked messages on this channel, soonest release first.
     async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage>;

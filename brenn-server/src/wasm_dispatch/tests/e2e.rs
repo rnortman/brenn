@@ -837,17 +837,22 @@ async fn output_port_defer_edit_reschedules_the_guests_own_parked_message() {
     );
 }
 
-/// Ring-backed (`ephemeral:`) input through `drain_step` end to end.
-/// Ephemeral rows carry no push id (the snapshot-time cursor take is their
-/// ack), so this is also the regression guard for the triggering-rows
-/// invariant: an ephemeral-only activation must not trip the debug assert.
-#[tokio::test]
-async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
-    use brenn_lib::messaging::Urgency;
-    use brenn_lib::messaging::store::{NewMessage, Priming, RingStores};
+/// A `wasm:<slug>` consumer with one ring-backed (`ephemeral:`) input, its
+/// cursor attached at the ring head.
+async fn build_ring_backed_consumer(
+    slug: &str,
+    channel_name: &str,
+) -> (
+    Arc<brenn_lib::messaging::Messenger>,
+    ChannelEntry,
+    Arc<brenn_lib::messaging::store::RingStore>,
+    ParticipantId,
+    WasmConsumerConfig,
+    tokio::task::JoinHandle<()>,
+) {
+    use brenn_lib::messaging::store::{Priming, RingStores};
 
-    let slug = "e2e-ring";
-    let entry = testutils::ephemeral_channel_entry("e2e-ring-in", 8);
+    let entry = testutils::ephemeral_channel_entry(channel_name, 8);
     let uuid = entry.uuid;
 
     let db = init_db_memory();
@@ -864,33 +869,10 @@ async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
     )
     .with_ring_stores(Arc::clone(&ring_stores));
 
-    // Attach the WASM consumer's cursor at the ring head (a fresh consumer), then
-    // append one message it is thereby owed.
     messenger.attach_ring_subscriber(&uuid, &wasm_sub, u64::MAX, Priming::Head);
-    messenger
-        .store_for(&entry)
-        .append(
-            NewMessage {
-                source: "test".to_string(),
-                sender: "publisher".to_string(),
-                body: serde_json::json!({ "channel": "ephemeral:e2e-ring-in" }).to_string(),
-                urgency: Urgency::Normal,
-                envelope_type: ChannelScheme::Ephemeral,
-                reply_to_uuid: None,
-                delivery_deadline: None,
-                publish_ts_ns: Utc::now().timestamp_nanos_opt().unwrap(),
-            },
-            &[],
-        )
-        .await;
+    let ring = Arc::clone(ring_stores.get(&uuid).expect("registered ring store"));
 
-    let ring = ring_stores.get(&uuid).expect("registered ring store");
-    assert!(
-        ring.has_deliverable(&wasm_sub),
-        "the consumer is owed the appended ring message before draining"
-    );
-
-    let (alert_dispatcher, _alert_handle) = noop_alert_dispatcher();
+    let (alert_dispatcher, alert_handle) = noop_alert_dispatcher();
     let component = Arc::new(ProcessorComponent::load(ProcessorLoadSpec {
         component_path: std::path::Path::new(DEMO_WASM),
         slug,
@@ -929,6 +911,217 @@ async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
         activation_pacing: unthrottled_pacing(),
     };
 
+    (messenger, entry, ring, wasm_sub, cfg, alert_handle)
+}
+
+/// Append `body` to a ring-backed channel as an ordinary publisher would.
+async fn append_ring_message(
+    messenger: &brenn_lib::messaging::Messenger,
+    entry: &ChannelEntry,
+    body: String,
+) {
+    use brenn_lib::messaging::Urgency;
+    use brenn_lib::messaging::store::NewMessage;
+
+    messenger
+        .store_for(entry)
+        .append(NewMessage {
+            source: "test".to_string(),
+            sender: "publisher".to_string(),
+            body,
+            urgency: Urgency::Normal,
+            envelope_type: ChannelScheme::Ephemeral,
+            reply_to_uuid: None,
+            delivery_deadline: None,
+            publish_ts_ns: Utc::now().timestamp_nanos_opt().unwrap(),
+        })
+        .await;
+}
+
+/// A consumer whose two input ports span both store classes: one durable
+/// (`brenn:`) and one ring-backed (`ephemeral:`). Returns
+/// `(messenger, durable_entry, ring_entry, ring_store, wasm_sub, cfg, alert_handle)`.
+#[allow(clippy::type_complexity)]
+async fn build_mixed_class_consumer(
+    slug: &str,
+) -> (
+    Arc<brenn_lib::messaging::Messenger>,
+    Arc<ChannelEntry>,
+    ChannelEntry,
+    Arc<brenn_lib::messaging::store::RingStore>,
+    ParticipantId,
+    WasmConsumerConfig,
+    tokio::task::JoinHandle<()>,
+) {
+    use brenn_lib::messaging::store::{Priming, RingStores};
+
+    let durable = testutils::wasm_channel_entry(
+        slug,
+        &format!("{slug}-durable"),
+        Depth::Unbounded,
+        Depth::Unbounded,
+    );
+    let ring_entry = testutils::ephemeral_channel_entry(&format!("{slug}-ring"), 8);
+
+    let db = init_db_memory();
+    let wasm_sub = ParticipantId::for_wasm(slug);
+    {
+        let conn = db.lock().await;
+        upsert_channels(&conn, std::slice::from_ref(durable.as_ref()));
+    }
+    let directory = Arc::new(MessagingDirectory::with_entries(vec![
+        (*durable).clone(),
+        ring_entry.clone(),
+    ]));
+    let ring_stores = Arc::new(RingStores::build(std::slice::from_ref(&ring_entry)));
+    let messenger = brenn_lib::messaging::Messenger::new(
+        db,
+        directory,
+        Arc::from("test"),
+        Arc::new(IndexMap::new()),
+        Arc::new(NoopWakeRouter) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig::default(),
+    )
+    .with_ring_stores(Arc::clone(&ring_stores))
+    .with_subscriber_registrations(brenn_lib::messaging::testutils::wasm_registrations(
+        wasm_policies_from_entries(std::slice::from_ref(durable.as_ref())),
+    ));
+
+    messenger.attach_ring_subscriber(&ring_entry.uuid, &wasm_sub, u64::MAX, Priming::Head);
+    let ring = Arc::clone(
+        ring_stores
+            .get(&ring_entry.uuid)
+            .expect("registered ring store"),
+    );
+
+    let (alert_dispatcher, alert_handle) = noop_alert_dispatcher();
+    let component = Arc::new(ProcessorComponent::load(ProcessorLoadSpec {
+        component_path: std::path::Path::new(DEMO_WASM),
+        slug,
+        output_ports: std::collections::HashMap::new(),
+        input_amplification_mt: test_amp_map(),
+        mqtt_sinks: std::collections::HashMap::new(),
+        config: std::collections::HashMap::new(),
+        grants: [Capability::Ports].into_iter().collect(),
+        store_path: None,
+        max_page_count: DEFAULT_MAX_PAGE_COUNT,
+        max_payload_bytes: 1024 * 1024,
+        alerter: noop_proc_alerter(),
+        output_acl: allow_all(),
+        mqtt_publish: None,
+        tool_host: None,
+    }));
+    let port = |name: &str, entry_uuid, address: String| WasmInputPort {
+        port: name.to_string(),
+        sub: ResolvedSubscription {
+            channel_uuid: entry_uuid,
+            channel_address: address,
+            push_depth: Depth::Unbounded,
+            retain_depth: Depth::Unbounded,
+            noise: NoiseLevel::Silent,
+            wake_min: WakeMin::Normal,
+        },
+        amplification_mt: 1000,
+    };
+    let cfg = WasmConsumerConfig {
+        slug: slug.to_string(),
+        component,
+        notify: Arc::new(Notify::new()),
+        messenger: Arc::clone(&messenger),
+        alert_dispatcher,
+        inputs: vec![
+            port("in0", durable.uuid, durable.address.clone()),
+            port("in1", ring_entry.uuid, ring_entry.address.clone()),
+        ],
+        outputs: vec![],
+        activation_pacing: unthrottled_pacing(),
+    };
+
+    (
+        messenger,
+        durable,
+        ring_entry,
+        ring,
+        wasm_sub,
+        cfg,
+        alert_handle,
+    )
+}
+
+/// One activation spanning both store classes: the settle set carries a
+/// `messaging_pending_pushes` rowid for the durable port and nothing for the
+/// cursor-tracked one, and each half must be settled by the store that issued
+/// it. Routing a claim id into the ring would jump its cursor to a rowid-sized
+/// position — skipping every retained message and charging the span as drops —
+/// while the durable claim stayed pending and redelivered forever.
+#[tokio::test]
+async fn a_mixed_class_activation_settles_each_port_in_its_own_domain() {
+    let (messenger, durable, ring_entry, ring, wasm_sub, cfg, _alert_handle) =
+        build_mixed_class_consumer("e2e-mixed").await;
+
+    let (durable_push_id, _) = testutils::insert_wasm_push(
+        &messenger,
+        &durable,
+        &wasm_sub,
+        "durable-body",
+        ChannelScheme::Brenn,
+    )
+    .await;
+    append_ring_message(&messenger, &ring_entry, "ring-body".to_string()).await;
+    assert!(
+        ring.has_deliverable(&wasm_sub),
+        "the consumer is owed the ring message before draining"
+    );
+
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    let delivered_at: Option<String> = {
+        let conn = messenger.db().lock().await;
+        conn.query_row(
+            "SELECT delivered_at FROM messaging_pending_pushes WHERE id = ?1",
+            rusqlite::params![durable_push_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(None)
+    };
+    assert!(
+        delivered_at.is_some(),
+        "the durable claim must be settled in the claim domain"
+    );
+
+    assert!(
+        !ring.has_deliverable(&wasm_sub),
+        "the ring cursor advanced past its one message"
+    );
+    assert_eq!(
+        messenger.dropped_total(&ring_entry.address, &wasm_sub),
+        0,
+        "a cursor advanced by exactly one charges nothing — a jump to a foreign \
+         id domain would charge the skipped span as drops"
+    );
+}
+
+/// Ring-backed (`ephemeral:`) input through `drain_step` end to end.
+/// Ephemeral rows carry no push id (the snapshot-time cursor take is their
+/// ack), so this is also the regression guard for the triggering-rows
+/// invariant: an ephemeral-only activation must not trip the debug assert.
+#[tokio::test]
+async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
+    let (messenger, entry, ring, wasm_sub, cfg, _alert_handle) =
+        build_ring_backed_consumer("e2e-ring", "e2e-ring-in").await;
+
+    append_ring_message(
+        &messenger,
+        &entry,
+        serde_json::json!({ "channel": "ephemeral:e2e-ring-in" }).to_string(),
+    )
+    .await;
+    assert!(
+        ring.has_deliverable(&wasm_sub),
+        "the consumer is owed the appended ring message before draining"
+    );
+
     // The drain must consume the ring-triggered activation without panicking
     // (an ephemeral-only trigger delivers rows with no push ids).
     let mut last_seen = HashMap::new();
@@ -937,5 +1130,43 @@ async fn drain_step_consumes_a_ring_backed_ephemeral_input() {
     assert!(
         !ring.has_deliverable(&wasm_sub),
         "the drain's snapshot-time take advanced the cursor past the message"
+    );
+}
+
+/// A trapping guest on a ring-backed input quarantines the batch. The port's
+/// rows carry no claim ids — the cursor take was their ack — so the quarantine
+/// record names none and retires none, and the failure path must not read the
+/// ring's own positions as claim rowids.
+#[tokio::test]
+async fn ring_backed_trap_quarantines_without_claim_ids() {
+    let (messenger, entry, ring, wasm_sub, cfg, _alert_handle) =
+        build_ring_backed_consumer("e2e-ring-trap", "e2e-ring-trap-in").await;
+
+    append_ring_message(&messenger, &entry, "__trap__".to_string()).await;
+
+    let mut last_seen = HashMap::new();
+    drain_step(&cfg, &wasm_sub, &mut last_seen).await;
+
+    assert!(
+        !ring.has_deliverable(&wasm_sub),
+        "the trapped batch was acked by the snapshot-time take, not redelivered"
+    );
+
+    let conn = messenger.db().lock().await;
+    let (rows, batch_push_ids): (i64, String) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MIN(batch_push_ids), '') \
+             FROM messaging_wasm_consume_failures WHERE channel = ?1",
+            rusqlite::params![entry.address.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("query wasm_consume_failures");
+    assert_eq!(
+        rows, 1,
+        "the trapped ring activation wrote one quarantine row"
+    );
+    assert_eq!(
+        batch_push_ids, "",
+        "a ring-backed batch names no claim rows to retire, got {batch_push_ids:?}"
     );
 }

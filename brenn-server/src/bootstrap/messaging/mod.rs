@@ -235,13 +235,13 @@ pub(crate) struct MessagingResult {
     /// (see [`DynamicMqttIngress`]). Empty when no such rows survived the merge.
     pub(crate) dynamic_mqtt_ingress: Vec<DynamicMqttIngress>,
     /// Fully resolved `[[surface]]` blocks, in declaration order.
-    /// Boot-cross-validated. Carried for later consumers (the `EphemeralBus` / surface WS
+    /// Boot-cross-validated. Carried for later consumers (the surface WS
     /// endpoint); the only reader today is the boot-time observability log in
     /// `bootstrap/mod.rs`. Empty when no `[[surface]]` blocks are configured.
     pub(crate) surfaces: Vec<ResolvedSurface>,
     /// Resolved non-durable `[[channel]]` entries (`ephemeral:` and `local:`),
-    /// in declaration order. Carried for later consumers' `EphemeralBus`; the
-    /// only other reader today is the boot log.
+    /// in declaration order. Carried for the store registry the `Messenger` is
+    /// built with; the only other reader today is the boot log.
     pub(crate) nondurable_channels: Vec<ChannelEntry>,
     /// Collected system participant specs. The caller registers a parked-notify
     /// delivery binding (and spawns a drain task) for each spec with
@@ -988,13 +988,6 @@ pub(crate) async fn build_messaging(
     subscriber_registrations.extend(brenn_lib::messaging::system::registrations_from_specs(
         &system_participants,
     ));
-    // The bus and the Messenger share the same ring stores; `with_ephemeral_bus`
-    // replaces the empty default installed by `Messenger::new`.
-    let ephemeral_bus = messaging::EphemeralBus::new(
-        &ring_stores,
-        source.clone(),
-        config.messaging.max_body_bytes,
-    );
     let messenger = messaging::Messenger::new(
         db,
         directory,
@@ -1017,8 +1010,7 @@ pub(crate) async fn build_messaging(
             .iter()
             .map(|s| (s.slug.clone(), s.principal_send_budgets().collect())),
     )
-    .with_ring_stores(ring_stores)
-    .with_ephemeral_bus(ephemeral_bus);
+    .with_ring_stores(ring_stores);
 
     // A queue is fresh iff its registration did not survive the restart. Ring
     // registrations never survive; a durable registration survives iff its
@@ -1039,6 +1031,9 @@ pub(crate) async fn build_messaging(
     let mut primed_any = false;
     for c in &resolved_wasm_consumers {
         let subscriber = brenn_lib::messaging::ParticipantId::for_wasm(&c.slug);
+        let priming = messaging::store::priming_for_kind(
+            &brenn_lib::messaging::SubscriberEntryKind::Wasm(c.slug.clone()),
+        );
         for inp in &c.inputs {
             let push_depth = inp
                 .sub
@@ -1052,7 +1047,7 @@ pub(crate) async fn build_messaging(
                     &c.slug,
                     &subscriber,
                     push_depth,
-                    messaging::store::Priming::Retained,
+                    priming,
                     fresh_queue,
                 )
                 .await;

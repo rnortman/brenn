@@ -77,8 +77,8 @@ async fn activation_scoped_failure_quarantines_all_ports_and_fires_one_alert() {
     );
 
     // Ack-at-start direct-DB check (test-1): delivered_at must be set on BOTH push rows
-    // after drain regardless of Trap outcome. A regression where mark_pushes_delivered
-    // was moved inside record_wasm_activation_failure (post-guest) would pass the
+    // after drain regardless of Trap outcome. A regression where the settle was
+    // moved inside record_wasm_activation_failure (post-guest) would pass the
     // load_pending_pushes check but fail here.
     {
         let conn = messenger.db().lock().await;
@@ -93,7 +93,7 @@ async fn activation_scoped_failure_quarantines_all_ports_and_fires_one_alert() {
             assert!(
                 delivered_at.is_some(),
                 "ack-at-start: push row {push_id} ({label}) must have delivered_at set \
-                 (mark_pushes_delivered must run before guest) — got None"
+                 (the settle must run before guest) — got None"
             );
         }
     }

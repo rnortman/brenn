@@ -22,7 +22,9 @@ mod types;
 pub use types::PendingPushRow;
 
 mod budget;
-pub use budget::{BudgetDecrement, decrement_send_budget, read_send_budget, reset_send_budget};
+pub use budget::{
+    BudgetDecrement, decrement_send_budget, read_send_budget, refund_send_budget, reset_send_budget,
+};
 
 mod bootstrap;
 pub use bootstrap::{

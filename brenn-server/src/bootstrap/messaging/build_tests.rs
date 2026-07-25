@@ -2119,20 +2119,21 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
     );
 
     // Prove the config-resolved channel is actually wired into the Messenger's
-    // `EphemeralBus` — not just present in the intermediate
-    // `nondurable_channels` vec. The empty `Messenger::new` default bus carries
-    // no channel at all, so a resolvable store here is the wiring.
-    let bus = result.messenger.as_ref().unwrap().ephemeral_bus();
-    let store = bus
-        .store("protobar-demo")
-        .expect("config-resolved ephemeral channel must be wired into the Messenger's bus");
+    // store registry — not just present in the intermediate
+    // `nondurable_channels` vec. The empty `Messenger::new` default registry
+    // carries no channel at all, so a resolvable store here is the wiring.
+    let messenger = result.messenger.as_ref().unwrap();
+    let store = messenger
+        .ring_stores()
+        .get_by_address("ephemeral:protobar-demo")
+        .expect("config-resolved ephemeral channel must be wired into the Messenger");
     assert_eq!(store.address(), "ephemeral:protobar-demo");
-    assert_eq!(store.epoch(), bus.epoch());
+    assert_eq!(store.epoch(), messenger.ring_epoch());
 }
 
 /// Every non-durable `[[channel]]` block joins the one directory and gets one
 /// retention store. A `local:` channel additionally gets no wire fan-out: it is
-/// confined to this process, so the ephemeral bus does not carry it.
+/// confined to this process, so its store issues no live handle.
 #[tokio::test]
 async fn build_messaging_registers_nondurable_channels_with_stores() {
     use brenn_lib::config::BrennConfig;
@@ -2200,18 +2201,26 @@ async fn build_messaging_registers_nondurable_channels_with_stores() {
         .collect();
     assert_eq!(addresses, vec!["ephemeral:wired", "local:inert"]);
 
-    let bus = result.messenger.as_ref().unwrap().ephemeral_bus();
+    let messenger = result.messenger.as_ref().unwrap();
     assert!(
-        bus.store("wired").is_some(),
-        "the ephemeral channel is wired into the bus"
+        messenger
+            .ring_stores()
+            .get_by_address("ephemeral:wired")
+            .expect("the ephemeral channel has a store")
+            .capabilities()
+            .transportable,
+        "an ephemeral channel carries a live fan-out"
     );
     assert!(
-        bus.store("inert").is_none(),
-        "a local: channel is confined to this process, so the wire-facing bus does not \
-         carry it"
+        !messenger
+            .ring_stores()
+            .get_by_address("local:inert")
+            .expect("the local channel has a store")
+            .capabilities()
+            .transportable,
+        "a local: channel is confined to this process, so it issues no live handle"
     );
 
-    let messenger = result.messenger.as_ref().unwrap();
     for address in ["ephemeral:wired", "local:inert"] {
         let entry = messenger
             .directory()
@@ -2226,11 +2235,17 @@ async fn build_messaging_registers_nondurable_channels_with_stores() {
             "the directory entry and its store name the same channel"
         );
     }
-    assert_eq!(
-        messenger.ring_stores().epoch(),
-        bus.epoch(),
-        "the bus fans out over the registry's stores, so they share one incarnation"
-    );
+    for address in ["ephemeral:wired", "local:inert"] {
+        assert_eq!(
+            messenger
+                .ring_stores()
+                .get_by_address(address)
+                .expect("registered")
+                .epoch(),
+            messenger.ring_epoch(),
+            "every non-durable channel of one process shares one incarnation"
+        );
+    }
 
     // The non-durable channels are directory members, not database rows.
     let durable: Vec<String> = messenger
@@ -3168,7 +3183,7 @@ async fn boot_disconnected_stamp_written_per_surface_and_pullable() {
     .await;
 
     let messenger = result.messenger.as_ref().expect("messaging must be up");
-    let epoch = messenger.ephemeral_bus().epoch();
+    let epoch = messenger.ring_epoch();
 
     crate::routes::surface::telemetry::publish_boot_disconnected_stamps(
         messenger,

@@ -768,23 +768,21 @@ mod tests {
             a,
             "brenn:a",
             crate::messaging::config::Depth::Unbounded,
+            std::sync::Arc::new(crate::messaging::store::TargetResolver::unsubscribed()),
         );
 
         // The first post-migration append continues the backfilled numbering.
         let committed = store
-            .append(
-                crate::messaging::store::NewMessage {
-                    source: "s".to_string(),
-                    sender: "x".to_string(),
-                    body: "m3".to_string(),
-                    urgency: crate::messaging::Urgency::Low,
-                    envelope_type: crate::messaging::ChannelScheme::Brenn,
-                    reply_to_uuid: None,
-                    delivery_deadline: None,
-                    publish_ts_ns: 0,
-                },
-                &[],
-            )
+            .append(crate::messaging::store::NewMessage {
+                source: "s".to_string(),
+                sender: "x".to_string(),
+                body: "m3".to_string(),
+                urgency: crate::messaging::Urgency::Low,
+                envelope_type: crate::messaging::ChannelScheme::Brenn,
+                reply_to_uuid: None,
+                delivery_deadline: None,
+                publish_ts_ns: 0,
+            })
             .await;
         assert_eq!(
             committed.committed.seq.0, 3,

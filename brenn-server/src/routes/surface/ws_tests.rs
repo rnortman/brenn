@@ -25,11 +25,12 @@ use brenn_lib::messaging::db::{
     PendingPushInsert, insert_message_with_pushes, load_all_dispatchable_pushes, upsert_channels,
     utc_to_ns,
 };
+use brenn_lib::messaging::store::RingStores;
 use brenn_lib::messaging::testutils::ephemeral_channel_entry;
 use brenn_lib::messaging::{
-    ChannelEntry, ChannelScheme, EphemeralBus, MessagingDirectory, MessagingGlobalConfig,
-    Messenger, ParticipantId, PublishResult, SubscriberEntry, SubscriberEntryKind, Urgency,
-    WakeMin, WakeRouter, dispatcher,
+    ChannelEntry, ChannelScheme, MessagingDirectory, MessagingGlobalConfig, Messenger,
+    ParticipantId, PublishResult, SubscriberEntry, SubscriberEntryKind, Urgency, WakeMin,
+    WakeRouter, dispatcher,
 };
 use brenn_lib::obs::alerting::{
     AlertDispatcher, AlertSeverity as NativeAlertSeverity, make_capturing_alerter_with_severity,
@@ -54,7 +55,7 @@ use super::session::ALERT_BURST;
 use super::test_fixtures::{
     COMPONENT, EPH_ADDR, EPH_NAME, PORT, SurfaceTestHarness, TEST_MAX_BODY_BYTES, TEST_ORIGIN,
     assert_no_alerts, deskbar_context_feed, deskbar_sub, durable_resume, durable_resume_at,
-    durable_resume_with_confirm, fixture_bus, publish, publish_as, subscribe_harness,
+    durable_resume_with_confirm, fixture_stores, publish, publish_as, subscribe_harness,
     surface_harness,
 };
 
@@ -102,8 +103,8 @@ fn deskbar(allowed_users: Vec<String>) -> ResolvedSurface {
         .build()
 }
 
-/// Capturing-alerter test state with the given surface installed over a bus with
-/// no channels. Heartbeat is 1 s (via `AppState::for_test`) so liveness tests run
+/// Capturing-alerter test state with the given surface installed over a registry
+/// with no channels. Heartbeat is 1 s (via `AppState::for_test`) so liveness tests run
 /// fast.
 fn surface_state(db: &db::Db, resolved: ResolvedSurface) -> SurfaceTestHarness {
     surface_harness(db, resolved, vec![])
@@ -134,19 +135,13 @@ fn surface_state_severity(
     let (alert_dispatcher, captured, handle) = make_capturing_alerter_with_severity();
     let mut state = crate::test_support::state::test_state(db);
     state.alert_dispatcher = alert_dispatcher;
-    // Barrier channel on the bus so `drain_barrier` (an ephemeral no-op publish)
-    // resolves for any severity test that uses it.
+    // Barrier channel so `drain_barrier` (an ephemeral no-op publish) resolves
+    // for any severity test that uses it.
     let entries = vec![ephemeral_channel_entry(BARRIER_EPH_NAME, 0)];
-    let stores = Arc::new(brenn_lib::messaging::store::RingStores::build(&entries));
-    let bus = EphemeralBus::new(
-        &stores,
-        Arc::from(super::test_fixtures::TEST_ORIGIN),
-        TEST_MAX_BODY_BYTES,
-    );
-    let messenger = super::test_fixtures::fixture_messenger(db, &entries, &resolved, stores, &bus);
+    let stores = fixture_stores(entries.clone());
+    let messenger = super::test_fixtures::fixture_messenger(db, &entries, &resolved, stores);
     state.surfaces = Arc::new(build_surface_runtimes(
         vec![resolved],
-        bus,
         Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
@@ -342,7 +337,7 @@ fn assert_deliver(
             );
             assert_eq!(target.dropped, dropped);
             // The ephemeral ring position lives in the opaque cursor; parse it to
-            // recover the (bus epoch, ring seq) the delivery carries.
+            // recover the (epoch, ring seq) the delivery carries.
             match cursor::parse(&target.cursor) {
                 Ok(state) => {
                     assert_eq!(state.seq, seq);
@@ -1058,7 +1053,7 @@ async fn surface_ws_stalled_reader_is_torn_down_by_watchdog() {
     // Broadcast capacity far above the outbound queue so the flood is retained
     // (not broadcast-dropped) and keeps piling deliveries onto the session task
     // even after the writer stalls; retain_depth 0 keeps it a pure live flood.
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 0);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 0);
     let registry = state.surface_registry.clone();
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
@@ -1083,9 +1078,9 @@ async fn surface_ws_stalled_reader_is_torn_down_by_watchdog() {
     // socket buffer, guaranteeing the loop blocks on backpressure. Split across
     // three senders to stay under the per-sender publish burst.
     let big = "x".repeat(60_000);
-    publish_as(&bus, "flood-a", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-b", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-c", EPH_ADDR, EPH_NAME, &big, 200);
+    publish_as(&stores, "flood-a", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-b", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-c", EPH_ADDR, &big, 200);
 
     // The slot must release within a generous multiple of the watchdog window
     // (3x heartbeat = 3 s here) despite the client never draining.
@@ -1139,9 +1134,9 @@ async fn surface_ws_ephemeral_sibling_instances_each_get_their_own_subscription(
     );
     // retain_depth 0 keeps each fresh subscribe replay-free, so every Deliver
     // below comes from the one live publish.
-    let SurfaceTestHarness { state, bus, .. } =
+    let SurfaceTestHarness { state, stores, .. } =
         surface_harness(&db, surface, vec![ephemeral_channel_entry(EPH_NAME, 0)]);
-    let epoch = bus.epoch();
+    let epoch = stores.epoch();
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
 
@@ -1158,7 +1153,7 @@ async fn surface_ws_ephemeral_sibling_instances_each_get_their_own_subscription(
         );
     }
 
-    publish_eph(&bus, EPH_NAME, EPH_ADDR, "hello-both");
+    publish_eph(&stores, EPH_ADDR, "hello-both");
 
     // One publish reaches both principals, each at its own cursor, in one frame:
     // the write boundary coalesces the sibling subscriptions' copies of a live
@@ -1181,7 +1176,7 @@ async fn surface_ws_ephemeral_sibling_instances_each_get_their_own_subscription(
             for target in targets {
                 assert!(
                     matches!(cursor::parse(&target.cursor), Ok(state) if state.epoch == epoch),
-                    "an ephemeral delivery carries the bus epoch: {:?}",
+                    "an ephemeral delivery carries the store epoch: {:?}",
                     target.cursor
                 );
                 assert_eq!(target.seq, 1, "each target's seq comes from its own span");
@@ -1233,7 +1228,7 @@ async fn surface_ws_sibling_without_the_message_at_its_head_stays_out_of_the_fra
         }),
     );
     // retain_depth 0: no replay, so bob's stream starts at his subscribe.
-    let SurfaceTestHarness { state, bus, .. } =
+    let SurfaceTestHarness { state, stores, .. } =
         surface_harness(&db, surface, vec![ephemeral_channel_entry(EPH_NAME, 0)]);
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
@@ -1244,7 +1239,7 @@ async fn surface_ws_sibling_without_the_message_at_its_head_stays_out_of_the_fra
         .expect("send Subscribe");
     next_subscribe_result(&mut ws, EPH_ADDR, "agenda-alice").await;
 
-    publish_eph(&bus, EPH_NAME, EPH_ADDR, "m1");
+    publish_eph(&stores, EPH_ADDR, "m1");
     // Read M1 out before bob attaches: only alice's subscription existed for it.
     match next_server_frame(&mut ws).await {
         ServerFrame::Deliver {
@@ -1262,7 +1257,7 @@ async fn surface_ws_sibling_without_the_message_at_its_head_stays_out_of_the_fra
         .expect("send Subscribe");
     next_subscribe_result(&mut ws, EPH_ADDR, "agenda-bob").await;
 
-    publish_eph(&bus, EPH_NAME, EPH_ADDR, "m2");
+    publish_eph(&stores, EPH_ADDR, "m2");
     match next_server_frame(&mut ws).await {
         ServerFrame::Deliver {
             envelope, targets, ..
@@ -1299,9 +1294,14 @@ async fn surface_ws_slow_client_drops_are_counted_exactly() {
     // client falls behind, the ring overflows, and the excess is dropped and
     // counted. retain_depth 0 keeps the fresh subscribe replay-free so every
     // Deliver comes from the live flood.
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 0);
+    let SurfaceTestHarness {
+        state,
+        stores,
+        messenger,
+        ..
+    } = subscribe_harness(&db, 0);
     let (token, _) = setup_authenticated_user(&db).await;
-    let epoch = bus.epoch();
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1326,9 +1326,9 @@ async fn surface_ws_slow_client_drops_are_counted_exactly() {
     // scheduling; split across three senders to stay under the per-sender burst.
     const FLOOD: u64 = 600;
     let big = "x".repeat(60_000);
-    publish_as(&bus, "flood-a", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-b", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-c", EPH_ADDR, EPH_NAME, &big, 200);
+    publish_as(&stores, "flood-a", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-b", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-c", EPH_ADDR, &big, 200);
 
     // Drain: read every Deliver up to and including the newest seq (always
     // retained in the ring, so always delivered last). Each delivery's `dropped`
@@ -1373,17 +1373,18 @@ async fn surface_ws_slow_client_drops_are_counted_exactly() {
         "a capacity-2 ring flooded with {FLOOD} messages must drop some"
     );
     assert_eq!(prev, FLOOD, "the newest message is always delivered last");
-    // Cross-check the wire-reported total against the bus's own drop counter for
+    // Cross-check the wire-reported total against the store's own drop counter for
     // this (channel, participant): they must agree exactly. The participant is
     // the subscribing *instance* — the principal that asked for the stream — so
-    // the bus's own attribution names the component, not the page it rode in on.
+    // the counter's own attribution names the component, not the page it rode in
+    // on.
     assert_eq!(
-        bus.drop_count(EPH_NAME, "surface:deskbar#protobar"),
+        messenger.live_drop_count(EPH_ADDR, "surface:deskbar#protobar"),
         sum_dropped,
-        "summed Deliver.dropped must match the bus drop counter"
+        "summed Deliver.dropped must match the live-stream drop counter"
     );
     assert_eq!(
-        bus.drop_count(EPH_NAME, "surface:deskbar"),
+        messenger.live_drop_count(EPH_ADDR, "surface:deskbar"),
         0,
         "the bare surface grain subscribes nothing here, so it counts nothing"
     );
@@ -1403,7 +1404,12 @@ async fn surface_ws_slow_client_drops_are_counted_exactly() {
 #[tokio::test]
 async fn surface_ws_context_feed_delivers_rows_but_never_reports_drops() {
     let db = db::init_db_memory();
-    let SurfaceTestHarness { state, bus, .. } = surface_harness(
+    let SurfaceTestHarness {
+        state,
+        stores,
+        messenger,
+        ..
+    } = surface_harness(
         &db,
         deskbar_context_feed(),
         vec![ephemeral_channel_entry(EPH_NAME, 0)],
@@ -1429,9 +1435,9 @@ async fn surface_ws_context_feed_delivers_rows_but_never_reports_drops() {
 
     const FLOOD: u64 = 600;
     let big = "x".repeat(60_000);
-    publish_as(&bus, "flood-a", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-b", EPH_ADDR, EPH_NAME, &big, 200);
-    publish_as(&bus, "flood-c", EPH_ADDR, EPH_NAME, &big, 200);
+    publish_as(&stores, "flood-a", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-b", EPH_ADDR, &big, 200);
+    publish_as(&stores, "flood-c", EPH_ADDR, &big, 200);
 
     let mut prev: u64 = 0;
     loop {
@@ -1457,10 +1463,10 @@ async fn surface_ws_context_feed_delivers_rows_but_never_reports_drops() {
     }
 
     // The rows themselves flowed, and the loss the wire stayed silent about is
-    // real: the bus counted it against this very subscription.
+    // real: the counter charged it to this very subscription.
     assert_eq!(prev, FLOOD, "the newest message is always delivered last");
     assert!(
-        bus.drop_count(EPH_NAME, "surface:deskbar#protobar") > 0,
+        messenger.live_drop_count(EPH_ADDR, "surface:deskbar#protobar") > 0,
         "a capacity-2 ring flooded with {FLOOD} messages must drop some — the point is that \
          the wire never says so on a context feed"
     );
@@ -1473,12 +1479,12 @@ async fn surface_ws_context_feed_delivers_rows_but_never_reports_drops() {
 #[tokio::test]
 async fn surface_ws_subscribe_fresh_replays_retained_ring() {
     let db = db::init_db_memory();
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 4);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
     // Publish two before anyone connects: the retained ring holds them.
-    publish(&bus, "first");
-    publish(&bus, "second");
-    let epoch = bus.epoch();
+    publish(&stores, "first");
+    publish(&stores, "second");
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1529,9 +1535,9 @@ async fn surface_ws_subscribe_then_live_publish_delivers() {
     let db = db::init_db_memory();
     // retain_depth 0: no ring, so the subscribe replays nothing and the live
     // publish is the only delivery.
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 0);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 0);
     let (token, _) = setup_authenticated_user(&db).await;
-    let epoch = bus.epoch();
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1552,7 +1558,7 @@ async fn surface_ws_subscribe_then_live_publish_delivers() {
     }
 
     // Publish after the subscription is live: it arrives over the delivery arm.
-    publish(&bus, "live");
+    publish(&stores, "live");
     assert_deliver(
         next_server_frame(&mut ws).await,
         EPH_ADDR,
@@ -1636,23 +1642,28 @@ async fn subscribe_and_observe_close(base: &str, token: &str, channel: &str) -> 
 async fn surface_ws_no_existence_oracle_unbound_vs_nonexistent() {
     let db = db::init_db_memory();
     let (mut state, alerts, _h) = test_state_with_capturing_alerter(&db);
-    // Both channels exist at the bus layer, so `otherbar-only` is genuinely
-    // "exists on the bus AND in another surface's config, but not in deskbar's
+    // Both channels exist in the registry, so `otherbar-only` is genuinely
+    // "exists as a channel AND in another surface's config, but not in deskbar's
     // map" — the real exists-but-not-yours probe. `pure-fiction` exists nowhere.
-    // Any code path that consulted bus existence to answer differently would
+    // Any code path that consulted channel existence to answer differently would
     // diverge between the two inputs and fail the close-shape assertion below.
-    let bus = fixture_bus(vec![
+    let entries = vec![
         ephemeral_channel_entry(EPH_NAME, 4),
         ephemeral_channel_entry(OTHERBAR_NAME, 4),
-    ]);
+    ];
+    let messenger = super::test_fixtures::fixture_messenger(
+        &db,
+        &entries,
+        &deskbar_sub(),
+        fixture_stores(entries.clone()),
+    );
     // `deskbar` binds EPH_ADDR; `otherbar` binds OTHERBAR_ADDR. From a deskbar
     // session the latter is a channel absent from deskbar's own
     // `subscription_channels` — indistinguishable, in the single fail-closed
     // lookup, from a channel bound nowhere.
     state.surfaces = Arc::new(build_surface_runtimes(
         vec![deskbar_sub(), otherbar()],
-        bus,
-        None,
+        Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
         crate::test_support::surface::description_params(),
@@ -1661,9 +1672,9 @@ async fn surface_ws_no_existence_oracle_unbound_vs_nonexistent() {
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
 
-    // Input 1: bound to a *different* surface (exists in config and on the bus).
+    // Input 1: bound to a *different* surface (exists in config and as a channel).
     let close_bound_elsewhere = subscribe_and_observe_close(&base, &token, OTHERBAR_ADDR).await;
-    // Input 2: bound to no surface at all, and absent from the bus.
+    // Input 2: bound to no surface at all, and absent from the registry.
     let close_nonexistent =
         subscribe_and_observe_close(&base, &token, "ephemeral:pure-fiction").await;
 
@@ -1749,7 +1760,7 @@ async fn surface_ws_subscribe_ring_resume_with_confirmations_is_violation() {
         state,
         alerts,
         flusher,
-        bus,
+        stores,
         ..
     } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
@@ -1758,7 +1769,10 @@ async fn surface_ws_subscribe_ring_resume_with_confirmations_is_violation() {
     assert_frame_is_violation(
         &base,
         &token,
-        subscribe_frame(EPH_ADDR, Some(cursor::mint(0, bus.epoch(), 1, vec![3, 4]))),
+        subscribe_frame(
+            EPH_ADDR,
+            Some(cursor::mint(0, stores.epoch(), 1, vec![3, 4])),
+        ),
         &flusher,
         &alerts,
     )
@@ -1772,13 +1786,13 @@ async fn surface_ws_subscribe_resume_ahead_is_violation() {
         state,
         alerts,
         flusher,
-        bus,
+        stores,
         ..
     } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
     // Matching epoch, but a seq far past anything this boot assigned (nothing
     // published, so newest seq is 0): impossible for an honest client.
-    let resume = Some(cursor::mint(0, bus.epoch(), 999, vec![]));
+    let resume = Some(cursor::mint(0, stores.epoch(), 999, vec![]));
     let (base, _sd) = spawn_test_server(state).await;
 
     assert_frame_is_violation(
@@ -1798,12 +1812,12 @@ async fn surface_ws_subscribe_resume_ahead_is_violation() {
 #[tokio::test]
 async fn surface_ws_subscribe_resume_exact_replays_tail() {
     let db = db::init_db_memory();
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 4);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
-    publish(&bus, "one");
-    publish(&bus, "two");
-    publish(&bus, "three");
-    let epoch = bus.epoch();
+    publish(&stores, "one");
+    publish(&stores, "two");
+    publish(&stores, "three");
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1848,11 +1862,11 @@ async fn surface_ws_subscribe_resume_exact_replays_tail() {
 #[tokio::test]
 async fn surface_ws_subscribe_resume_up_to_date_no_replay() {
     let db = db::init_db_memory();
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 4);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
-    publish(&bus, "one");
-    publish(&bus, "two");
-    let epoch = bus.epoch();
+    publish(&stores, "one");
+    publish(&stores, "two");
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1883,12 +1897,12 @@ async fn surface_ws_subscribe_resume_hole_exceeds_ring_gaps() {
     let db = db::init_db_memory();
     // retain_depth 1: the ring keeps only the newest message, so a resume from an
     // older seq cannot be healed exactly.
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 1);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 1);
     let (token, _) = setup_authenticated_user(&db).await;
-    publish(&bus, "one");
-    publish(&bus, "two");
-    publish(&bus, "three");
-    let epoch = bus.epoch();
+    publish(&stores, "one");
+    publish(&stores, "two");
+    publish(&stores, "three");
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -1933,19 +1947,19 @@ async fn surface_ws_subscribe_resume_hole_exceeds_ring_gaps() {
 #[tokio::test]
 async fn surface_ws_subscribe_resume_wrong_epoch_gaps() {
     let db = db::init_db_memory();
-    let SurfaceTestHarness { state, bus, .. } = subscribe_harness(&db, 4);
+    let SurfaceTestHarness { state, stores, .. } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
-    publish(&bus, "one");
-    publish(&bus, "two");
-    let epoch = bus.epoch();
+    publish(&stores, "one");
+    publish(&stores, "two");
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
     let mut ws = surface_ws_open(&ws_url, &token).await;
     consume_welcome(&mut ws).await;
 
-    // A resume epoch that doesn't match the bus (e.g. a pre-restart token) →
-    // Gap(EpochChanged) with a full-ring replay. Deliveries carry the live bus
+    // A resume epoch that doesn't match the store (e.g. a pre-restart token) →
+    // Gap(EpochChanged) with a full-ring replay. Deliveries carry the live
     // epoch, not the stale resume epoch.
     ws.send(subscribe_frame(
         EPH_ADDR,
@@ -2243,9 +2257,11 @@ async fn durable_publish_state(
     surface_policies.insert("deskbar".to_string(), deskbar_policy);
     let surfaces = vec![deskbar_pub(publish_burst, 1)];
 
+    let eph = ephemeral_channel_entry(EPH_NAME, 0);
+    let stores = fixture_stores(vec![eph.clone()]);
     let messenger = Messenger::new(
         db.clone(),
-        Arc::new(MessagingDirectory::with_entries(vec![entry])),
+        Arc::new(MessagingDirectory::with_entries(vec![entry, eph])),
         Arc::from(TEST_ORIGIN),
         Arc::new(indexmap::IndexMap::new()),
         Arc::new(brenn_lib::messaging::query::NoopWakeRouter)
@@ -2255,12 +2271,11 @@ async fn durable_publish_state(
     .with_subscriber_registrations(brenn_lib::messaging::testutils::surface_registrations(
         surface_policies,
     ))
-    .with_surface_send_budgets(budget_principals(&surfaces));
+    .with_surface_send_budgets(budget_principals(&surfaces))
+    .with_ring_stores(Arc::clone(&stores));
 
-    let bus = fixture_bus(vec![ephemeral_channel_entry(EPH_NAME, 0)]);
     state.surfaces = Arc::new(build_surface_runtimes(
         surfaces,
-        bus,
         Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
@@ -2313,9 +2328,11 @@ async fn error_report_publish_state(db: &db::Db) -> (AppState, Uuid) {
     surface_policies.insert("deskbar".to_string(), deskbar_policy);
     let surfaces = vec![deskbar_pub(60, 1)];
 
+    let eph = ephemeral_channel_entry(EPH_NAME, 0);
+    let stores = fixture_stores(vec![eph.clone()]);
     let messenger = Messenger::new(
         db.clone(),
-        Arc::new(MessagingDirectory::with_entries(vec![entry])),
+        Arc::new(MessagingDirectory::with_entries(vec![entry, eph])),
         Arc::from(TEST_ORIGIN),
         Arc::new(indexmap::IndexMap::new()),
         Arc::new(brenn_lib::messaging::query::NoopWakeRouter)
@@ -2325,12 +2342,11 @@ async fn error_report_publish_state(db: &db::Db) -> (AppState, Uuid) {
     .with_subscriber_registrations(brenn_lib::messaging::testutils::surface_registrations(
         surface_policies,
     ))
-    .with_surface_send_budgets(budget_principals(&surfaces));
+    .with_surface_send_budgets(budget_principals(&surfaces))
+    .with_ring_stores(Arc::clone(&stores));
 
-    let bus = fixture_bus(vec![ephemeral_channel_entry(EPH_NAME, 0)]);
     state.surfaces = Arc::new(build_surface_runtimes(
         surfaces,
-        bus,
         Some(messenger),
         TEST_MAX_BODY_BYTES,
         Some(("brenn:surface-errors".to_string(), LogLevel::Warn)),
@@ -2524,10 +2540,13 @@ fn publish_result_outcome(frame: ServerFrame, correlation: Option<u64>) -> Publi
 async fn surface_ws_publish_ok_delivers_to_sibling() {
     let db = db::init_db_memory();
     let SurfaceTestHarness {
-        state, alerts, bus, ..
+        state,
+        alerts,
+        stores,
+        ..
     } = publish_state(&db, 60, 1);
     let (token, _) = setup_authenticated_user(&db).await;
-    let epoch = bus.epoch();
+    let epoch = stores.epoch();
     let (base, _sd) = spawn_test_server(state).await;
 
     let ws_url = http_to_ws_url(&base, &format!("/surface/deskbar/ws?build={TEST_BUILD_ID}"));
@@ -2981,7 +3000,7 @@ async fn durable_rig(
     db: &db::Db,
     resolved: ResolvedSurface,
     channel_entry: ChannelEntry,
-    bus: Arc<EphemeralBus>,
+    nondurable: Vec<ChannelEntry>,
 ) -> (AppState, Arc<Messenger>) {
     {
         let conn = db.lock().await;
@@ -2995,20 +3014,22 @@ async fn durable_rig(
     let surface_policies =
         std::collections::HashMap::from([(resolved.slug.clone(), resolved.policy.clone())]);
     let surfaces = std::slice::from_ref(&resolved);
+    let mut directory_entries = vec![channel_entry];
+    directory_entries.extend(nondurable.iter().cloned());
     let messenger = Messenger::new(
         db.clone(),
-        Arc::new(MessagingDirectory::with_entries(vec![channel_entry])),
+        Arc::new(MessagingDirectory::with_entries(directory_entries)),
         Arc::from(TEST_ORIGIN),
         Arc::new(indexmap::IndexMap::new()),
         router.clone() as Arc<dyn WakeRouter>,
         MessagingGlobalConfig::default(),
     )
-    .with_subscriber_registrations(surface_registrations_all_grains(surface_policies, surfaces));
+    .with_subscriber_registrations(surface_registrations_all_grains(surface_policies, surfaces))
+    .with_ring_stores(fixture_stores(nondurable));
     let mut state = crate::test_support::state::test_state(db);
     state.messenger = Some(messenger.clone());
     state.surfaces = Arc::new(build_surface_runtimes(
         vec![resolved],
-        bus,
         Some(messenger.clone()),
         TEST_MAX_BODY_BYTES,
         None,
@@ -3211,7 +3232,6 @@ async fn durable_pubsub_rig(
     state.messenger = Some(messenger.clone());
     state.surfaces = Arc::new(build_surface_runtimes(
         surfaces,
-        fixture_bus(vec![]),
         Some(messenger.clone()),
         TEST_MAX_BODY_BYTES,
         None,
@@ -3490,7 +3510,7 @@ async fn surface_ws_durable_context_feed_still_replays_the_retained_window_on_re
         &db,
         resolved,
         durable_channel_entry(uuid, Depth::Bounded(2)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let s1 = persist_durable(&messenger, uuid, "r1").await;
@@ -4175,9 +4195,9 @@ async fn assert_no_deliver(ws: &mut SurfaceWs) {
 }
 
 /// Publish one ephemeral message onto `addr` as a distinct sender.
-fn publish_eph(bus: &EphemeralBus, name: &str, addr: &str, body: &str) {
+fn publish_eph(stores: &RingStores, addr: &str, body: &str) {
     let participant = ParticipantId::for_surface("eph-pub");
-    super::test_fixtures::commit_eph(bus, name, addr, &participant, body);
+    super::test_fixtures::commit_eph(stores, addr, &participant, body);
 }
 
 /// Publish-while-detached: three rows park; on attach + `Subscribe` they drain in
@@ -4190,7 +4210,7 @@ async fn surface_ws_durable_parked_rows_drain_in_seq_order_on_subscribe() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (_p1, s1) = park_durable(&messenger, uuid, "one", true).await;
@@ -4223,7 +4243,7 @@ async fn surface_ws_durable_live_delivery_after_subscribe_no_duplicate() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -4258,7 +4278,7 @@ async fn surface_ws_durable_quiet_row_flushed_by_live_delivery_nudge() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -4304,7 +4324,7 @@ async fn surface_ws_durable_resume_exact_continuation() {
         &db,
         durable_surface(uuid, Depth::Bounded(10), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(10)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let s1 = persist_durable(&messenger, uuid, "r1").await;
@@ -4343,7 +4363,7 @@ async fn surface_ws_durable_fresh_attach_replays_retained_window() {
         &db,
         durable_surface(uuid, Depth::Bounded(2), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(2)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let _s1 = persist_durable(&messenger, uuid, "r1").await;
@@ -4378,7 +4398,7 @@ async fn surface_ws_durable_resume_beyond_window_gaps_and_replays_newest() {
         &db,
         durable_surface(uuid, Depth::Bounded(2), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(2)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let s1 = persist_durable(&messenger, uuid, "r1").await;
@@ -4421,7 +4441,7 @@ async fn surface_ws_durable_resume_survives_server_restart() {
         &db,
         durable_surface(uuid, Depth::Bounded(10), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(10)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (_p1, s1) = park_durable(&messenger1, uuid, "a", true).await;
@@ -4448,7 +4468,7 @@ async fn surface_ws_durable_resume_survives_server_restart() {
         &db,
         durable_surface(uuid, Depth::Bounded(10), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(10)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (base2, _sd2) = spawn_test_server(state2).await;
@@ -4478,7 +4498,7 @@ async fn surface_ws_durable_multi_session_fanout_and_backlog_once() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (_pb, sb) = park_durable(&messenger, uuid, "backlog", true).await;
@@ -4569,7 +4589,7 @@ async fn below_water_rig_at(
         &db,
         durable_surface(uuid, retain_depth, WakeMin::Normal, true, None),
         below_water_channel_entry(uuid, retain_depth),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (p1, s1) = match release_after {
@@ -4643,7 +4663,7 @@ async fn restart_rig(rig: BelowWaterRig, uuid: Uuid, retain_depth: Depth) -> Bel
         &db,
         durable_surface(uuid, retain_depth, WakeMin::Normal, true, None),
         below_water_channel_entry(uuid, retain_depth),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (base, sd) = spawn_test_server(state).await;
@@ -5219,14 +5239,14 @@ async fn surface_ws_durable_and_ephemeral_on_one_session() {
     let db = db::init_db_memory();
     let uuid = Uuid::new_v4();
     let eph = "ticker";
-    let bus = fixture_bus(vec![ephemeral_channel_entry(eph, 0)]);
     let (state, messenger) = durable_rig(
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, Some(eph)),
         durable_channel_entry(uuid, Depth::Unbounded),
-        bus.clone(),
+        vec![ephemeral_channel_entry(eph, 0)],
     )
     .await;
+    let stores = Arc::clone(messenger.ring_stores());
 
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
@@ -5256,7 +5276,7 @@ async fn surface_ws_durable_and_ephemeral_on_one_session() {
     // unspecified, and one cursor shape serves both, so the body names the class).
     let (_p, seq) = park_durable(&messenger, uuid, "dur", true).await;
     dispatch_pending(&messenger).await;
-    publish_eph(&bus, eph, "ephemeral:ticker", "eph");
+    publish_eph(&stores, "ephemeral:ticker", "eph");
 
     let mut saw_durable = false;
     let mut saw_ephemeral = false;
@@ -5289,7 +5309,7 @@ async fn surface_ws_durable_floor_denied_retires_without_delivery() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, false, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (p1, _s1) = park_durable(&messenger, uuid, "denied-1", true).await;
@@ -5334,7 +5354,7 @@ async fn surface_ws_durable_unsubscribe_then_resubscribe_delivers_fresh_backlog_
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -5387,7 +5407,7 @@ async fn surface_ws_durable_drain_skips_already_replayed_seq() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -5458,7 +5478,7 @@ async fn surface_ws_durable_live_arm_skips_already_replayed_seq() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -5529,7 +5549,7 @@ async fn surface_ws_durable_resubscribe_replay_skips_already_replayed_seq() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
 
@@ -5582,7 +5602,7 @@ async fn surface_ws_durable_subscribe_foreign_epoch_resume_gaps() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (_p, s) = park_durable(&messenger, uuid, "retained", true).await;
@@ -5615,7 +5635,7 @@ async fn surface_ws_durable_subscribe_duplicate_is_violation() {
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     let (token, _) = setup_authenticated_user(&db).await;
@@ -5704,9 +5724,12 @@ async fn geometry_status_rig(db: &db::Db) -> GeoStatusRig {
     surface_policies.insert("deskbar".to_string(), deskbar_policy);
     let surfaces = vec![deskbar_pub(60, 60)];
 
+    let eph = ephemeral_channel_entry(EPH_NAME, 0);
+    let mut directory_entries = entries;
+    directory_entries.push(eph.clone());
     let messenger = Messenger::new(
         db.clone(),
-        Arc::new(MessagingDirectory::with_entries(entries)),
+        Arc::new(MessagingDirectory::with_entries(directory_entries)),
         Arc::from(TEST_ORIGIN),
         Arc::new(indexmap::IndexMap::new()),
         Arc::new(brenn_lib::messaging::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
@@ -5715,12 +5738,11 @@ async fn geometry_status_rig(db: &db::Db) -> GeoStatusRig {
     .with_subscriber_registrations(brenn_lib::messaging::testutils::surface_registrations(
         surface_policies,
     ))
-    .with_surface_send_budgets(budget_principals(&surfaces));
+    .with_surface_send_budgets(budget_principals(&surfaces))
+    .with_ring_stores(fixture_stores(vec![eph]));
 
-    let bus = fixture_bus(vec![ephemeral_channel_entry(EPH_NAME, 0)]);
     state.surfaces = Arc::new(build_surface_runtimes(
         surfaces,
-        bus,
         Some(messenger),
         TEST_MAX_BODY_BYTES,
         None,
@@ -6263,7 +6285,7 @@ async fn surface_ws_confirm_set_past_the_soft_cap_asks_the_client_to_re_anchor()
         &db,
         durable_surface(uuid, Depth::Bounded(10), WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Bounded(10)),
-        fixture_bus(vec![]),
+        vec![],
     )
     .await;
     // One parked row per below-water send, one more than the soft cap admits.

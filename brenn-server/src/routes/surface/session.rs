@@ -12,7 +12,7 @@
 //! projection lands) whose live deliveries flow through a `StreamMap` over
 //! `SubscriptionStream`. `Publish` resolves `(instance, port)` to a bound
 //! output and publishes behind the per-connection rate bucket — an ephemeral
-//! output onto the `EphemeralBus`, a durable output through
+//! output onto its channel's ring store, a durable output through
 //! `Messenger::publish_from_surface` (oversized bodies answer `BodyTooLarge`).
 //! `Unsubscribe` removes an active subscription (fire-and-
 //! forget, no ack); unsubscribing a channel with no active subscription is a
@@ -288,7 +288,7 @@ async fn session_loop(params: SurfaceSessionParams) {
                     } else {
                         0
                     };
-                    let epoch = ctx.runtime.bus.epoch();
+                    let epoch = ctx.runtime.messenger().ring_epoch();
                     let ring_seq = item.delivery.seq;
                     let mut targets = vec![mint_target(
                         &mut spans,
@@ -480,7 +480,7 @@ async fn session_loop(params: SurfaceSessionParams) {
     if remaining_sessions == 0 {
         let description = &ctx.runtime.description;
         let session = ctx.session_id.simple().to_string();
-        let epoch = ctx.runtime.bus.epoch();
+        let epoch = ctx.runtime.messenger().ring_epoch();
         let body = telemetry::disconnected_body(
             &slug,
             Some(&session),
@@ -1503,7 +1503,13 @@ async fn handle_status(
         return FrameOutcome::Continue;
     }
     let session = ctx.session_id.simple().to_string();
-    let body = telemetry::status_body(slug, &session, ctx.runtime.bus.epoch(), health, report);
+    let body = telemetry::status_body(
+        slug,
+        &session,
+        ctx.runtime.messenger().ring_epoch(),
+        health,
+        report,
+    );
     publish_platform_telemetry(ctx, &description.status_channel, &body, "status").await
 }
 
@@ -1711,8 +1717,8 @@ async fn handle_subscribe(
         // (`SurfaceRuntime::build`), so a client naming a local channel was
         // already killed by the unbound-channel violation above. Broken boot
         // invariant: die naming the real bug rather than falling into the
-        // ephemeral arm, whose `EphemeralBus rejected bound channel` panic would
-        // misdiagnose it as missing boot ACL coverage.
+        // ephemeral arm, whose rejected-bound-channel panic would misdiagnose it
+        // as missing boot ACL coverage.
         DeliveryClass::Local => panic!(
             "broken boot invariant: surface {slug} resolved a local: channel {} into the wire \
              subscription map; page-local channels are never subscribed over the wire",
@@ -1746,10 +1752,10 @@ async fn handle_subscribe(
         },
     };
 
-    let subscription = match runtime.bus.subscribe(
+    let subscription = match runtime.messenger().attach_live(
         // The subscribing principal, at the grain it subscribed: an ephemeral
         // subscription opens no push window and keeps no cursor, so nothing here
-        // is keyed by it — but the bus's ACL check and its own attribution
+        // is keyed by it — but the attach's ACL check and its own attribution
         // should name the principal that actually asked, not the page it rode in
         // on.
         sub.participant(slug),
@@ -1763,13 +1769,13 @@ async fn handle_subscribe(
         // invariant, not attacker-reachable (the only client influence — an
         // unbound channel name — was already killed as a violation above).
         Err(err) => panic!(
-            "surface {slug}: EphemeralBus rejected bound channel {}: {err:?} — boot validation \
+            "surface {slug}: live attach rejected bound channel {}: {err:?} — boot validation \
              guarantees every bound channel exists and is policy-covered",
             sub.channel
         ),
     };
 
-    // A matching-epoch resume seq the bus never assigned is impossible for an
+    // A matching-epoch resume seq the store never assigned is impossible for an
     // honest client: escalate to a violation, sending nothing first.
     if let Replay::Gap(BusGapReason::ResumeAhead) = subscription.decision {
         return FrameOutcome::Violation(format!(
@@ -1791,7 +1797,7 @@ async fn handle_subscribe(
         }
     };
 
-    let epoch = runtime.bus.epoch();
+    let epoch = runtime.messenger().ring_epoch();
     let replay_count = subscription.replay.len() as u32;
 
     // Reset the span before the SubscribeResult so the replay rows mint seqs
@@ -2304,7 +2310,7 @@ async fn drain_durable_channel(
 /// the Nth reject on one connection escalates to a violation and kills).
 /// Otherwise the connection bucket
 /// gates the publish; on grant the message routes by delivery class — an
-/// `Ephemeral` output onto the `EphemeralBus`, a `Durable` (`brenn:`) output
+/// `Ephemeral` output onto its channel's ring store, a `Durable` (`brenn:`) output
 /// through `Messenger::publish_from_surface`. Both classes flow through the same
 /// body-cap and connection-bucket gates; class no longer precedes them.
 ///
@@ -2856,12 +2862,12 @@ struct EphemeralBatchPublish<'a> {
 
 /// Apply one ephemeral entry of an admitted `PublishBatch`.
 ///
-/// Routes through the bus's **prepaid** entry point, which never consults the
+/// Routes through the **prepaid** entry point, which never consults the
 /// per-sender wall-clock gate: the batch already paid, whole, at step 4, and the
 /// client has been promised `Ok` for all of it. A second, independently-keyed
 /// bucket metering per entry after admission could only lose a wide flush's tail
 /// under an answer that said it landed. Ad-hoc (gesture) ephemeral publishes
-/// still route through `EphemeralBus::publish` and its gate — that is where the
+/// still route through the publish ladder and its gate — that is where the
 /// wall-clock tier belongs.
 ///
 /// The prepaid entry point panics rather than returning: every client-reachable
@@ -2881,7 +2887,7 @@ fn publish_batch_ephemeral(
 ) {
     let runtime = &ctx.runtime;
     let address = publish.out.address.as_str();
-    let appended = runtime.bus.publish_prepaid(
+    let appended = messenger.publish_prepaid(
         &runtime.participant,
         &runtime.policy,
         address,
@@ -3100,9 +3106,9 @@ pub struct DeliveryItem {
 
 /// A single ephemeral subscription rendered as a stream of wire-ready deliveries.
 ///
-/// Folds the bus event stream so a `Dropped(n)` overflow signal is never yielded
+/// Folds the live event stream so a `Dropped(n)` overflow signal is never yielded
 /// alone: its count accumulates into the `dropped` field of the next delivery.
-/// A bus `Dropped(n)` is emitted only on broadcast lag — which means the ring is
+/// A `Dropped(n)` is emitted only on fan-out lag — which means the ring is
 /// full, so a delivery is immediately available behind it — so the pending count
 /// lives for one poll. If the subscription tears down while a count is pending,
 /// that count dies with it, which is correct: the client no longer holds the
@@ -3113,7 +3119,7 @@ pub struct SubscriptionStream {
     /// yielded. Held so a co-availability check never consumes a delivery it
     /// declines to coalesce.
     head: Option<DeliveryItem>,
-    /// Set once `inner` has yielded its terminating `None` (the bus dropped at
+    /// Set once `inner` has yielded its terminating `None` (the store dropped at
     /// shutdown). `inner` is an `unfold`, which panics if polled after it
     /// returns `None`, so once seen the terminator is remembered and `inner` is
     /// never polled again — `head_now`, which polls off the `StreamMap`'s real
@@ -3179,15 +3185,15 @@ impl Stream for SubscriptionStream {
     }
 }
 
-/// Drive an `EphemeralReceiver` as a stream of raw bus events, ending when the
-/// bus is dropped at shutdown.
+/// Drive an `EphemeralReceiver` as a stream of raw live events, ending when the
+/// store's fan-out closes at shutdown.
 fn receiver_events(receiver: EphemeralReceiver) -> impl Stream<Item = EphemeralEvent> + Send {
     stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|event| (event, receiver))
     })
 }
 
-/// Fold raw bus events into wire-ready `DeliveryItem`s: accumulate `Dropped(n)`
+/// Fold raw live events into wire-ready `DeliveryItem`s: accumulate `Dropped(n)`
 /// counts into a pending total and attach it to the next `Delivery`.
 fn delivery_stream(
     events: impl Stream<Item = EphemeralEvent> + Send + 'static,
@@ -3218,11 +3224,15 @@ mod tests {
     use brenn_lib::access::{AppCapability, AppPolicy};
     use brenn_lib::messaging::config::Depth;
     use brenn_lib::messaging::store::RingStores;
+    use brenn_lib::messaging::store::ring::RING_FAN_OUT_CAPACITY;
     use brenn_lib::messaging::testutils::ephemeral_channel_entry;
-    use brenn_lib::messaging::{EphemeralBus, EphemeralEvent, ParticipantId, Urgency};
+    use brenn_lib::messaging::{
+        EphemeralEvent, MessagingDirectory, MessagingGlobalConfig, ParticipantId, Urgency,
+        WakeRouter,
+    };
 
     use super::super::test_fixtures::{
-        TEST_MAX_BODY_BYTES, TEST_ORIGIN, durable_resume, durable_resume_at, fixture_bus,
+        TEST_MAX_BODY_BYTES, TEST_ORIGIN, durable_resume, durable_resume_at,
     };
     use super::*;
 
@@ -3231,12 +3241,22 @@ mod tests {
     /// key on (the scheme prefix is stripped before matching).
     const CHANNEL_NAME: &str = "protobar";
 
-    fn bus(retain_depth: u64) -> Arc<EphemeralBus> {
-        EphemeralBus::new(
-            &RingStores::build(&[ephemeral_channel_entry("protobar", retain_depth)]),
+    /// A `Messenger` over one `ephemeral:` channel — everything a live attach
+    /// needs and nothing else.
+    fn ring_messenger(retain_depth: u64, fan_out_capacity: u32) -> Arc<Messenger> {
+        let entry = ephemeral_channel_entry(CHANNEL_NAME, retain_depth);
+        Messenger::new(
+            brenn_lib::db::init_db_memory(),
+            Arc::new(MessagingDirectory::with_entries(vec![entry.clone()])),
             Arc::from("test-source"),
-            1024,
+            Arc::new(indexmap::IndexMap::new()),
+            Arc::new(brenn_lib::messaging::query::NoopWakeRouter) as Arc<dyn WakeRouter>,
+            MessagingGlobalConfig::default(),
         )
+        .with_ring_stores(Arc::new(RingStores::build_with_fan_out_capacity(
+            &[entry],
+            fan_out_capacity,
+        )))
     }
 
     fn subscriber_policy() -> Arc<AppPolicy> {
@@ -3246,12 +3266,11 @@ mod tests {
         Arc::new(p)
     }
 
-    fn publish_n(bus: &EphemeralBus, n: usize) {
+    fn publish_n(messenger: &Messenger, n: usize) {
         let sender = ParticipantId::for_surface("deskbar");
         for _ in 0..n {
             crate::routes::surface::test_fixtures::commit_eph(
-                bus,
-                CHANNEL_NAME,
+                messenger.ring_stores(),
                 CHANNEL,
                 &sender,
                 "hi",
@@ -3259,23 +3278,23 @@ mod tests {
         }
     }
 
-    fn stream_for(bus: &EphemeralBus) -> SubscriptionStream {
-        let sub = bus
-            .subscribe(
+    fn stream_for(messenger: &Messenger) -> SubscriptionStream {
+        let sub = messenger
+            .attach_live(
                 ParticipantId::for_surface("deskbar"),
                 subscriber_policy(),
                 CHANNEL,
                 None,
             )
-            .expect("subscribe");
+            .expect("attach");
         SubscriptionStream::new(sub.receiver)
     }
 
     #[tokio::test]
     async fn undropped_deliveries_carry_zero_dropped_in_seq_order() {
-        let bus = bus(8);
-        let mut stream = stream_for(&bus);
-        publish_n(&bus, 3);
+        let messenger = ring_messenger(8, RING_FAN_OUT_CAPACITY);
+        let mut stream = stream_for(&messenger);
+        publish_n(&messenger, 3);
 
         for expected_seq in 1..=3 {
             let item = stream.next().await.expect("delivery");
@@ -3292,16 +3311,9 @@ mod tests {
         const CAPACITY: u32 = 4;
         const OVERSHOOT: u64 = 3;
         let flood = CAPACITY as usize + OVERSHOOT as usize;
-        let bus = EphemeralBus::new(
-            &RingStores::build_with_fan_out_capacity(
-                &[ephemeral_channel_entry("protobar", 0)],
-                CAPACITY,
-            ),
-            Arc::from("test-source"),
-            1024,
-        );
-        let mut stream = stream_for(&bus);
-        publish_n(&bus, flood);
+        let messenger = ring_messenger(0, CAPACITY);
+        let mut stream = stream_for(&messenger);
+        publish_n(&messenger, flood);
 
         let first = stream.next().await.expect("delivery");
         assert_eq!(first.delivery.seq, OVERSHOOT + 1);
@@ -3314,13 +3326,13 @@ mod tests {
 
     #[tokio::test]
     async fn consecutive_drops_accumulate_onto_one_delivery() {
-        // The bus never emits two drops back-to-back (a delivery always sits
-        // behind a lag), so drive the fold directly with synthetic events to pin
-        // the accumulation arithmetic. Reuse a real delivery Arc to avoid
+        // The live stream never emits two drops back-to-back (a delivery always
+        // sits behind a lag), so drive the fold directly with synthetic events to
+        // pin the accumulation arithmetic. Reuse a real delivery Arc to avoid
         // hand-building an envelope.
-        let bus = bus(1);
-        let mut seed = stream_for(&bus);
-        publish_n(&bus, 1);
+        let messenger = ring_messenger(1, RING_FAN_OUT_CAPACITY);
+        let mut seed = stream_for(&messenger);
+        publish_n(&messenger, 1);
         let delivery = seed.next().await.expect("delivery").delivery;
 
         let events = stream::iter(vec![
@@ -3336,16 +3348,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bus_closure_ends_the_stream() {
-        let bus = bus(8);
-        let mut stream = stream_for(&bus);
-        publish_n(&bus, 2);
+    async fn store_teardown_ends_the_stream() {
+        let messenger = ring_messenger(8, RING_FAN_OUT_CAPACITY);
+        let mut stream = stream_for(&messenger);
+        publish_n(&messenger, 2);
 
         assert!(stream.next().await.is_some());
         assert!(stream.next().await.is_some());
 
-        // Dropping the bus closes the broadcast channel: the stream ends.
-        drop(bus);
+        // Dropping the last store handle closes the fan-out: the stream ends.
+        drop(messenger);
         assert!(stream.next().await.is_none());
     }
 
@@ -3382,10 +3394,8 @@ mod tests {
             publish_burst: 60,
             publish_per_sec: 1,
         };
-        let bus = fixture_bus(vec![]);
         let runtime = Arc::new(SurfaceRuntime::build(
             resolved,
-            bus,
             None,
             TEST_MAX_BODY_BYTES,
             crate::test_support::surface::description_params(),
@@ -3671,10 +3681,8 @@ mod tests {
             )
             .policy(policy)
             .build();
-        let bus = fixture_bus(vec![]);
         let runtime = SurfaceRuntime::build(
             resolved,
-            bus,
             Some(messenger),
             TEST_MAX_BODY_BYTES,
             crate::test_support::surface::description_params(),
@@ -3767,10 +3775,8 @@ mod tests {
         let resolved = crate::test_support::surface::SurfaceFixture::new("deskbar", "protobar")
             .policy(policy)
             .build();
-        let bus = fixture_bus(vec![]);
         let mut runtime = SurfaceRuntime::build(
             resolved,
-            bus,
             Some(messenger),
             TEST_MAX_BODY_BYTES,
             crate::test_support::surface::description_params(),
@@ -5115,8 +5121,8 @@ mod tests {
         surface_policies.insert("deskbar".to_string(), policy.clone());
 
         // Boot's shape: the ephemeral channel is a member of the one directory,
-        // its store registry is shared with the bus, and it carries a backend
-        // consumer's registration — the rung a ring eviction escalates against.
+        // its store is the registry's, and it carries a backend consumer's
+        // registration — the rung a ring eviction escalates against.
         let mut eph = ephemeral_channel_entry("batch-eph", 4);
         eph.subscribers.push(SubscriberEntry {
             kind: SubscriberEntryKind::Wasm(BATCH_EPH_CONSUMER.to_string()),
@@ -5126,7 +5132,6 @@ mod tests {
             wake_min: None,
         });
         let ring_stores = Arc::new(RingStores::build(std::slice::from_ref(&eph)));
-        let bus = EphemeralBus::new(&ring_stores, Arc::from(TEST_ORIGIN), TEST_MAX_BODY_BYTES);
 
         let messenger = Messenger::new(
             db.clone(),
@@ -5153,8 +5158,7 @@ mod tests {
             .build();
         let runtime = SurfaceRuntime::build(
             resolved,
-            bus,
-            Some(messenger),
+            Some(Arc::clone(&messenger)),
             TEST_MAX_BODY_BYTES,
             crate::test_support::surface::description_params(),
         );
@@ -5196,8 +5200,8 @@ mod tests {
 
         let mut sub = ctx
             .runtime
-            .bus
-            .subscribe(
+            .messenger()
+            .attach_live(
                 ctx.runtime.participant.clone(),
                 ctx.runtime.policy.clone(),
                 "ephemeral:batch-eph",
@@ -5379,8 +5383,8 @@ mod tests {
 
         let mut sub = ctx
             .runtime
-            .bus
-            .subscribe(
+            .messenger()
+            .attach_live(
                 ctx.runtime.participant.clone(),
                 ctx.runtime.policy.clone(),
                 "ephemeral:batch-eph",

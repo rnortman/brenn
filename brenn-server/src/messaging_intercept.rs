@@ -3253,12 +3253,7 @@ mod tests {
             },
         );
         let stores = Arc::new(brenn_lib::messaging::store::RingStores::build(&entries));
-        let bus = brenn_lib::messaging::EphemeralBus::new(
-            &stores,
-            Arc::from("test-source"),
-            max_body_bytes,
-        );
-        messenger.with_ring_stores(stores).with_ephemeral_bus(bus)
+        messenger.with_ring_stores(stores)
     }
 
     /// The common fixture: `testapp` holds the grant, generous body limit.

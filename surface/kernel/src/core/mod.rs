@@ -2647,8 +2647,8 @@ impl ClientCore {
 
     /// Route a publish on a `local:` channel: mint the envelope, assign the
     /// position, retain, and fan out — the page-local twin of what the server's
-    /// `EphemeralBus` does for `ephemeral:`, and the reason a `local:` publish
-    /// never touches the wire.
+    /// ring store does for `ephemeral:`, and the reason a `local:` publish never
+    /// touches the wire.
     ///
     /// Seq assignment, ring append, and fan-out are one synchronous step with no
     /// await between them, so the ring and the delivered order can never diverge

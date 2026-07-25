@@ -1,7 +1,7 @@
 //! The per-subscriber cursor: one subscriber's delivery obligation against a
 //! shared retained ring.
 
-use crate::ring::RetainedRing;
+use crate::ring::{Retained, RetainedRing};
 
 /// What a cursor take produced: the messages owed to this subscriber now, and
 /// how many owed messages were retired without delivery since the previous take.
@@ -14,6 +14,25 @@ pub struct Take<M> {
     /// message body: a skipped body stays readable in the ring for as long as
     /// the ring's depth covers it.
     pub dropped: u64,
+}
+
+/// What a subscriber is owed right now, read without moving its position.
+///
+/// The messages carry their sequence numbers because a consumer that settles
+/// later must name what it accepted: the position only moves when
+/// [`SubscriberCursor::settle`] is told how far delivery actually got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peek<M> {
+    /// Owed messages, oldest first, at most `push_depth` of them.
+    pub messages: Vec<Retained<M>>,
+    /// Owed retained messages older than `messages` — the ones the push-depth
+    /// window leaves behind. Nothing is charged for them until the window is
+    /// settled past them.
+    pub clamped: u64,
+    /// The highest owed sequence the ring currently holds, or `None` when
+    /// nothing is owed. Settling through it consumes the whole owed window,
+    /// clamped messages included.
+    pub owed_through: Option<u64>,
 }
 
 /// One subscriber's position on a channel, plus its overflow accounting.
@@ -135,37 +154,87 @@ impl SubscriberCursor {
         charged
     }
 
-    /// Take up to `push_depth` owed messages and report the drop delta.
+    /// What this subscriber is owed, up to `push_depth` messages, without
+    /// moving its position or charging anything.
     ///
-    /// When more than `push_depth` messages are owed, the *newest* ones are
-    /// delivered and the older ones are charged as drops: a subscriber woken
-    /// late can still act on the freshest messages, which is the same
-    /// drop-oldest rule the ring itself follows.
-    pub fn take<M: Clone, Ep: Copy + PartialEq>(&mut self, ring: &RetainedRing<M, Ep>) -> Take<M> {
-        // Whatever this charges is reported here and nowhere else. In a host
-        // that charges evictions as they happen it is always 0; a host that does
-        // not still gets the count, exactly once.
-        let evicted = self.charge_evicted(ring);
-
+    /// For a consumer that must prove delivery before its queue advances: it
+    /// peeks, delivers, and then settles exactly what the far end accepted, so
+    /// a message is never consumed by a delivery attempt that failed. A
+    /// consumer whose read is its own acknowledgement uses
+    /// [`SubscriberCursor::take`] instead, which is this plus a settle of the
+    /// whole owed window.
+    ///
+    /// Messages evicted from under this subscriber are simply absent from the
+    /// window; they are charged when the window is settled, since charging is a
+    /// mutation and this is a read.
+    pub fn peek<M: Clone, Ep: Copy + PartialEq>(&self, ring: &RetainedRing<M, Ep>) -> Peek<M> {
         // `next_owed` is at least 1, and `since` is exclusive, so this is the
         // owed suffix. Only the delivered part of it is ever visited.
         let owed = ring.since(self.next_owed - 1);
         let owed_len = owed.len();
         let depth = usize::try_from(self.push_depth).unwrap_or(usize::MAX);
         let skip = owed_len.saturating_sub(depth);
-        self.dropped = self
-            .dropped
-            .saturating_add(u64::try_from(skip).unwrap_or(u64::MAX));
-
-        let messages: Vec<M> = owed.skip(skip).map(|e| e.message.clone()).collect();
-        if owed_len > 0 {
-            // The owed suffix ends at the ring's newest entry.
-            self.next_owed = ring.newest_seq() + 1;
+        let owed_through = (owed_len > 0).then(|| ring.newest_seq());
+        Peek {
+            messages: owed.skip(skip).cloned().collect(),
+            clamped: u64::try_from(skip).unwrap_or(u64::MAX),
+            owed_through,
         }
+    }
 
+    /// Advance past everything up to and including `through`, of which
+    /// `delivered` messages actually reached the subscriber, and report the
+    /// drop delta.
+    ///
+    /// Everything in the settled span that was not delivered is charged: a
+    /// consumer that accepts a window clamped by `push_depth` is accepting that
+    /// the older owed messages are gone, which is the same drop-oldest rule the
+    /// ring itself follows. Settling through a sequence at or below the current
+    /// position advances nothing — a consumer that accepted nothing keeps its
+    /// obligations.
+    ///
+    /// The return value is the report, exactly as [`SubscriberCursor::take`]'s
+    /// is: whatever it counts is not counted again by a later call.
+    pub fn settle<M: Clone, Ep: Copy + PartialEq>(
+        &mut self,
+        ring: &RetainedRing<M, Ep>,
+        through: u64,
+        delivered: u64,
+    ) -> u64 {
+        // Whatever this charges is reported here and nowhere else. In a host
+        // that charges evictions as they happen it is always 0; a host that does
+        // not still gets the count, exactly once.
+        let evicted = self.charge_evicted(ring);
+        if through >= self.next_owed {
+            let span = through - self.next_owed + 1;
+            self.dropped = self.dropped.saturating_add(span.saturating_sub(delivered));
+            self.next_owed = through + 1;
+        }
         let dropped = evicted + (self.dropped - self.reported);
         self.reported = self.dropped;
-        Take { messages, dropped }
+        dropped
+    }
+
+    /// Take up to `push_depth` owed messages and report the drop delta.
+    ///
+    /// When more than `push_depth` messages are owed, the *newest* ones are
+    /// delivered and the older ones are charged as drops: a subscriber woken
+    /// late can still act on the freshest messages, which is the same
+    /// drop-oldest rule the ring itself follows.
+    ///
+    /// The read *is* the acknowledgement — the position moves past the whole
+    /// owed window whether or not the messages reach their destination.
+    pub fn take<M: Clone, Ep: Copy + PartialEq>(&mut self, ring: &RetainedRing<M, Ep>) -> Take<M> {
+        let peeked = self.peek(ring);
+        let delivered = u64::try_from(peeked.messages.len()).unwrap_or(u64::MAX);
+        // Nothing owed: settle at the current position, which advances nothing
+        // and reports only evictions.
+        let through = peeked.owed_through.unwrap_or(self.next_owed - 1);
+        let dropped = self.settle(ring, through, delivered);
+        Take {
+            messages: peeked.messages.into_iter().map(|e| e.message).collect(),
+            dropped,
+        }
     }
 }
 
@@ -284,6 +353,113 @@ mod tests {
         assert_eq!(take.messages, vec!["e"]);
         assert_eq!(take.dropped, 3, "b, c and d, clamped by push_depth 1");
         assert_eq!(cursor.dropped_total(), 4);
+    }
+
+    #[test]
+    fn peek_reads_the_owed_window_without_moving_the_position() {
+        let ring = ring_of(8, &["a", "b", "c"]);
+        let cursor = SubscriberCursor::at_head(&ring_of(8, &[]), 4);
+        let peeked = cursor.peek(&ring);
+        assert_eq!(
+            peeked
+                .messages
+                .iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(peeked.messages.first().map(|e| e.seq), Some(1));
+        assert_eq!(peeked.clamped, 0);
+        assert_eq!(peeked.owed_through, Some(3));
+        // Nothing moved and nothing was charged: a second peek answers the same.
+        assert_eq!(cursor.peek(&ring), peeked);
+        assert_eq!(cursor.dropped_total(), 0);
+        assert!(cursor.has_deliverable(&ring));
+    }
+
+    #[test]
+    fn peek_reports_what_the_push_depth_window_leaves_behind() {
+        let ring = ring_of(8, &["a", "b", "c", "d"]);
+        let cursor = SubscriberCursor::at_head(&ring_of(8, &[]), 2);
+        let peeked = cursor.peek(&ring);
+        assert_eq!(
+            peeked
+                .messages
+                .iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+        assert_eq!(peeked.clamped, 2, "a and b are older than the window");
+        assert_eq!(peeked.owed_through, Some(4));
+    }
+
+    /// Settling only what was accepted leaves the rest owed, so a delivery that
+    /// got partway through redelivers the remainder rather than losing it.
+    #[test]
+    fn settling_a_prefix_leaves_the_rest_owed_and_charges_nothing() {
+        let ring = ring_of(8, &["a", "b", "c"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(8, &[]), 4);
+        let peeked = cursor.peek(&ring);
+        let accepted = &peeked.messages[..2];
+        let dropped = cursor.settle(&ring, accepted.last().unwrap().seq, 2);
+        assert_eq!(dropped, 0);
+        assert_eq!(cursor.dropped_total(), 0);
+        assert_eq!(
+            cursor
+                .peek(&ring)
+                .messages
+                .iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+    }
+
+    /// Accepting a clamped window is accepting that the older owed messages are
+    /// gone — they are charged when the window is settled past them, not when
+    /// it is read.
+    #[test]
+    fn settling_a_clamped_window_charges_what_it_skipped() {
+        let ring = ring_of(8, &["a", "b", "c", "d"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(8, &[]), 2);
+        let peeked = cursor.peek(&ring);
+        assert_eq!(cursor.dropped_total(), 0, "the read charges nothing");
+        let dropped = cursor.settle(&ring, peeked.owed_through.unwrap(), 2);
+        assert_eq!(dropped, 2);
+        assert_eq!(cursor.dropped_total(), 2);
+        assert!(!cursor.has_deliverable(&ring));
+    }
+
+    #[test]
+    fn a_failed_delivery_settles_nothing_and_keeps_its_obligations() {
+        let ring = ring_of(8, &["a", "b"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(8, &[]), 4);
+        let before = cursor.clone();
+        assert_eq!(cursor.settle(&ring, cursor.next_owed() - 1, 0), 0);
+        assert_eq!(cursor, before);
+        assert!(cursor.has_deliverable(&ring));
+    }
+
+    #[test]
+    fn settle_charges_evictions_that_happened_under_the_subscriber() {
+        let mut ring = ring_of(2, &["a"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(2, &[]), 8);
+        for m in ["b", "c"] {
+            ring.append(m);
+        }
+        // `a` was evicted while owed; the peek simply does not show it.
+        let peeked = cursor.peek(&ring);
+        assert_eq!(
+            peeked
+                .messages
+                .iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
+        assert_eq!(cursor.settle(&ring, peeked.owed_through.unwrap(), 2), 1);
+        assert_eq!(cursor.dropped_total(), 1);
     }
 
     #[test]

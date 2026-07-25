@@ -378,12 +378,12 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
         crate::routes::surface::description::publish_description(messenger, &docs).await;
 
         // Boot disconnected stamps: after the boot-published docs, write a
-        // `disconnected` status snapshot (reason "server restart", the new bus
-        // epoch, empty instances) per configured surface. A durable status
+        // `disconnected` status snapshot (reason "server restart", the new
+        // non-durable incarnation epoch, empty instances) per configured surface. A durable status
         // channel's retained row survives the restart; without this a dead or
         // not-yet-connected wall would read "healthy as of before the restart"
         // until a reader did timestamp math.
-        let epoch = messenger.ephemeral_bus().epoch();
+        let epoch = messenger.ring_epoch();
         crate::routes::surface::telemetry::publish_boot_disconnected_stamps(
             messenger,
             prefix,
@@ -393,10 +393,9 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
         .await;
     }
 
-    // Build the per-surface runtime bundle map, keyed by slug. Each runtime
-    // shares the one process `EphemeralBus`. Any non-empty `[[surface]]` list
-    // forces messaging on (`any_messaging` above), so a `Messenger` — and thus a
-    // bus — exists whenever surfaces do; the `expect` cites that gate.
+    // Build the per-surface runtime bundle map, keyed by slug. Any non-empty
+    // `[[surface]]` list forces messaging on (`any_messaging` above), so a
+    // `Messenger` exists whenever surfaces do; the `expect` cites that gate.
     let surface_runtimes = {
         let surfaces = std::mem::take(&mut messaging_result.surfaces);
         if surfaces.is_empty() {
@@ -412,9 +411,8 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
             );
             let messenger = messaging_result.messenger.as_ref().expect(
                 "[[surface]] blocks configured but no Messenger: the any_messaging gate \
-                 forces messaging on whenever surfaces exist, so a bus must be present",
+                 forces messaging on whenever surfaces exist",
             );
-            let bus = messenger.ephemeral_bus().clone();
             // Reserved error-report port + Welcome floor, wired when an error
             // channel is configured. The floor defaults to `warn`.
             let error_report = config
@@ -429,7 +427,6 @@ pub async fn run_server(config: BrennConfig, config_path: Option<PathBuf>, build
                 });
             crate::routes::surface::build_surface_runtimes(
                 surfaces,
-                bus,
                 Some(messenger.clone()),
                 config.messaging.max_body_bytes,
                 error_report,

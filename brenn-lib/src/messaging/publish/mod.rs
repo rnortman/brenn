@@ -44,20 +44,15 @@ const _: () = assert!(
 /// bounding an attacker.
 pub const SURFACE_SEND_REFILL: Duration = Duration::from_secs(15);
 
-use crate::auth::user::get_user_by_username;
-use crate::conversation::get_or_create_singleton_conversation;
-
 use super::db::{
     self, BudgetDecrement, InsertedMessage, PendingPushInsert, decrement_send_budget,
-    delete_pending_push_by_id, insert_ingress_message, insert_message_with_pushes_in_tx,
+    insert_ingress_message, insert_message_with_pushes_in_tx, refund_send_budget,
 };
 use super::gates::{
     check_body_size, publish_acl_allows, reply_to_visible, resolve_publish_sender, well_formed_name,
 };
-use super::{
-    ChannelScheme, Messenger, ParticipantId, SubscriberEntryKind, Urgency, WakeEconomics, WakeMin,
-    config::{Depth, NoiseLevel},
-};
+use super::store::{PushTarget, eager_wake_for};
+use super::{ChannelScheme, Messenger, ParticipantId, SubscriberEntryKind, Urgency, store};
 use crate::access::AppCapability;
 use crate::obs::security::DenialKind;
 
@@ -771,8 +766,8 @@ impl Messenger {
                 // policy blob to hand-maintain, so the instance-grain registrations
                 // boot installs for the delivery gate carry this same policy.
                 let policy = match self
-                    .subscribers
-                    .get(&SubscriberEntryKind::Surface {
+                    .targets
+                    .registration(&SubscriberEntryKind::Surface {
                         slug: slug.to_string(),
                         instance: None,
                     })
@@ -797,8 +792,8 @@ impl Messenger {
                 // policy lives in the unified `subscribers` registry, the same
                 // authority the delivery-time gate reads via `subscriber_policy`.
                 let policy = match self
-                    .subscribers
-                    .get(&SubscriberEntryKind::System(component.to_string()))
+                    .targets
+                    .registration(&SubscriberEntryKind::System(component.to_string()))
                     .map(|r| r.policy.as_ref())
                     .filter(|p| p.has_grant(grant))
                 {
@@ -951,420 +946,159 @@ impl Messenger {
         //     clock reads is how a message ends up claimed but unpositioned.
         let deliver_after = deliver_after.filter(|da| *da > Utc::now());
 
-        // 5. Commit into the channel's retention, chosen by capability. A
-        //    non-durable channel's messages live in its in-memory ring: no DB
-        //    row, no push rows, no context feed (its subscribers read the ring
-        //    directly). The per-conversation send budget still applies — it
-        //    bounds what a conversation sends, not where the bytes land.
-        if !capabilities.durable {
-            let remaining_budget = match origin {
-                PublishOrigin::Conversation { id } => {
-                    let budget = conversation_send_budget.expect(
-                        "Conversation origin requires a send budget — only App principals \
-                         produce Conversation-origin publishes",
-                    );
-                    let conn = self.db.lock().await;
-                    match decrement_send_budget(&conn, id, budget) {
-                        BudgetDecrement::Ok { remaining } => Some(remaining),
-                        BudgetDecrement::Exhausted => return PublishResult::BudgetExhausted,
-                    }
+        // 5. Per-conversation send budget. It bounds what a conversation sends,
+        //    not where the bytes land, so every scheme draws on it. The
+        //    `UPDATE ... WHERE remaining > 0` row count is the authoritative
+        //    gate; a `System` origin has no budget and touches no row at all
+        //    (no INSERT, no FK exposure).
+        let remaining_budget = match origin {
+            PublishOrigin::Conversation { id } => {
+                let budget = conversation_send_budget.expect(
+                    "Conversation origin requires a send budget — only App principals \
+                     produce Conversation-origin publishes",
+                );
+                let conn = self.db.lock().await;
+                match decrement_send_budget(&conn, id, budget) {
+                    BudgetDecrement::Ok { remaining } => Some(remaining),
+                    BudgetDecrement::Exhausted => return PublishResult::BudgetExhausted,
                 }
-                PublishOrigin::System => None,
-            };
-            // A released message carries no `deliver_after`, matching the durable
-            // row whose column is cleared at release: subscribers see the same
-            // metadata whichever producer path parked it. The release time lives
-            // in the ring's deferred set, not on the envelope.
-            let envelope = brenn_envelope::MessageEnvelope {
-                message_id: Uuid::new_v4(),
-                source: self.source.as_ref().into(),
-                channel: channel.address.clone(),
-                sender: sender.into(),
-                publish_ts: Utc::now(),
-                body: body.to_string(),
-                reply_to: None,
-                delivery_deadline: None,
-                deliver_after: None,
-                urgency,
-                envelope_type: scheme,
-            };
-            let message_id = envelope.message_id;
-            if let Err(brenn_queue::QuotaExceeded { cap }) =
-                self.commit_nondurable(&channel, envelope, deliver_after)
-            {
-                return PublishResult::DeferredQuotaExceeded { cap };
             }
-            self.dispatch_kick();
-            return PublishResult::Ok {
-                message_id,
-                address: channel.address.clone(),
-                remaining_budget,
-            };
-        }
-
-        // 5d. DB work: budget decrement (creates row if needed) + resolve push
-        //    targets + insert message + insert pending pushes + push-window
-        //    retirement, all in a single lock scope. A single SQLite mutex
-        //    serializes concurrent publishers; the `UPDATE ... WHERE remaining > 0`
-        //    row count is the authoritative gate. The budget decrement applies
-        //    only to a `Conversation` origin; a `System` origin has no send
-        //    budget and skips the row entirely (no INSERT, no FK exposure).
-        let publish_ts_ns = db::utc_to_ns(Utc::now());
-        let (message, remaining_budget, context_targets) = {
-            let conn = self.db.lock().await;
-            let remaining = match origin {
-                PublishOrigin::Conversation { id } => {
-                    let budget = conversation_send_budget.expect(
-                        "Conversation origin requires a send budget — only App principals \
-                         produce Conversation-origin publishes",
-                    );
-                    match decrement_send_budget(&conn, id, budget) {
-                        BudgetDecrement::Ok { remaining } => Some(remaining),
-                        BudgetDecrement::Exhausted => return PublishResult::BudgetExhausted,
-                    }
-                }
-                PublishOrigin::System => None,
-            };
-            // Resolution must happen under the same lock as the insert to avoid a TOCTOU
-            // window (a channel may gain subscribers between resolution and insert).
-            let push_targets =
-                self.resolve_push_targets(&conn, &channel.address, channel.subscribers.as_slice());
-            let context_targets =
-                self.resolve_context_targets(&channel.address, channel.subscribers.as_slice());
-            let tx = conn
-                .unchecked_transaction()
-                .expect("messaging: begin publish tx");
-            let (inserted, plan) = self.insert_pushes(
-                &tx,
-                &channel,
-                &push_targets,
-                ChannelScheme::Brenn,
-                self.source.as_ref(),
-                sender,
-                body,
-                urgency,
-                publish_ts_ns,
-                reply_to_uuid,
-                deliver_after,
-                delivery_deadline,
-            );
-            tx.commit().expect("messaging: commit publish tx");
-            self.retire_windows(&conn, &plan);
-            (inserted, remaining, context_targets)
+            PublishOrigin::System => None,
         };
 
-        // Durable depth-0 context feed: hand the committed envelope to attached
-        // fold-0 surface subscriptions as a row-less live delivery (design §6).
-        // After the lock is released — nothing owed to a disconnected session.
+        let publish_ts_ns = db::utc_to_ns(Utc::now());
+
+        // 6. Commit into the channel's retention through its store. One fork for
+        //    every scheme — whether the bytes land in a table or a ring, and
+        //    whether the deferred set is rows or a map, is the store's business
+        //    and no caller's. The deferred cap is the store's too, so a durable
+        //    schedule is refused at the same channel-wide bound a ring one is.
+        let store = self.store_for(&channel);
+        let message = store::NewMessage {
+            source: self.source.as_ref().to_owned(),
+            sender: sender.to_owned(),
+            body: body.to_string(),
+            urgency,
+            envelope_type: scheme,
+            reply_to_uuid,
+            delivery_deadline,
+            publish_ts_ns,
+        };
+        let (message_id, retained_seq) = match deliver_after {
+            Some(release_at) => match store.park(message, release_at).await {
+                Ok(parked) => (parked.message_uuid, None),
+                Err(brenn_queue::QuotaExceeded { cap }) => {
+                    // The cap is only knowable at the park, after the budget
+                    // draw: a sender retrying against a full deferred set must
+                    // not drain its budget without landing a message.
+                    if let PublishOrigin::Conversation { id } = origin {
+                        let budget = conversation_send_budget
+                            .expect("Conversation origin requires a send budget");
+                        let conn = self.db.lock().await;
+                        refund_send_budget(&conn, id, budget);
+                    }
+                    return PublishResult::DeferredQuotaExceeded { cap };
+                }
+            },
+            None => {
+                let outcome = store.append(message).await;
+                self.enact_overflow_events(&channel, store.as_ref(), &outcome.overflow);
+                (
+                    outcome.committed.message_uuid,
+                    Some(outcome.committed.seq.0),
+                )
+            }
+        };
+
+        // 7. Durable depth-0 context feed: hand the committed envelope to attached
+        //    fold-0 surface subscriptions as a row-less live delivery. After the
+        //    commit — nothing is owed to a disconnected session.
         //
-        // A parked row is not fed: the feed is the wire analogue of publish-time
-        // delivery for a message that entered retention, and a parked message is
-        // not observable to any subscriber, replay, query, or depth-0 feed before
-        // its release. Holding no retention position is exactly that state, so the
-        // assigned sequence is the condition — and the position the fed row's wire
-        // cursor is minted from. The fold-0 subscriber is owed nothing now; its
-        // retained window covers the row at the next attach.
-        if let Some(retained_seq) = message.retained_seq
-            && !context_targets.is_empty()
-            && self
-                .router
-                .any_context_session_attached(&channel.address, &context_targets)
+        //    A parked message is not fed: the feed is the wire analogue of
+        //    publish-time delivery for a message that entered retention, and a
+        //    parked message is not observable to any subscriber, replay, query, or
+        //    depth-0 feed before its release. Holding no retention position is
+        //    exactly that state, so the assigned position is the condition — and
+        //    it is what the fed row's wire cursor is minted from. The fold-0
+        //    subscriber is owed nothing now; its retained window covers the
+        //    message at the next attach.
+        //
+        //    The targets are resolved here, under that condition, rather than
+        //    before the commit: a parked publish would only walk the subscriber
+        //    list to discard the answer. The feed is the caller's, not the
+        //    store's — a ring-backed channel's live subscribers are served by the
+        //    store's own fan-out, so a non-durable publish resolves none. The
+        //    delivery records themselves are the store's business: it names its
+        //    own targets at commit.
+        if let Some(retained_seq) = retained_seq
+            && capabilities.durable
         {
-            let envelope = context_feed_envelope(
-                message.uuid,
-                self.source.as_ref().to_owned(),
-                channel.address.clone(),
-                sender.to_owned(),
-                publish_ts_ns,
-                body.to_owned(),
-                reply_to.map(|s| s.to_owned()),
-                delivery_deadline,
-                deliver_after,
-                urgency,
-            );
-            self.fan_out_context_feed(&context_targets, &envelope, retained_seq)
+            let context_targets =
+                self.resolve_context_targets(&channel.address, channel.subscribers.as_slice());
+            if !context_targets.is_empty()
+                && self
+                    .router
+                    .any_context_session_attached(&channel.address, &context_targets)
+            {
+                let envelope = context_feed_envelope(
+                    message_id,
+                    self.source.as_ref().to_owned(),
+                    channel.address.clone(),
+                    sender.to_owned(),
+                    publish_ts_ns,
+                    body.to_owned(),
+                    reply_to.map(|s| s.to_owned()),
+                    delivery_deadline,
+                    deliver_after,
+                    urgency,
+                );
+                self.fan_out_context_feed(
+                    &context_targets,
+                    &envelope,
+                    i64::try_from(retained_seq)
+                        .expect("messaging: retention position out of range"),
+                )
                 .await;
+            }
         }
 
-        // 7. Kick background tasks if we inserted suppressed or
-        //    deadline-bearing rows.
-        if deliver_after.is_some() {
-            self.dispatch_kick();
-        }
-        if delivery_deadline.is_some() {
-            self.dispatch_kick();
-        }
-
-        // 8. Signal the background dispatcher. All dispatch is off-stack (R1).
+        // 8. Signal the background dispatcher. All dispatch is off-stack (R1) —
+        //    a parked message's release, a deadline sweep, and an immediate
+        //    delivery all wake the same loop.
         self.dispatch_kick();
 
         PublishResult::Ok {
-            message_id: message.uuid,
+            message_id,
             address: channel.address.clone(),
             remaining_budget,
         }
     }
 
-    /// Resolve push targets for an outbound publish: per-subscriber, find
-    /// the (singleton-app, allowed_user) → conversation_id mapping that
-    /// the dispatcher will inject into. Also resolves the noise level for
-    /// each subscriber from `SubscriberEntry.noise`.
+    /// Resolve push targets for an outbound publish — the delivery records a
+    /// durable commit writes, one per subscriber owed the message.
     ///
-    /// Accepts a caller-held `&Connection` so resolution and the subsequent
-    /// insert happen under the same lock acquisition — avoiding a TOCTOU window
-    /// where a channel could gain subscribers between resolution and insert.
-    ///
-    /// `channel_address` is the channel's stored address (`mqtt:`/`brenn:`/
-    /// `webhook:`); it backs the **delivery-time ACL gate** (design §2.2,
-    /// "Enforcement point A"). Every `App`/`Wasm` subscriber — regardless of how
-    /// the subscription was created — is re-authorized against its current
-    /// `AppPolicy` via `subscriber_policy` + `allows_channel_access`. A subscriber whose
-    /// policy no longer covers the channel (ACL removed, transport grant gone, or —
-    /// a wiring bug — no policy at all) is **skipped**: it is not pushed and not
-    /// persisted as a pending push, with a `warn` revocation signal. The gate is
-    /// uniform; there is no static/dynamic branch.
+    /// Delegates to the one resolver every target-set answer comes from; the
+    /// caller-held `&Connection` keeps resolution and the insert that follows
+    /// under a single lock acquisition.
     fn resolve_push_targets(
         &self,
         conn: &rusqlite::Connection,
         channel_address: &str,
         subscribers: &[crate::messaging::SubscriberEntry],
-    ) -> Vec<PushTarget> {
-        let mut targets = Vec::with_capacity(subscribers.len());
-        for sub in subscribers {
-            let push_depth = sub.push_depth;
-            // depth-0 subs aren't push targets: no push row is ever created for
-            // them. A fold-0 *surface* subscriber instead gets a row-less
-            // deliver-if-attached context feed via `resolve_context_targets` +
-            // `WakeRouter::deliver_context`, run after this transaction commits.
-            if !push_depth.is_push_enabled() {
-                continue;
-            }
-            // Delivery-time ACL gate (design §2.2 Point A), uniform over App + Wasm,
-            // static + dynamic. A missing policy for a live subscriber is a host
-            // wiring bug — fail closed (deny) rather than panic on the delivery path.
-            let allowed = self
-                .subscriber_policy(&sub.kind)
-                .is_some_and(|p| p.allows_channel_access(channel_address));
-            if !allowed {
-                warn!(
-                    app = %sub.kind.slug(),
-                    channel = %channel_address,
-                    "subscription delivery denied — ACL not satisfied"
-                );
-                continue;
-            }
-            // Declared wake economics for this subscriber, resolved per participant
-            // (App from `self.apps`, others from the registry) — never inferred from
-            // the identity prefix. `Eager` subscribers are woken on every publish;
-            // `UrgencyGated` subscribers consult `wake_min`. A subscriber that just
-            // passed the ACL gate always resolves here (same source), so a `None` is
-            // a host-wiring invariant violation, not a routine outcome — surface it
-            // and skip delivery, exactly like the missing-app/user cases below.
-            // Silently defaulting to `UrgencyGated` here would re-park a live `Eager`
-            // subscriber — the precise stranding this resolution exists to prevent —
-            // and hide the wiring bug behind an ordinary designed-park.
-            let wake = match self.subscriber_wake_economics(&sub.kind) {
-                Some(w) => w,
-                None => {
-                    warn!(
-                        subscriber = ?sub.kind,
-                        channel = %channel_address,
-                        "subscriber passed ACL gate but has no wake-economics \
-                         registration — host wiring bug; skipping delivery"
-                    );
-                    continue;
-                }
-            };
-            // Only `UrgencyGated` targets ever consult a wake threshold; an
-            // `Eager` target carries `None`, making "no eager delivery reads a
-            // wake_min" a type-enforced invariant on the delivery path rather
-            // than a convention. `SubscriberEntry.wake_min` already carries
-            // `Some` iff `UrgencyGated`; forward it unchanged.
-            let push_wake_min = match wake {
-                WakeEconomics::UrgencyGated => sub.wake_min,
-                WakeEconomics::Eager => None,
-            };
-            match &sub.kind {
-                SubscriberEntryKind::App(slug) => {
-                    // These three lookups should always succeed for a subscriber
-                    // that just passed the ACL gate: its policy resolved via
-                    // `subscriber_policy`, so the app is wired. A `None` here is a
-                    // host-wiring invariant violation, NOT a deny-by-default
-                    // outcome — surface it (errhandling-1) so a wiring bug after
-                    // the gate is distinguishable from a successful delivery and
-                    // from a normal ACL revocation.
-                    let app = match self.apps.get(slug) {
-                        Some(a) => a,
-                        None => {
-                            warn!(
-                                app = %slug,
-                                channel = %channel_address,
-                                "subscriber passed ACL gate but app not found in apps map — \
-                                 host wiring bug; skipping delivery"
-                            );
-                            continue;
-                        }
-                    };
-                    let noise = sub.noise;
-                    // Singleton + 1 allowed_user is enforced by config validation.
-                    let username = match app.allowed_users.first() {
-                        Some(u) => u.clone(),
-                        None => {
-                            warn!(
-                                app = %slug,
-                                channel = %channel_address,
-                                "resolved app has no allowed_users — host wiring/config bug; \
-                                 skipping delivery"
-                            );
-                            continue;
-                        }
-                    };
-                    let user = match get_user_by_username(conn, &username) {
-                        Some(u) => u,
-                        None => {
-                            warn!(
-                                app = %slug,
-                                channel = %channel_address,
-                                username = %username,
-                                "allowed_user not found in users table — host wiring bug; \
-                                 skipping delivery"
-                            );
-                            continue;
-                        }
-                    };
-                    let conversation = get_or_create_singleton_conversation(conn, user.id, slug);
-                    targets.push(PushTarget {
-                        subscriber: ParticipantId::for_conversation(conversation.id),
-                        app_slug: slug.clone(),
-                        push_depth,
-                        noise,
-                        wake,
-                        wake_min: push_wake_min,
-                    });
-                }
-                SubscriberEntryKind::Wasm(slug) => {
-                    // WASM consumers do not go through self.apps / singleton-conversation.
-                    // Push target subscriber is the wasm: ParticipantId directly.
-                    // Noise is read from SubscriberEntry.noise — populated by
-                    // finalize_directory_with_subscribers from the resolved
-                    // [[wasm_consumer.subscription]] noise level (design §2.5 #3).
-                    targets.push(PushTarget {
-                        subscriber: ParticipantId::for_wasm(slug),
-                        app_slug: slug.clone(),
-                        push_depth,
-                        noise: sub.noise,
-                        wake,
-                        wake_min: push_wake_min,
-                    });
-                }
-                SubscriberEntryKind::Surface { slug, instance } => {
-                    // Surfaces reach durable dispatch via the surface:
-                    // ParticipantId directly (no self.apps / singleton
-                    // conversation). The push window is keyed on the subscribing
-                    // principal — a component instance's own sub-identity, or the
-                    // bare surface for the kernel's layout subscription — so each
-                    // principal's lag is tracked and bounded independently.
-                    // Eager-wake is derived from wake_min downstream (WakeRouter),
-                    // same as every other kind.
-                    let subscriber = match instance {
-                        Some(instance) => ParticipantId::for_surface_component(slug, instance),
-                        None => ParticipantId::for_surface(slug),
-                    };
-                    targets.push(PushTarget {
-                        app_slug: subscriber.as_surface_subscriber_key().to_owned(),
-                        subscriber,
-                        push_depth,
-                        noise: sub.noise,
-                        wake,
-                        wake_min: push_wake_min,
-                    });
-                }
-                SubscriberEntryKind::System(component) => {
-                    // System-substrate subscribers reach durable dispatch via the
-                    // system: ParticipantId directly (no self.apps / singleton
-                    // conversation), parked-and-woken like the Wasm arm.
-                    targets.push(PushTarget {
-                        subscriber: ParticipantId::for_system(component),
-                        app_slug: component.clone(),
-                        push_depth,
-                        noise: sub.noise,
-                        wake,
-                        wake_min: push_wake_min,
-                    });
-                }
-            }
-        }
-        targets
-    }
-
-    /// The subscribers a release pass delivers a channel's due messages to —
-    /// the same resolution the publish path runs, asked at release time instead.
-    ///
-    /// Runs the identical gate ladder (`resolve_push_targets`): depth-0
-    /// subscribers are not push targets, and every subscriber is re-authorized
-    /// against its current policy, so a subscription revoked while a message was
-    /// parked is not delivered to. The wake decision is *not* resolved here — a
-    /// release batch carries messages of several urgencies, so the target
-    /// carries its threshold and the store applies it per message.
-    pub(crate) fn resolve_release_targets(
-        &self,
-        conn: &rusqlite::Connection,
-        channel: &super::ChannelEntry,
-    ) -> Vec<super::store::ReleaseTarget> {
-        self.resolve_push_targets(conn, &channel.address, channel.subscribers.as_slice())
-            .into_iter()
-            .map(|tgt| super::store::ReleaseTarget {
-                subscriber: tgt.subscriber,
-                app_slug: tgt.app_slug,
-                wake_min: match tgt.wake {
-                    WakeEconomics::Eager => None,
-                    WakeEconomics::UrgencyGated => Some(tgt.wake_min.expect(
-                        "UrgencyGated push target carries no wake_min — \
-                         resolve_push_targets invariant violated",
-                    )),
-                },
-            })
-            .collect()
+    ) -> Vec<store::PushTarget> {
+        self.targets
+            .push_targets(conn, channel_address, subscribers)
     }
 
     /// The fold-0 (depth-0) surface subscribers on a channel — the row-less
-    /// context-feed targets (design §6). A depth-0 subscription creates no push
-    /// row, so `resolve_push_targets` skips it; a surface session nonetheless
-    /// gets a live deliver-if-attached fan-out of durable messages while
-    /// attached. Only surface subscribers take the feed: a depth-0 App/Wasm/
-    /// System subscriber has no wire session to deliver to live.
-    ///
-    /// Runs the same delivery-time ACL gate as `resolve_push_targets` — a
-    /// subscriber whose policy no longer covers the channel is not fed. Returns
-    /// the surface subscriber keys; the caller builds the envelope once and hands
-    /// each to `WakeRouter::deliver_context` after commit.
+    /// context-feed targets, resolved through the same registry and the same
+    /// delivery-time ACL gate as the push targets.
     fn resolve_context_targets(
         &self,
         channel_address: &str,
         subscribers: &[crate::messaging::SubscriberEntry],
     ) -> Vec<SubscriberEntryKind> {
-        let mut out = Vec::new();
-        for sub in subscribers {
-            if sub.push_depth.is_push_enabled() {
-                continue;
-            }
-            if !matches!(sub.kind, SubscriberEntryKind::Surface { .. }) {
-                continue;
-            }
-            let allowed = self
-                .subscriber_policy(&sub.kind)
-                .is_some_and(|p| p.allows_channel_access(channel_address));
-            if !allowed {
-                debug!(
-                    subscriber = ?sub.kind,
-                    channel = %channel_address,
-                    "depth-0 surface context feed denied — ACL not satisfied"
-                );
-                continue;
-            }
-            out.push(sub.kind.clone());
-        }
-        out
+        self.targets.context_targets(channel_address, subscribers)
     }
 
     /// Fan a just-committed durable envelope to fold-0 surface subscribers as a
@@ -1422,24 +1156,6 @@ fn context_feed_envelope(
     }
 }
 
-/// Resolved push-target metadata used inside `publish`.
-struct PushTarget {
-    subscriber: ParticipantId,
-    app_slug: String,
-    push_depth: Depth,
-    /// Noise level for this subscription (used for push-overflow handling).
-    noise: NoiseLevel,
-    /// Declared wake economics for this subscriber. `Eager` ⇒ every push row is
-    /// created eager (`wake_min` ignored); `UrgencyGated` ⇒ `eager_wake` gated by
-    /// `wake_min.wakes(urgency)`.
-    wake: WakeEconomics,
-    /// Wake-min threshold for this subscription. `Some` iff `wake` is
-    /// `UrgencyGated` (the only case that consults it); `None` for `Eager`
-    /// targets, so the delivery path cannot read a threshold for a subscriber
-    /// whose economics never gate on one.
-    wake_min: Option<WakeMin>,
-}
-
 /// Per-target entry in a `RetirementPlan`.
 ///
 /// Carries the push-row id and per-subscriber metadata. Channel address and
@@ -1451,15 +1167,15 @@ struct RetirementPlanEntry {
     app_slug: String,
     subscriber: super::ParticipantId,
     push_depth: super::config::Depth,
-    noise: super::config::NoiseLevel,
 }
 
 /// Retirement plan for one published message: channel identity (shared across all
 /// targets) plus per-target entries. Passed to `retire_windows` after commit.
 struct RetirementPlan {
-    /// Channel address, used to label overflow noise. Cloned once per message,
-    /// not per target.
-    channel_address: String,
+    /// The channel the message landed on. Held as the registry the retirement's
+    /// overflow events are routed against — the subscriber's noise rung lives on
+    /// its registration, not on the plan.
+    entry: Arc<super::ChannelEntry>,
     /// The channel's durable store, resolved once while the `ChannelEntry` is in
     /// hand. `None` when no target is window-tracked — nothing to retire, so
     /// nothing to resolve.
@@ -1483,7 +1199,7 @@ impl Messenger {
     fn insert_pushes(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        channel: &super::ChannelEntry,
+        channel: &Arc<super::ChannelEntry>,
         push_targets: &[PushTarget],
         envelope_type: ChannelScheme,
         source: &str,
@@ -1514,38 +1230,7 @@ impl Messenger {
             if !tgt.push_depth.is_push_enabled() {
                 continue;
             }
-            // Resolve eager_wake from this subscriber's declared wake economics.
-            // `Eager` subscribers (parked WASM/system consumers, attached surface
-            // sessions) are always woken on publish — waking them is cheap, so
-            // urgency never gates delivery. `UrgencyGated` subscribers (LLM
-            // conversations, whose wake spawns a subprocess) are woken only when the
-            // message's urgency meets their `wake_min` threshold; below-threshold
-            // rows park until the subscriber's next natural wake. Gating eager
-            // subscribers on `wake_min` was the stranded-surface-push bug — a
-            // below-threshold publish parked invisibly for a live, attached surface
-            // session.
-            //
-            let eager_wake = match (tgt.wake, tgt.wake_min) {
-                (WakeEconomics::Eager, _) => true,
-                (WakeEconomics::UrgencyGated, Some(wm)) => wm.wakes(urgency),
-                (WakeEconomics::UrgencyGated, None) => unreachable!(
-                    "UrgencyGated push target carries no wake_min — \
-                     resolve_push_targets invariant violated"
-                ),
-            };
-            if !eager_wake {
-                // Reachable only for `UrgencyGated` subscribers — a designed park
-                // (conversation economics), not stranding, but now a traced
-                // decision where the stranded-surface-push failure was silent at
-                // every level.
-                tracing::debug!(
-                    subscriber = %tgt.subscriber.as_str(),
-                    channel = %channel.address,
-                    ?urgency,
-                    wake_min = tgt.wake_min.map(|w| w.as_str()),
-                    "push row created without eager wake — parked pending subscriber's next wake",
-                );
-            }
+            let eager_wake = eager_wake_for(tgt, urgency, &channel.address);
             pushes.push(PendingPushInsert {
                 target_subscriber: tgt.subscriber.clone(),
                 target_app_slug: tgt.app_slug.clone(),
@@ -1586,7 +1271,6 @@ impl Messenger {
                 app_slug: tgt.app_slug.clone(),
                 subscriber: tgt.subscriber.clone(),
                 push_depth: tgt.push_depth,
-                noise: tgt.noise,
             });
         }
 
@@ -1594,7 +1278,7 @@ impl Messenger {
         (
             inserted,
             RetirementPlan {
-                channel_address: channel.address.clone(),
+                entry: Arc::clone(channel),
                 store,
                 entries,
             },
@@ -1611,26 +1295,34 @@ impl Messenger {
         let Some(db_store) = &plan.store else {
             return; // no window-tracked target on this message
         };
-        for entry in &plan.entries {
-            if let Some(retired_id) = db_store.record_push_and_check_overflow(
-                &super::store::PushRetireParams {
+        let claims: Vec<super::store::ClaimRetirement<'_>> = plan
+            .entries
+            .iter()
+            .map(|entry| super::store::ClaimRetirement {
+                params: super::store::PushRetireParams {
                     app_slug: &entry.app_slug,
                     subscriber: &entry.subscriber,
                     push_depth: entry.push_depth,
                 },
-                entry.push_id,
-                conn,
-            ) {
-                delete_pending_push_by_id(conn, retired_id);
-                self.enact_overflow_noise(
-                    db_store.as_ref(),
-                    &plan.channel_address,
-                    &entry.subscriber,
-                    entry.noise,
-                    1,
-                );
-            }
-        }
+                push_id: entry.push_id,
+            })
+            .collect();
+        // A Surface subscriber's drops are the page kernel's to enact — the
+        // backend's fatal rung would panic — so retirements route through the
+        // same kind-aware overflow sink.
+        let events: Vec<super::store::OverflowEvent> = db_store
+            .retire_claims(conn, &claims)
+            .into_iter()
+            .map(|idx| {
+                let entry = &plan.entries[idx];
+                super::store::OverflowEvent {
+                    subscriber: entry.subscriber.clone(),
+                    dropped: 1,
+                    app_slug: Some(entry.app_slug.clone()),
+                }
+            })
+            .collect();
+        self.enact_overflow_events(&plan.entry, db_store.as_ref(), &events);
     }
 }
 
@@ -1833,13 +1525,13 @@ impl Messenger {
         // out after it is released.
         let mut context_feeds: Vec<(super::MessageEnvelope, i64, Vec<SubscriberEntryKind>)> =
             Vec::new();
-        // Non-durable outputs: minted in call order, committed to their rings
+        // Non-durable outputs: recorded in call order, committed to their stores
         // after the durable transaction commits and its lock is released. The
         // third element is the release time for a deferred entry (`Some` parks,
-        // `None` appends immediately).
+        // `None` enters retention immediately).
         let mut nondurable_pending: Vec<(
             Arc<super::ChannelEntry>,
-            super::MessageEnvelope,
+            store::NewMessage,
             Option<DateTime<Utc>>,
         )> = Vec::new();
 
@@ -1879,25 +1571,17 @@ impl Messenger {
                         )
                     });
                     let release = publish.deliver_after.filter(|da| *da > flush_now);
-                    // A released message carries no `deliver_after` — the release
-                    // time lives in the ring's deferred set, and the retained form
-                    // matches the durable row whose column is cleared at release
-                    // (so subscribers see identical metadata whichever producer
-                    // parked it).
-                    let envelope = super::MessageEnvelope {
-                        message_id: Uuid::new_v4(),
+                    let message = store::NewMessage {
                         source: source.to_owned(),
-                        channel: entry.address.clone(),
                         sender: sender.clone(),
-                        publish_ts: Utc::now(),
                         body: publish.body.to_string(),
-                        reply_to: None,
-                        delivery_deadline: None,
-                        deliver_after: None,
                         urgency: publish.urgency,
                         envelope_type: scheme,
+                        reply_to_uuid: None,
+                        delivery_deadline: None,
+                        publish_ts_ns: db::utc_to_ns(Utc::now()),
                     };
-                    nondurable_pending.push((entry, envelope, release));
+                    nondurable_pending.push((entry, message, release));
                     continue;
                 }
 
@@ -1994,7 +1678,7 @@ impl Messenger {
             for (i, plan) in all_retirements.iter().enumerate() {
                 debug!(
                     consumer_slug = consumer_slug,
-                    channel = plan.channel_address.as_str(),
+                    channel = plan.entry.address.as_str(),
                     publish_index = i,
                     "publish_from_wasm: retiring push windows post-commit"
                 );
@@ -2011,18 +1695,27 @@ impl Messenger {
         // no error channel back to the guest, so a deferred-cap overflow is
         // logged, counted (a dropped schedule is a component that never wakes
         // again — a health check can read the counter), and the schedule dropped.
-        for (entry, envelope, release) in nondurable_pending {
-            if let Err(brenn_queue::QuotaExceeded { cap }) =
-                self.commit_nondurable(&entry, envelope, release)
-            {
-                self.record_dropped_deferred(consumer_slug, &entry.address);
-                warn!(
-                    consumer_slug = consumer_slug,
-                    channel = entry.address.as_str(),
-                    cap,
-                    "publish_from_wasm: deferred publish dropped — channel deferred set \
-                     at its retain_depth cap"
-                );
+        for (entry, message, release) in nondurable_pending {
+            let store = self.store_for(&entry);
+            match release {
+                Some(release_at) => {
+                    if let Err(brenn_queue::QuotaExceeded { cap }) =
+                        store.park(message, release_at).await
+                    {
+                        self.record_dropped_deferred(consumer_slug, &entry.address);
+                        warn!(
+                            consumer_slug = consumer_slug,
+                            channel = entry.address.as_str(),
+                            cap,
+                            "publish_from_wasm: deferred publish dropped — channel deferred set \
+                             at its retain_depth cap"
+                        );
+                    }
+                }
+                None => {
+                    let outcome = store.append(message).await;
+                    self.enact_overflow_events(&entry, store.as_ref(), &outcome.overflow);
+                }
             }
         }
 
@@ -2104,8 +1797,8 @@ impl Messenger {
         // does — a component's grants *are* its config-declared bindings, which
         // boot proved covered by the surface's own ACLs.
         let policy = self
-            .subscribers
-            .get(&SubscriberEntryKind::Surface {
+            .targets
+            .registration(&SubscriberEntryKind::Surface {
                 slug: slug.to_string(),
                 instance: None,
             })

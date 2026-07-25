@@ -16,11 +16,11 @@ pub mod config;
 pub mod db;
 pub mod dispatcher;
 pub mod edit;
-pub mod ephemeral;
 pub mod format;
 pub mod gates;
 pub mod identity;
 pub mod ingress;
+pub mod live;
 pub mod publish;
 pub mod query;
 pub mod store;
@@ -49,10 +49,6 @@ pub use config::{
     WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw, WasmInputPort,
 };
 pub use edit::{CancelResult, EditFields, EditResult};
-pub use ephemeral::{
-    EphemeralBus, EphemeralDelivery, EphemeralEvent, EphemeralReceiver, EphemeralResume,
-    EphemeralSubscribeError, EphemeralSubscription, GapReason, Replay,
-};
 pub use identity::{ParticipantId, SubscriberKind};
 pub use ingress::{
     CollapsedDrain, Event as IngressEvent, IngressOrBus, MAX_DELIVERED_RETENTION_DAYS,
@@ -62,6 +58,10 @@ pub use ingress::{
     REPO_SYNC_SOURCE_SUMMARY, SYNTHETIC_EVENT_ID, assert_delivered_retention_days_valid,
     cap_oneline, collapse_repo_sync, format_event_batch, is_repo_sync_source,
     repo_sync_staleness_days, set_repo_sync_staleness_days, split_stale_repo_sync,
+};
+pub use live::{
+    EphemeralDelivery, EphemeralEvent, EphemeralReceiver, EphemeralResume, EphemeralSubscribeError,
+    EphemeralSubscription, GapReason, LiveCounters, Replay,
 };
 pub use publish::{
     PublishOrigin, PublishResult, SurfaceBatchPublish, SurfaceSendDraw, SurfaceSendVerdict,
@@ -215,13 +215,17 @@ pub struct PortSnapshot {
     pub port: String,
     /// Canonical channel address (e.g. `brenn:my-input`).
     pub channel_address: String,
+    /// The channel's capabilities, so consumers need not re-derive them from
+    /// the address.
+    pub capabilities: brenn_envelope::ChannelCapabilities,
     /// The NEW window, oldest first. Empty for sampled ports
     /// (`push_depth = Bounded(0)`) and for ports that were owed nothing this
     /// step.
     ///
-    /// `Some(id)` is a delivery record the consumer must settle (ack or
-    /// quarantine); `None` means the take itself was the ack.
-    pub new_rows: Vec<(Option<i64>, MessageEnvelope)>,
+    /// `Some(record)` is a delivery record the consumer must settle (ack or
+    /// quarantine) through the store that issued it; `None` means the take
+    /// itself was the ack.
+    pub new_rows: Vec<(Option<store::TargetRecord>, MessageEnvelope)>,
     /// Retained context in ASC order (oldest first), deduped against `new_rows`.
     /// Empty when `retain_depth = Bounded(0)`.
     pub context: Vec<MessageEnvelope>,
@@ -243,6 +247,8 @@ pub struct WasmBatchFailure<'a> {
     pub subscriber: &'a ParticipantId,
     pub first_message_id: &'a str,
     pub last_message_id: &'a str,
+    /// The claim rows this batch held, to be retired with the record. Empty when
+    /// the port's channel mints no claims.
     pub push_ids: &'a [i64],
     /// `"err"` or `"trap"` (matches the DB CHECK constraint).
     pub outcome: &'a str,
@@ -1181,19 +1187,17 @@ pub struct Messenger {
     /// reads this directly.
     pub(crate) source: Arc<str>,
     pub(crate) apps: Arc<IndexMap<String, AppConfig>>,
-    /// Unified subscriber registry: one entry per registered non-app subscriber
-    /// (WASM consumer, surface, or system component), keyed by its directory
-    /// [`SubscriberEntryKind`]. Holds each subscriber's resolved access-control
-    /// policy and its declared [`WakeEconomics`]. Replaces the former per-kind
-    /// policy side maps, so both the gated publish path (`publish_from_surface`
-    /// / `publish_from_system`) and the delivery-time ACL gate
-    /// (`subscriber_policy`) resolve every non-app subscriber through one lookup.
-    /// Empty unless populated via `with_subscriber_registrations` at boot.
+    /// Who a channel's messages are owed to, and on what terms: the unified
+    /// subscriber registry (one entry per registered non-app subscriber, holding
+    /// its resolved access-control policy and declared [`WakeEconomics`]) plus
+    /// the target resolution every delivery-record writer runs.
     ///
-    /// App subscribers are not registered here: their policy resolves from
-    /// `apps` (which also carries their non-policy `AppConfig` data), and
-    /// `subscriber_policy` routes `App(slug)` to `app_policy`.
-    pub(crate) subscribers: HashMap<SubscriberEntryKind, SubscriberRegistration>,
+    /// Shared with each durable store, which resolves its own release targets
+    /// through it — so the publish ladder, the batch flush paths, and a release
+    /// pass all answer "who gets this" from one implementation reading one
+    /// registry. Carries no subscriber registrations until
+    /// `with_subscriber_registrations` populates it at boot.
+    pub(crate) targets: Arc<store::TargetResolver>,
     pub(crate) router: Arc<dyn WakeRouter>,
     pub(crate) defaults: MessagingGlobalConfig,
     pub(crate) dispatch_kick_notify: Arc<tokio::sync::Notify>,
@@ -1202,11 +1206,12 @@ pub struct Messenger {
     /// (AC 7). Not user-visible surface; test instrumentation only.
     /// Access via the public `pending_bus_pushes_scan_count()` accessor.
     pending_bus_pushes_scan_count: AtomicU64,
-    /// Ephemeral (best-effort, non-persistent) message bus. `Messenger::new`
-    /// installs an empty default bus (zero channels — every ephemeral publish
-    /// returns `UnknownChannel`); boot replaces it via `with_ephemeral_bus`
-    /// once the resolved `[[ephemeral_channel]]` entries are available.
-    ephemeral_bus: Arc<EphemeralBus>,
+    /// Consumer-side counters for the live streams of transportable non-durable
+    /// channels: fan-out lag and delivery-time denials, per `(channel,
+    /// participant)`. Shared with every receiver [`Messenger::attach_live`]
+    /// hands out, which is why it is an `Arc` where the other counters are
+    /// plain fields.
+    live_counters: Arc<live::LiveCounters>,
     /// Retention stores for the process's non-durable channels, keyed by channel
     /// UUID. Empty on a `Messenger` with no `ephemeral:`/`local:` channels; boot
     /// installs the config-resolved set via [`Messenger::with_ring_stores`].
@@ -1353,17 +1358,22 @@ fn context_from_retained(
 /// subscriber holds delivery state on this channel under no registration of it.
 ///
 /// Registrations are keyed by subscriber *kind*, so this is a kind comparison,
-/// never an identity-string one. `Conversation` participants match nothing: an
-/// `App(slug)` registration is keyed by app, and no rule maps a conversation
-/// back to the app whose registration it delivers under.
+/// never an identity-string one. A `Conversation` participant carries no app in
+/// its identity, so it matches an `App(slug)` registration only when the caller
+/// supplies the `app_slug` the delivery record was written under — the store
+/// that wrote the record is the one party that knows it.
 ///
 /// The single resolution point from a store-reported `ParticipantId` to the
 /// channel's registration for it.
 fn registered_subscriber<'a>(
     entry: &'a ChannelEntry,
     subscriber: &ParticipantId,
+    app_slug: Option<&str>,
 ) -> Option<&'a SubscriberEntry> {
     let matches_kind = |kind: &SubscriberEntryKind| match (kind, subscriber.kind()) {
+        (SubscriberEntryKind::App(registered), SubscriberKind::Conversation(_)) => {
+            app_slug.is_some_and(|named| registered == named)
+        }
         (SubscriberEntryKind::Wasm(registered), SubscriberKind::Wasm(named)) => {
             *registered == named
         }
@@ -1394,13 +1404,13 @@ fn registered_subscriber<'a>(
 /// - **Surface-kind** — the loud half of the ladder is kernel-enacted, on the
 ///   drop delta the page observes. `fatal` is legal on a surface registration
 ///   and would panic the backend sink, so surface events never go there.
-/// - **Conversation-kind** — an `App(slug)` registration's delivery participant
-///   is a `conversation:` identity, and no rule maps one back to the app whose
-///   registration carries the rung. Unreachable rather than unresolvable: a
-///   conversation holds delivery state only on a durable channel, whose store
-///   reports no overflow, because push-enabled subscribe to a non-durable
-///   channel is refused. The caller panics on one rather than mis-reporting it,
-///   so lifting that refusal cannot quietly bypass the ladder
+/// - **Conversation-kind with no named app** — an `App(slug)` registration's
+///   delivery participant is a `conversation:` identity, so its rung resolves
+///   only through the app the delivery record was written under. A store that
+///   writes no record names no app, and a conversation holds cursor-tracked
+///   delivery state on no channel today: push-enabled subscribe to a
+///   non-durable channel is refused. The caller panics on one rather than
+///   mis-reporting it, so lifting that refusal cannot quietly bypass the ladder
 ///   (`TODO(substrate-nondurable-subscribe)`).
 /// - **No matching registration** — delivery state that outlives its
 ///   registration, which the caller reports. The drop is still accounted on the
@@ -1409,8 +1419,9 @@ fn registered_subscriber<'a>(
 fn overflow_noise_for(
     entry: &ChannelEntry,
     subscriber: &ParticipantId,
+    app_slug: Option<&str>,
 ) -> Option<config::NoiseLevel> {
-    let registration = registered_subscriber(entry, subscriber)?;
+    let registration = registered_subscriber(entry, subscriber, app_slug)?;
     match registration.kind {
         SubscriberEntryKind::Surface { .. } => None,
         _ => Some(registration.noise),
@@ -1455,23 +1466,25 @@ impl Messenger {
             crate::messaging::db::bump_incarnation(&conn);
         }
 
-        // Default empty store registry and ephemeral bus (zero channels); boot
-        // swaps in the config-resolved pair via `with_ring_stores` /
-        // `with_ephemeral_bus`.
+        // Default empty store registry (zero non-durable channels); boot swaps in
+        // the config-resolved one via `with_ring_stores`.
         let ring_stores = Arc::new(store::RingStores::empty());
-        let ephemeral_bus =
-            EphemeralBus::new(&ring_stores, source.clone(), defaults.max_body_bytes);
+        let targets = Arc::new(store::TargetResolver::new(
+            directory.clone(),
+            apps.clone(),
+            HashMap::new(),
+        ));
         Arc::new(Self {
             db,
             directory,
             source,
             apps,
-            subscribers: HashMap::new(),
+            targets,
             router,
             defaults,
             dispatch_kick_notify: Arc::new(tokio::sync::Notify::new()),
             pending_bus_pushes_scan_count: AtomicU64::new(0),
-            ephemeral_bus,
+            live_counters: Arc::new(live::LiveCounters::default()),
             ring_stores,
             db_stores: Mutex::new(HashMap::new()),
             nondurable_dynamic_subs: Mutex::new(HashSet::new()),
@@ -1574,14 +1587,16 @@ impl Messenger {
             "with_subscriber_registrations must run before the Messenger Arc is shared \
              (boot-ordering bug)",
         );
-        for (key, reg) in registrations {
-            let prev = inner.subscribers.insert(key.clone(), reg);
-            assert!(
-                prev.is_none(),
-                "with_subscriber_registrations: duplicate registration for {key:?} — \
-                 boot wiring bug",
-            );
-        }
+        // The resolver is shared with every durable store, so it is uniquely
+        // owned only until the first one is built — which is also the last
+        // moment a registration can land without a store already having read
+        // past it.
+        Arc::get_mut(&mut inner.targets)
+            .expect(
+                "with_subscriber_registrations must run before any retention store holds the \
+                 target resolver (boot-ordering bug)",
+            )
+            .register(registrations);
         self
     }
 
@@ -1640,29 +1655,12 @@ impl Messenger {
         self
     }
 
-    /// Install the config-resolved ephemeral bus before the `Messenger` is
+    /// Install the config-resolved non-durable stores before the `Messenger` is
     /// shared, replacing the empty default from `new`. Consumes and returns the
     /// `Arc` because the field is set exactly once at boot, immediately after
     /// `new`, while the `Arc` is still uniquely owned (`Arc::get_mut` therefore
     /// always succeeds). Panics if the `Arc` is already shared — that would be a
     /// boot-ordering bug.
-    pub fn with_ephemeral_bus(mut self: Arc<Self>, bus: Arc<EphemeralBus>) -> Arc<Self> {
-        let inner = Arc::get_mut(&mut self).expect(
-            "with_ephemeral_bus must run before the Messenger Arc is shared (boot-ordering bug)",
-        );
-        inner.ephemeral_bus = bus;
-        self
-    }
-
-    /// The ephemeral message bus handle (best-effort, non-persistent).
-    pub fn ephemeral_bus(&self) -> &Arc<EphemeralBus> {
-        &self.ephemeral_bus
-    }
-
-    /// Install the config-resolved non-durable stores before the `Messenger` is
-    /// shared, replacing the empty default from `new`. Same boot-only contract
-    /// as [`Messenger::with_ephemeral_bus`]: the field is set exactly once,
-    /// while the `Arc` is still uniquely owned.
     pub fn with_ring_stores(mut self: Arc<Self>, stores: Arc<store::RingStores>) -> Arc<Self> {
         let inner = Arc::get_mut(&mut self).expect(
             "with_ring_stores must run before the Messenger Arc is shared (boot-ordering bug)",
@@ -1745,6 +1743,7 @@ impl Messenger {
                     entry.uuid,
                     entry.address.clone(),
                     entry.resolved_channel.retain_depth,
+                    self.targets.clone(),
                 ))
             })
             .clone()
@@ -1863,13 +1862,16 @@ impl Messenger {
             .await
     }
 
-    /// The ring behind a non-durable channel, for the publish path that needs
-    /// the store's own allocation back rather than the trait's committed record.
+    /// The ring behind a non-durable channel, for tests that drive its
+    /// synchronous inherent surface (append, take, cursor presence) directly.
+    /// Production code reaches every store the same way, through
+    /// [`store_for`](Self::store_for).
     ///
     /// # Panics
     ///
     /// If the entry is durable, or if a non-durable entry has no ring — both are
     /// the registry disagreeing with itself.
+    #[cfg(test)]
     pub(crate) fn ring_store_for(&self, entry: &ChannelEntry) -> &Arc<store::RingStore> {
         assert!(
             !entry.capabilities().durable,
@@ -1883,39 +1885,6 @@ impl Messenger {
                 entry.address
             )
         })
-    }
-
-    /// Commit a freshly-minted non-durable envelope into its channel's retention.
-    ///
-    /// This is the one place the park / append fork lives, so every non-durable
-    /// producer (the publish ladder, the WASM flush, and whatever the in/out-port
-    /// cycle adds) makes the same decision the same way: a future `release` parks
-    /// the message in the ring's deferred set, and anything else enters retention
-    /// at once.
-    ///
-    /// `QuotaExceeded` (deferred set at the channel-wide `retain_depth` cap) is
-    /// returned for the caller to render in its own vocabulary; every other outcome
-    /// is infallible. Does not kick the dispatcher — the caller does, once per
-    /// batch.
-    ///
-    /// A commit that pushes a lagging subscriber's owed messages out of the
-    /// retained window enacts that subscriber's noise here, at the drop.
-    pub(crate) fn commit_nondurable(
-        &self,
-        entry: &ChannelEntry,
-        envelope: MessageEnvelope,
-        release: Option<DateTime<Utc>>,
-    ) -> Result<(), brenn_queue::QuotaExceeded> {
-        match release {
-            Some(release_at) => {
-                self.ring_store_for(entry).park(envelope, release_at)?;
-            }
-            None => {
-                let appended = self.ring_store_for(entry).append(envelope);
-                self.enact_overflow_events(entry, &appended.overflow);
-            }
-        }
-        Ok(())
     }
 
     /// [`enact_overflow_events`](Self::enact_overflow_events) for a caller that
@@ -1941,7 +1910,8 @@ impl Messenger {
                 "messaging: overflow reported for channel {channel_address:?} not in the directory"
             )
         });
-        self.enact_overflow_events(&entry, events);
+        let store = self.store_for(&entry);
+        self.enact_overflow_events(&entry, store.as_ref(), events);
     }
 
     /// Route a store's overflow events to the single noise-enactment sink, one
@@ -1951,16 +1921,23 @@ impl Messenger {
     /// they are. A Surface-kind subscriber is deliberately never routed here:
     /// its drops stay on its delivery state and reach the page kernel, which is
     /// the only enactor allowed to see `fatal`.
-    fn enact_overflow_events(&self, entry: &ChannelEntry, events: &[store::OverflowEvent]) {
+    ///
+    /// `store` is the one that reported the events — passed rather than
+    /// re-resolved, because every caller already holds it.
+    fn enact_overflow_events(
+        &self,
+        entry: &ChannelEntry,
+        store: &dyn store::RetentionStore,
+        events: &[store::OverflowEvent],
+    ) {
         if events.is_empty() {
             return;
         }
-        let store = self.store_for(entry);
         for event in events {
-            match overflow_noise_for(entry, &event.subscriber) {
+            match overflow_noise_for(entry, &event.subscriber, event.app_slug.as_deref()) {
                 Some(noise) => {
                     self.enact_overflow_noise(
-                        store.as_ref(),
+                        store,
                         &entry.address,
                         &event.subscriber,
                         noise,
@@ -1970,20 +1947,21 @@ impl Messenger {
                 // Surface-kind is the designed exemption and says nothing.
                 None if matches!(event.subscriber.kind(), SubscriberKind::Surface { .. }) => {}
                 // A conversation's rung is unresolvable, not merely unregistered:
-                // its `App(slug)` registration is keyed by app, not by
-                // conversation. Reaching here means non-durable delivery to an
-                // App-kind subscriber landed without teaching this resolver to
-                // read that registration — silently skipping the ladder for
-                // every such drop, under a log line blaming a missing
-                // registration. Die instead.
+                // it lives on an `App(slug)` registration, and the event named
+                // no app to key it by. Reaching here means delivery to an
+                // App-kind subscriber landed from a store that records nothing
+                // per subscriber — silently skipping the ladder for every such
+                // drop, under a log line blaming a missing registration. Die
+                // instead.
                 None if matches!(event.subscriber.kind(), SubscriberKind::Conversation(_)) => {
                     panic!(
                         "messaging: channel {} reported overflow for conversation subscriber {} \
-                         — a conversation's noise rung lives on an App registration this \
-                         resolver cannot key by conversation, so the drop would be accounted \
-                         and never escalated",
+                         under app {:?} — a conversation's noise rung lives on an App \
+                         registration this channel does not carry, so the drop would be \
+                         accounted and never escalated",
                         entry.address,
                         event.subscriber.as_str(),
+                        event.app_slug,
                     )
                 }
                 // Delivery state that outlived its registration: the drop is
@@ -2073,6 +2051,41 @@ impl Messenger {
             )
         });
         self.store_for(&entry).detach(subscriber).await;
+    }
+
+    /// Settle delivery records the channel's store handed `subscriber` — the
+    /// consumer's statement that they reached their destination.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel.
+    pub async fn settle_delivered(
+        &self,
+        channel_address: &str,
+        subscriber: &ParticipantId,
+        records: &[store::TargetRecord],
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: settle requested for channel {channel_address:?} not in the directory"
+            )
+        });
+        let store = self.store_for(&entry);
+        let dropped = store.settle(subscriber, records).await;
+        if dropped > 0 {
+            self.enact_overflow_events(
+                &entry,
+                store.as_ref(),
+                &[store::OverflowEvent {
+                    subscriber: subscriber.clone(),
+                    dropped,
+                    app_slug: None,
+                }],
+            );
+        }
     }
 
     /// Does `app_slug` hold a dynamic subscription on the non-durable channel
@@ -2173,29 +2186,19 @@ impl Messenger {
                     continue;
                 }
             }
-            if entry.capabilities().durable {
-                // Who the batch is owed to is decided here, not when it was
-                // parked: a subscriber that attached while a message waited
-                // receives it, one whose subscription went away does not.
-                let targets = {
-                    let conn = self.db.lock().await;
-                    self.resolve_release_targets(&conn, &entry)
-                };
-                let outcome = store.release_due(now, &targets).await;
-                for released in &outcome.released {
-                    sweep.released += 1;
-                    sweep
-                        .push_ids
-                        .extend(released.target_records.iter().map(|record| record.0));
-                }
-                self.enact_overflow_events(&entry, &outcome.overflow);
-            } else {
-                // A cursor-tracked store owes the released message to every
-                // attached subscriber by construction, so it takes no targets.
-                let outcome = store.release_due(now, &[]).await;
-                sweep.released += outcome.released.len();
-                self.enact_overflow_events(&entry, &outcome.overflow);
+            // Who the batch is owed to is the store's own question, decided when
+            // it releases rather than when the message was parked: a subscriber
+            // that attached while a message waited receives it, one whose
+            // subscription went away does not. A store that issues no delivery
+            // records reports none, so the sweep collects whatever came back.
+            let outcome = store.release_due(now).await;
+            for released in &outcome.released {
+                sweep.released += 1;
+                sweep
+                    .push_ids
+                    .extend(released.target_records.iter().map(|record| record.0));
             }
+            self.enact_overflow_events(&entry, store.as_ref(), &outcome.overflow);
             let remaining = store.next_release().await;
             fold(remaining, &mut sweep);
         }
@@ -2226,7 +2229,9 @@ impl Messenger {
             }
             let store = self.store_for(&entry);
             for subscriber in store.deliverable_subscribers().await {
-                let Some(registration) = registered_subscriber(&entry, &subscriber) else {
+                // No app named: a conversation is never `ParkedWake`-shaped, so
+                // the App arm has nothing to answer for this walk.
+                let Some(registration) = registered_subscriber(&entry, &subscriber, None) else {
                     self.warn_stranded_subscriber(&entry, &subscriber);
                     continue;
                 };
@@ -2307,12 +2312,12 @@ impl Messenger {
         &self,
         kind: &SubscriberEntryKind,
     ) -> Option<&SubscriberRegistration> {
-        self.subscribers.get(kind)
+        self.targets.registration(kind)
     }
 
     /// Resolved access-control policy for a directory subscriber, covering
-    /// every subscriber kind: `App(slug)` resolves via `self.apps`; every other
-    /// kind resolves through the unified `subscribers` registry. This is the
+    /// every subscriber kind: `App(slug)` resolves via the apps map; every other
+    /// kind resolves through the unified subscriber registry. This is the
     /// lookup the delivery-time ACL gate calls, so LLM apps, WASM
     /// consumers, surfaces, and system components are enforced uniformly;
     /// `app_policy` alone cannot reach the non-app subscribers (their policies
@@ -2323,33 +2328,25 @@ impl Messenger {
         &self,
         kind: &SubscriberEntryKind,
     ) -> Option<&crate::access::AppPolicy> {
-        match kind {
-            SubscriberEntryKind::App(slug) => self.app_policy(slug),
-            other => self.subscribers.get(other).map(|r| r.policy.as_ref()),
-        }
+        self.targets.policy(kind)
     }
 
     /// Declared [`WakeEconomics`] for a directory subscriber, covering every
     /// subscriber kind: `App(slug)` is `UrgencyGated` iff the app exists (its
-    /// economics are sourced from the authoritative `self.apps` map, not the
-    /// `subscribers` registry — the same App split `subscriber_policy` makes, so
-    /// App policy and economics resolve from one immutable source and cannot
-    /// diverge from a registry clone); every other kind resolves through the
-    /// registry. `None` for a live subscriber indicates a host wiring bug (the
-    /// boot cross-check rejects it); on the delivery path a `None` cannot occur
-    /// because the ACL gate (`subscriber_policy`) has already skipped an
-    /// unresolvable subscriber.
+    /// economics are sourced from the authoritative apps map, not the subscriber
+    /// registry — the same App split `subscriber_policy` makes, so App policy
+    /// and economics resolve from one immutable source and cannot diverge from a
+    /// registry clone); every other kind resolves through the registry. `None`
+    /// for a live subscriber indicates a host wiring bug (the boot cross-check
+    /// rejects it); on the delivery path a `None` cannot occur because the ACL
+    /// gate (`subscriber_policy`) has already skipped an unresolvable
+    /// subscriber.
     ///
     /// This is the single per-participant read that drives eager-wake gating:
     /// `Eager` subscribers are always woken; `UrgencyGated` subscribers consult
     /// `wake_min`. Dispatch never branches on the identity prefix to decide it.
     pub fn subscriber_wake_economics(&self, kind: &SubscriberEntryKind) -> Option<WakeEconomics> {
-        match kind {
-            SubscriberEntryKind::App(slug) => {
-                self.apps.get(slug).map(|_| WakeEconomics::UrgencyGated)
-            }
-            other => self.subscribers.get(other).map(|r| r.wake),
-        }
+        self.targets.wake_economics(kind)
     }
 
     pub fn router(&self) -> &Arc<dyn WakeRouter> {
@@ -2866,10 +2863,10 @@ impl Messenger {
             if window.dropped > 0 {
                 overflows.push((store.clone(), sub.noise, window.dropped));
             }
-            let new_rows: Vec<(Option<i64>, MessageEnvelope)> = window
+            let new_rows: Vec<(Option<store::TargetRecord>, MessageEnvelope)> = window
                 .messages
                 .into_iter()
-                .map(|taken| (taken.record.map(|r| r.0), (*taken.envelope).clone()))
+                .map(|taken| (taken.record, (*taken.envelope).clone()))
                 .collect();
             let new_ids: std::collections::HashSet<Uuid> =
                 new_rows.iter().map(|(_, e)| e.message_id).collect();
@@ -2888,6 +2885,7 @@ impl Messenger {
             snapshots.push(PortSnapshot {
                 port: input.port.clone(),
                 channel_address: sub.channel_address.clone(),
+                capabilities: store.capabilities(),
                 new_rows,
                 context,
                 drop_counter_snapshot: window.dropped_total,
@@ -2970,6 +2968,9 @@ impl Messenger {
     }
 
     /// Mark a set of pending-push rows delivered. Idempotent.
+    ///
+    /// Channel-blind: identifies rows by push id alone. Per-channel settling
+    /// goes through [`Messenger::settle_delivered`] instead.
     pub async fn mark_pushes_delivered(&self, push_ids: &[i64]) {
         if push_ids.is_empty() {
             return;
@@ -2986,19 +2987,14 @@ impl Messenger {
     /// accumulated push_ids delivered. The `(subscriber, last_message_id)`
     /// idempotency key ensures a re-run after a crash is a no-op on duplicate rows.
     ///
-    /// Each `failure.push_ids` must not be empty. Panics on any DB error.
+    /// `failure.push_ids` is empty for a port on a channel that mints no claim
+    /// rows — a cursor-tracked store's read was its own ack, so the quarantine
+    /// row is written and there is nothing to retire. Panics on any DB error.
     pub async fn record_wasm_activation_failure(&self, failures: &[WasmBatchFailure<'_>]) {
         assert!(
             !failures.is_empty(),
             "record_wasm_activation_failure: failures must not be empty"
         );
-        for f in failures {
-            assert!(
-                !f.push_ids.is_empty(),
-                "record_wasm_activation_failure: push_ids must not be empty for channel {}",
-                f.channel
-            );
-        }
         let now = format_ts_for_db(Utc::now());
         let conn = self.db.lock().await;
         let tx = conn
@@ -3928,11 +3924,10 @@ mod tests {
         );
     }
 
-    /// `Messenger::new` installs an empty default ephemeral bus (zero channels)
-    /// and an empty store registry, so nothing resolves until boot replaces both.
-    /// Pins the pre-wiring contract.
+    /// `Messenger::new` installs an empty store registry, so no channel resolves
+    /// to a store until boot replaces it. Pins the pre-wiring contract.
     #[test]
-    fn new_installs_an_empty_default_bus_and_registry() {
+    fn new_installs_an_empty_default_registry() {
         use std::sync::Arc;
 
         let messenger = Messenger::new(
@@ -3944,16 +3939,21 @@ mod tests {
             crate::messaging::config::MessagingGlobalConfig::default(),
         );
 
-        assert!(messenger.ephemeral_bus().store("anything").is_none());
+        assert!(
+            messenger
+                .ring_stores()
+                .get_by_address("ephemeral:anything")
+                .is_none()
+        );
         assert_eq!(messenger.ring_stores().len(), 0);
     }
 
-    /// `with_ephemeral_bus` must run before the `Messenger` `Arc` is shared:
+    /// `with_ring_stores` must run before the `Messenger` `Arc` is shared:
     /// once a second strong reference exists, `Arc::get_mut` fails and the
     /// builder panics (fail-fast) rather than silently no-op'ing the install.
     #[test]
     #[should_panic(expected = "boot-ordering bug")]
-    fn with_ephemeral_bus_after_arc_shared_panics() {
+    fn with_ring_stores_after_arc_shared_panics() {
         use std::sync::Arc;
 
         let messenger = Messenger::new(
@@ -3966,8 +3966,7 @@ mod tests {
         );
         // Share the Arc so Arc::get_mut can no longer succeed.
         let _shared = Arc::clone(&messenger);
-        let bus = EphemeralBus::new(&store::RingStores::empty(), Arc::from("test-source"), 1024);
-        let _ = messenger.with_ephemeral_bus(bus);
+        let _ = messenger.with_ring_stores(Arc::new(store::RingStores::empty()));
     }
 
     /// One directory, two kinds of store: a channel's capabilities pick the
@@ -4824,7 +4823,7 @@ mod tests {
 
         messenger
             .store_for(&channel)
-            .release_due(release_at + chrono::Duration::seconds(1), &[])
+            .release_due(release_at + chrono::Duration::seconds(1))
             .await;
 
         let released_snapshot = messenger
@@ -5041,10 +5040,12 @@ mod tests {
         );
 
         // Ack the delivered row, reload: leftover shrinks by exactly one.
-        let delivered_id = snap.new_rows[0]
+        let delivered = snap.new_rows[0]
             .0
-            .expect("durable port row carries a push id");
-        messenger.mark_pushes_delivered(&[delivered_id]).await;
+            .expect("durable port row carries a claim record");
+        messenger
+            .settle_delivered(&channel.address, &wasm_sub, &[delivered])
+            .await;
 
         let snapshots2 = messenger
             .load_activation_snapshot(&wasm_sub, &inputs)
@@ -5655,7 +5656,6 @@ mod tests {
     ) {
         let router = Arc::new(CountingAlarmRouter::default());
         let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
-        let bus = EphemeralBus::new(&ring_stores, Arc::from("test"), 4096);
         let messenger = Messenger::new(
             crate::db::init_db_memory(),
             Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
@@ -5664,8 +5664,7 @@ mod tests {
             router.clone() as Arc<dyn WakeRouter>,
             config::MessagingGlobalConfig::default(),
         )
-        .with_ring_stores(ring_stores)
-        .with_ephemeral_bus(bus);
+        .with_ring_stores(ring_stores);
         (
             messenger,
             Arc::new(channel),
@@ -5769,18 +5768,27 @@ mod tests {
         }
     }
 
-    /// Publish `count` messages into `channel` through the one non-durable
-    /// commit path, so the eviction accounting and enactment run exactly as they
-    /// do for a real publish.
-    fn commit_ring_publishes(messenger: &Messenger, channel: &ChannelEntry, count: usize) {
+    /// One message on its way into `channel`.
+    fn ring_message(channel: &ChannelEntry, body: &str) -> store::NewMessage {
+        store::NewMessage {
+            source: "node".to_string(),
+            sender: "test-sender".to_string(),
+            body: body.to_string(),
+            urgency: Urgency::Normal,
+            envelope_type: channel.transport_type,
+            reply_to_uuid: None,
+            delivery_deadline: None,
+            publish_ts_ns: db::utc_to_ns(Utc::now()),
+        }
+    }
+
+    /// Publish `count` messages into `channel` through the store, enacting
+    /// overflow so the eviction accounting matches a real publish.
+    async fn commit_ring_publishes(messenger: &Messenger, channel: &ChannelEntry, count: usize) {
+        let store = messenger.store_for(channel);
         for i in 0..count {
-            messenger
-                .commit_nondurable(
-                    channel,
-                    ring_envelope(&channel.address, channel.transport_type, &format!("n{i}")),
-                    None,
-                )
-                .expect("no deferral, so no cap to exceed");
+            let outcome = store.append(ring_message(channel, &format!("n{i}"))).await;
+            messenger.enact_overflow_events(channel, store.as_ref(), &outcome.overflow);
         }
     }
 
@@ -5801,7 +5809,7 @@ mod tests {
 
         // Two fit the depth-2 ring; the third and fourth evict the first two out
         // from under a subscriber that has never run.
-        commit_ring_publishes(&messenger, &channel, 4);
+        commit_ring_publishes(&messenger, &channel, 4).await;
 
         assert_eq!(
             messenger.dropped_total(&channel.address, &wasm_sub),
@@ -5833,7 +5841,7 @@ mod tests {
             build_ring_wasm_messenger_with_alarm("quiet", channel);
         messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
 
-        commit_ring_publishes(&messenger, &channel, 4);
+        commit_ring_publishes(&messenger, &channel, 4).await;
 
         assert_eq!(messenger.dropped_total(&channel.address, &wasm_sub), 2);
         assert_eq!(messenger.drop_counter(&channel.address, &wasm_sub), 0);
@@ -5860,7 +5868,7 @@ mod tests {
         let surface_sub = ParticipantId::for_surface_component("dash", "main");
         messenger.attach_ring_subscriber(&channel.uuid, &surface_sub, 4, store::Priming::Head);
 
-        commit_ring_publishes(&messenger, &channel, 4);
+        commit_ring_publishes(&messenger, &channel, 4).await;
 
         assert_eq!(
             messenger.dropped_total(&channel.address, &surface_sub),
@@ -5870,21 +5878,78 @@ mod tests {
         assert_eq!(router.alarms.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// Park `count` messages on `channel` for `release_at` through the one
-    /// non-durable commit path.
-    fn park_ring_publishes(
+    /// A conversation's noise rung lives on the `App(slug)` registration the
+    /// delivery record was written under, so an event that names no app cannot
+    /// resolve one. Skipping it would silently drop that subscription off the
+    /// noise ladder for every drop it ever takes, so the routing dies instead.
+    #[tokio::test]
+    #[should_panic(expected = "a conversation's noise rung lives on an App")]
+    async fn a_conversation_overflow_event_naming_no_app_dies() {
+        let mut channel = crate::messaging::testutils::local_channel_entry("conv-overflow", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::App("chatty".to_string()),
+            config::NoiseLevel::Metered,
+        ));
+        let (messenger, channel, _unused, _router) =
+            build_ring_wasm_messenger_with_alarm("chatty", channel);
+        let store = messenger.store_for(&channel);
+
+        messenger.enact_overflow_events(
+            &channel,
+            store.as_ref(),
+            &[store::OverflowEvent {
+                subscriber: ParticipantId::for_conversation(1),
+                dropped: 1,
+                app_slug: None,
+            }],
+        );
+    }
+
+    /// Delivery state that outlived its registration: the drop is accounted on
+    /// the store, but no rung resolves for it, so nothing is metered and no
+    /// alarm fires — the event is surfaced in a log, not invented into a rung.
+    #[tokio::test]
+    async fn an_unregistered_subscribers_overflow_is_accounted_but_not_enacted() {
+        let mut channel = crate::messaging::testutils::local_channel_entry("stale-overflow", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Wasm("known".to_string()),
+            config::NoiseLevel::Alarm,
+        ));
+        let (messenger, channel, _known, router) =
+            build_ring_wasm_messenger_with_alarm("known", channel);
+        let store = messenger.store_for(&channel);
+        let stranger = ParticipantId::for_wasm("gone");
+
+        messenger.enact_overflow_events(
+            &channel,
+            store.as_ref(),
+            &[store::OverflowEvent {
+                subscriber: stranger.clone(),
+                dropped: 3,
+                app_slug: None,
+            }],
+        );
+
+        assert_eq!(
+            messenger.drop_counter(&channel.address, &stranger),
+            0,
+            "an unresolvable rung meters nothing"
+        );
+        assert_eq!(router.alarms.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Park `count` messages on `channel` for `release_at` through its store.
+    async fn park_ring_publishes(
         messenger: &Messenger,
         channel: &ChannelEntry,
         count: usize,
         release_at: DateTime<Utc>,
     ) {
+        let store = messenger.store_for(channel);
         for i in 0..count {
-            messenger
-                .commit_nondurable(
-                    channel,
-                    ring_envelope(&channel.address, channel.transport_type, &format!("d{i}")),
-                    Some(release_at),
-                )
+            store
+                .park(ring_message(channel, &format!("d{i}")), release_at)
+                .await
                 .expect("the deferred set is within the channel's cap");
         }
     }
@@ -5899,9 +5964,9 @@ mod tests {
             build_ring_wasm_messenger_with_alarm("absent", channel);
         messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
 
-        commit_ring_publishes(&messenger, &channel, 2);
+        commit_ring_publishes(&messenger, &channel, 2).await;
         let release_at = Utc::now() + chrono::Duration::seconds(1);
-        park_ring_publishes(&messenger, &channel, 2, release_at);
+        park_ring_publishes(&messenger, &channel, 2, release_at).await;
         assert_eq!(
             messenger.dropped_total(&channel.address, &wasm_sub),
             0,

@@ -94,8 +94,8 @@ pub fn surface_sub_identity(participant: &str, instance: &str) -> String {
 /// - **`brenn:` — durable state.** Persisted before delivery, server-assigned
 ///   seq, recoverable via the retained window. **Never push high-frequency data
 ///   over durable channels.**
-/// - **`ephemeral:` — cross-boundary, high-frequency, loss-tolerant.** Flows
-///   through the `EphemeralBus`; server-mediated, so it crosses the wire (the
+/// - **`ephemeral:` — cross-boundary, high-frequency, loss-tolerant.** Retained
+///   in an in-memory ring; server-mediated, so it crosses the wire (the
 ///   shape for backend producer → surface consumer traffic, e.g. token
 ///   streaming).
 /// - **`local:` — page-local.** Never crosses the wire; the surface kernel's

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use brenn_lib::messaging::config::{ActivationPacing, WasmInputPort, WasmOutputPort};
-use brenn_lib::messaging::store::{DeferralOutcome, instant_of, release_time_of};
+use brenn_lib::messaging::store::{DeferralOutcome, TargetRecord, instant_of, release_time_of};
 use brenn_lib::messaging::{Messenger, ParticipantId, Urgency, WasmBatchFailure, WasmPublish};
 use brenn_lib::obs::alerting::{AlertDispatcher, AlertSeverity};
 use brenn_lib::obs::security::{SecurityEventType, log_component_security_event};
@@ -457,8 +457,7 @@ pub(in crate::wasm_dispatch) async fn drain_step(
     }
 
     // Step 2: assemble ProcessorPortWindow per snapshot, computing per-port drop delta.
-    // Collect all push_ids across triggering ports for the combined ack.
-    let mut all_push_ids: Vec<i64> = Vec::new();
+    let mut settlements: Vec<(&str, Vec<TargetRecord>)> = Vec::with_capacity(snapshots.len());
     // Track current drop counter per channel (advance at ack time, step 3).
     let mut current_drops: Vec<(String, u64)> = Vec::with_capacity(snapshots.len());
 
@@ -484,13 +483,24 @@ pub(in crate::wasm_dispatch) async fn drain_step(
                 .collect();
             let new_from = context_envelopes.len() as u32;
 
-            // Accumulate push_ids for the combined ack. A ring-backed port's rows
-            // were acked by the snapshot-time cursor take and carry no push id.
-            for (id, _) in &snap.new_rows {
-                if let Some(id) = id {
-                    all_push_ids.push(*id);
-                }
-            }
+            // Only a durable port settles: its claims stay pending until named,
+            // and every one of its rows carries the claim id that names it. A
+            // cursor-tracked port's take was its ack, so it settles nothing —
+            // and its records, were any minted, would be ring positions in an
+            // unrelated id domain.
+            settlements.push((
+                snap.channel_address.as_str(),
+                if snap.capabilities.durable {
+                    snap.new_rows
+                        .iter()
+                        .map(|(record, _)| {
+                            record.expect("wasm_dispatch: a durable delivery carries its claim id")
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            ));
 
             // Compute `dropped` delta: drop counter read inside load_activation_snapshot
             // (while the db lock was held) minus last_seen. Using the snapshot value
@@ -578,10 +588,20 @@ pub(in crate::wasm_dispatch) async fn drain_step(
         now: Some(now_ms),
     };
 
-    // Step 3 (ack-at-activation-start): mark all push rows across all triggering ports
-    // delivered BEFORE the guest executes. At-most-once; crash between here and guest
+    // Step 3 (ack-at-activation-start): settle every triggering port's delivery
+    // records BEFORE the guest executes. At-most-once; crash between here and guest
     // completing means the batch is gone (decided semantics).
-    cfg.messenger.mark_pushes_delivered(&all_push_ids).await;
+    //
+    // Each channel's store settles its own records, so the grain is per channel,
+    // not per activation: a crash between two iterations leaves the settled
+    // ports' rows acked and the rest owed, and the next activation carries only
+    // the remainder. The guest has not run at this point, so nothing is
+    // delivered twice — a multi-port batch can simply arrive split.
+    for (channel_address, records) in &settlements {
+        cfg.messenger
+            .settle_delivered(channel_address, subscriber, records)
+            .await;
+    }
     // Advance last_seen_drop for EVERY included channel at ack time (defensive uniformity).
     for (channel_address, current_drop) in &current_drops {
         last_seen_drop.insert(channel_address.clone(), *current_drop);
@@ -757,6 +777,9 @@ struct PortFailureBacking {
     channel: String,
     first_message_id: String,
     last_message_id: String,
+    /// The `messaging_pending_pushes` rows this port's batch claimed, for the
+    /// quarantine record to retire. Empty for a port whose channel keeps no such
+    /// rows.
     push_ids: Vec<i64>,
 }
 
@@ -801,11 +824,28 @@ fn collect_failure_backing(
                 .last()
                 .map(|(_, e)| e.message_id.to_string())
                 .unwrap_or_default();
+            // Quarantine retirement names `messaging_pending_pushes` rows, so
+            // only a durable channel's records belong here: a cursor-tracked
+            // channel's record is a ring position, an unrelated id domain that
+            // would retire whichever claim row happened to share the number.
+            // Its window needs no retirement anyway — the take was its ack.
+            let push_ids: Vec<i64> = if s.capabilities.durable {
+                s.new_rows
+                    .iter()
+                    .map(|(record, _)| {
+                        record
+                            .expect("wasm_dispatch: a durable delivery carries its claim id")
+                            .0
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             PortFailureBacking {
                 channel: s.channel_address.clone(),
                 first_message_id: fid,
                 last_message_id: lid,
-                push_ids: s.new_rows.iter().filter_map(|(id, _)| *id).collect(),
+                push_ids,
             }
         })
         .collect()

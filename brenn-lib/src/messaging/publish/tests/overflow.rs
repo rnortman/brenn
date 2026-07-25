@@ -693,6 +693,7 @@ async fn unbounded_push_depth_no_overflow() {
 async fn build_bounded_surface_messenger(
     push_depth: u64,
     wake_min: WakeMin,
+    noise: NoiseLevel,
 ) -> (Arc<Messenger>, String) {
     use crate::access::acl::ChannelMatcher;
 
@@ -735,7 +736,7 @@ async fn build_bounded_surface_messenger(
             },
             push_depth: sub_depth,
             retain_depth: Depth::Unbounded,
-            noise: NoiseLevel::Silent,
+            noise,
             wake_min: None,
         }],
         transport_type: ChannelScheme::Brenn,
@@ -819,7 +820,8 @@ async fn surface_publish(
 /// window under the subscriber's `push_depth`.
 #[tokio::test]
 async fn surface_bounded_push_depth_retires_oldest_on_overflow() {
-    let (m, channel_addr) = build_bounded_surface_messenger(2, WakeMin::Normal).await;
+    let (m, channel_addr) =
+        build_bounded_surface_messenger(2, WakeMin::Normal, NoiseLevel::Silent).await;
     for i in 0..3u32 {
         surface_publish(&m, &channel_addr, &format!("m{i}"), Urgency::Normal).await;
     }
@@ -827,6 +829,40 @@ async fn surface_bounded_push_depth_retires_oldest_on_overflow() {
         count_surface_push_rows(&m).await,
         2,
         "depth-2 Surface window must retire the oldest on the third publish"
+    );
+}
+
+/// A Surface subscriber's overflow on a batch publish is never enacted by
+/// the backend — the window retires, but nothing is metered, however loud
+/// the subscriber's rung.
+#[tokio::test]
+async fn surface_overflow_on_a_batch_publish_is_never_enacted_by_the_backend() {
+    let (m, channel_addr) =
+        build_bounded_surface_messenger(2, WakeMin::Normal, NoiseLevel::Alarm).await;
+    for i in 0..3u32 {
+        let body = format!("m{i}");
+        m.publish_from_wasm(
+            "emitter",
+            &[WasmPublish {
+                channel_address: &channel_addr,
+                body: &body,
+                urgency: Urgency::Normal,
+                reply_to: None,
+                deliver_after: None,
+            }],
+        )
+        .await;
+    }
+
+    assert_eq!(
+        count_surface_push_rows(&m).await,
+        2,
+        "the depth-2 surface window still retires its oldest claim"
+    );
+    assert_eq!(
+        m.drop_counter(&channel_addr, &ParticipantId::for_surface("deskbar")),
+        0,
+        "a surface drop is accounted on the delivery state, never metered by the backend"
     );
 }
 
@@ -838,7 +874,8 @@ async fn surface_bounded_push_depth_retires_oldest_on_overflow() {
 /// a `Low` publish off), both publishes are eager now.
 #[tokio::test]
 async fn surface_push_is_always_eager_regardless_of_urgency() {
-    let (m, channel_addr) = build_bounded_surface_messenger(8, WakeMin::High).await;
+    let (m, channel_addr) =
+        build_bounded_surface_messenger(8, WakeMin::High, NoiseLevel::Silent).await;
     surface_publish(&m, &channel_addr, "loud", Urgency::Normal).await;
     surface_publish(&m, &channel_addr, "quiet", Urgency::Low).await;
 

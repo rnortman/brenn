@@ -305,7 +305,7 @@ async fn always_trap_consumer_quarantines_batch_and_alerts() {
                 |r| r.get(0),
             )
             .unwrap_or(None); // None if row was deleted — also fine
-        // delivered_at IS NOT NULL (mark_pushes_delivered ran) OR row deleted both prove ack.
+        // delivered_at IS NOT NULL (the settle ran) OR row deleted both prove ack.
         // `rows_after.is_empty()` guarantees one of the two; the assertion here
         // additionally verifies the row-exists / delivered_at NOT NULL case specifically.
         assert!(

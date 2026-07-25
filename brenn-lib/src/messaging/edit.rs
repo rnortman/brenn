@@ -700,7 +700,7 @@ mod tests {
         );
 
         m.store_for_address(&canonical_address("pa-alice"))
-            .release_due(future + chrono::Duration::seconds(1), &[])
+            .release_due(future + chrono::Duration::seconds(1))
             .await;
 
         let released = m.query(&history_query()).await.expect("query");
