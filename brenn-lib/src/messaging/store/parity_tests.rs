@@ -24,8 +24,8 @@ use crate::messaging::ParticipantId;
 use crate::messaging::config::{Depth, Sink};
 use crate::messaging::db::{bus_gc_evict_channel, upsert_channels, utc_to_ns};
 use crate::messaging::store::{
-    Attached, DbStore, DeferralOutcome, DeliveryTarget, NewMessage, Priming, PushRetireParams,
-    ResumeCursor, RetentionStore, RingStore, StoreReplay,
+    Attached, DbStore, DeferralOutcome, DeliveryTarget, NewMessage, OverflowEvent, Priming,
+    PushRetireParams, ResumeCursor, RetentionStore, RingStore, StoreReplay,
 };
 use crate::messaging::testutils::test_channel_entry;
 
@@ -185,7 +185,7 @@ async fn retained_tail_is_capped_by_the_requested_limit() {
 async fn append_reports_the_uuid_the_envelope_carries() {
     for store in stores(DEPTH).await {
         let msg = message_for(&*store, "alice", "a");
-        let committed = store.append(msg, &[]).await;
+        let committed = store.append(msg, &[]).await.committed;
         let retained = store.retained_tail(Depth::Unbounded).await;
         assert_eq!(
             retained[0].message_id,
@@ -226,6 +226,7 @@ async fn parked_messages_are_not_observable_before_release() {
             store
                 .release_due(release_at - Duration::seconds(1))
                 .await
+                .released
                 .is_empty(),
             "{}",
             store.address()
@@ -243,7 +244,7 @@ async fn released_messages_enter_retention_and_are_reported() {
             .await
             .expect("within cap");
 
-        let released = store.release_due(release_at).await;
+        let released = store.release_due(release_at).await.released;
         assert_eq!(released.len(), 1, "{}", store.address());
         assert_eq!(
             released[0].envelope.message_id,
@@ -283,7 +284,7 @@ async fn release_reports_messages_parked_without_targets() {
             .await
             .expect("within cap");
 
-        let released = store.release_due(release_at).await;
+        let released = store.release_due(release_at).await.released;
         let bodies: Vec<String> = released.iter().map(|r| r.envelope.body.clone()).collect();
         assert_eq!(bodies, vec!["lonely", "watched"], "{}", store.address());
         assert!(
@@ -392,7 +393,7 @@ async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
 
         // Releasing it is what frees the slot, on both stores.
         assert_eq!(
-            store.release_due(after).await.len(),
+            store.release_due(after).await.released.len(),
             1,
             "{}",
             store.address()
@@ -472,7 +473,7 @@ async fn cancel_removes_the_parked_message_entirely() {
         // A cancelled message must not resurface as retained ambience when its
         // release time passes.
         assert!(
-            store.release_due(release_at).await.is_empty(),
+            store.release_due(release_at).await.released.is_empty(),
             "{}",
             store.address()
         );
@@ -558,7 +559,7 @@ async fn edit_replaces_the_body_and_reschedules() {
             store.address()
         );
         assert_eq!(
-            store.release_due(moved_to).await.len(),
+            store.release_due(moved_to).await.released.len(),
             1,
             "{}",
             store.address()
@@ -589,13 +590,13 @@ async fn edit_can_push_a_release_further_out() {
             store.address()
         );
         assert!(
-            store.release_due(originally).await.is_empty(),
+            store.release_due(originally).await.released.is_empty(),
             "the original release time must no longer be due: {}",
             store.address()
         );
         assert_eq!(store.deferred_len().await, 1, "{}", store.address());
         assert_eq!(
-            store.release_due(moved_to).await.len(),
+            store.release_due(moved_to).await.released.len(),
             1,
             "{}",
             store.address()
@@ -758,7 +759,12 @@ async fn deliverable_subscribers_and_has_deliverable_agree_across_stores() {
 
     {
         let conn = db.lock().await;
-        let push_ids: Vec<i64> = committed.target_records.iter().map(|r| r.0).collect();
+        let push_ids: Vec<i64> = committed
+            .committed
+            .target_records
+            .iter()
+            .map(|r| r.0)
+            .collect();
         crate::messaging::db::mark_pending_pushes_delivered(&conn, &push_ids);
     }
     ring.take(&wasm_sub("proc"));
@@ -814,6 +820,281 @@ async fn detach_tears_down_a_subscribers_delivery_state() {
             store.address()
         );
     }
+}
+
+// ── Taking the NEW window ───────────────────────────────────────────────────
+
+/// Bodies of a taken window, in the order the store handed them over.
+fn taken_bodies(window: &crate::messaging::store::TakenWindow) -> Vec<String> {
+    window
+        .messages
+        .iter()
+        .map(|taken| taken.envelope.body.clone())
+        .collect()
+}
+
+/// A retained-primed queue is owed the tail, and the take hands it over oldest
+/// first with nothing left behind.
+#[tokio::test]
+async fn take_new_hands_over_the_owed_window_oldest_first() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("proc");
+        for body in ["a", "b", "c"] {
+            let msg = message_for(store.as_ref(), "alice", body);
+            store.append(msg, &[]).await;
+        }
+        store
+            .attach(&sub, "proc", DEPTH, Priming::Retained, true)
+            .await;
+
+        let window = store.take_new(&sub, DEPTH).await;
+        assert_eq!(
+            taken_bodies(&window),
+            vec!["a", "b", "c"],
+            "{}",
+            store.address()
+        );
+        assert_eq!(window.dropped, 0, "{}", store.address());
+        assert_eq!(
+            window.clamped_leftover,
+            0,
+            "the whole window fit: {}",
+            store.address()
+        );
+    }
+}
+
+/// The limit caps the window on either store. What each does with the excess is
+/// its own overflow mechanic — held for the next take, or charged as a drop —
+/// and the window says which; the cap itself is the shared contract.
+#[tokio::test]
+async fn take_new_caps_the_window_at_the_limit() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("proc");
+        for body in ["a", "b", "c", "d"] {
+            let msg = message_for(store.as_ref(), "alice", body);
+            store.append(msg, &[]).await;
+        }
+        store
+            .attach(&sub, "proc", DEPTH, Priming::Retained, true)
+            .await;
+
+        let window = store.take_new(&sub, 2).await;
+        assert_eq!(window.messages.len(), 2, "{}", store.address());
+        assert_eq!(
+            window.dropped as usize + window.clamped_leftover,
+            2,
+            "the two that did not fit are accounted for, either way: {}",
+            store.address()
+        );
+    }
+}
+
+/// A sampled subscriber (limit 0) takes nothing and loses nothing: what it was
+/// owed is handed over whole once it asks with a real limit.
+#[tokio::test]
+async fn take_new_with_a_zero_limit_takes_nothing_and_drops_nothing() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("proc");
+        let msg = message_for(store.as_ref(), "alice", "a");
+        store.append(msg, &[]).await;
+        store
+            .attach(&sub, "proc", DEPTH, Priming::Retained, true)
+            .await;
+
+        let window = store.take_new(&sub, 0).await;
+        assert!(window.messages.is_empty(), "{}", store.address());
+        assert_eq!(window.dropped, 0, "{}", store.address());
+        assert_eq!(window.clamped_leftover, 0, "{}", store.address());
+        assert_eq!(window.dropped_total, 0, "{}", store.address());
+
+        assert_eq!(
+            taken_bodies(&store.take_new(&sub, DEPTH).await),
+            vec!["a"],
+            "a sampled take retired nothing: {}",
+            store.address()
+        );
+    }
+}
+
+/// Taking from a queue owed nothing is an empty window, not an error, and it
+/// reports a zero drop total — nothing has ever been charged.
+#[tokio::test]
+async fn take_new_on_an_idle_queue_is_empty_and_reports_no_drops() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("proc");
+        store.attach(&sub, "proc", DEPTH, Priming::Head, true).await;
+
+        let window = store.take_new(&sub, DEPTH).await;
+        assert!(window.messages.is_empty(), "{}", store.address());
+        assert_eq!(window.dropped, 0, "{}", store.address());
+        assert_eq!(window.dropped_total, 0, "{}", store.address());
+    }
+}
+
+/// The durable twin of `ring_take_new_reports_the_drops_its_cut_charged` at the
+/// *total* grain: drops charged before the read (the durable store charges at
+/// window retirement, not at the take) reach the guest through the window's
+/// `dropped_total`, which is what becomes its within-lifetime gap signal.
+#[tokio::test]
+async fn durable_take_new_reports_the_drop_total_charged_before_it() {
+    let (store, db) = durable_store(DEPTH).await;
+    let sub = wasm_sub("slow");
+    let params = PushRetireParams {
+        app_slug: "slow",
+        subscriber: &sub,
+        push_depth: Depth::Bounded(1),
+    };
+
+    for body in ["a", "b", "c"] {
+        let committed = store
+            .append(message("alice", body), &[target("slow")])
+            .await
+            .committed;
+        let conn = db.lock().await;
+        if let Some(retired) =
+            store.record_push_and_check_overflow(&params, committed.target_records[0].0, &conn)
+        {
+            // Retiring the claim row is the caller's half of the contract; the
+            // store charged the drop when it handed the id back.
+            crate::messaging::db::delete_pending_push_by_id(&conn, retired);
+        }
+    }
+
+    let window = store.take_new(&sub, DEPTH).await;
+    assert_eq!(
+        taken_bodies(&window),
+        vec!["c"],
+        "a depth-1 window leaves only the newest claim live"
+    );
+    assert_eq!(
+        window.dropped_total, 2,
+        "the two retired claims are the subscriber's lifetime drop total"
+    );
+    assert_eq!(
+        window.dropped, 0,
+        "the durable take charges nothing itself — the retirement already did"
+    );
+}
+
+/// The ring's take is the ack: the window carries no record to settle, and a
+/// second take is empty because the cursor advanced past it.
+#[tokio::test]
+async fn ring_take_new_is_the_ack() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    let sub = wasm_sub("proc");
+    ring.attach(&sub, DEPTH, Priming::Head);
+    RetentionStore::append(&ring, message_for(&ring, "alice", "a"), &[]).await;
+
+    let window = ring.take_new(&sub, DEPTH).await;
+    assert_eq!(taken_bodies(&window), vec!["a"]);
+    assert!(
+        window.messages.iter().all(|taken| taken.record.is_none()),
+        "a cursor store keeps no record to settle"
+    );
+    assert!(ring.take_new(&sub, DEPTH).await.messages.is_empty());
+}
+
+/// The durable take hands over claim records and does *not* settle them: the
+/// window repeats until the consumer acks, which is what makes a host that
+/// dies mid-activation redeliver instead of losing the batch.
+#[tokio::test]
+async fn durable_take_new_repeats_until_the_claims_are_settled() {
+    let (store, db) = durable_store(DEPTH).await;
+    let sub = wasm_sub("proc");
+    store.append(message("alice", "a"), &[target("proc")]).await;
+
+    let window = store.take_new(&sub, DEPTH).await;
+    assert_eq!(taken_bodies(&window), vec!["a"]);
+    let records: Vec<i64> = window
+        .messages
+        .iter()
+        .map(|taken| taken.record.expect("durable claim record").0)
+        .collect();
+
+    assert_eq!(
+        taken_bodies(&store.take_new(&sub, DEPTH).await),
+        vec!["a"],
+        "an unsettled claim is still owed"
+    );
+
+    {
+        let conn = db.lock().await;
+        crate::messaging::db::mark_pending_pushes_delivered(&conn, &records);
+    }
+    assert!(store.take_new(&sub, DEPTH).await.messages.is_empty());
+}
+
+/// The durable store has no queue registry, so a subscriber it never heard of
+/// simply holds no claims.
+#[tokio::test]
+async fn durable_take_new_for_an_unknown_subscriber_is_empty() {
+    let (store, _db) = durable_store(DEPTH).await;
+    store.append(message("alice", "a"), &[target("proc")]).await;
+    assert!(
+        store
+            .take_new(&wasm_sub("ghost"), DEPTH)
+            .await
+            .messages
+            .is_empty()
+    );
+}
+
+/// The ring keeps an explicit cursor per subscriber, so taking without one is a
+/// wiring bug rather than an empty window.
+#[tokio::test]
+#[should_panic(expected = "has no queue for subscriber")]
+async fn ring_take_new_panics_for_an_unattached_subscriber() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    ring.take_new(&wasm_sub("ghost"), DEPTH).await;
+}
+
+/// Ring overflow surfaces on the take that finds it: the cut charges what the
+/// limit left behind, and the same count is in the lifetime total.
+#[tokio::test]
+async fn ring_take_new_reports_the_drops_its_cut_charged() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    let sub = wasm_sub("proc");
+    ring.attach(&sub, 2, Priming::Head);
+    for body in ["a", "b", "c", "d"] {
+        RetentionStore::append(&ring, message_for(&ring, "alice", body), &[]).await;
+    }
+
+    let window = ring.take_new(&sub, 2).await;
+    assert_eq!(taken_bodies(&window), vec!["c", "d"], "newest window wins");
+    assert_eq!(window.dropped, 2, "the two oldest were charged as dropped");
+    assert_eq!(window.dropped_total, 2);
+}
+
+/// The ring twin of `durable_overflow_charges_the_drop_total_at_retirement`:
+/// an eviction retires a delivery obligation, so it is charged and reported by
+/// the append that retired it. Neither store makes a subscriber read before its
+/// losses are accountable — which is what lets an absent consumer's overflow
+/// escalate at all.
+#[tokio::test]
+async fn ring_eviction_charges_the_drop_total_without_a_take() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(2));
+    let sub = wasm_sub("absent");
+    ring.attach(&sub, 8, Priming::Head);
+    for body in ["a", "b"] {
+        RetentionStore::append(&ring, message_for(&ring, "alice", body), &[]).await;
+    }
+    assert_eq!(ring.dropped_total(&sub), 0, "nothing evicted yet");
+
+    let evicting = RetentionStore::append(&ring, message_for(&ring, "alice", "c"), &[]).await;
+    assert_eq!(
+        evicting.overflow,
+        vec![OverflowEvent {
+            subscriber: sub.clone(),
+            dropped: 1,
+        }]
+    );
+    assert_eq!(ring.dropped_total(&sub), 1);
+    assert_eq!(
+        ring.metered_drops(&sub),
+        0,
+        "nothing metered it: the store accounts, the substrate enacts"
+    );
 }
 
 #[tokio::test]
@@ -922,7 +1203,8 @@ async fn detach_clears_the_durable_push_window() {
     for body in ["a", "b"] {
         let committed = store
             .append(message("alice", body), &[target("proc")])
-            .await;
+            .await
+            .committed;
         let conn = db.lock().await;
         assert!(
             store
@@ -943,7 +1225,8 @@ async fn detach_clears_the_durable_push_window() {
     for body in ["c", "d"] {
         let committed = store
             .append(message("alice", body), &[target("proc")])
-            .await;
+            .await
+            .committed;
         let conn = db.lock().await;
         assert!(
             store
@@ -982,7 +1265,7 @@ async fn edit_reschedules_the_durable_push_rows() {
             .await,
         DeferralOutcome::Applied
     );
-    let released = store.release_due(moved_to).await;
+    let released = store.release_due(moved_to).await.released;
     assert_eq!(released.len(), 1);
     assert_eq!(
         released[0].target_records.len(),
@@ -999,7 +1282,7 @@ async fn append_all(store: &dyn RetentionStore, bodies: &[&str]) -> Vec<u64> {
     let mut seqs = Vec::new();
     for body in bodies {
         let committed = store.append(message_for(store, "s1", body), &[]).await;
-        seqs.push(committed.seq.0);
+        seqs.push(committed.committed.seq.0);
     }
     seqs
 }
@@ -1149,7 +1432,7 @@ async fn replay_escalated_loss(store: Arc<dyn RetentionStore>) {
     let at_b = store.replay_from(Some(cursor(seqs[0]))).await;
     assert_eq!(at_b.decision, ReplayDecision::UpToDate, "{addr}");
 
-    let released = store.release_due(soon()).await;
+    let released = store.release_due(soon()).await.released;
     assert_eq!(released.len(), 1, "{addr}");
 
     let owed = store.replay_from(Some(cursor(seqs[0]))).await;
@@ -1426,6 +1709,7 @@ async fn durable_replay_reports_a_gap_when_eviction_left_a_hole() {
     let protected = store
         .append(message("s1", "m1"), &[target("proc")])
         .await
+        .committed
         .target_records[0]
         .0;
     let seqs = append_all(&store, &["m2", "m3", "m4"]).await;
@@ -1467,4 +1751,97 @@ async fn durable_replay_reports_a_gap_when_eviction_left_a_hole() {
     let clean = store.replay_from(Some(cursor(seqs[1]))).await;
     assert_eq!(clean.decision, ReplayDecision::Exact);
     assert_eq!(replay_bodies(&clean), ["m4"]);
+}
+
+// ── Drop accounting ───────────────────────────────────────────────────────
+
+/// Asking about a subscriber the store never saw is not an error on either
+/// tally: nothing has been dropped for it, and nothing metered.
+#[tokio::test]
+async fn drop_tallies_answer_zero_for_an_unknown_subscriber() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("never-here");
+        assert_eq!(store.dropped_total(&sub), 0);
+        assert_eq!(store.metered_drops(&sub), 0);
+    }
+}
+
+/// The metered tally is written by the substrate's enactment point and by
+/// nothing else, so it stays at zero while the store accounts drops of its own.
+/// The two counts are deliberately separate: the raw total is a consumer's gap
+/// signal whatever the noise level, the metered one is what the ladder counted.
+#[tokio::test]
+async fn metered_tally_is_written_only_by_the_substrate() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("meter-me");
+        store.record_metered_drops(&sub, 2);
+        store.record_metered_drops(&sub, 3);
+        assert_eq!(store.metered_drops(&sub), 5, "metered drops accumulate");
+        assert_eq!(
+            store.dropped_total(&sub),
+            0,
+            "metering a drop does not invent an accounted one"
+        );
+
+        store.record_metered_drops(&sub, 0);
+        assert_eq!(store.metered_drops(&sub), 5, "zero is a no-op");
+    }
+}
+
+/// Detach takes the subscriber's tallies with the rest of its delivery state.
+/// A tally left behind would report a departed subscriber's history against
+/// whoever next attaches under the same identity.
+#[tokio::test]
+async fn detach_forgets_the_drop_tallies() {
+    for store in stores(DEPTH).await {
+        let sub = wasm_sub("leaver");
+        store.attach(&sub, "leaver", 4, Priming::Head, true).await;
+        store.record_metered_drops(&sub, 7);
+
+        store.detach(&sub).await;
+        assert_eq!(store.metered_drops(&sub), 0);
+        assert_eq!(store.dropped_total(&sub), 0);
+    }
+}
+
+/// A durable push-window overflow charges the subscriber's drop total at the
+/// moment the claim is retired, with no reference to the subscription's noise
+/// level — the same unconditional accounting the ring cursor does. The noise
+/// ladder decides how loud the drop is, never whether it happened.
+#[tokio::test]
+async fn durable_overflow_charges_the_drop_total_at_retirement() {
+    let (store, db) = durable_store(DEPTH).await;
+    let sub = wasm_sub("slow");
+    let params = PushRetireParams {
+        app_slug: "slow",
+        subscriber: &sub,
+        push_depth: Depth::Bounded(1),
+    };
+
+    let mut retired = 0;
+    for body in ["a", "b", "c"] {
+        let committed = store
+            .append(message("alice", body), &[target("slow")])
+            .await
+            .committed;
+        let conn = db.lock().await;
+        if store
+            .record_push_and_check_overflow(&params, committed.target_records[0].0, &conn)
+            .is_some()
+        {
+            retired += 1;
+        }
+    }
+
+    assert_eq!(retired, 2, "a depth-1 window retires the two older claims");
+    assert_eq!(
+        store.dropped_total(&sub),
+        2,
+        "every retired claim is a drop the subscriber can see"
+    );
+    assert_eq!(
+        store.metered_drops(&sub),
+        0,
+        "nothing metered it: the store accounts, the substrate enacts"
+    );
 }

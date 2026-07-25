@@ -1057,6 +1057,7 @@ fn validate_resolves_explicit_grants_and_acl_into_policy() {
                 brenn_subscribe: vec![ChannelMatcherRaw::Prefix("alerts.".to_string())],
                 brenn_publish: vec![ChannelMatcherRaw::Exact("outbox".to_string())],
                 ephemeral_publish: vec![],
+                ephemeral_subscribe: vec![],
                 local_publish: vec![],
                 webhook: vec![WebhookMatcherRaw {
                     endpoint: "github".to_string(),

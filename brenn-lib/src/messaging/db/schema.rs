@@ -786,7 +786,10 @@ mod tests {
                 &[],
             )
             .await;
-        assert_eq!(committed.seq.0, 3, "the append takes the next seq");
+        assert_eq!(
+            committed.committed.seq.0, 3,
+            "the append takes the next seq"
+        );
 
         let epoch = store.replay_from(None).await.epoch;
         let cursor = |seq| ResumeCursor { epoch, seq };

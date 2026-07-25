@@ -758,14 +758,14 @@ async fn multiport_drop_reporting_exactly_once() {
     // Simulate overflow on in0: inject a drop count of 2.
     testutils::inject_drop(&messenger, &in_entries[0].address, &wasm_sub, 2);
     assert_eq!(
-        messenger.drop_counter(&in_entries[0].address, &wasm_sub),
+        messenger.dropped_total(&in_entries[0].address, &wasm_sub),
         2,
-        "in0 drop counter must be 2 before drain"
+        "in0 drop total must be 2 before drain"
     );
     assert_eq!(
-        messenger.drop_counter(&in_entries[1].address, &wasm_sub),
+        messenger.dropped_total(&in_entries[1].address, &wasm_sub),
         0,
-        "in1 drop counter must be 0 before drain"
+        "in1 drop total must be 0 before drain"
     );
 
     // Drain: one activation with both ports; in0 reports dropped=2, in1 reports 0.

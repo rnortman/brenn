@@ -281,7 +281,7 @@ fn fts_search_via_match() {
 }
 
 #[test]
-fn release_due_pushes_clears_and_returns_ids() {
+fn release_due_for_channel_clears_and_returns_ids() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     ensure_user_and_conv(&conn, 1);
@@ -322,14 +322,16 @@ fn release_due_pushes_clears_and_returns_ids() {
     );
     assert!(inserted.id > 0);
     let now = Utc::now();
-    let released = release_due_pushes(&conn, now);
+    let released = crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now);
     assert_eq!(released.len(), 1);
-    // Second call returns nothing.
-    let released = release_due_pushes(&conn, now);
-    assert!(released.is_empty());
+    assert_eq!(
+        released[0].push_ids.len(),
+        1,
+        "the held push row comes with it"
+    );
     // Release clears the message grain too, so the row stops claiming it is
-    // parked. A channel-scoped release running later must not find it due
-    // again and dispatch it a second time.
+    // parked. A later release pass must not find it due again and dispatch it
+    // a second time.
     let still_parked: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM messaging_messages
@@ -344,7 +346,7 @@ fn release_due_pushes_clears_and_returns_ids() {
     );
     assert!(
         crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now).is_empty(),
-        "the channel-scoped release must not re-release what the global loop released"
+        "a second release pass must not re-release what the first released"
     );
 }
 
@@ -766,10 +768,10 @@ fn list_pending_excludes_fully_delivered() {
     );
 }
 
-/// Correctness guard for `earliest_pending_deadline` and `earliest_pending_release`:
-/// the MIN(delivery_deadline) / MIN(release_after) queries must return the
-/// chronologically earliest timestamp regardless of whether rows were written by
-/// `format_ts_for_db` (+00:00 form) or an older `to_rfc3339()` (Z form).
+/// Correctness guard for `earliest_pending_deadline`: the MIN(delivery_deadline)
+/// query must return the chronologically earliest timestamp regardless of
+/// whether rows were written by `format_ts_for_db` (+00:00 form) or an older
+/// `to_rfc3339()` (Z form).
 ///
 /// If mixed forms are present, SQLite's lexicographic MIN would pick the wrong row
 /// because "Z" < "+" in ASCII order. This test inserts both forms directly and
@@ -1032,10 +1034,12 @@ fn earliest_pending_deadline_returns_some_when_row_exists() {
     );
 }
 
-/// `earliest_pending_release` returns `Some(release_after)` when a pending
-/// push with `release_after` set exists and has not been delivered.
+/// `earliest_channel_release` returns the parked message's release time.
+///
+/// The release deadline is read off the *message* grain, so it answers for a
+/// message parked with no delivery targets exactly as for one with them.
 #[test]
-fn earliest_pending_release_returns_some_when_pending_row_exists() {
+fn earliest_channel_release_returns_some_when_a_message_is_parked() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     ensure_user_and_conv(&conn, 1);
@@ -1063,34 +1067,42 @@ fn earliest_pending_release_returns_some_when_pending_row_exists() {
         &[1],
     );
 
-    let result = earliest_pending_release(&conn);
-    assert!(
-        result.is_some(),
-        "must return Some when a pending row with release_after exists"
-    );
-    // The returned value must be close to the inserted release_at (within 1 second
-    // to tolerate timestamp serialisation rounding).
-    let diff = (result.unwrap() - release_at).num_seconds().abs();
+    let result = crate::messaging::db::earliest_channel_release(&conn, channel_uuid);
+    let result = result.expect("a parked message must report a release deadline");
+    // Within a second of the inserted time, tolerating serialisation rounding.
+    let diff = (result - release_at).num_seconds().abs();
     assert!(
         diff <= 1,
         "returned release time {result:?} must match inserted {release_at:?} (diff {diff}s)"
     );
 }
 
-/// `earliest_pending_release` returns `None` when no pending rows have
-/// `release_after` set.
+/// `earliest_channel_release` returns `None` when the channel has nothing
+/// parked, and never answers for another channel's parked message.
 #[test]
-fn earliest_pending_release_returns_none_when_no_rows() {
+fn earliest_channel_release_is_none_for_an_unparked_channel() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
-    let result = earliest_pending_release(&conn);
-    assert!(result.is_none(), "empty table must return None");
+    ensure_user_and_conv(&conn, 1);
+    let (a, b) = upsert_two_channels(&conn);
+    assert!(
+        crate::messaging::db::earliest_channel_release(&conn, a).is_none(),
+        "empty channel must report no release deadline"
+    );
+
+    let release_at = Utc::now() + chrono::Duration::seconds(60);
+    insert_msg(&conn, b, "sender", "body", Some(release_at), &[1]);
+    assert!(
+        crate::messaging::db::earliest_channel_release(&conn, a).is_none(),
+        "one channel's parked message must not become another's deadline"
+    );
+    assert!(crate::messaging::db::earliest_channel_release(&conn, b).is_some());
 }
 
-/// `earliest_pending_release` also returns `None` when all release_after
-/// rows have been delivered.
+/// A released message stops carrying a release deadline: the grain the
+/// deadline is read from is the grain release clears.
 #[test]
-fn earliest_pending_release_returns_none_when_all_delivered() {
+fn earliest_channel_release_is_none_after_release() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     ensure_user_and_conv(&conn, 1);
@@ -1108,8 +1120,8 @@ fn earliest_pending_release_returns_none_when_all_delivered() {
         }],
     );
 
-    let release_at = Utc::now() + chrono::Duration::seconds(60);
-    let (msg_id, _) = insert_msg(
+    let release_at = Utc::now() - chrono::Duration::seconds(1);
+    insert_msg(
         &conn,
         channel_uuid,
         "sender",
@@ -1117,13 +1129,14 @@ fn earliest_pending_release_returns_none_when_all_delivered() {
         Some(release_at),
         &[1],
     );
-    // Mark delivered.
-    mark_push_delivered(&conn, msg_id, 1);
+    assert_eq!(
+        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, Utc::now()).len(),
+        1
+    );
 
-    let result = earliest_pending_release(&conn);
     assert!(
-        result.is_none(),
-        "delivered rows must not appear in earliest_pending_release"
+        crate::messaging::db::earliest_channel_release(&conn, channel_uuid).is_none(),
+        "a released message must not keep reporting a deadline"
     );
 }
 
@@ -1957,7 +1970,10 @@ fn bus_gc_retire_pushes_ranks_by_retention_order() {
     let late_push = conn.last_insert_rowid();
 
     let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-    assert_eq!(release_due_pushes(&conn, now).len(), 1);
+    assert_eq!(
+        crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now).len(),
+        1
+    );
     assert_eq!(
         retained_seq_of(&conn, late),
         Some(3),
@@ -3372,12 +3388,12 @@ fn release_assigns_seq_in_release_order_making_a_late_release_newest() {
     assert_eq!(last_retained_seq_of(&conn, a), 3);
 }
 
-/// The dispatcher's global release sweep is a release like any other: it must
-/// mint retention sequences, in release order, per channel. A row it cleared
-/// without one would sit in no retention read, outside the eviction universe,
-/// and below every resume high-water — retained by nobody's definition.
+/// A release must mint retention sequences in release order, per channel. A row
+/// cleared without one would sit in no retention read, outside the eviction
+/// universe, and below every resume high-water — retained by nobody's
+/// definition.
 #[test]
-fn the_global_release_sweep_assigns_seqs_in_release_order() {
+fn a_release_pass_assigns_seqs_in_release_order() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     let (a, b) = upsert_two_channels(&conn);
@@ -3391,8 +3407,10 @@ fn the_global_release_sweep_assigns_seqs_in_release_order() {
     let early = park_with_push(&conn, a, "early", older);
     let b1 = park_with_push(&conn, b, "b1", older);
 
-    let released = release_due_pushes(&conn, Utc::now());
-    assert_eq!(released.len(), 3, "all three parked pushes come due");
+    let now = Utc::now();
+    let released_a = crate::messaging::db::release_due_for_channel(&conn, a, now);
+    let released_b = crate::messaging::db::release_due_for_channel(&conn, b, now);
+    assert_eq!(released_a.len() + released_b.len(), 3, "all three come due");
 
     assert_eq!(retained_seq_of(&conn, a1), Some(1));
     assert_eq!(
@@ -3417,7 +3435,7 @@ fn the_global_release_sweep_assigns_seqs_in_release_order() {
     assert_eq!(tail, vec!["a1", "early", "late"]);
 }
 
-/// A parked message with one undelivered push claim, so the global sweep sees it.
+/// A parked message with one undelivered push claim.
 fn park_with_push(conn: &Connection, channel: Uuid, body: &str, release_at: DateTime<Utc>) -> i64 {
     insert_message_with_pushes(
         conn,

@@ -2817,7 +2817,18 @@ async fn handle_publish_batch(
         .zip(&stamps)
         .filter(|((out, _, _), _)| !matches!(out.class, DeliveryClass::Durable))
     {
-        publish_batch_ephemeral(ctx, instance, out, body, *urgency, *ts, counters);
+        publish_batch_ephemeral(
+            ctx,
+            messenger,
+            instance,
+            EphemeralBatchPublish {
+                out,
+                body,
+                urgency: *urgency,
+                publish_ts_ns: *ts,
+            },
+            counters,
+        );
     }
 
     let frame = ServerFrame::PublishBatchResult {
@@ -2825,6 +2836,16 @@ async fn handle_publish_batch(
         outcome: PublishBatchOutcome::Ok,
     };
     send_frame(&ctx.tx, frame, counters).await
+}
+
+/// One ephemeral entry of an admitted `PublishBatch`, borrowed for the duration
+/// of [`publish_batch_ephemeral`] — the non-durable peer of the durable half's
+/// `SurfaceBatchPublish`.
+struct EphemeralBatchPublish<'a> {
+    out: &'a OutputPort,
+    body: &'a str,
+    urgency: Urgency,
+    publish_ts_ns: i64,
 }
 
 /// Apply one ephemeral entry of an admitted `PublishBatch`.
@@ -2840,24 +2861,29 @@ async fn handle_publish_batch(
 /// The prepaid entry point panics rather than returning: every client-reachable
 /// failure was already answered as a violation by the handler's per-entry
 /// resolve, so nothing is left here that a conforming boot can produce.
+///
+/// The append's overflow goes straight to the noise ladder. A ring charges an
+/// eviction as reported at the moment it overwrites an unread position, so a
+/// drop this publish caused is escalated here or nowhere — no later consumer
+/// take carries it.
 fn publish_batch_ephemeral(
     ctx: &SessionCtx,
+    messenger: &Messenger,
     instance: &str,
-    out: &OutputPort,
-    body: &str,
-    urgency: Urgency,
-    publish_ts_ns: i64,
+    publish: EphemeralBatchPublish<'_>,
     counters: &mut SessionCounters,
 ) {
     let runtime = &ctx.runtime;
-    runtime.bus.publish_prepaid(
+    let address = publish.out.address.as_str();
+    let appended = runtime.bus.publish_prepaid(
         &runtime.participant,
         &runtime.policy,
-        out.address.as_str(),
-        body,
-        urgency,
-        brenn_lib::messaging::db::ns_to_utc(publish_ts_ns),
+        address,
+        publish.body,
+        publish.urgency,
+        brenn_lib::messaging::db::ns_to_utc(publish.publish_ts_ns),
     );
+    messenger.enact_overflow_for_channel(address, &appended.overflow);
     counters.publish_ok(Some(instance));
 }
 
@@ -5020,6 +5046,11 @@ mod tests {
 
     // ── PublishBatch: one activation's flush ────────────────────────────────
 
+    /// The backend consumer registered on `ephemeral:batch-eph` in
+    /// [`batch_ctx`], at `metered` noise: the subscriber a surface publish's ring
+    /// eviction is charged and escalated against.
+    const BATCH_EPH_CONSUMER: &str = "eph-lagger";
+
     /// A [`SessionCtx`] whose runtime declares instance `protobar` with a durable
     /// output (`out` → `brenn:batch-out`) and an ephemeral one (`eph` →
     /// `ephemeral:batch-eph`), backed by a real in-memory `Messenger` with a
@@ -5027,11 +5058,14 @@ mod tests {
     /// what the batch's split-and-apply step exists for.
     async fn batch_ctx(db: &brenn_lib::db::Db) -> (SessionCtx, mpsc::Receiver<ServerFrame>) {
         use brenn_lib::messaging::config::{
-            ChannelConfigRaw, MessagingGlobalConfig, SurfaceSendBudget, build_channel_entries,
+            ChannelConfigRaw, Depth, MessagingGlobalConfig, NoiseLevel, SurfaceSendBudget,
+            build_channel_entries,
         };
+        use brenn_lib::messaging::store::RingStores;
         use brenn_lib::messaging::testutils::{ephemeral_channel_entry, surface_registrations};
         use brenn_lib::messaging::{
-            MessagingDirectory, Messenger, WakeRouter, query::NoopWakeRouter,
+            MessagingDirectory, Messenger, SubscriberEntry, SubscriberEntryKind, WakeRouter,
+            query::NoopWakeRouter,
         };
 
         let raw = ChannelConfigRaw {
@@ -5075,14 +5109,29 @@ mod tests {
         let mut surface_policies = std::collections::HashMap::new();
         surface_policies.insert("deskbar".to_string(), policy.clone());
 
+        // Boot's shape: the ephemeral channel is a member of the one directory,
+        // its store registry is shared with the bus, and it carries a backend
+        // consumer's registration — the rung a ring eviction escalates against.
+        let mut eph = ephemeral_channel_entry("batch-eph", 4);
+        eph.subscribers.push(SubscriberEntry {
+            kind: SubscriberEntryKind::Wasm(BATCH_EPH_CONSUMER.to_string()),
+            push_depth: Depth::Bounded(4),
+            retain_depth: Depth::Bounded(4),
+            noise: NoiseLevel::Metered,
+            wake_min: None,
+        });
+        let ring_stores = Arc::new(RingStores::build(std::slice::from_ref(&eph)));
+        let bus = EphemeralBus::new(&ring_stores, Arc::from(TEST_ORIGIN), TEST_MAX_BODY_BYTES);
+
         let messenger = Messenger::new(
             db.clone(),
-            Arc::new(MessagingDirectory::with_entries(vec![entry])),
+            Arc::new(MessagingDirectory::with_entries(vec![entry, eph])),
             Arc::from(TEST_ORIGIN),
             Arc::new(indexmap::IndexMap::new()),
             Arc::new(NoopWakeRouter) as Arc<dyn WakeRouter>,
             MessagingGlobalConfig::default(),
         )
+        .with_ring_stores(ring_stores)
         .with_subscriber_registrations(surface_registrations(surface_policies))
         .with_surface_send_budgets([(
             "deskbar".to_string(),
@@ -5097,7 +5146,6 @@ mod tests {
             .output("ephemeral:batch-eph", "protobar", "eph")
             .policy(policy)
             .build();
-        let bus = fixture_bus(vec![ephemeral_channel_entry("batch-eph", 4)]);
         let runtime = SurfaceRuntime::build(
             resolved,
             bus,
@@ -5259,6 +5307,59 @@ mod tests {
         assert_eq!(
             counters.publish_rate_limited, 0,
             "nothing was rate-limited below the admission decision"
+        );
+    }
+
+    /// A surface's bound-output publish is an eviction source like any other, and
+    /// the ring books an eviction as reported the moment it happens. The batch
+    /// path must therefore route its overflow to the noise ladder itself: a
+    /// discarded outcome is a drop no consumer take will ever report, so a lagging
+    /// backend consumer would be silently starved by a page.
+    #[tokio::test]
+    async fn publish_batch_enacts_the_ring_overflow_it_causes() {
+        use brenn_lib::messaging::{ParticipantId, store::Priming};
+
+        let db = brenn_lib::db::init_db_memory();
+        let (ctx, mut rx) = batch_ctx(&db).await;
+        let mut counters = SessionCounters::default();
+
+        let messenger = ctx
+            .runtime
+            .messenger
+            .as_ref()
+            .expect("batch fixture wires a messenger");
+        let consumer = ParticipantId::for_wasm(BATCH_EPH_CONSUMER);
+        let channel = messenger
+            .directory()
+            .resolve("ephemeral:batch-eph")
+            .expect("the ephemeral channel is a directory member");
+        messenger.attach_ring_subscriber(&channel.uuid, &consumer, 4, Priming::Head);
+
+        // Six into a depth-4 ring: the last two overwrite messages the consumer,
+        // which never runs, is still owed.
+        let flush: Vec<BatchEntry> = (0..6).map(|_| entry("eph", "x")).collect();
+        let outcome = handle_publish_batch(&ctx, "protobar", 9, &flush, &mut counters).await;
+        assert!(matches!(outcome, FrameOutcome::Continue));
+        assert!(
+            matches!(
+                rx.try_recv().expect("batch result"),
+                ServerFrame::PublishBatchResult {
+                    outcome: PublishBatchOutcome::Ok,
+                    ..
+                }
+            ),
+            "the flush is answered Ok"
+        );
+
+        assert_eq!(
+            messenger.dropped_total("ephemeral:batch-eph", &consumer),
+            2,
+            "both evicted-while-owed messages are accounted on the store"
+        );
+        assert_eq!(
+            messenger.drop_counter("ephemeral:batch-eph", &consumer),
+            2,
+            "and metered — the ladder saw the drops this publish caused"
         );
     }
 

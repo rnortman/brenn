@@ -33,7 +33,7 @@ pub mod testutils;
 #[cfg(test)]
 pub(super) mod test_support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -209,38 +209,34 @@ pub const WASM_WINDOW_MAX_NEW: u64 = 1_000;
 
 /// One port's slice of a multi-port activation snapshot.
 ///
-/// Assembled by [`Messenger::load_activation_snapshot`] under one lock hold.
-/// Fields mirror the per-port shape of [`brenn_wasm::ProcessorPortWindow`] at
-/// the messaging layer (pre-serialization).
+/// Coupled to [`brenn_wasm::ProcessorPortWindow`]; changes here must track
+/// changes there.
 pub struct PortSnapshot {
     /// Logical input port name (from config).
     pub port: String,
     /// Canonical channel address (e.g. `brenn:my-input`).
     pub channel_address: String,
-    /// Clamped new rows `(push_id, envelope)` in scan order. Empty for sampled
-    /// ports (`push_depth = Bounded(0)`) and for triggering ports that had no
-    /// pending rows this step.
+    /// The NEW window, oldest first. Empty for sampled ports
+    /// (`push_depth = Bounded(0)`) and for ports that were owed nothing this
+    /// step.
     ///
-    /// The push id is `Some` for a durable (`brenn:`) port — the
-    /// `messaging_pending_pushes` row acked after the guest runs — and `None`
-    /// for a ring-backed (`ephemeral:`/`local:`) port, whose rows were taken
-    /// from the subscriber's cursor at snapshot time and have no DB row to ack.
+    /// `Some(id)` is a delivery record the consumer must settle (ack or
+    /// quarantine); `None` means the take itself was the ack.
     pub new_rows: Vec<(Option<i64>, MessageEnvelope)>,
     /// Retained context in ASC order (oldest first), deduped against `new_rows`.
     /// Empty when `retain_depth = Bounded(0)`.
     pub context: Vec<MessageEnvelope>,
-    /// Drop counter value read at snapshot time, while the db lock was held.
-    /// Used by `drain_step` for the `dropped` field; reading here keeps the
-    /// counter value in the same T₀ snapshot as the pending rows (correctness-1).
+    /// The subscriber's lifetime drop total on this channel, taken with the
+    /// window so the count cannot name a message the window also carries
+    /// (correctness-1).
     pub drop_counter_snapshot: u64,
-    /// Pending rows scanned for this port but excluded from `new_rows` by the
-    /// push_depth / `WASM_WINDOW_MAX_NEW` clamp. They remain undelivered in
-    /// `messaging_pending_pushes`. 0 means the port was not clamped. Exact at
-    /// snapshot time (T₀, under the db lock).
+    /// What the take left behind because of the push-depth cap: an exact count
+    /// of still-owed claims for a store that can count them, and a presence
+    /// flag for one that can only say more remains. 0 means nothing was left.
     pub clamped_leftover: usize,
 }
 
-/// Parameters for a failed WASM consumer batch disposition (design §3).
+/// Parameters for a failed WASM consumer batch disposition.
 /// Passed to [`Messenger::record_wasm_activation_failure`] to avoid the 7-arg clippy warning.
 #[derive(Clone, Copy)]
 pub struct WasmBatchFailure<'a> {
@@ -1150,8 +1146,23 @@ pub trait WakeRouter: Send + Sync + 'static {
 // Messenger
 // ---------------------------------------------------------------------------
 
-/// Key for per-subscriber drop-counter tracking: `(channel_address, subscriber_id_str)`.
-type PushWindowKey = (String, String);
+/// What one release sweep across every channel moved into retention.
+///
+/// `push_ids` carries the durable push rows that became deliverable, for the
+/// caller that registers them into their subscribers' push windows; a ring
+/// channel keeps its subscribers' positions itself and contributes none.
+#[derive(Debug, Default)]
+pub struct ReleaseSweep {
+    /// Total messages released across all channels, both classes.
+    pub released: usize,
+    /// Push rows whose hold the sweep cleared.
+    pub push_ids: Vec<i64>,
+    /// Earliest deferred release still parked anywhere once the sweep is done,
+    /// or `None` when nothing is parked. The sweep already asks every store
+    /// when its next release is due, so it answers that question for the
+    /// dispatcher's sleep target rather than making it walk the stores again.
+    pub next_release: Option<DateTime<Utc>>,
+}
 
 /// The messaging service. Owns the directory, the `WakeRouter`, and the
 /// kick channels for the deferred-delivery / deadline tasks.
@@ -1180,17 +1191,6 @@ pub struct Messenger {
     pub(crate) router: Arc<dyn WakeRouter>,
     pub(crate) defaults: MessagingGlobalConfig,
     pub(crate) dispatch_kick_notify: Arc<tokio::sync::Notify>,
-    /// Monotonic per-`(channel, subscriber)` overflow drop counter, incremented
-    /// on push-depth-overflow for `metered` and `alarm` noise levels — the
-    /// substrate's telemetry sink, enacted in [`Messenger::enact_overflow_noise`].
-    ///
-    /// Records *how many times* an overflow occurred, not *which* ids were
-    /// retired (push-window tracking lives in [`DbStore`](store::DbStore)).
-    ///
-    /// TODO(substrate-drop-counters-into-store): this map is the last piece of
-    /// per-subscriber overflow accounting still held channel-agnostically on the
-    /// `Messenger` rather than by the owning store.
-    pub(crate) drop_counters: Mutex<HashMap<PushWindowKey, u64>>,
     /// Count of `load_activation_snapshot` invocations. Monotonically increasing.
     /// Used in tests to assert exactly one subscriber-wide scan per drain step
     /// (AC 7). Not user-visible surface; test instrumentation only.
@@ -1218,6 +1218,33 @@ pub struct Messenger {
     /// channel (an `mqtt:` topic-filter) is covered on first access like a
     /// config channel.
     db_stores: Mutex<HashMap<Uuid, Arc<store::DbStore>>>,
+    /// Dynamic subscription registrations on non-durable channels, keyed by
+    /// `(channel uuid, app slug)` — the in-memory peer of the
+    /// `messaging_dynamic_subscriptions` table.
+    ///
+    /// Registration persistence follows channel durability: a non-durable
+    /// channel's messages die with the process, so a registration outliving them
+    /// would name data that no longer exists. This set is that registration, and
+    /// it is the authority on "does this app hold a dynamic subscription here"
+    /// for non-durable channels, exactly as the durable row is for durable ones.
+    /// Empty after a restart, by construction.
+    nondurable_dynamic_subs: Mutex<HashSet<(Uuid, String)>>,
+    /// Serializes [`Messenger::subscribe_dynamic`] and
+    /// [`Messenger::unsubscribe_dynamic`] end to end.
+    ///
+    /// Both classify a `(channel, app)` from its registration record and then
+    /// write that record, with `.await` points in between; without this gate two
+    /// concurrent tool calls for the same pair can both classify "not
+    /// registered" and both proceed to the write, where the second collides —
+    /// the durable INSERT on its primary key, the in-memory set on its uniqueness
+    /// assert. Holding one lock across classify-and-write makes each of those
+    /// collisions the host bug its message claims, and makes a duplicated tool
+    /// call answer `AlreadySubscribed…` instead of killing the process.
+    ///
+    /// Runtime subscribe is a rare, human-paced tool call, so one process-wide
+    /// gate costs nothing that per-`(channel, app)` keying would buy. Lock order
+    /// is gate → `db`; nothing acquires them the other way.
+    dynamic_subscribe_gate: tokio::sync::Mutex<()>,
     /// Durable send budgets for surface principals, keyed by the principal's two
     /// grains: `(slug, None)` is the surface's own kernel identity, `(slug,
     /// Some(instance))` is one declared component instance on it. Installed
@@ -1292,98 +1319,67 @@ fn retire_push_rows(conn: &rusqlite::Connection, now: &str, ids: &[i64]) {
     }
 }
 
-/// Output of [`clamp_and_fetch_context`].
-struct ClampedWindow {
-    new_rows: Vec<(i64, MessageEnvelope)>,
-    context: Vec<MessageEnvelope>,
-    /// Pending rows scanned for this port but excluded from `new_rows` by the
-    /// push_depth / `WASM_WINDOW_MAX_NEW` clamp. They remain undelivered in
-    /// `messaging_pending_pushes`. 0 means the port was not clamped.
-    clamped_leftover: usize,
+/// The channel-ambience half of a port window: a store's retained tail, oldest
+/// first, minus whatever the same activation already delivers as NEW.
+///
+/// The read behind it is channel-wide, so the context may include messages this
+/// subscriber was never individually delivered — the documented contract (see
+/// the WIT doc on `new-from`): context is best-effort channel ambience, not a
+/// per-subscriber delivered log. Parked messages are never in it, on either
+/// store: a message joins the retained window when a release pass moves it
+/// there.
+fn context_from_retained(
+    retained: Vec<MessageEnvelope>,
+    new_ids: &std::collections::HashSet<Uuid>,
+) -> Vec<MessageEnvelope> {
+    retained
+        .into_iter()
+        .filter(|e| !new_ids.contains(&e.message_id))
+        .collect()
 }
 
-/// Clamp `raw_rows` to the push-depth limit and fetch retained context for
-/// `channel_uuid` — all under an already-held `&Connection`.
+/// The noise level to enact for `subscriber`'s overflow on `entry`, or `None`
+/// when the backend must not enact for it.
 ///
-/// Returns a [`ClampedWindow`]:
-/// - `new_rows`: `raw_rows` truncated to `push_depth` (clamped to
-///   `WASM_WINDOW_MAX_NEW`). Empty input → empty output (pure-context window).
-/// - `context`: most-recent `retain_depth` channel messages in ASC order,
-///   deduped against `new_rows`. Empty when `retain_depth = Bounded(0)`
-///   (fast-path: no DB query).
-/// - `clamped_leftover`: count of `raw_rows` dropped by the clamp (exact,
-///   computed here so it stays coupled to the truncation).
+/// The registration is the authority: a subscriber's noise rung is resolved
+/// once, at registration, and carried on the channel's subscriber list, so an
+/// overflow reported by a store at any later moment reads the same rung the
+/// delivery path would.
 ///
-/// `push_depth` is clamped to `WASM_WINDOW_MAX_NEW`; `retain_depth` is clamped
-/// to `WASM_WINDOW_MAX_RETAIN`.
-///
-/// Panics on any DB error (fail-fast; DB is host infrastructure).
-fn clamp_and_fetch_context(
-    conn: &rusqlite::Connection,
-    channel_uuid: Uuid,
-    raw_rows: Vec<(i64, MessageEnvelope)>,
-    push_depth: Depth,
-    retain_depth: Depth,
-) -> ClampedWindow {
-    // Capture pre-clamp length so leftover is correct on every return path,
-    // including the Bounded(0) retain fast-path below.
-    let raw_len = raw_rows.len();
-
-    // Clamp new-rows portion.
-    let max_new: usize = push_depth.clamped_to(WASM_WINDOW_MAX_NEW) as usize;
-    let new_rows_clamped: Vec<(i64, MessageEnvelope)> =
-        raw_rows.into_iter().take(max_new).collect();
-    let clamped_leftover = raw_len - new_rows_clamped.len();
-
-    // retain_depth = Bounded(0) → skip DB query entirely.
-    if let Depth::Bounded(0) = retain_depth {
-        return ClampedWindow {
-            new_rows: new_rows_clamped,
-            context: vec![],
-            clamped_leftover,
-        };
-    }
-
-    // Build dedup set from clamped new rows.
-    let new_ids: std::collections::HashSet<Uuid> =
-        new_rows_clamped.iter().map(|(_, e)| e.message_id).collect();
-
-    // Retained-context read — most-recent N channel messages, DESC order.
-    // This read is channel-wide: it may include messages the component was never
-    // individually delivered (see the WIT doc on `new-from`). That is the documented
-    // contract — the retained context is best-effort channel ambience, not a
-    // per-subscriber delivered log.
-    let effective_limit: i64 = retain_depth.clamped_to(WASM_WINDOW_MAX_RETAIN) as i64;
-
-    let mut stmt = conn
-        .prepare(&format!(
-            "{base}WHERE m.channel_uuid = ? {tail}",
-            base = query::SELECT_ENVELOPE_BASE,
-            tail = query::SELECT_ENVELOPE_ORDER_LIMIT_TAIL,
-        ))
-        .unwrap_or_else(|e| panic!("clamp_and_fetch_context: prepare recent-read: {e}"));
-
-    let recent_desc: Vec<MessageEnvelope> = stmt
-        .query_map(
-            rusqlite::params![channel_uuid.as_bytes().to_vec(), effective_limit],
-            query::row_to_envelope,
-        )
-        .unwrap_or_else(|e| panic!("clamp_and_fetch_context: query recent-read: {e}"))
-        .map(|r| r.unwrap_or_else(|e| panic!("clamp_and_fetch_context: read row: {e}")))
-        .collect();
-
-    // Reverse DESC→ASC and strip ids already in new_rows_clamped.
-    let context_asc: Vec<MessageEnvelope> = recent_desc
-        .into_iter()
-        .rev()
-        .filter(|e| !new_ids.contains(&e.message_id))
-        .collect();
-
-    ClampedWindow {
-        new_rows: new_rows_clamped,
-        context: context_asc,
-        clamped_leftover,
-    }
+/// Three `None` cases, all deliberate:
+/// - **Surface-kind** — the loud half of the ladder is kernel-enacted, on the
+///   drop delta the page observes. `fatal` is legal on a surface registration
+///   and would panic the backend sink, so surface events never go there.
+/// - **Conversation-kind** — an `App(slug)` registration's delivery participant
+///   is a `conversation:` identity, and no rule maps one back to the app whose
+///   registration carries the rung. Unreachable rather than unresolvable: a
+///   conversation holds delivery state only on a durable channel, whose store
+///   reports no overflow, because push-enabled subscribe to a non-durable
+///   channel is refused. The caller panics on one rather than mis-reporting it,
+///   so lifting that refusal cannot quietly bypass the ladder
+///   (`TODO(substrate-nondurable-subscribe)`).
+/// - **No matching registration** — delivery state that outlives its
+///   registration, which the caller reports. The drop is still accounted on the
+///   store; there is simply no resolved rung to be loud at, and inventing one
+///   would be a guess.
+fn overflow_noise_for(
+    entry: &ChannelEntry,
+    subscriber: &ParticipantId,
+) -> Option<config::NoiseLevel> {
+    let matches_kind = |kind: &SubscriberEntryKind| match (kind, subscriber.kind()) {
+        (SubscriberEntryKind::Wasm(registered), SubscriberKind::Wasm(named)) => {
+            *registered == named
+        }
+        (SubscriberEntryKind::System(registered), SubscriberKind::System(named)) => {
+            *registered == named
+        }
+        _ => false,
+    };
+    entry
+        .subscribers
+        .iter()
+        .find(|sub| matches_kind(&sub.kind))
+        .map(|sub| sub.noise)
 }
 
 impl Messenger {
@@ -1439,11 +1435,12 @@ impl Messenger {
             router,
             defaults,
             dispatch_kick_notify: Arc::new(tokio::sync::Notify::new()),
-            drop_counters: Mutex::new(HashMap::<PushWindowKey, u64>::new()),
             pending_bus_pushes_scan_count: AtomicU64::new(0),
             ephemeral_bus,
             ring_stores,
             db_stores: Mutex::new(HashMap::new()),
+            nondurable_dynamic_subs: Mutex::new(HashSet::new()),
+            dynamic_subscribe_gate: tokio::sync::Mutex::new(()),
             surface_send_budgets: HashMap::new(),
             send_rate_buckets: Mutex::new(HashMap::new()),
             publish_rate_limited: Mutex::new(HashMap::new()),
@@ -1674,6 +1671,23 @@ impl Messenger {
             .clone()
     }
 
+    /// [`store_for`](Self::store_for) resolved from a channel address.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel.
+    pub(crate) fn store_for_address(
+        &self,
+        channel_address: &str,
+    ) -> Arc<dyn store::RetentionStore> {
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: store requested for channel {channel_address:?} not in the directory"
+            )
+        });
+        self.store_for(&entry)
+    }
+
     /// The concrete [`DbStore`](store::DbStore) for a durable channel,
     /// constructed once and cached in [`Messenger::db_stores`] and reused. The
     /// concrete type (not `Arc<dyn RetentionStore>`) is needed by callers that
@@ -1851,6 +1865,9 @@ impl Messenger {
     /// returned for the caller to render in its own vocabulary; every other outcome
     /// is infallible. Does not kick the dispatcher — the caller does, once per
     /// batch.
+    ///
+    /// A commit that pushes a lagging subscriber's owed messages out of the
+    /// retained window enacts that subscriber's noise here, at the drop.
     pub(crate) fn commit_nondurable(
         &self,
         entry: &ChannelEntry,
@@ -1872,13 +1889,97 @@ impl Messenger {
                             entry.address
                         )
                     });
-                self.ephemeral_bus.append_and_fan_out(name, envelope);
+                let appended = self.ephemeral_bus.append_and_fan_out(name, envelope);
+                self.enact_overflow_events(entry, &appended.overflow);
             }
             None => {
-                self.ring_store_for(entry).append(envelope);
+                let appended = self.ring_store_for(entry).append(envelope);
+                self.enact_overflow_events(entry, &appended.overflow);
             }
         }
         Ok(())
+    }
+
+    /// [`enact_overflow_events`](Self::enact_overflow_events) for a caller that
+    /// holds a channel address rather than its directory entry — the shape of a
+    /// publisher outside `brenn-lib` (the surface session's bound-output
+    /// publish), which gets its overflow back from the bus.
+    ///
+    /// # Panics
+    ///
+    /// If `channel_address` resolves to no channel: a store reported overflow
+    /// for a channel the directory does not know, so the two disagree about
+    /// which channels exist.
+    pub fn enact_overflow_for_channel(
+        &self,
+        channel_address: &str,
+        events: &[store::OverflowEvent],
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
+            panic!(
+                "messaging: overflow reported for channel {channel_address:?} not in the directory"
+            )
+        });
+        self.enact_overflow_events(&entry, events);
+    }
+
+    /// Route a store's overflow events to the single noise-enactment sink, one
+    /// per named subscriber.
+    ///
+    /// The store counted the drops; the resolved subscription decides how loud
+    /// they are. A Surface-kind subscriber is deliberately never routed here:
+    /// its drops stay on its delivery state and reach the page kernel, which is
+    /// the only enactor allowed to see `fatal`.
+    fn enact_overflow_events(&self, entry: &ChannelEntry, events: &[store::OverflowEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let store = self.store_for(entry);
+        for event in events {
+            match overflow_noise_for(entry, &event.subscriber) {
+                Some(noise) => {
+                    self.enact_overflow_noise(
+                        store.as_ref(),
+                        &entry.address,
+                        &event.subscriber,
+                        noise,
+                        event.dropped,
+                    );
+                }
+                // Surface-kind is the designed exemption and says nothing.
+                None if matches!(event.subscriber.kind(), SubscriberKind::Surface { .. }) => {}
+                // A conversation's rung is unresolvable, not merely unregistered:
+                // its `App(slug)` registration is keyed by app, not by
+                // conversation. Reaching here means non-durable delivery to an
+                // App-kind subscriber landed without teaching this resolver to
+                // read that registration — silently skipping the ladder for
+                // every such drop, under a log line blaming a missing
+                // registration. Die instead.
+                None if matches!(event.subscriber.kind(), SubscriberKind::Conversation(_)) => {
+                    panic!(
+                        "messaging: channel {} reported overflow for conversation subscriber {} \
+                         — a conversation's noise rung lives on an App registration this \
+                         resolver cannot key by conversation, so the drop would be accounted \
+                         and never escalated",
+                        entry.address,
+                        event.subscriber.as_str(),
+                    )
+                }
+                // Delivery state that outlived its registration: the drop is
+                // accounted but nothing resolves its noise rung, so the ladder
+                // cannot escalate it. Surface it rather than losing it.
+                None => tracing::warn!(
+                    channel = %entry.address,
+                    subscriber = %event.subscriber.as_str(),
+                    dropped = event.dropped,
+                    "overflow reported for a subscriber with no registration on this channel — \
+                     accounted but not escalated",
+                ),
+            }
+        }
     }
 
     /// Register `subscriber`'s cursor on a ring-backed channel, or retune an
@@ -1939,8 +2040,9 @@ impl Messenger {
             .await
     }
 
-    /// Tear down `subscriber`'s delivery state and in-memory push window /
-    /// drop counter on the channel at `channel_address`. The inverse of
+    /// Tear down `subscriber`'s delivery state on the channel at
+    /// `channel_address` — its position, its in-memory push window, and its drop
+    /// tallies, all of which the store owns. The inverse of
     /// [`Messenger::attach_subscriber`].
     ///
     /// # Panics
@@ -1953,12 +2055,53 @@ impl Messenger {
             )
         });
         self.store_for(&entry).detach(subscriber).await;
-        // The drop counter is the substrate's telemetry sink, cleared here.
-        let key = (entry.address.clone(), subscriber.as_str().to_string());
-        self.drop_counters
+    }
+
+    /// Does `app_slug` hold a dynamic subscription on the non-durable channel
+    /// `channel_uuid`?
+    pub(crate) fn nondurable_dynamic_sub_exists(
+        &self,
+        channel_uuid: &Uuid,
+        app_slug: &str,
+    ) -> bool {
+        self.nondurable_dynamic_subs
             .lock()
-            .expect("drop_counters poisoned")
-            .remove(&key);
+            .expect("messaging: nondurable_dynamic_subs lock poisoned")
+            .contains(&(*channel_uuid, app_slug.to_string()))
+    }
+
+    /// Record `app_slug`'s dynamic subscription registration on the non-durable
+    /// channel `channel_uuid`. Panics if one is already recorded: the caller
+    /// classifies the re-subscribe case and writes under one hold of
+    /// [`Messenger::dynamic_subscribe_gate`], so no other subscribe can register
+    /// this pair in between and a collision is a host bug — mirroring the durable
+    /// INSERT's "neither row pre-exists" guarantee.
+    pub(crate) fn register_nondurable_dynamic_sub(&self, channel_uuid: Uuid, app_slug: &str) {
+        let inserted = self
+            .nondurable_dynamic_subs
+            .lock()
+            .expect("messaging: nondurable_dynamic_subs lock poisoned")
+            .insert((channel_uuid, app_slug.to_string()));
+        assert!(
+            inserted,
+            "messaging: app {app_slug:?} already holds a dynamic subscription registration on \
+             non-durable channel {channel_uuid}"
+        );
+    }
+
+    /// Drop `app_slug`'s dynamic subscription registration on the non-durable
+    /// channel `channel_uuid`, reporting whether one was held — the in-memory
+    /// analogue of the durable row delete, and the same authority on "was there
+    /// a dynamic subscription to remove".
+    pub(crate) fn remove_nondurable_dynamic_sub(
+        &self,
+        channel_uuid: &Uuid,
+        app_slug: &str,
+    ) -> bool {
+        self.nondurable_dynamic_subs
+            .lock()
+            .expect("messaging: nondurable_dynamic_subs lock poisoned")
+            .remove(&(*channel_uuid, app_slug.to_string()))
     }
 
     /// The ring store for a non-durable channel uuid, panicking if there is
@@ -1972,44 +2115,73 @@ impl Messenger {
         })
     }
 
-    /// The earliest due-time across every non-durable channel's deferred set, or
-    /// `None` when nothing is parked.
-    pub fn earliest_ring_release(&self) -> Option<DateTime<Utc>> {
-        self.ring_stores
-            .iter()
-            .filter_map(|store| store.next_release())
-            .min()
-    }
-
-    /// Release every ring-parked message due at or before `now` into retention.
-    ///
-    /// A transportable (`ephemeral:`) channel releases and fans out to attached
-    /// wire receivers under its fan-out gate; a confined (`local:`) channel has
-    /// no wire, so it releases straight into its own retention. Returns the total
-    /// released across all channels.
-    pub fn release_due_ring_messages(&self, now: DateTime<Utc>) -> usize {
-        let mut released = 0;
-        for store in self.ring_stores.iter() {
-            // Skip a store with nothing due before touching any release lock.
-            // `next_release` takes only the store-internal lock; the release path
-            // re-checks under the fan-out gate, so this guard is race-safe. This
-            // keeps a high-frequency publish workload from contending with a no-op
-            // release sweep on every dispatcher wake.
-            match store.next_release() {
-                Some(due) if due <= now => {}
-                _ => continue,
-            }
-            if store.capabilities().transportable {
-                let name = store
-                    .address()
-                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
-                    .expect("transportable ring store must carry the ephemeral: prefix");
-                released += self.ephemeral_bus.release_due_and_fan_out(name, now);
-            } else {
-                released += store.release_due(now).len();
+    /// The earliest deferred release across every channel, or `None` when
+    /// nothing is parked anywhere.
+    pub async fn next_deferred_release(&self) -> Option<DateTime<Utc>> {
+        let mut earliest: Option<DateTime<Utc>> = None;
+        for entry in self.directory.list() {
+            if let Some(due) = self.store_for(&entry).next_release().await {
+                earliest = Some(earliest.map_or(due, |cur: DateTime<Utc>| cur.min(due)));
             }
         }
-        released
+        earliest
+    }
+
+    /// Release every message due at or before `now`, on every channel, through
+    /// the channel's own store.
+    ///
+    /// The pre-check guard is advisory, not load-bearing: each store's release
+    /// path re-decides what is due under its own lock.
+    ///
+    /// A released message enters retention like any other, so it can push a
+    /// lagging subscriber's owed messages out of the window; that overflow is
+    /// enacted here, on the batch that caused it.
+    ///
+    /// The sweep reports the earliest release still parked after it ran
+    /// ([`ReleaseSweep::next_release`]), asking each store the question once.
+    pub async fn release_due_messages(&self, now: DateTime<Utc>) -> ReleaseSweep {
+        let mut sweep = ReleaseSweep::default();
+        let fold = |due: Option<DateTime<Utc>>, sweep: &mut ReleaseSweep| {
+            if let Some(due) = due {
+                sweep.next_release = Some(sweep.next_release.map_or(due, |cur| cur.min(due)));
+            }
+        };
+        for entry in self.directory.list() {
+            let store = self.store_for(&entry);
+            match store.next_release().await {
+                Some(due) if due <= now => {}
+                other => {
+                    fold(other, &mut sweep);
+                    continue;
+                }
+            }
+            let capabilities = entry.capabilities();
+            if capabilities.durable {
+                let outcome = store.release_due(now).await;
+                for released in &outcome.released {
+                    sweep.released += 1;
+                    sweep
+                        .push_ids
+                        .extend(released.target_records.iter().map(|record| record.0));
+                }
+                self.enact_overflow_events(&entry, &outcome.overflow);
+            } else if capabilities.transportable {
+                let name = entry
+                    .address
+                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
+                    .expect("transportable ring channel must carry the ephemeral: prefix");
+                let batch = self.ephemeral_bus.release_due_and_fan_out(name, now);
+                sweep.released += batch.messages.len();
+                self.enact_overflow_events(&entry, &batch.overflow);
+            } else {
+                let outcome = store.release_due(now).await;
+                sweep.released += outcome.released.len();
+                self.enact_overflow_events(&entry, &outcome.overflow);
+            }
+            let remaining = store.next_release().await;
+            fold(remaining, &mut sweep);
+        }
+        sweep
     }
 
     /// Wake every WASM consumer owed messages on a ring-backed channel.
@@ -2139,26 +2311,53 @@ impl Messenger {
         self.dispatch_kick_notify.notify_one();
     }
 
-    /// Read the current drop counter for a `(channel_address, subscriber_id)` pair.
-    /// Returns 0 if no overflow has ever occurred for this pair.
-    /// Used by the telemetry surface (`req §5.2`).
+    /// Read the metered drop count for a `(channel_address, subscriber_id)`
+    /// pair — the drops the noise ladder counted, which is all of them on a
+    /// `metered`/`alarm` subscription and none on a `silent` one. Returns 0 if
+    /// no overflow has ever been metered for this pair. This is the telemetry
+    /// read.
+    ///
+    /// For the raw accounting a consumer reads as its gap signal — every drop,
+    /// whatever the noise level — see [`Messenger::dropped_total`].
+    ///
+    /// # Panics
+    ///
+    /// If `channel` resolves to no channel: the count lives on the channel's
+    /// store, so there is nowhere to read it from.
     pub fn drop_counter(&self, channel: &str, subscriber: &ParticipantId) -> u64 {
-        let key = (channel.to_string(), subscriber.as_str().to_string());
-        let counters = self.drop_counters.lock().expect("drop_counters poisoned");
-        counters.get(&key).copied().unwrap_or(0)
+        self.store_for_address(channel).metered_drops(subscriber)
     }
 
-    /// Enact the noise ladder for `count` overflow drops on
-    /// `(channel, subscriber)`. Single enactment point — every overflow source
-    /// must funnel through here so escalation is store-independent.
+    /// Read a subscriber's lifetime drop total on `channel` — every message the
+    /// channel's store dropped out from under it, whatever the subscription's
+    /// noise level. This is the count the WASM activation window reports as its
+    /// within-lifetime gap signal.
     ///
-    /// TODO(drop-counters-export): `drop_counters` has no production reader —
-    /// only tests query it. Export it to whatever telemetry surface we settle
-    /// on (blocked on deciding one), then reconsider the `Silent` default for
-    /// `noise` (silent-by-default loss only makes sense while the counters are
-    /// unread; the two decisions are coupled).
+    /// # Panics
+    ///
+    /// If `channel` resolves to no channel.
+    pub fn dropped_total(&self, channel: &str, subscriber: &ParticipantId) -> u64 {
+        self.store_for_address(channel).dropped_total(subscriber)
+    }
+
+    /// Enact the noise ladder for `count` overflow drops `store` charged
+    /// `subscriber`. Single enactment point — every overflow source must funnel
+    /// through here so escalation is store-independent.
+    ///
+    /// The drops themselves are already accounted by the store that dropped
+    /// them; what this decides is how loud they are. `metered` and above also
+    /// tally on that store, next to the subscriber's other delivery state — so
+    /// the caller hands over the store it already holds. `channel` is the
+    /// address label for the log and the alarm; nothing is resolved from it.
+    ///
+    /// TODO(drop-counters-export): the metered tallies have no production
+    /// reader — only tests query them. Export them to whatever telemetry
+    /// surface we settle on (blocked on deciding one), then reconsider the
+    /// `Silent` default for `noise` (silent-by-default loss only makes sense
+    /// while the counters are unread; the two decisions are coupled).
     fn enact_overflow_noise(
         &self,
+        store: &dyn store::RetentionStore,
         channel: &str,
         subscriber: &ParticipantId,
         noise: config::NoiseLevel,
@@ -2170,9 +2369,7 @@ impl Messenger {
         match noise {
             config::NoiseLevel::Silent => {} // no counter, no alert
             config::NoiseLevel::Metered | config::NoiseLevel::Alarm => {
-                let key = (channel.to_string(), subscriber.as_str().to_string());
-                let mut counters = self.drop_counters.lock().expect("drop_counters poisoned");
-                *counters.entry(key).or_insert(0) += count;
+                store.record_metered_drops(subscriber, count);
             }
             config::NoiseLevel::Fatal => {
                 panic!(
@@ -2313,59 +2510,70 @@ impl Messenger {
             )
         });
 
-        // brenn: / webhook: — keep directory entries the app's ACL covers. mqtt:
-        // directory entries are deliberately skipped here; mqtt: access is sourced
-        // from the ACL matchers below, not the directory.
-        let mut rows: Vec<ChannelListing> = self
-            .directory
-            .list_durable()
-            .iter()
-            .filter_map(|entry| match entry.transport_type {
-                ChannelScheme::Webhook if policy.allows_channel_access(&entry.address) => {
-                    Some(ChannelListing {
-                        protocol: ChannelScheme::Webhook,
-                        address: entry.address.clone(),
-                        description: entry.description.clone(),
-                        access: AccessKind::Existing,
-                        details: entry
-                            .mount
-                            .as_ref()
-                            .map(|m| ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })),
-                    })
-                }
-                ChannelScheme::Mqtt => None,
-                ChannelScheme::Webhook => None,
-                ChannelScheme::Brenn if policy.allows_channel_access(&entry.address) => {
-                    let subscribers: Vec<String> = entry
-                        .subscribers
-                        .iter()
-                        .map(|s| s.kind.slug().to_string())
-                        .collect();
-                    Some(ChannelListing {
-                        protocol: ChannelScheme::Brenn,
-                        address: entry.address.clone(),
-                        description: entry.description.clone(),
-                        access: AccessKind::Existing,
-                        details: Some(ChannelDetails::Brenn(BrennDetails { subscribers })),
-                    })
-                }
-                ChannelScheme::Brenn => None,
-                // `Ephemeral` channels are never persisted, `local:` never
-                // leaves the page (and is declared per-surface, never as a
-                // `[[channel]]` block), and `pwa_push:` is an egress-only
-                // protocol with no channel rows; none ever appears in the
-                // durable messaging directory. One here is a host-wiring
-                // invariant violation — fail fast rather than mislabel it
-                // (BETTER DEAD THAN WRONG).
-                ChannelScheme::Ephemeral | ChannelScheme::Local | ChannelScheme::PwaPush => {
-                    panic!(
-                        "list_accessible_channels: non-durable channel {:?} in messaging directory \
-                         — host-wiring invariant violated",
-                        entry.address
-                    )
-                }
-            })
-            .collect();
+        // brenn: / webhook: / ephemeral: / local: — keep directory entries the
+        // app's ACL covers. mqtt: directory entries are deliberately skipped here;
+        // mqtt: access is sourced from the ACL matchers below, not the directory.
+        let mut rows: Vec<ChannelListing> =
+            self.directory
+                .list()
+                .iter()
+                .filter_map(|entry| match entry.transport_type {
+                    ChannelScheme::Webhook if policy.allows_channel_access(&entry.address) => {
+                        Some(ChannelListing {
+                            protocol: ChannelScheme::Webhook,
+                            address: entry.address.clone(),
+                            description: entry.description.clone(),
+                            access: AccessKind::Existing,
+                            details: entry.mount.as_ref().map(|m| {
+                                ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })
+                            }),
+                        })
+                    }
+                    ChannelScheme::Mqtt => None,
+                    ChannelScheme::Webhook => None,
+                    ChannelScheme::Brenn if policy.allows_channel_access(&entry.address) => {
+                        let subscribers: Vec<String> = entry
+                            .subscribers
+                            .iter()
+                            .map(|s| s.kind.slug().to_string())
+                            .collect();
+                        Some(ChannelListing {
+                            protocol: ChannelScheme::Brenn,
+                            address: entry.address.clone(),
+                            description: entry.description.clone(),
+                            access: AccessKind::Existing,
+                            details: Some(ChannelDetails::Brenn(BrennDetails { subscribers })),
+                        })
+                    }
+                    ChannelScheme::Brenn => None,
+                    // Non-durable channels are listed on the same ACL terms as
+                    // `brenn:` ones — an app that may subscribe to and read a channel
+                    // may see that it exists. They carry no protocol detail shape.
+                    ChannelScheme::Ephemeral | ChannelScheme::Local
+                        if policy.allows_channel_access(&entry.address) =>
+                    {
+                        Some(ChannelListing {
+                            protocol: entry.transport_type,
+                            address: entry.address.clone(),
+                            description: entry.description.clone(),
+                            access: AccessKind::Existing,
+                            details: None,
+                        })
+                    }
+                    ChannelScheme::Ephemeral | ChannelScheme::Local => None,
+                    // `pwa_push:` is an egress-only protocol with no channel rows and
+                    // never appears in the messaging directory. One here is a
+                    // host-wiring invariant violation — fail fast rather than
+                    // mislabel it (BETTER DEAD THAN WRONG).
+                    ChannelScheme::PwaPush => {
+                        panic!(
+                            "list_accessible_channels: egress-only channel {:?} in messaging \
+                         directory — host-wiring invariant violated",
+                            entry.address
+                        )
+                    }
+                })
+                .collect();
 
         // mqtt: — synthesize one Pattern row per ACL matcher (no broker
         // enumeration; design §2.2). Render as the canonical mqtt:<client>:<filter>
@@ -2403,13 +2611,15 @@ impl Messenger {
     /// subscriber's* resolved `push_depth`/`retain_depth`/`noise`/`wake_min`.
     ///
     /// The `dynamic` flag is sourced exactly as `subscribe_dynamic` discriminates
-    /// static-vs-dynamic (design §2.4): an O(1) point-lookup against
-    /// `messaging_dynamic_subscriptions` (`load_dynamic_subscription_for`). A
-    /// durable row present ⇒ `dynamic = true` (runtime, removable); absent ⇒
-    /// `dynamic = false` (static, config-managed). The durable table is the single
-    /// source of truth — no parallel field on `SubscriberEntry` to drift out of
-    /// sync. This is why the method is `async`: it acquires the same `db` lock the
-    /// subscribe path takes, once, for the duration of the per-app point-lookups.
+    /// static-vs-dynamic: an O(1) point-lookup against the channel class's
+    /// registration record — `messaging_dynamic_subscriptions`
+    /// (`load_dynamic_subscription_for`) for a durable channel, the in-memory
+    /// non-durable registration set for a non-durable one. Registration present ⇒
+    /// `dynamic = true` (runtime, removable); absent ⇒ `dynamic = false` (static,
+    /// config-managed). Each record is the single source of truth for its class —
+    /// no parallel field on `SubscriberEntry` to drift out of sync. This is why
+    /// the method is `async`: it acquires the same `db` lock the subscribe path
+    /// takes, once, for the duration of the per-app point-lookups.
     ///
     /// `mqtt:` rows leave the runtime-health fields `None` (the
     /// `MessageSubscriptionList` intercept enriches them via `MqttService`,
@@ -2417,9 +2627,7 @@ impl Messenger {
     /// host-state corruption and panics, the same parse-or-panic contract
     /// `list_channels` uses.
     pub async fn list_subscriptions(&self, app_slug: &str) -> Vec<SubscriptionListing> {
-        // Durable channels only: a subscription row exists for a durable channel,
-        // and the per-app view is built from those rows.
-        let entries = self.directory.list_durable();
+        let entries = self.directory.list();
         let conn = self.db.lock().await;
         entries
             .iter()
@@ -2428,9 +2636,15 @@ impl Messenger {
                 let sub = entry.subscribers.iter().find(
                     |s| matches!(&s.kind, SubscriberEntryKind::App(slug) if slug == app_slug),
                 )?;
-                // Static-vs-dynamic: durable dynamic row present ⇒ dynamic.
-                let dynamic =
-                    db::load_dynamic_subscription_for(&conn, entry.uuid, app_slug).is_some();
+                // Static-vs-dynamic: the channel's registration record present ⇒
+                // dynamic. Each class is asked its own authority — the durable
+                // row for a durable channel, the in-memory registration set for a
+                // non-durable one.
+                let dynamic = if entry.capabilities().durable {
+                    db::load_dynamic_subscription_for(&conn, entry.uuid, app_slug).is_some()
+                } else {
+                    self.nondurable_dynamic_sub_exists(&entry.uuid, app_slug)
+                };
                 let details = match entry.transport_type {
                     ChannelScheme::Webhook => entry
                         .mount
@@ -2463,14 +2677,16 @@ impl Messenger {
                         // Wasm consumers). Matches the struct doc's per-app contract.
                         subscribers: vec![app_slug.to_string()],
                     })),
-                    // `Ephemeral` channels are never persisted, `local:` never
-                    // leaves the page (and is declared per-surface, never as a
-                    // `[[channel]]` block), and `pwa_push:` is an egress-only
-                    // protocol with no channel rows; none ever appears in the
-                    // durable messaging directory. Fail fast per BETTER DEAD THAN WRONG.
-                    ChannelScheme::Ephemeral | ChannelScheme::Local | ChannelScheme::PwaPush => {
+                    // A non-durable channel carries no protocol-specific detail
+                    // shape: its address is the whole story and its retention
+                    // knobs are already on the listing.
+                    ChannelScheme::Ephemeral | ChannelScheme::Local => None,
+                    // `pwa_push:` is an egress-only protocol — nothing subscribes
+                    // to it, so it never carries an `App` subscriber and never
+                    // reaches here. Fail fast per BETTER DEAD THAN WRONG.
+                    ChannelScheme::PwaPush => {
                         panic!(
-                            "list_subscriptions: non-durable channel {:?} in messaging directory \
+                            "list_subscriptions: egress-only channel {:?} carries a subscriber \
                              — host-wiring invariant violated",
                             entry.address
                         )
@@ -2509,24 +2725,22 @@ impl Messenger {
         db::load_pending_pushes_for_drain(&conn, subscriber)
     }
 
-    /// Assemble the full multi-port activation snapshot for `subscriber` under
-    /// **one** db-lock acquisition: pending scan + partition + per-port clamp +
-    /// per-port retained-context read.
+    /// Assemble the full multi-port activation snapshot for `subscriber`: one
+    /// [`PortSnapshot`] per input port, in `inputs` order, or `None` when no
+    /// port was owed anything (no activation).
     ///
-    /// Returns one [`PortSnapshot`] per input port, in `inputs` order, or
-    /// `None` when no triggering input has pending rows (no activation).
+    /// **Per-port snapshot consistency:** a store hands over its window and the
+    /// subscriber's drop total together, under whatever lock it keeps them
+    /// under, so the count can never name a message that is also in the window
+    /// (correctness-1). Ports are read one after another, so two ports' windows
+    /// need not be from the same instant — messages do not move between
+    /// channels, so nothing is double-counted or lost by that.
     ///
-    /// **T₀ hermeticity:** `Messenger` uses one process-wide `Arc<Mutex<Connection>>`;
-    /// holding the guard for the whole assembly means no statement from any other
-    /// task can interleave — equivalent to a single read transaction. **If
-    /// messaging ever grows a second connection (e.g. a read pool), this method
-    /// must gain an explicit read transaction.**
-    ///
-    /// Config-residue reconciliation: rows for a channel that matches no input
-    /// (subscription removed) and rows on an input whose `push_depth` is now
-    /// `Bounded(0)` (port demoted to sampled after a config change) are retired
-    /// (marked delivered) with a `warn!`. Neither case is a bug; leaving them
-    /// pending causes a scan loop, so they are retired here.
+    /// Config-residue reconciliation runs first: pending claims for a channel
+    /// that matches no input (subscription removed) or for an input whose
+    /// `push_depth` is now `0` (port demoted to sampled by a config change) are
+    /// retired with a `warn!`. Neither case is a bug; leaving them pending
+    /// causes a scan loop, so they are retired here.
     ///
     /// Panics on any DB error (fail-fast; the DB is host infrastructure).
     pub async fn load_activation_snapshot(
@@ -2537,256 +2751,148 @@ impl Messenger {
         self.pending_bus_pushes_scan_count
             .fetch_add(1, Ordering::Relaxed);
 
-        let conn = self.db.lock().await;
-
-        // ── Pending scan (absorbed from load_pending_bus_pushes) ───────────
-        let all_pending = db::load_pending_pushes_for_drain(&conn, subscriber);
-        let mut by_channel: std::collections::HashMap<String, Vec<(i64, MessageEnvelope)>> =
-            std::collections::HashMap::new();
-        for (push_id, iob) in all_pending {
-            // An Ingress row on a wasm: subscriber is a host-wiring invariant
-            // violation — panic fail-fast with all context in the payload.
-            let env = match iob {
-                IngressOrBus::Bus(e) => e,
-                IngressOrBus::Ingress(ev) => panic!(
-                    "load_activation_snapshot: Ingress row on wasm: subscriber — \
-                     host-wiring invariant violated; subscriber={} push_id={push_id} \
-                     source={:?}",
-                    subscriber.as_str(),
-                    ev.source,
-                ),
-            };
-            by_channel
-                .entry(env.channel.clone())
-                .or_default()
-                .push((push_id, env));
-        }
-
-        // ── Config-residue reconciliation ───────────────────────────────────
-        // Build a set of channel addresses that are current inputs so we can
-        // detect rows for removed subscriptions (case a).
-        let known_channels: std::collections::HashSet<&str> = inputs
+        // Resolving by address keeps the directory the single authority on
+        // which channel a port names.
+        let stores: Vec<Arc<dyn store::RetentionStore>> = inputs
             .iter()
-            .map(|inp| inp.sub.channel_address.as_str())
+            .map(|input| self.store_for_address(&input.sub.channel_address))
             .collect();
 
-        // Single `now` timestamp for all residue retirements in this snapshot, using
-        // the project-standard `+00:00` form so lex-sort on delivered_at is consistent.
-        let now = format_ts_for_db(Utc::now());
+        self.retire_activation_residue(subscriber, inputs, &stores)
+            .await;
 
-        // Retire rows for channels not in any current input (subscription removed).
-        // This collects keys to avoid borrow issues while iterating.
-        let residue_keys: Vec<String> = by_channel
-            .keys()
-            .filter(|ch| !known_channels.contains(ch.as_str()))
-            .cloned()
-            .collect();
-        for ch in residue_keys {
-            let rows = by_channel.remove(&ch).expect("key came from this map");
-            let count = rows.len();
-            let ids: Vec<i64> = rows.into_iter().map(|(id, _)| id).collect();
-            tracing::warn!(
-                subscriber = %subscriber.as_str(),
-                channel = %ch,
-                count,
-                "load_activation_snapshot: retiring residue rows for removed subscription"
+        // Take every port's NEW window first, before any context read: the
+        // windows decide whether this is an activation at all, and a no-op
+        // drain step (the common case after a burst) must not pay for
+        // up-to-K×1000-row context reads (efficiency-1). Taking from a port
+        // that owes nothing is free and changes no state, so the None path
+        // below consumes nothing.
+        let mut windows: Vec<store::TakenWindow> = Vec::with_capacity(inputs.len());
+        for (input, store) in inputs.iter().zip(&stores) {
+            windows.push(
+                store
+                    .take_new(
+                        subscriber,
+                        input.sub.push_depth.clamped_to(WASM_WINDOW_MAX_NEW),
+                    )
+                    .await,
             );
-            retire_push_rows(&conn, &now, &ids);
         }
-
-        // ── First pass: partition raw rows per port; retire case-b residue ───
-        // Determine triggering-ness and clamp raw rows before the context
-        // queries. This avoids executing up-to-K×1000-row context reads on the
-        // None path (no-op drain steps after a burst), which would hold the
-        // global db mutex for no useful work (efficiency-1).
-        //
-        // A ring-backed (`ephemeral:`/`local:`) port has no DB rows: its
-        // triggering-ness is the subscriber's cursor having deliverable messages,
-        // read (non-destructively) here so the None early-return never consumes
-        // ring state. The actual take happens in pass 2, on the committed path.
-        enum PerPort {
-            Durable(Vec<(i64, MessageEnvelope)>),
-            Ring,
-        }
-        let mut any_triggering = false;
-        let mut per_port: Vec<PerPort> = Vec::with_capacity(inputs.len());
-
-        for input in inputs {
-            let sub = &input.sub;
-
-            if let Some(store) = self.ring_stores.get(&sub.channel_uuid) {
-                // A sampled (push_depth = 0) port never triggers; otherwise
-                // the cursor decides.
-                let triggers = !matches!(sub.push_depth, Depth::Bounded(0))
-                    && store.has_deliverable(subscriber);
-                any_triggering |= triggers;
-                per_port.push(PerPort::Ring);
-                continue;
-            }
-
-            let channel_rows = by_channel.remove(&sub.channel_address);
-
-            // Case b: config residue — push_depth was lowered to Bounded(0) but
-            // pending rows from before the config change remain. Retire them.
-            if let Some(rows) = &channel_rows
-                && let Depth::Bounded(0) = sub.push_depth
-            {
-                let count = rows.len();
-                let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-                tracing::warn!(
-                    subscriber = %subscriber.as_str(),
-                    channel = %sub.channel_address,
-                    count,
-                    "load_activation_snapshot: retiring residue rows for \
-                     push_depth=0 (sampled) port"
-                );
-                retire_push_rows(&conn, &now, &ids);
-                // Port produces a pure-context window; rows were retired, not triggering.
-                per_port.push(PerPort::Durable(vec![]));
-                continue;
-            }
-
-            let raw_rows = channel_rows.unwrap_or_default();
-            if !raw_rows.is_empty() {
-                any_triggering = true;
-            }
-            per_port.push(PerPort::Durable(raw_rows));
-        }
-
-        // Early-return before any context queries when nothing is triggering.
-        // Residue retirement above still ran so stale rows don't accumulate.
-        if !any_triggering {
+        if windows.iter().all(|w| w.messages.is_empty()) {
             return None;
         }
 
-        // ── Second pass: context queries + drop counter reads (Some path only) ─
-        // Drop counters are read here, while the db lock is still held, to keep
-        // them in the same T₀ snapshot as the pending rows (correctness-1: a
-        // publish that lands between snapshot-release and a post-lock counter read
-        // could evict a row from this snapshot while reporting its drop as
-        // "dropped" in this activation).
-        let drop_counters_guard = self
-            .drop_counters
-            .lock()
-            .expect("load_activation_snapshot: drop_counters poisoned");
-
         let mut snapshots: Vec<PortSnapshot> = Vec::with_capacity(inputs.len());
-        // Ring overflow noise is deferred until `drop_counters_guard` is released.
-        let mut ring_overflows: Vec<(String, config::NoiseLevel, u64)> = Vec::new();
-        for (input, pr) in inputs.iter().zip(per_port) {
+        // Overflow noise is enacted after the per-port loop so the enactment
+        // sink is never entered mid-snapshot.
+        let mut overflows: Vec<(Arc<dyn store::RetentionStore>, config::NoiseLevel, u64)> =
+            Vec::new();
+        for ((input, window), store) in inputs.iter().zip(windows).zip(&stores) {
             let sub = &input.sub;
-            match pr {
-                PerPort::Durable(raw_rows) => {
-                    let clamped = clamp_and_fetch_context(
-                        &conn,
-                        sub.channel_uuid,
-                        raw_rows,
-                        sub.push_depth,
-                        sub.retain_depth,
-                    );
-                    let key = (sub.channel_address.clone(), subscriber.as_str().to_string());
-                    let drop_counter_snapshot = drop_counters_guard.get(&key).copied().unwrap_or(0);
-                    snapshots.push(PortSnapshot {
-                        port: input.port.clone(),
-                        channel_address: sub.channel_address.clone(),
-                        new_rows: clamped
-                            .new_rows
-                            .into_iter()
-                            .map(|(id, env)| (Some(id), env))
-                            .collect(),
-                        context: clamped.context,
-                        drop_counter_snapshot,
-                        clamped_leftover: clamped.clamped_leftover,
-                    });
-                }
-                PerPort::Ring => {
-                    let (snap, dropped) = self.ring_port_snapshot(subscriber, input);
-                    if dropped > 0 {
-                        ring_overflows.push((sub.channel_address.clone(), sub.noise, dropped));
-                    }
-                    snapshots.push(snap);
-                }
+            if window.dropped > 0 {
+                overflows.push((store.clone(), sub.noise, window.dropped));
             }
+            let new_rows: Vec<(Option<i64>, MessageEnvelope)> = window
+                .messages
+                .into_iter()
+                .map(|taken| (taken.record.map(|r| r.0), (*taken.envelope).clone()))
+                .collect();
+            let new_ids: std::collections::HashSet<Uuid> =
+                new_rows.iter().map(|(_, e)| e.message_id).collect();
+            let context = if let Depth::Bounded(0) = sub.retain_depth {
+                vec![]
+            } else {
+                let limit = Depth::Bounded(sub.retain_depth.clamped_to(WASM_WINDOW_MAX_RETAIN));
+                let retained = store
+                    .retained_tail(limit)
+                    .await
+                    .into_iter()
+                    .map(|env| (*env).clone())
+                    .collect();
+                context_from_retained(retained, &new_ids)
+            };
+            snapshots.push(PortSnapshot {
+                port: input.port.clone(),
+                channel_address: sub.channel_address.clone(),
+                new_rows,
+                context,
+                drop_counter_snapshot: window.dropped_total,
+                clamped_leftover: window.clamped_leftover,
+            });
         }
 
-        drop(drop_counters_guard);
-
-        // TODO(substrate-ring-noise-eviction-time): ring overflow is enacted here,
-        // at the subscriber's take. A subscriber that never activates never takes,
-        // so a wedged/starved ring consumer's evictions are never metered or
-        // alarmed until it recovers — unlike the durable twin, which enacts at
-        // publish. Move ring accounting to eviction time (a dispatcher sweep over
-        // lagging cursors) so an absent subscriber's drops still escalate.
-        for (channel, noise, dropped) in ring_overflows {
-            self.enact_overflow_noise(&channel, subscriber, noise, dropped);
+        // What a take charges — the push-depth clamp, on either store — is
+        // enacted here, at the take that charged it. Drops charged at eviction
+        // time were already reported and enacted; the window carries
+        // `dropped = 0` for them.
+        for (store, noise, dropped) in overflows {
+            self.enact_overflow_noise(store.as_ref(), store.address(), subscriber, noise, dropped);
         }
 
         Some(snapshots)
     }
 
-    /// Assemble one ring-backed input port's [`PortSnapshot`], returning it
-    /// alongside the number of messages the take charged as dropped this
-    /// activation.
+    /// Retire the pending claims no port of this activation will ever read:
+    /// those on channels the consumer no longer subscribes to, and those on a
+    /// port a config change demoted to sampled (`push_depth = 0`, which never
+    /// takes). Both are ordinary config residue; left pending they would keep
+    /// waking the scan forever.
     ///
-    /// The take advances the subscriber's cursor — for a ring channel that *is*
-    /// the ack, so the returned `new_rows` carry no push id. Context is the
-    /// channel's retained tail (capped by `retain_depth`) deduped against the
-    /// NEW set, matching the durable path's channel-ambience contract. The drop
-    /// counter is the cursor's lifetime overflow total, deltaed by the caller
-    /// against its per-channel `last_seen` exactly like the durable counter.
-    fn ring_port_snapshot(
+    /// A claim with no channel at all is an ingress row on a `wasm:`
+    /// subscriber, which no config change can produce — a host-wiring invariant
+    /// violation, and a panic.
+    async fn retire_activation_residue(
         &self,
         subscriber: &ParticipantId,
-        input: &WasmInputPort,
-    ) -> (PortSnapshot, u64) {
-        let sub = &input.sub;
-        let store = self.ring_store(&sub.channel_uuid);
-
-        // Sampled (push_depth = 0) ports never take; they carry pure context.
-        let take = if matches!(sub.push_depth, Depth::Bounded(0)) {
-            None
-        } else {
-            Some(store.take(subscriber))
-        };
-        // Owed messages this take retired undelivered (push-depth clamp + ring
-        // eviction), since the previous take — the per-activation overflow count.
-        let dropped_this_take = take.as_ref().map(|t| t.dropped).unwrap_or(0);
-        let new_rows: Vec<(Option<i64>, MessageEnvelope)> = take
-            .map(|t| {
-                t.messages
-                    .into_iter()
-                    .map(|env| (None, (*env).clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Retained ambience, oldest first, deduped against the NEW set — the
-        // ring analogue of `clamp_and_fetch_context`'s channel-wide read.
-        let retain_limit: u64 = sub.retain_depth.clamped_to(WASM_WINDOW_MAX_RETAIN);
-        let new_ids: std::collections::HashSet<Uuid> =
-            new_rows.iter().map(|(_, e)| e.message_id).collect();
-        let context: Vec<MessageEnvelope> = store
-            .retained_tail(retain_limit)
-            .into_iter()
-            .filter(|rm| !new_ids.contains(&rm.envelope.message_id))
-            .map(|rm| (*rm.envelope).clone())
+        inputs: &[WasmInputPort],
+        stores: &[Arc<dyn store::RetentionStore>],
+    ) {
+        // Channel identity comes from the resolved store, the same one the take
+        // reads: a claim is residue exactly when no port's store will read it.
+        let bound: std::collections::HashSet<Uuid> =
+            stores.iter().map(|store| store.channel_uuid()).collect();
+        let readable: Vec<Uuid> = inputs
+            .iter()
+            .zip(stores)
+            .filter(|(input, _)| input.sub.push_depth.is_push_enabled())
+            .map(|(_, store)| store.channel_uuid())
             .collect();
 
-        // `clamped_leftover` is a presence flag for a ring port: whether more
-        // owed messages remain past this take's push-depth window.
-        let clamped_leftover = usize::from(store.has_deliverable(subscriber));
-
-        (
-            PortSnapshot {
-                port: input.port.clone(),
-                channel_address: sub.channel_address.clone(),
-                new_rows,
-                context,
-                drop_counter_snapshot: store.dropped_total(subscriber),
-                clamped_leftover,
-            },
-            dropped_this_take,
-        )
+        let conn = self.db.lock().await;
+        let residue = db::pending_pushes_outside_channels(&conn, subscriber, &readable);
+        if residue.is_empty() {
+            return;
+        }
+        let mut by_channel: std::collections::HashMap<Option<Uuid>, Vec<i64>> =
+            std::collections::HashMap::new();
+        for (push_id, channel_uuid) in residue {
+            by_channel.entry(channel_uuid).or_default().push(push_id);
+        }
+        // One `now` for every retirement in this pass, in the project-standard
+        // `+00:00` form so lex-sort on delivered_at stays consistent.
+        let now = format_ts_for_db(Utc::now());
+        for (channel_uuid, ids) in by_channel {
+            let Some(channel_uuid) = channel_uuid else {
+                panic!(
+                    "load_activation_snapshot: ingress row on wasm: subscriber — host-wiring \
+                     invariant violated; subscriber={} push_ids={ids:?}",
+                    subscriber.as_str(),
+                );
+            };
+            let reason = if bound.contains(&channel_uuid) {
+                "push_depth=0 (sampled) port"
+            } else {
+                "removed subscription"
+            };
+            tracing::warn!(
+                subscriber = %subscriber.as_str(),
+                channel = %channel_uuid,
+                count = ids.len(),
+                reason,
+                "load_activation_snapshot: retiring residue rows"
+            );
+            retire_push_rows(&conn, &now, &ids);
+        }
     }
 
     /// Mark a set of pending-push rows delivered. Idempotent.
@@ -2864,16 +2970,23 @@ impl Messenger {
 
 #[cfg(any(test, feature = "testutils"))]
 impl Messenger {
-    /// Test-only: directly increment the in-memory drop counter for `(channel, subscriber)`
-    /// by `amount`. Used to simulate push-overflow without going through the full publish
-    /// path. Gated on `#[cfg(any(test, feature = "testutils"))]` rather than `#[cfg(test)]`
-    /// only so that `testutils::inject_drop` (used by downstream test crates that enable the
-    /// testutils feature) can call it; in both cases the mutation surface stays test-only
-    /// and `drop_counters` is not widened beyond `pub(crate)` for non-test writes (quality-3).
+    /// Test-only: charge `amount` push-overflow drops to `subscriber` on
+    /// `channel`'s store, simulating overflow without driving the full publish
+    /// path. The charged total is what an activation window reports as its gap
+    /// signal. Gated on `#[cfg(any(test, feature = "testutils"))]` rather than
+    /// `#[cfg(test)]` only so that `testutils::inject_drop` (used by downstream
+    /// test crates that enable the testutils feature) can call it; in both
+    /// cases the mutation surface stays test-only.
     pub fn inject_drop(&self, channel: &str, subscriber: &ParticipantId, amount: u64) {
-        let key = (channel.to_string(), subscriber.as_str().to_string());
-        let mut counters = self.drop_counters.lock().expect("drop_counters poisoned");
-        *counters.entry(key).or_insert(0) += amount;
+        let entry = self.directory.resolve(channel).unwrap_or_else(|| {
+            panic!("messaging: inject_drop for channel {channel:?} not in the directory")
+        });
+        assert!(
+            entry.capabilities().durable,
+            "inject_drop is durable-only: a ring subscriber's drops are counted on its cursor, so \
+             append past its push window to produce them ({channel:?})"
+        );
+        self.db_store_for(&entry).inject_dropped(subscriber, amount);
     }
 }
 
@@ -3374,6 +3487,57 @@ mod tests {
         assert!(
             listing.is_empty(),
             "empty ACL must reach nothing (deny-by-default): {listing:?}"
+        );
+    }
+
+    /// The non-durable arms are an ACL-filtered disclosure decision like every
+    /// other transport's: a channel name carries app and topic structure, so the
+    /// listing shows an `ephemeral:` channel only where the app's own
+    /// `ephemeral_subscribe` matcher covers it. `local:` is the always-deny half
+    /// — `LocalSubscribe` is not authorable on an LLM app, so no policy an LLM
+    /// app can hold reaches a `local:` channel, matcher or no matcher.
+    #[test]
+    fn list_accessible_channels_filters_nondurable_by_acl() {
+        let covered = crate::messaging::testutils::ephemeral_channel_entry("covered", 4);
+        let uncovered = crate::messaging::testutils::ephemeral_channel_entry("uncovered", 4);
+        let confined = crate::messaging::testutils::local_channel_entry("anything", 4);
+
+        let mut policy = crate::access::AppPolicy::default();
+        policy
+            .grants
+            .insert(crate::access::AppCapability::EphemeralSubscribe);
+        policy
+            .grants
+            .insert(crate::access::AppCapability::DynamicSubscribe);
+        policy
+            .acls
+            .ephemeral_subscribe
+            .push(crate::access::acl::ChannelMatcher::Exact(
+                "covered".to_string(),
+            ));
+        // A matcher covering every `local:` name, deliberately without the
+        // transport grant no LLM app can be given: the deny must come from the
+        // grant, not from an absent matcher.
+        policy
+            .acls
+            .local_subscribe
+            .push(crate::access::acl::ChannelMatcher::Prefix(String::new()));
+
+        let messenger =
+            accessible_messenger(vec![covered, uncovered, confined], &[("app-a", policy)]);
+        let listing = messenger.list_accessible_channels("app-a");
+        let addrs: Vec<&str> = listing.iter().map(|c| c.address.as_str()).collect();
+        assert_eq!(
+            addrs,
+            vec!["ephemeral:covered"],
+            "only the ACL-covered ephemeral channel is disclosed"
+        );
+        let row = &listing[0];
+        assert_eq!(row.protocol, ChannelScheme::Ephemeral);
+        assert_eq!(row.access, AccessKind::Existing);
+        assert!(
+            row.details.is_none(),
+            "a non-durable channel carries no protocol detail shape"
         );
     }
 
@@ -4499,8 +4663,113 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // load_activation_snapshot unit tests (§5 test 15, first bullet)
+    // load_activation_snapshot unit tests
     // -----------------------------------------------------------------------
+
+    /// A parked message holds no retention position, so it is not part of the
+    /// channel's ambience: it must be absent from a port's context window until
+    /// a release pass moves it into retention, and present once it has — at the
+    /// position retention gave it, which for a late release is **last**, behind
+    /// messages published while it was parked and stamped after it.
+    #[tokio::test]
+    async fn load_activation_snapshot_excludes_parked_messages_from_context() {
+        let (messenger, channel, wasm_sub) =
+            super::testutils::build_wasm_messenger_unbounded("snap-parked", "snap-parked-ch").await;
+
+        let park_ts = db::utc_to_ns(Utc::now());
+        let release_at = Utc::now() + chrono::Duration::seconds(3600);
+        messenger
+            .store_for(&channel)
+            .park(
+                store::NewMessage {
+                    source: "node".to_string(),
+                    sender: "tester".to_string(),
+                    body: "parked".to_string(),
+                    urgency: Urgency::Normal,
+                    envelope_type: ChannelScheme::Brenn,
+                    reply_to_uuid: None,
+                    delivery_deadline: None,
+                    publish_ts_ns: park_ts,
+                },
+                release_at,
+                &[],
+            )
+            .await
+            .expect("an unbounded channel parks without hitting a cap");
+
+        // Published while the parked one waits, and stamped after it: the two
+        // orders — publish time and retention position — disagree about this
+        // pair once the release lands, and context follows retention position.
+        let (pid_later, _) = super::testutils::insert_wasm_push_at(
+            &messenger,
+            &channel,
+            &wasm_sub,
+            "later",
+            ChannelScheme::Brenn,
+            park_ts + 1_000_000,
+        )
+        .await;
+        messenger.mark_pushes_delivered(&[pid_later]).await;
+
+        // One pending row so the port triggers and a snapshot is produced.
+        super::testutils::insert_wasm_push(
+            &messenger,
+            &channel,
+            &wasm_sub,
+            "new-0",
+            ChannelScheme::Brenn,
+        )
+        .await;
+
+        let inputs = vec![WasmInputPort {
+            port: "in".to_string(),
+            sub: config::ResolvedSubscription {
+                channel_uuid: channel.uuid,
+                channel_address: channel.address.clone(),
+                push_depth: config::Depth::Unbounded,
+                retain_depth: config::Depth::Unbounded,
+                noise: config::NoiseLevel::Silent,
+                wake_min: WakeMin::Normal,
+            },
+            amplification_mt: 1000,
+        }];
+
+        let parked_snapshot = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("the pending row triggers");
+        let bodies: Vec<&str> = parked_snapshot[0]
+            .context
+            .iter()
+            .map(|e| e.body.as_str())
+            .collect();
+        assert_eq!(
+            bodies,
+            ["later"],
+            "a parked message must not be visible as context"
+        );
+
+        messenger
+            .store_for(&channel)
+            .release_due(release_at + chrono::Duration::seconds(1))
+            .await;
+
+        let released_snapshot = messenger
+            .load_activation_snapshot(&wasm_sub, &inputs)
+            .await
+            .expect("the pending row still triggers");
+        let bodies: Vec<&str> = released_snapshot[0]
+            .context
+            .iter()
+            .map(|e| e.body.as_str())
+            .collect();
+        assert_eq!(
+            bodies,
+            ["later", "parked"],
+            "a released message joins the ambience at the position retention gave \
+             it — newest-last by retained order, not by its older publish stamp"
+        );
+    }
 
     /// `load_activation_snapshot` delivers 2 pending new rows and 2 already-delivered
     /// rows as context, with the new-row ids stripped from context and context in ASC
@@ -4714,6 +4983,59 @@ mod tests {
         );
     }
 
+    /// A consumer whose every port is sampled reads nothing, so claims left on
+    /// those ports by an earlier config are residue: retired, no activation.
+    /// The residue query has an empty readable set here, which is the shape
+    /// that would break a naive `NOT IN` list.
+    #[tokio::test]
+    async fn load_activation_snapshot_sampled_only_ports_retire_residue() {
+        let slug = "sampled-only";
+        let (messenger, channel, wasm_sub) = super::testutils::build_wasm_messenger(
+            slug,
+            "sampled-only-ch",
+            config::Depth::Bounded(0),
+            config::Depth::Bounded(0),
+        )
+        .await;
+
+        super::testutils::insert_wasm_push(
+            &messenger,
+            &channel,
+            &wasm_sub,
+            "stale",
+            ChannelScheme::Brenn,
+        )
+        .await;
+
+        let inputs = vec![WasmInputPort {
+            port: "in".to_string(),
+            sub: config::ResolvedSubscription {
+                channel_uuid: channel.uuid,
+                channel_address: channel.address.clone(),
+                push_depth: config::Depth::Bounded(0),
+                retain_depth: config::Depth::Bounded(0),
+                noise: config::NoiseLevel::Silent,
+                wake_min: WakeMin::Normal,
+            },
+            amplification_mt: 1000,
+        }];
+
+        assert!(
+            messenger
+                .load_activation_snapshot(&wasm_sub, &inputs)
+                .await
+                .is_none(),
+            "a sampled port never activates"
+        );
+        assert!(
+            !messenger
+                .store_for(&channel)
+                .has_deliverable(&wasm_sub)
+                .await,
+            "the residue claim was retired, so nothing is owed"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // load_activation_snapshot — ring-backed input ports
     // -----------------------------------------------------------------------
@@ -4823,21 +5145,19 @@ mod tests {
         ));
         assert!(messenger.ring_store_for(&channel).is_attached(&wasm_sub));
 
-        // Plant the substrate's telemetry drop counter for this subscriber
-        // (ring channels have no push window to plant).
-        let key = (channel.address.clone(), wasm_sub.as_str().to_string());
+        // Plant the store's metered drop tally for this subscriber (ring
+        // channels have no push window to plant).
         messenger
-            .drop_counters
-            .lock()
-            .unwrap()
-            .insert(key.clone(), 3);
+            .store_for(&channel)
+            .record_metered_drops(&wasm_sub, 3);
+        assert_eq!(messenger.drop_counter(&channel.address, &wasm_sub), 3);
 
         messenger
             .detach_subscriber(&channel.address, &wasm_sub)
             .await;
 
         assert!(!messenger.ring_store_for(&channel).is_attached(&wasm_sub));
-        assert!(!messenger.drop_counters.lock().unwrap().contains_key(&key));
+        assert_eq!(messenger.drop_counter(&channel.address, &wasm_sub), 0);
     }
 
     fn ring_envelope(channel: &str, scheme: ChannelScheme, body: &str) -> MessageEnvelope {
@@ -5042,6 +5362,7 @@ mod tests {
     ) {
         let router = Arc::new(CountingAlarmRouter::default());
         let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
+        let bus = EphemeralBus::new(&ring_stores, Arc::from("test"), 4096);
         let messenger = Messenger::new(
             crate::db::init_db_memory(),
             Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
@@ -5050,7 +5371,8 @@ mod tests {
             router.clone() as Arc<dyn WakeRouter>,
             config::MessagingGlobalConfig::default(),
         )
-        .with_ring_stores(ring_stores);
+        .with_ring_stores(ring_stores)
+        .with_ephemeral_bus(bus);
         (
             messenger,
             Arc::new(channel),
@@ -5140,6 +5462,202 @@ mod tests {
         let (drop_counter, alarms, _) = ring_overflow_enactment(config::NoiseLevel::Alarm).await;
         assert_eq!(drop_counter, 2, "alarm: counter += dropped count");
         assert_eq!(alarms, 1, "alarm: one alarm fires for the overflowing take");
+    }
+
+    /// The registered subscriber a ring overflow event names, at the noise rung
+    /// its registration resolved to.
+    fn ring_subscriber(kind: SubscriberEntryKind, noise: config::NoiseLevel) -> SubscriberEntry {
+        SubscriberEntry {
+            kind,
+            push_depth: Depth::Bounded(4),
+            retain_depth: Depth::Bounded(8),
+            noise,
+            wake_min: None,
+        }
+    }
+
+    /// Publish `count` messages into `channel` through the one non-durable
+    /// commit path, so the eviction accounting and enactment run exactly as they
+    /// do for a real publish.
+    fn commit_ring_publishes(messenger: &Messenger, channel: &ChannelEntry, count: usize) {
+        for i in 0..count {
+            messenger
+                .commit_nondurable(
+                    channel,
+                    ring_envelope(&channel.address, channel.transport_type, &format!("n{i}")),
+                    None,
+                )
+                .expect("no deferral, so no cap to exceed");
+        }
+    }
+
+    /// The canonical overflow producer: a consumer that never activates. Its
+    /// owed messages are overwritten by later publishes, and the noise ladder
+    /// escalates on the publish that overwrote them — no take, no activation, no
+    /// waiting for the consumer to recover.
+    #[tokio::test]
+    async fn ring_eviction_enacts_noise_without_any_activation() {
+        let mut channel = crate::messaging::testutils::local_channel_entry("evict-alarm-ch", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Wasm("absent".to_string()),
+            config::NoiseLevel::Alarm,
+        ));
+        let (messenger, channel, wasm_sub, router) =
+            build_ring_wasm_messenger_with_alarm("absent", channel);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
+
+        // Two fit the depth-2 ring; the third and fourth evict the first two out
+        // from under a subscriber that has never run.
+        commit_ring_publishes(&messenger, &channel, 4);
+
+        assert_eq!(
+            messenger.dropped_total(&channel.address, &wasm_sub),
+            2,
+            "both evicted-while-owed messages are accounted"
+        );
+        assert_eq!(
+            messenger.drop_counter(&channel.address, &wasm_sub),
+            2,
+            "alarm meters every drop"
+        );
+        assert_eq!(
+            router.alarms.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one alarm per evicting publish"
+        );
+    }
+
+    /// The same eviction on a `silent` registration: accounted for the guest's
+    /// gap signal, never metered, never alarmed.
+    #[tokio::test]
+    async fn ring_eviction_on_a_silent_subscription_accounts_without_shouting() {
+        let mut channel = crate::messaging::testutils::local_channel_entry("evict-silent-ch", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Wasm("quiet".to_string()),
+            config::NoiseLevel::Silent,
+        ));
+        let (messenger, channel, wasm_sub, router) =
+            build_ring_wasm_messenger_with_alarm("quiet", channel);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
+
+        commit_ring_publishes(&messenger, &channel, 4);
+
+        assert_eq!(messenger.dropped_total(&channel.address, &wasm_sub), 2);
+        assert_eq!(messenger.drop_counter(&channel.address, &wasm_sub), 0);
+        assert_eq!(router.alarms.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A Surface-kind subscriber's overflow is never routed to the backend
+    /// enactment sink: `fatal` is legal on a surface registration and is enacted
+    /// by the page kernel, so routing it here would panic the backend on a
+    /// sanctioned config. The drop is still accounted on the store, which is
+    /// what reaches the page.
+    #[tokio::test]
+    async fn surface_kind_ring_overflow_is_never_enacted_by_the_backend() {
+        let mut channel = crate::messaging::testutils::ephemeral_channel_entry("evict-surface", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Surface {
+                slug: "dash".to_string(),
+                instance: Some("main".to_string()),
+            },
+            config::NoiseLevel::Fatal,
+        ));
+        let (messenger, channel, _unused, router) =
+            build_ring_wasm_messenger_with_alarm("dash", channel);
+        let surface_sub = ParticipantId::for_surface_component("dash", "main");
+        messenger.attach_ring_subscriber(&channel.uuid, &surface_sub, 4, store::Priming::Head);
+
+        commit_ring_publishes(&messenger, &channel, 4);
+
+        assert_eq!(
+            messenger.dropped_total(&channel.address, &surface_sub),
+            2,
+            "the drops still reach the page as the store's total"
+        );
+        assert_eq!(router.alarms.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Park `count` messages on `channel` for `release_at` through the one
+    /// non-durable commit path.
+    fn park_ring_publishes(
+        messenger: &Messenger,
+        channel: &ChannelEntry,
+        count: usize,
+        release_at: DateTime<Utc>,
+    ) {
+        for i in 0..count {
+            messenger
+                .commit_nondurable(
+                    channel,
+                    ring_envelope(&channel.address, channel.transport_type, &format!("d{i}")),
+                    Some(release_at),
+                )
+                .expect("the deferred set is within the channel's cap");
+        }
+    }
+
+    /// Fill a depth-2 ring with two messages a never-running consumer is owed,
+    /// then release two deferrals over them. Returns
+    /// `(dropped_total, drop_counter, alarms)` for the consumer.
+    ///
+    /// `channel` must already carry the consumer's `alarm` registration.
+    async fn ring_release_overflow_enactment(channel: ChannelEntry) -> (u64, u64, u64) {
+        let (messenger, channel, wasm_sub, router) =
+            build_ring_wasm_messenger_with_alarm("absent", channel);
+        messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
+
+        commit_ring_publishes(&messenger, &channel, 2);
+        let release_at = Utc::now() + chrono::Duration::seconds(1);
+        park_ring_publishes(&messenger, &channel, 2, release_at);
+        assert_eq!(
+            messenger.dropped_total(&channel.address, &wasm_sub),
+            0,
+            "a parked message evicts nothing until it is released"
+        );
+
+        let sweep = messenger
+            .release_due_messages(release_at + chrono::Duration::seconds(1))
+            .await;
+        assert_eq!(sweep.released, 2, "both deferrals came due");
+        (
+            messenger.dropped_total(&channel.address, &wasm_sub),
+            messenger.drop_counter(&channel.address, &wasm_sub),
+            router.alarms.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// A release batch is an eviction source like any publish: the messages it
+    /// moves into retention push a never-running consumer's owed window out, and
+    /// the noise ladder escalates on the batch that did it. The confined arm,
+    /// whose batch comes back from the store.
+    #[tokio::test]
+    async fn ring_release_batch_enacts_noise_on_a_confined_channel() {
+        let mut channel = crate::messaging::testutils::local_channel_entry("release-confined", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Wasm("absent".to_string()),
+            config::NoiseLevel::Alarm,
+        ));
+
+        let (dropped_total, drop_counter, alarms) = ring_release_overflow_enactment(channel).await;
+        assert_eq!(dropped_total, 2, "both owed messages were evicted");
+        assert_eq!(drop_counter, 2, "alarm meters every drop");
+        assert_eq!(alarms, 1, "one alarm for the batch's merged overflow");
+    }
+
+    /// The transportable twin: the batch's overflow comes back through the bus's
+    /// fan-out path rather than the store's, and must reach the same ladder.
+    #[tokio::test]
+    async fn ring_release_batch_enacts_noise_on_a_transportable_channel() {
+        let mut channel = crate::messaging::testutils::ephemeral_channel_entry("release-wire", 2);
+        channel.subscribers.push(ring_subscriber(
+            SubscriberEntryKind::Wasm("absent".to_string()),
+            config::NoiseLevel::Alarm,
+        ));
+
+        let (dropped_total, drop_counter, alarms) = ring_release_overflow_enactment(channel).await;
+        assert_eq!(dropped_total, 2, "both owed messages were evicted");
+        assert_eq!(drop_counter, 2, "alarm meters every drop");
+        assert_eq!(alarms, 1, "one alarm for the batch's merged overflow");
     }
 
     /// A mixed durable + ring inputs list: the durable port triggers on its DB

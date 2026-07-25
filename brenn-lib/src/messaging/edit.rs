@@ -637,15 +637,48 @@ mod tests {
             .expect("dispatch_kick not fired");
     }
 
+    /// Cancel withdraws delivery, not history: a message already in retention
+    /// stays queryable after its undelivered pushes are cancelled.
     #[tokio::test]
     async fn cancel_then_channel_get_still_shows_message() {
         let (m, _, _, _, _) = build_messenger(0).await;
-        let future = Utc::now() + chrono::Duration::seconds(3600);
-        let mid = publish_one(&m, "cancel-then-read", Some(future)).await;
+        let mid = publish_one(&m, "cancel-then-read", None).await;
         let _ = m.cancel("pa-bob", mid).await;
 
-        // Message still visible in channel history.
-        let q = crate::messaging::MessageQuery {
+        let results = m.query(&history_query()).await.expect("query");
+        assert!(results.iter().any(|e| e.message_id == mid));
+    }
+
+    /// A parked message holds no retention position, so no read observes it —
+    /// history included — until a release pass moves it into the window. Pinned
+    /// here because cancel leaves the message row in place, which is exactly the
+    /// state where a leak would go unnoticed.
+    #[tokio::test]
+    async fn parked_message_is_absent_from_channel_history_until_release() {
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let future = Utc::now() + chrono::Duration::seconds(3600);
+        let mid = publish_one(&m, "parked-then-read", Some(future)).await;
+        let _ = m.cancel("pa-bob", mid).await;
+
+        let parked = m.query(&history_query()).await.expect("query");
+        assert!(
+            !parked.iter().any(|e| e.message_id == mid),
+            "a parked message must not appear in channel history"
+        );
+
+        m.store_for_address(&canonical_address("pa-alice"))
+            .release_due(future + chrono::Duration::seconds(1))
+            .await;
+
+        let released = m.query(&history_query()).await.expect("query");
+        assert!(
+            released.iter().any(|e| e.message_id == mid),
+            "the message joins history when it releases"
+        );
+    }
+
+    fn history_query() -> crate::messaging::MessageQuery {
+        crate::messaging::MessageQuery {
             channel: canonical_address("pa-alice"),
             limit: 10,
             before: None,
@@ -653,9 +686,7 @@ mod tests {
             sender: None,
             search: None,
             calling_app_slug: "pa-bob".to_string(),
-        };
-        let results = m.query(&q).await.expect("query");
-        assert!(results.iter().any(|e| e.message_id == mid));
+        }
     }
 
     #[tokio::test]

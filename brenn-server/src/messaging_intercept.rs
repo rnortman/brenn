@@ -90,17 +90,26 @@ struct BrennPendingListResponse<'a> {
 
 /// Success response for `MessageSubscribe`.
 ///
-/// Fields alphabetical: address, ok, status. `status` is the activation status
-/// string (`"subscribed"`, `"subscribed_pending_reconnect"`, or
+/// Fields alphabetical: address, note, ok, status. `status` is the activation
+/// status string (`"subscribed"`, `"subscribed_pending_reconnect"`, or
 /// `"already_subscribed"`) so the LLM gets an honest live-vs-deferred-vs-noop
-/// signal (design §3 / §2.4).
+/// signal. `note` carries a channel-class caveat when there is one; omitted
+/// otherwise.
 #[derive(Serialize)]
 struct MessageSubscribeOk<'a> {
-    // alphabetical: address, ok, status
     address: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
     ok: bool,
     status: &'static str,
 }
+
+/// The caveat carried on a successful subscribe to a non-durable
+/// (`ephemeral:`/`local:`) channel: its registration lives only in memory, so it
+/// is gone after a server restart and the model must re-subscribe when
+/// continuity matters.
+const NONDURABLE_SUBSCRIBE_NOTE: &str = "this channel is non-durable: the subscription does not survive a server restart — \
+     re-subscribe if you need it after one";
 
 /// Success response for `MessageUnsubscribe`.
 ///
@@ -1491,8 +1500,14 @@ async fn handle_message_subscribe(
                 );
             }
             let status = activation.status_str();
+            // The class caveat is scheme-derived: durability is fixed per scheme,
+            // and the scheme is part of the address.
+            let nondurable = brenn_lib::messaging::ChannelScheme::of(&address)
+                .and_then(|s| s.capabilities())
+                .is_some_and(|caps| !caps.durable);
             let resp = MessageSubscribeOk {
                 address: &address,
+                note: nondurable.then_some(NONDURABLE_SUBSCRIBE_NOTE),
                 ok: true,
                 status,
             };
@@ -3863,6 +3878,68 @@ mod tests {
         }
     }
 
+    /// Subscribing to a non-durable channel succeeds and the result carries the
+    /// does-not-survive-restart caveat, so the model knows to re-subscribe after
+    /// a restart when continuity matters.
+    #[tokio::test]
+    async fn message_subscribe_nondurable_channel_carries_the_restart_caveat() {
+        use brenn_lib::access::AppCapability;
+        use brenn_lib::access::acl::ChannelMatcher;
+
+        let mut policy = brenn_lib::access::AppPolicy::default();
+        policy.grants.insert(AppCapability::DynamicSubscribe);
+        policy.grants.insert(AppCapability::EphemeralSubscribe);
+        policy.acls.ephemeral_subscribe = vec![ChannelMatcher::Prefix(String::new())];
+        let bridge =
+            crate::active_bridge::ActiveBridge::test_new_for_mqtt_subscribe_with_policy(policy)
+                .await;
+
+        let v = subscribe_result(
+            &bridge,
+            json!({ "address": "ephemeral:test-ring", "push_depth": 0, "retain_depth": 5 }),
+        )
+        .await;
+        assert_eq!(v["ok"], json!(true), "expected ok: {v}");
+        assert_eq!(v["status"], json!("subscribed"));
+        assert!(
+            v["note"]
+                .as_str()
+                .expect("non-durable subscribe carries a note")
+                .contains("does not survive a server restart"),
+            "note states the restart caveat: {v}"
+        );
+    }
+
+    /// A push-enabled subscribe to a non-durable channel is a tool error naming
+    /// the pull-only shape, not a silently-undelivered subscription.
+    #[tokio::test]
+    async fn message_subscribe_nondurable_push_enabled_is_a_tool_error() {
+        use brenn_lib::access::AppCapability;
+        use brenn_lib::access::acl::ChannelMatcher;
+
+        let mut policy = brenn_lib::access::AppPolicy::default();
+        policy.grants.insert(AppCapability::DynamicSubscribe);
+        policy.grants.insert(AppCapability::EphemeralSubscribe);
+        policy.acls.ephemeral_subscribe = vec![ChannelMatcher::Prefix(String::new())];
+        let bridge =
+            crate::active_bridge::ActiveBridge::test_new_for_mqtt_subscribe_with_policy(policy)
+                .await;
+
+        let v = subscribe_result(
+            &bridge,
+            json!({ "address": "ephemeral:test-ring", "push_depth": 3, "retain_depth": 5 }),
+        )
+        .await;
+        assert_eq!(v["ok"], json!(false), "expected an error: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .expect("error string")
+                .contains("push_depth = 0"),
+            "the error names the supported shape: {v}"
+        );
+    }
+
     /// PreToolUse for MessageSubscribe auto-approves (Allow).
     #[tokio::test]
     async fn message_subscribe_pre_tool_use_auto_approves() {
@@ -3887,6 +3964,10 @@ mod tests {
         assert_eq!(v["ok"], json!(true), "expected ok: {v}");
         assert_eq!(v["status"], json!("subscribed"));
         assert_eq!(v["address"], json!("brenn:test-channel"));
+        assert!(
+            v.get("note").is_none(),
+            "a durable channel carries no class caveat: {v}"
+        );
 
         let entry = bridge
             .messenger()

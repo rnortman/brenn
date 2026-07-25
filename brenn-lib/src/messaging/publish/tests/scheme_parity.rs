@@ -391,8 +391,8 @@ async fn publish_deferred(
 #[tokio::test]
 async fn a_future_deliver_after_parks_and_then_releases_on_an_ephemeral_channel() {
     let m = parity_messenger(SendRate::default()).await;
-    // Truncated to ms: the ring store keeps release times as epoch-ms, so
-    // `earliest_ring_release` reports at ms granularity.
+    // Truncated to ms: the ring store keeps release times as epoch-ms, so it
+    // reports its release deadline at ms granularity.
     let base =
         chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis()).unwrap();
     let release_at = base + chrono::Duration::seconds(30);
@@ -408,11 +408,13 @@ async fn a_future_deliver_after_parks_and_then_releases_on_an_ephemeral_channel(
     assert_eq!(m.ephemeral_bus().publish_count("eph-chan"), 0);
     assert!(store.retained_tail(10).is_empty());
     assert_eq!(store.deferred_len(), 1);
-    assert_eq!(m.earliest_ring_release(), Some(release_at));
+    assert_eq!(m.next_deferred_release().await, Some(release_at));
 
     // Not due yet — releases nothing.
     assert_eq!(
-        m.release_due_ring_messages(base + chrono::Duration::seconds(15)),
+        m.release_due_messages(base + chrono::Duration::seconds(15))
+            .await
+            .released,
         0
     );
     assert_eq!(store.deferred_len(), 1);
@@ -420,14 +422,16 @@ async fn a_future_deliver_after_parks_and_then_releases_on_an_ephemeral_channel(
 
     // Due — released into retention, and the deferred set empties.
     assert_eq!(
-        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        m.release_due_messages(base + chrono::Duration::seconds(45))
+            .await
+            .released,
         1
     );
     let tail = store.retained_tail(10);
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].envelope.body, "later");
     assert_eq!(store.deferred_len(), 0);
-    assert_eq!(m.earliest_ring_release(), None);
+    assert_eq!(m.next_deferred_release().await, None);
 }
 
 /// A confined `local:` channel releases straight into its own retention — it
@@ -469,15 +473,108 @@ async fn the_release_pass_releases_a_confined_local_channels_parked_message() {
         .expect("park");
 
     assert!(store.retained_tail(10).is_empty());
-    assert_eq!(m.earliest_ring_release(), Some(release_at));
+    assert_eq!(m.next_deferred_release().await, Some(release_at));
 
     assert_eq!(
-        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        m.release_due_messages(base + chrono::Duration::seconds(45))
+            .await
+            .released,
         1
     );
     let tail = store.retained_tail(10);
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].envelope.body, "soon");
+}
+
+/// The retained window of any channel, read class-blind through its store.
+async fn retained_bodies(m: &Messenger, addr: &str) -> Vec<String> {
+    m.store_for_address(addr)
+        .retained_tail(crate::messaging::config::Depth::Bounded(10))
+        .await
+        .into_iter()
+        .map(|e| e.body.clone())
+        .collect()
+}
+
+/// One release pass covers every class: a durable deferral and a ring deferral
+/// coming due together are both moved into retention by the same sweep.
+///
+/// The durable channel here carries no subscribers, so its parked message has no
+/// push claim to release — release is a property of the message, not of anyone
+/// waiting for it, and a sweep that could only see held claims would leave such
+/// a message parked forever.
+#[tokio::test]
+async fn one_release_pass_releases_a_durable_and_a_ring_deferral() {
+    let m = parity_messenger(SendRate::default()).await;
+    // Whole seconds: durable release times persist at second granularity.
+    let base = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+    let release_at = base + chrono::Duration::seconds(30);
+    let durable_addr = canonical_address(DURABLE);
+
+    for addr in [durable_addr.as_str(), "ephemeral:eph-chan"] {
+        assert!(matches!(
+            publish_deferred(&m, addr, "later", release_at).await,
+            PublishResult::Ok { .. }
+        ));
+        assert!(
+            retained_bodies(&m, addr).await.is_empty(),
+            "{addr}: a parked message is in no retention read"
+        );
+    }
+
+    let sweep = m
+        .release_due_messages(base + chrono::Duration::seconds(45))
+        .await;
+    assert_eq!(sweep.released, 2, "one pass releases both classes");
+    assert!(
+        sweep.push_ids.is_empty(),
+        "a subscriberless durable channel releases no push claims"
+    );
+    assert_eq!(retained_bodies(&m, &durable_addr).await, vec!["later"]);
+    assert_eq!(
+        retained_bodies(&m, "ephemeral:eph-chan").await,
+        vec!["later"]
+    );
+}
+
+/// The release deadline is the earliest across every channel, whatever class
+/// holds it — it is the one thing that decides how long the dispatcher may
+/// sleep, so a class it could not see would oversleep that class's deferrals.
+#[tokio::test]
+async fn the_release_deadline_is_the_earliest_across_classes() {
+    let m = parity_messenger(SendRate::default()).await;
+    let base = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+    let soon = base + chrono::Duration::seconds(30);
+    let late = base + chrono::Duration::seconds(600);
+    let durable_addr = canonical_address(DURABLE);
+
+    publish_deferred(&m, &durable_addr, "durable-late", late).await;
+    publish_deferred(&m, "ephemeral:eph-chan", "ring-soon", soon).await;
+    assert_eq!(
+        m.next_deferred_release().await,
+        Some(soon),
+        "the ring's earlier deadline wins over the durable one"
+    );
+
+    // With the ring's deferral released, the durable one is the deadline — and
+    // the sweep reports it itself, which is what lets the dispatcher ask each
+    // store once per pass instead of walking them again for its sleep target.
+    let sweep = m
+        .release_due_messages(base + chrono::Duration::seconds(45))
+        .await;
+    assert_eq!(sweep.next_release, Some(late));
+    assert_eq!(m.next_deferred_release().await, Some(late));
+
+    let sweep = m.release_due_messages(late).await;
+    assert_eq!(
+        sweep.next_release, None,
+        "the sweep that empties the last deferred set reports no next release"
+    );
+    assert_eq!(
+        m.next_deferred_release().await,
+        None,
+        "nothing parked anywhere"
+    );
 }
 
 /// A past-or-present `deliver_after` is not parked — it commits immediately,
@@ -527,7 +624,9 @@ async fn a_released_ephemeral_message_reaches_a_live_subscriber() {
         PublishResult::Ok { .. }
     ));
     assert_eq!(
-        m.release_due_ring_messages(base + chrono::Duration::seconds(45)),
+        m.release_due_messages(base + chrono::Duration::seconds(45))
+            .await
+            .released,
         1
     );
 

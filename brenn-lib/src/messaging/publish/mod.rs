@@ -1482,7 +1482,7 @@ impl Messenger {
             // The `release_after IS NULL` predicate in `load_all_dispatchable_pushes`
             // (bus.rs) already excludes still-suppressed deferred rows from the
             // dispatcher scan, so eager_wake=1 on a deferred row cannot fire
-            // prematurely. After `release_due_pushes` clears `release_after`, the
+            // prematurely. Once a release pass clears `release_after`, the
             // row becomes visible to the scan and eager_wake=1 rows are dispatched
             // immediately — this is the correct deferred-deliver-then-wake path.
             // Setting eager_wake=false here would permanently freeze the row as
@@ -1591,7 +1591,13 @@ impl Messenger {
                 conn,
             ) {
                 delete_pending_push_by_id(conn, retired_id);
-                self.enact_overflow_noise(&plan.channel_address, &entry.subscriber, entry.noise, 1);
+                self.enact_overflow_noise(
+                    db_store.as_ref(),
+                    &plan.channel_address,
+                    &entry.subscriber,
+                    entry.noise,
+                    1,
+                );
             }
         }
     }

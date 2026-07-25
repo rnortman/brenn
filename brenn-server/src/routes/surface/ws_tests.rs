@@ -22,8 +22,8 @@ use brenn_lib::messaging::config::{
     SurfacePrincipalBudgets, SurfaceSendBudget, build_channel_entries,
 };
 use brenn_lib::messaging::db::{
-    PendingPushInsert, insert_message_with_pushes, load_all_dispatchable_pushes,
-    release_due_pushes, upsert_channels, utc_to_ns,
+    PendingPushInsert, insert_message_with_pushes, load_all_dispatchable_pushes, upsert_channels,
+    utc_to_ns,
 };
 use brenn_lib::messaging::testutils::ephemeral_channel_entry;
 use brenn_lib::messaging::{
@@ -3945,7 +3945,7 @@ async fn park_durable(messenger: &Messenger, uuid: Uuid, body: &str, eager: bool
 /// Insert a parked push row held until `release_after` — a delayed-release row.
 /// Held rows are excluded from both the parked claim and the dispatchable set
 /// (`release_after IS NULL` on each), so the row reaches the wire only once
-/// [`release_due_pushes`] clears the hold. Returns `(push_id, seq = message_id)`.
+/// a release pass clears the hold. Returns `(push_id, seq = message_id)`.
 async fn park_durable_delayed(
     messenger: &Messenger,
     uuid: Uuid,
@@ -3985,7 +3985,10 @@ async fn park_durable_at(
         ChannelScheme::Brenn,
         None,
         None,
-        None,
+        // Both grains of the hold, as the publish path writes them: the message
+        // row's `deliver_after` is what makes the message parked, the push row's
+        // `release_after` is what makes its claim unclaimable.
+        release_after,
         utc_to_ns(Utc::now()),
         &[push],
     );
@@ -4565,8 +4568,9 @@ async fn store_incarnation(db: &db::Db) -> i64 {
 /// entry point, driven on demand with a clock far enough ahead that the release
 /// is deterministic rather than a wall-clock race.
 async fn release_all_due(messenger: &Messenger) {
-    let conn = messenger.db().lock().await;
-    release_due_pushes(&conn, Utc::now() + chrono::Duration::hours(1));
+    messenger
+        .release_due_messages(Utc::now() + chrono::Duration::hours(1))
+        .await;
 }
 
 /// Restart the below-water rig's server on the same store: tear down the old

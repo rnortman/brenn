@@ -63,14 +63,14 @@ pub use bus::{
     channel_max_message_id, channel_min_message_id, channel_resume_epoch,
     channel_retained_count_after_seq, claim_pending_pushes, confirm_pending_pushes,
     delete_pending_push_by_id, delete_pushes_for_subscriber, earliest_pending_deadline,
-    earliest_pending_release, insert_message_with_pushes, insert_message_with_pushes_in_tx,
-    list_pending_messages_for_sender, load_all_dispatchable_pushes, load_channel_messages_after,
-    load_channel_messages_after_seq, load_channel_retained_tail, load_channel_retained_window_seq,
-    load_confirm_pending_pushes, load_envelope_by_uuid, load_pending_pushes_for_channel,
-    load_push_window, load_pushes_by_ids, load_released_push_window_rows,
-    lookup_message_for_authorship, mark_pending_pushes_delivered, pending_push_exists,
-    release_due_pushes, seed_pending_pushes_for_messages, stamp_confirm_pending,
-    unclaim_confirm_pending_pushes, unclaim_pending_pushes, update_message_and_pending_pushes,
+    insert_message_with_pushes, insert_message_with_pushes_in_tx, list_pending_messages_for_sender,
+    load_all_dispatchable_pushes, load_channel_messages_after, load_channel_messages_after_seq,
+    load_channel_retained_tail, load_channel_retained_window_seq, load_confirm_pending_pushes,
+    load_envelope_by_uuid, load_pending_pushes_for_channel, load_push_window, load_pushes_by_ids,
+    load_released_push_window_rows, lookup_message_for_authorship, mark_pending_pushes_delivered,
+    pending_push_exists, pending_pushes_outside_channels, seed_pending_pushes_for_messages,
+    stamp_confirm_pending, unclaim_confirm_pending_pushes, unclaim_pending_pushes,
+    update_message_and_pending_pushes,
 };
 
 mod deferral;

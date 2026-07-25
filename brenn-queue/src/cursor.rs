@@ -105,20 +105,34 @@ impl SubscriberCursor {
         self.push_depth > 0 && !ring.is_empty() && ring.newest_seq() >= self.next_owed
     }
 
-    /// Charge, without delivering, every owed message the ring no longer holds.
-    /// Idempotent, and implied by [`SubscriberCursor::take`].
-    pub fn charge_evicted<M: Clone, Ep: Copy + PartialEq>(&mut self, ring: &RetainedRing<M, Ep>) {
+    /// Charge, without delivering, every owed message the ring no longer holds,
+    /// and report how many that was.
+    ///
+    /// The return value *is* the report: the charged drops are marked as handed
+    /// to this caller, so a later [`SubscriberCursor::take`] does not count them
+    /// again. Calling this from the append that evicted them is what makes an
+    /// eviction accountable when it happens rather than whenever the subscriber
+    /// next runs — a subscriber that never takes still has its losses reported.
+    ///
+    /// Idempotent: a second call against the same ring charges nothing and
+    /// reports `0`.
+    pub fn charge_evicted<M: Clone, Ep: Copy + PartialEq>(
+        &mut self,
+        ring: &RetainedRing<M, Ep>,
+    ) -> u64 {
         let first_available = match ring.oldest_seq() {
             Some(seq) => seq,
             // Nothing retained: everything assigned and not yet read is gone.
             None => ring.newest_seq() + 1,
         };
-        if first_available > self.next_owed {
-            self.dropped = self
-                .dropped
-                .saturating_add(first_available - self.next_owed);
-            self.next_owed = first_available;
+        if first_available <= self.next_owed {
+            return 0;
         }
+        let charged = first_available - self.next_owed;
+        self.dropped = self.dropped.saturating_add(charged);
+        self.reported = self.reported.saturating_add(charged);
+        self.next_owed = first_available;
+        charged
     }
 
     /// Take up to `push_depth` owed messages and report the drop delta.
@@ -128,7 +142,10 @@ impl SubscriberCursor {
     /// late can still act on the freshest messages, which is the same
     /// drop-oldest rule the ring itself follows.
     pub fn take<M: Clone, Ep: Copy + PartialEq>(&mut self, ring: &RetainedRing<M, Ep>) -> Take<M> {
-        self.charge_evicted(ring);
+        // Whatever this charges is reported here and nowhere else. In a host
+        // that charges evictions as they happen it is always 0; a host that does
+        // not still gets the count, exactly once.
+        let evicted = self.charge_evicted(ring);
 
         // `next_owed` is at least 1, and `since` is exclusive, so this is the
         // owed suffix. Only the delivered part of it is ever visited.
@@ -146,7 +163,7 @@ impl SubscriberCursor {
             self.next_owed = ring.newest_seq() + 1;
         }
 
-        let dropped = self.dropped - self.reported;
+        let dropped = evicted + (self.dropped - self.reported);
         self.reported = self.dropped;
         Take { messages, dropped }
     }
@@ -228,9 +245,45 @@ mod tests {
         let mut ring = ring_of(1, &["a"]);
         let mut cursor = SubscriberCursor::at_head(&ring_of(1, &[]), 4);
         ring.append("b");
-        cursor.charge_evicted(&ring);
-        cursor.charge_evicted(&ring);
+        assert_eq!(cursor.charge_evicted(&ring), 1);
+        assert_eq!(cursor.charge_evicted(&ring), 0);
         assert_eq!(cursor.dropped_total(), 1);
+    }
+
+    /// An eviction charged as it happens is reported by that call, so the next
+    /// take does not report it a second time — the count reaches a noise ladder
+    /// exactly once whichever host charges it.
+    #[test]
+    fn a_charged_eviction_is_not_reported_again_by_the_next_take() {
+        let mut ring = ring_of(2, &["a"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(2, &[]), 8);
+        for m in ["b", "c", "d"] {
+            ring.append(m);
+            cursor.charge_evicted(&ring);
+        }
+        assert_eq!(cursor.dropped_total(), 2);
+        let take = cursor.take(&ring);
+        assert_eq!(take.messages, vec!["c", "d"]);
+        assert_eq!(take.dropped, 0, "both drops were reported at eviction time");
+    }
+
+    /// Eviction drops charged eagerly and clamp drops charged by the take are
+    /// separate reports: the take carries only what it charged itself.
+    #[test]
+    fn take_reports_only_its_own_clamp_after_an_eager_eviction_charge() {
+        let mut ring = ring_of(4, &["a"]);
+        let mut cursor = SubscriberCursor::at_head(&ring_of(4, &[]), 1);
+        for m in ["b", "c", "d", "e"] {
+            ring.append(m);
+            cursor.charge_evicted(&ring);
+        }
+        // `a` was evicted while owed; b,c,d,e are retained but the depth-1 take
+        // delivers only `e`.
+        assert_eq!(cursor.dropped_total(), 1);
+        let take = cursor.take(&ring);
+        assert_eq!(take.messages, vec!["e"]);
+        assert_eq!(take.dropped, 3, "b, c and d, clamped by push_depth 1");
+        assert_eq!(cursor.dropped_total(), 4);
     }
 
     #[test]

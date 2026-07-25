@@ -760,15 +760,18 @@ Code site (`TODO(intercept-noop-shape)`):
 
 ## `substrate-nondurable-subscribe`
 
-`subscribe_dynamic` refuses `ephemeral:`/`local:` channels: a dynamic
-subscription is a durable `messaging_subscriptions` row, and a non-durable
-channel's data does not survive the restart that row would. Subscriber
-registrations for non-durable channels belong in memory, alongside the
-channel's ring, and expire with it. Done when a dynamic subscribe to a
-non-durable channel registers an in-memory subscriber and delivers.
+`subscribe_dynamic` accepts a non-durable channel and holds the registration in
+memory, but only pull-only (`push_depth = 0`): a push-enabled subscribe is
+refused, because no delivery path carries ring-backed messages to a
+conversation. App-kind delivery today is push rows read by the dispatcher, and a
+ring has none; the ring cursor's take is destructive, so waking a sleeping
+conversation and delivering only once its bridge is up needs the store's
+peek/take delivery contract. That lands with the dispatcher/delivery collapse.
+Done when a push-enabled dynamic subscribe to a non-durable channel is accepted
+and its messages reach the conversation.
 
 Code site (`TODO(substrate-nondurable-subscribe)`):
-`brenn-lib/src/messaging/subscribe.rs` (`subscribe_dynamic`, step 2b).
+`brenn-lib/src/messaging/subscribe.rs` (`subscribe_dynamic`, step 3b).
 
 ## `substrate-deferred-view-count-shortcut`
 
@@ -794,27 +797,6 @@ accurate across every park/cancel/release/quota site, including the durable park
 Code site (`TODO(substrate-deferred-view-count-shortcut)`):
 `brenn-server/src/wasm_dispatch/mod.rs` (the `for out in &cfg.outputs`
 deferred-view loop in `drain_step`).
-
-## `substrate-ring-push-depth-single-authority`
-
-A ring subscriber's push depth is authoritative in two places: the cursor, seeded
-at attach from a clamped copy of `ResolvedSubscription.push_depth`
-(`brenn-server/src/bootstrap/messaging/mod.rs`), and the config value itself,
-re-read by the sampled/triggering checks at snapshot time
-(`load_activation_snapshot` and `ring_port_snapshot` in
-`brenn-lib/src/messaging/mod.rs`). The take honors the cursor; the sampled decision
-honors the config struct. They agree today only because bootstrap derives one from
-the other — a future cursor-retune path (attach's documented "or retune an existing
-one's push depth"), a second attach site, or a one-sided clamp change would split
-them, yielding quiet delivery-window skew. Consolidate to one authority. Which of
-the two (snapshot reads the cursor's registered depth, vs. pass the config depth
-into `take` and drop the cursor copy) is the right one is entangled with the
-unbuilt retune feature, so decide it alongside that cycle. Done when the sampled/
-triggering checks and the take read the same depth source.
-
-Code site (`TODO(substrate-ring-push-depth-single-authority)`):
-`brenn-server/src/bootstrap/messaging/mod.rs` (the ring-subscriber attach that
-seeds the cursor push depth).
 
 ## `substrate-priming-atomic-marker`
 
@@ -857,45 +839,3 @@ a prior boot's differently-kinded subscription on the same slug.
 Code site (`TODO(substrate-priming-kind-qualified-key)`):
 `brenn-server/src/bootstrap/messaging/mod.rs` (the `prior_subscription_keys.contains`
 check in the durable-priming loop).
-
-## `substrate-ring-noise-eviction-time`
-
-Ring overflow noise is enacted only inside `load_activation_snapshot`, from the drop
-count the cursor computes at `take`. A subscriber that never activates never takes,
-so its ring evictions are never charged to the noise ladder — with `noise = alarm`, a
-wedged/starved ring consumer (the canonical overflow producer) drops messages
-indefinitely with zero alarms and zero metering; the alarm fires only if and when it
-recovers. The durable twin enacts at publish time, so the two stores are not
-"identical" as the design requires. The fix accounts drops at eviction time — but the
-ring (`RetainedRing::append`, in `brenn-queue`) does not hold the cursors, and
-enactment needs the alarm router and per-subscriber noise level, neither of which the
-`RingStore` (brenn-lib, no router) carries. So this is a `Messenger`-level dispatcher
-sweep over each store's lagging cursors, plus carrying each ring subscriber's resolved
-noise level where the sweep can read it — new infrastructure and a design choice about
-where ring-subscriber noise config lives. Done when a never-activating ring subscriber's
-evictions are metered/alarmed without waiting for it to activate.
-
-Code site (`TODO(substrate-ring-noise-eviction-time)`):
-`brenn-lib/src/messaging/mod.rs` (the ring-port `enact_overflow_noise` call in
-`load_activation_snapshot`).
-
-## `substrate-drop-counters-into-store`
-
-Per-subscriber overflow accounting is split. The durable push-window deque lives
-on `DbStore` and the ring cursor's drop count lives on `RingStore`, but the
-telemetry counter both feed — `Messenger::drop_counters` — is a single map on the
-`Messenger`, keyed by `(channel_address, subscriber_id)` and holding entries for
-both store kinds. So the store that owns the drop does not own the count, and a
-caller wanting a subscriber's drop total must know to ask the `Messenger` rather
-than the store. The move is not mechanical: `RingStore::dropped_total` already
-exists with different semantics (a cursor-derived running total, not a noise-gated
-counter — `Silent` channels count nothing in `drop_counters`), the map is read
-under a held lock during `load_activation_snapshot` to keep the per-drain snapshot
-atomic, and the `inject_drop`/`drop_counter` testutils API plus the brenn-server
-tests that use it are written against the `Messenger` map. Done when each store
-owns its subscribers' drop counts behind a `dropped_total` trait method, the
-`Messenger` map is gone, and the snapshot still reads one consistent set of counts
-per drain.
-
-Code site (`TODO(substrate-drop-counters-into-store)`):
-`brenn-lib/src/messaging/mod.rs` (the `drop_counters` field on `Messenger`).

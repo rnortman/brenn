@@ -168,6 +168,25 @@ impl AppPolicy {
             && self.webhook_acl_covers(endpoint)
     }
 
+    /// May this app dynamically subscribe to `ephemeral:` `channel`? Requires the
+    /// `DynamicSubscribe` grant, the `EphemeralSubscribe` transport grant, and a
+    /// covering `ephemeral_subscribe` matcher. `channel` is the
+    /// `ephemeral:`-stripped bare channel name.
+    pub fn allows_ephemeral_dynamic_subscribe(&self, channel: &str) -> bool {
+        self.grants.has(AppCapability::DynamicSubscribe) && self.allows_ephemeral_delivery(channel)
+    }
+
+    /// May this app dynamically subscribe to a confined `local:` `channel`?
+    /// Requires the `DynamicSubscribe` grant, the `LocalSubscribe` transport
+    /// grant, and a covering `local_subscribe` matcher. `LocalSubscribe` is not
+    /// authorable on an LLM app, so this denies for every app today; it is
+    /// written as the `local:` arm of the dynamic-subscribe family so the
+    /// enforcement point lives where the other schemes' do rather than as a
+    /// special case at the call site.
+    pub fn allows_local_dynamic_subscribe(&self, channel: &str) -> bool {
+        self.grants.has(AppCapability::DynamicSubscribe) && self.allows_local_delivery(channel)
+    }
+
     /// May this app still *receive a delivery* on MQTT `(client, topic)`?
     ///
     /// The subscription-**holding** decision (design §2.2): the `MqttSubscribe`
@@ -193,7 +212,8 @@ impl AppPolicy {
     /// gating grant is `EphemeralSubscribe`, not `MessagingSubscribe` — the two
     /// delivery classes carry distinct transport grants. `channel` is
     /// the `ephemeral:`-stripped bare channel name (matcher values carry no
-    /// scheme). No dynamic-subscribe analogue in v1.
+    /// scheme). The dynamic-subscribe analogue is
+    /// `allows_ephemeral_dynamic_subscribe`.
     pub fn allows_ephemeral_delivery(&self, channel: &str) -> bool {
         self.grants.has(AppCapability::EphemeralSubscribe)
             && Self::acl_covers(&self.acls.ephemeral_subscribe, channel)
@@ -339,8 +359,7 @@ pub enum AppCapability {
     EphemeralPublish,
     /// Hold a subscription to the `ephemeral:` bus. A distinct
     /// transport grant from `MessagingSubscribe`: an operator grants each
-    /// delivery class explicitly. LLM-app-unauthorable in v1 (no ephemeral
-    /// delivery path to a conversation).
+    /// delivery class explicitly.
     EphemeralSubscribe,
     /// Publish to a confined `local:` channel. A distinct transport grant from
     /// `MessagingPublish`/`EphemeralPublish`: each delivery class is gated
@@ -512,23 +531,21 @@ mod tests {
         // subset). Pin every token so an accidental rename is caught.
         //
         // The WASM-host variants (`wasm_store`/`wasm_log`/`wasm_alert`/
-        // `wasm_config`), `integration`, `ephemeral_subscribe`, and
-        // `local_subscribe` are deliberately *absent* from this table: they are
-        // not part of the LLM
-        // `grants` vocabulary. The WASM/integration caps and the two non-durable
-        // subscribe grants have no LLM enforcement point (no non-durable
-        // delivery path to a conversation in v1, so the grant would be dead
-        // config). They still
+        // `wasm_config`), `integration`, and `local_subscribe` are deliberately
+        // *absent* from this table: they are not part of the LLM
+        // `grants` vocabulary. The WASM/integration caps and `local_subscribe`
+        // have no LLM enforcement point (no confined `local:` path to a
+        // conversation in v1, so the grant would be dead config). They still
         // deserialize (the derive covers the whole enum); the LLM-authorable
         // subset is enforced at the resolution boundary by `build_app_policy`
         // (`access/resolve.rs`), which panics if such a token appears in an LLM
-        // app's `grants`. `ephemeral_publish` *is* LLM-authorable.
-        // This test pins the *positive* token vocabulary only.
+        // app's `grants`.
         let cases = [
             ("messaging_publish", AppCapability::MessagingPublish),
             ("messaging_subscribe", AppCapability::MessagingSubscribe),
             ("dynamic_subscribe", AppCapability::DynamicSubscribe),
             ("ephemeral_publish", AppCapability::EphemeralPublish),
+            ("ephemeral_subscribe", AppCapability::EphemeralSubscribe),
             ("local_publish", AppCapability::LocalPublish),
             ("mqtt_publish", AppCapability::MqttPublish),
             ("mqtt_subscribe", AppCapability::MqttSubscribe),
@@ -712,8 +729,77 @@ mod tests {
         assert!(!p.allows_webhook_dynamic_subscribe("github"));
     }
 
-    // --- Delivery-time decisions (design §2.2): subscription-holding
-    //     authorization — transport grant + covering matcher, NO DynamicSubscribe.
+    #[test]
+    fn ephemeral_dynamic_subscribe_grants_and_acl() {
+        let acls = AclSet {
+            ephemeral_subscribe: vec![ChannelMatcher::Prefix("chatter.".to_string())],
+            ..AclSet::default()
+        };
+        // Missing EphemeralSubscribe transport grant — and note the asymmetry:
+        // MessagingSubscribe does not stand in for it.
+        let only_dynamic = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::MessagingSubscribe,
+            ],
+            acls.clone(),
+        );
+        assert!(!only_dynamic.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        // Missing DynamicSubscribe grant: the app may hold the subscription but
+        // may not create one with the runtime tool.
+        let only_transport = policy(&[AppCapability::EphemeralSubscribe], acls.clone());
+        assert!(!only_transport.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(only_transport.allows_ephemeral_delivery("chatter.room"));
+        // Both grants + covering matcher ⇒ allowed; uncovered channel ⇒ deny.
+        let both = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::EphemeralSubscribe,
+            ],
+            acls,
+        );
+        assert!(both.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(!both.allows_ephemeral_dynamic_subscribe("secrets"));
+        // Empty matcher list denies even with both grants.
+        let no_matcher = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::EphemeralSubscribe,
+            ],
+            AclSet::default(),
+        );
+        assert!(!no_matcher.allows_ephemeral_dynamic_subscribe("chatter.room"));
+    }
+
+    #[test]
+    fn local_dynamic_subscribe_needs_the_local_transport_grant() {
+        let acls = AclSet {
+            local_subscribe: vec![ChannelMatcher::Prefix(String::new())],
+            ..AclSet::default()
+        };
+        // `LocalSubscribe` is not authorable on an LLM app, so this combination is
+        // unreachable through config today; the decision still requires it, so no
+        // other grant opens the confined class.
+        let without = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::EphemeralSubscribe,
+            ],
+            acls.clone(),
+        );
+        assert!(!without.allows_local_dynamic_subscribe("ticker"));
+        let with = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::LocalSubscribe,
+            ],
+            acls,
+        );
+        assert!(with.allows_local_dynamic_subscribe("ticker"));
+    }
+
+    // --- Delivery-time decisions: subscription-holding authorization —
+    //     transport grant + covering matcher, NO DynamicSubscribe.
 
     #[test]
     fn mqtt_delivery_requires_grant_and_matcher_not_dynamic() {

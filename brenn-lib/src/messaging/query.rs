@@ -16,21 +16,21 @@ use super::{ChannelEntry, MessageEnvelope, Messenger};
 ///
 /// Column layout matches [`row_to_envelope`]'s documented 0–12 contract exactly; do not
 /// reorder or add columns here without updating that decoder and the byte-identity tests.
-pub(super) const SELECT_ENVELOPE_BASE: &str = "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency, \
+const SELECT_ENVELOPE_BASE: &str = "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency, \
             m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns, \
             c.address, rc.address, m.envelope_type \
      FROM messaging_messages m \
      JOIN messaging_channels c ON c.uuid = m.channel_uuid \
      LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid ";
 
-/// Common ORDER BY + LIMIT tail shared by both read sites.
+/// ORDER BY + LIMIT tail for the history read: newest first, capped.
 ///
-/// Callers append `WHERE m.channel_uuid = ?` (and any filter clauses) before this.
-pub(super) const SELECT_ENVELOPE_ORDER_LIMIT_TAIL: &str =
-    "ORDER BY m.publish_ts_ns DESC, m.id DESC LIMIT ?";
+/// The caller appends `WHERE m.channel_uuid = ?` (and any filter clauses)
+/// before this.
+const SELECT_ENVELOPE_ORDER_LIMIT_TAIL: &str = "ORDER BY m.publish_ts_ns DESC, m.id DESC LIMIT ?";
 
 /// Query parameters as parsed from the MCP tool input. Matches the
-/// `mcp__brenn__MessageQueryChannel` schema (§3.3).
+/// `mcp__brenn__MessageQueryChannel` schema.
 #[derive(Debug, Clone)]
 pub struct MessageQuery {
     /// Channel address (`brenn:<name>`, `mqtt:<client>:<topic>`,
@@ -195,7 +195,12 @@ fn run_query(
     if q.search.is_some() {
         sql.push_str("JOIN messaging_messages_fts fts ON fts.rowid = m.id ");
     }
-    sql.push_str("WHERE m.channel_uuid = ? ");
+    // `retained_seq IS NOT NULL` is the retained-set predicate: a parked
+    // (deferred) message holds no retention position and is observable to no
+    // read — history included — until a release pass moves it into the window.
+    // The non-durable arm reads the store's retained window, which excludes them
+    // the same way.
+    sql.push_str("WHERE m.channel_uuid = ? AND m.retained_seq IS NOT NULL ");
     params.push(Box::new(channel_uuid.as_bytes().to_vec()));
 
     if let Some(before) = q.before {
@@ -2138,6 +2143,47 @@ pub mod tests {
             "the old match survives count-limit clamping"
         );
         assert_eq!(result[0].body, "m0");
+    }
+
+    /// The participant×channel matrix row for a conversation on a non-durable
+    /// channel: an LLM app dynamically subscribes to an `ephemeral:` channel and
+    /// then reads it, with its own resolved `retain_depth` clamping the read —
+    /// the same end-to-end shape the `brenn:` path has.
+    #[tokio::test]
+    async fn ephemeral_dynamic_subscribe_then_query_honors_retain_depth() {
+        use crate::messaging::subscribe::DynamicSubscribeParams;
+
+        let base = utc_to_ns(Utc::now());
+        let messages: Vec<(&str, String, i64)> = (0..5)
+            .map(|i| ("u", format!("m{i}"), base + i * 1_000_000_000))
+            .collect();
+        let borrowed: Vec<(&str, &str, i64)> = messages
+            .iter()
+            .map(|(s, b, ns)| (*s, b.as_str(), *ns))
+            .collect();
+        let m = ephemeral_messenger("chatter", 8, &borrowed).await;
+
+        m.subscribe_dynamic(
+            "reader",
+            &canonical_address_for("chatter"),
+            DynamicSubscribeParams {
+                push_depth: Depth::Bounded(0),
+                retain_depth: Depth::Bounded(2),
+                noise: None,
+                wake_min: None,
+                qos: None,
+            },
+        )
+        .await
+        .expect("dynamic subscribe to an ephemeral channel succeeds");
+
+        let result = m.query(&eph_query(None, None)).await.unwrap();
+        assert_eq!(
+            result.len(),
+            2,
+            "the dynamic subscriber's resolved retain_depth clamps its read"
+        );
+        assert_eq!(result[0].body, "m4", "newest first");
     }
 
     #[tokio::test]

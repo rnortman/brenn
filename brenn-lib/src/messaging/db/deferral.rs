@@ -11,9 +11,8 @@
 //! that still carries one, so a message becomes retained when release clears
 //! the column, not when its instant passes. The push rows' `release_after`
 //! decides *delivery*: it must be cleared for the dispatcher to pick the row
-//! up. Release does both, and every release path — this channel-scoped one and
-//! the dispatcher's global `release_due_pushes` — clears both, so "released" is
-//! one state rather than two half-states that disagree.
+//! up. Release does both in one transaction, so "released" is one state rather
+//! than two half-states that disagree.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
@@ -300,9 +299,8 @@ pub struct ReleasedRow {
 /// such a message enters retention like any other and is reported like any
 /// other, carrying no push ids.
 ///
-/// Scoped to one channel so a store releases only its own. The dispatcher's
-/// global `release_due_pushes` clears the same two grains, so a message
-/// released by either path is released for both and neither re-reports it.
+/// Scoped to one channel so a store releases only its own; the sweep that walks
+/// every channel is one call of this per store.
 pub fn release_due_for_channel(
     conn: &Connection,
     channel_uuid: Uuid,

@@ -723,16 +723,16 @@ pub struct ReleasedPushRow {
 
 /// Build a bare `?`-placeholder string for an IN clause of length `n`.
 ///
-/// Returns `"?,?,?"` for `n=3`. Panics if `n == 0` (callers must guard).
-/// Shared by `load_released_push_window_rows` and `load_pushes_by_ids`.
+/// Returns `"?,?,?"` for `n=3`. Panics if `n == 0` — a caller with an empty
+/// set must shape the clause itself rather than emit an empty `IN ()`.
 fn build_bare_in_placeholders(n: usize) -> String {
     assert!(n > 0, "build_bare_in_placeholders: n must be > 0");
     std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
 }
 
 /// Load the minimal columns needed to register released parked rows into their
-/// push windows. Called by `register_released_pushes` in `deliver_after.rs`
-/// immediately after `release_due_pushes` clears `release_after`.
+/// push windows. Called by `register_released_pushes` immediately after a
+/// release pass clears `release_after`.
 ///
 /// Released parked rows are always `kind='brenn'` (parked rows are created only
 /// on the bus publish path); the channel address is therefore always present.
@@ -1000,8 +1000,9 @@ pub fn load_pending_pushes_for_channel(
     subscriber: &ParticipantId,
     channel_uuid: Uuid,
 ) -> Vec<(i64, i64, MessageEnvelope)> {
+    // Cached: one call per input port on every WASM drain step.
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT pp.id, pp.target_subscriber, pp.eager_wake,
                     m.uuid, m.source, m.sender, m.body,
                     m.urgency AS msg_urgency,
@@ -1036,6 +1037,65 @@ pub fn load_pending_pushes_for_channel(
             ),
         };
         (row.push_id, row.message_id, envelope)
+    })
+    .collect()
+}
+
+/// Owed, deliverable pending-push rows held for `subscriber` on channels other
+/// than `channels`.
+///
+/// Returns `(push_id, channel_uuid)`, with a `None` channel for a row that
+/// carries no channel at all (an ingress row). Only owed, deliverable rows
+/// are returned; a still-parked claim is never mistaken for residue.
+pub fn pending_pushes_outside_channels(
+    conn: &Connection,
+    subscriber: &ParticipantId,
+    channels: &[Uuid],
+) -> Vec<(i64, Option<Uuid>)> {
+    // No readable channel at all: every owed claim this subscriber holds is
+    // residue, so the exclusion clause is simply absent.
+    let exclusion = if channels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " AND (m.channel_uuid IS NULL OR m.channel_uuid NOT IN ({}))",
+            build_bare_in_placeholders(channels.len())
+        )
+    };
+    let sql = format!(
+        "SELECT pp.id, m.channel_uuid
+         FROM messaging_pending_pushes pp
+         JOIN messaging_messages m ON pp.message_id = m.id
+         WHERE pp.target_subscriber = ?
+           AND pp.delivered_at IS NULL
+           AND pp.release_after IS NULL{exclusion}
+         ORDER BY pp.id ASC"
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(channels.len() + 1);
+    params.push(Box::new(subscriber.as_str().to_string()));
+    for channel in channels {
+        params.push(Box::new(channel.as_bytes().to_vec()));
+    }
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    // Cached: this runs on every WASM drain step, and the SQL text is stable
+    // per readable-set size.
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .expect("prepare pending_pushes_outside_channels");
+    let rows = stmt
+        .query_map(param_refs.as_slice(), |row| {
+            let push_id: i64 = row.get(0)?;
+            let channel: Option<Vec<u8>> = row.get(1)?;
+            Ok((push_id, channel))
+        })
+        .expect("query pending_pushes_outside_channels");
+    rows.map(|r| {
+        let (push_id, channel) = r.expect("read residue pending push");
+        let channel = channel.map(|bytes| {
+            Uuid::from_slice(&bytes)
+                .unwrap_or_else(|e| panic!("messaging: residue push {push_id} channel uuid: {e}"))
+        });
+        (push_id, channel)
     })
     .collect()
 }
@@ -1379,123 +1439,6 @@ pub fn earliest_pending_deadline(conn: &Connection) -> Option<DateTime<Utc>> {
             panic!("messaging: malformed delivery_deadline in messaging_pending_pushes: {s:?}")
         })
     })
-}
-
-/// Earliest pending `release_after` (suppressed-until time), or `None`.
-pub fn earliest_pending_release(conn: &Connection) -> Option<DateTime<Utc>> {
-    let result: Option<String> = conn
-        .query_row(
-            "SELECT MIN(release_after) FROM messaging_pending_pushes
-             WHERE delivered_at IS NULL AND release_after IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )
-        .expect("messaging: query earliest_pending_release");
-    // A non-NULL, non-parseable timestamp is a DB-invariant violation. Panic rather
-    // than silently treating it as "no pending release" (which delays delivery by up
-    // to POLL_INTERVAL with no diagnostic signal).
-    result.map(|s| {
-        parse_rfc3339(&s).unwrap_or_else(|| {
-            panic!("messaging: malformed release_after in messaging_pending_pushes: {s:?}")
-        })
-    })
-}
-
-/// Atomically release every push row due at `now`, returning the affected push
-/// ids. Used by the deliver-after task.
-///
-/// Release clears both grains of the hold and mints the third: the push rows'
-/// `release_after`, which is what makes them dispatchable; their messages'
-/// `deliver_after`, which is what hides the message from a store's retention
-/// read; and a fresh `retained_seq` per released message, which is what gives it
-/// a position in retention. Clearing only the push grain would leave the message
-/// row asserting it is still parked forever, so a channel-scoped release running
-/// later would report the same message as freshly released and dispatch it
-/// twice; leaving the sequence unassigned would leave the message in no
-/// retention read, no eviction universe, and below every resume high-water.
-///
-/// Sequences are minted per channel in release order (`deliver_after` ascending,
-/// rowid breaking ties), so retention order is consistent regardless of which
-/// release path runs.
-pub fn release_due_pushes(conn: &Connection, now: DateTime<Utc>) -> Vec<i64> {
-    let now_str = format_ts_for_db(now);
-    let tx = conn
-        .unchecked_transaction()
-        .expect("begin tx for release_due_pushes");
-    let mut affected: Vec<i64> = Vec::new();
-    {
-        // Collect ids to release first (so we know which to dispatch).
-        let mut stmt = tx
-            .prepare(
-                "SELECT id FROM messaging_pending_pushes
-                 WHERE release_after IS NOT NULL
-                   AND release_after <= ?1
-                   AND delivered_at IS NULL",
-            )
-            .expect("prepare release_due_pushes select");
-        let rows = stmt
-            .query_map(rusqlite::params![now_str], |row| row.get::<_, i64>(0))
-            .expect("query release_due_pushes");
-        for r in rows {
-            affected.push(r.expect("read release_due id"));
-        }
-    }
-    if !affected.is_empty() {
-        // Read the message grain in release order before clearing it: once
-        // `deliver_after` is NULL the order it carried is gone.
-        let due = due_messages_in_release_order(&tx, &now_str);
-        tx.execute(
-            "UPDATE messaging_pending_pushes SET release_after = NULL
-             WHERE release_after IS NOT NULL
-               AND release_after <= ?1
-               AND delivered_at IS NULL",
-            rusqlite::params![now_str],
-        )
-        .expect("messaging: clear release_after");
-        tx.execute(
-            "UPDATE messaging_messages SET deliver_after = NULL
-             WHERE deliver_after IS NOT NULL AND deliver_after <= ?1",
-            rusqlite::params![now_str],
-        )
-        .expect("messaging: clear deliver_after");
-        for (channel_uuid, message_ids) in due {
-            assign_retained_seqs(&tx, channel_uuid, &message_ids);
-        }
-    }
-    tx.commit().expect("commit release_due_pushes");
-    affected
-}
-
-/// The messages due at `now_str`, grouped by channel, each channel's ids in
-/// release order (`deliver_after` ascending, rowid breaking ties).
-///
-/// Ingress rows carry no channel and never carry `deliver_after` (the schema
-/// CHECK enforces it), so the channel filter drops nothing a release owns.
-fn due_messages_in_release_order(conn: &Connection, now_str: &str) -> Vec<(Uuid, Vec<i64>)> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT channel_uuid, id FROM messaging_messages
-             WHERE deliver_after IS NOT NULL AND deliver_after <= ?1
-               AND channel_uuid IS NOT NULL
-             ORDER BY deliver_after ASC, id ASC",
-        )
-        .expect("messaging: prepare due-message release order scan");
-    let rows = stmt
-        .query_map(rusqlite::params![now_str], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-        })
-        .expect("messaging: query due-message release order scan");
-    let mut grouped: Vec<(Uuid, Vec<i64>)> = Vec::new();
-    for r in rows {
-        let (channel_bytes, message_id) = r.expect("messaging: read due message row");
-        let channel_uuid = Uuid::from_slice(&channel_bytes)
-            .expect("messaging: malformed channel uuid on a due message row");
-        match grouped.iter_mut().find(|(uuid, _)| *uuid == channel_uuid) {
-            Some((_, ids)) => ids.push(message_id),
-            None => grouped.push((channel_uuid, vec![message_id])),
-        }
-    }
-    grouped
 }
 
 /// Load a list of pending-push rows by id. Skips delivered rows and rows

@@ -40,6 +40,53 @@ pub(crate) use db::PushRetireParams;
 pub use registry::RingStores;
 pub use ring::RingStore;
 
+/// A per-subscriber drop tally a store keeps in memory, keyed by subscriber id.
+///
+/// Both stores hold one for the drops the noise ladder metered, and the durable
+/// store holds a second for its raw push-overflow accounting. In memory only:
+/// a restart forgets the counts, which is why the guest-facing gap signal is
+/// documented as within-lifetime.
+#[derive(Default)]
+pub(crate) struct DropTally(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+
+impl DropTally {
+    /// Add `count` drops to `subscriber`'s tally. Zero is a no-op and creates
+    /// no entry.
+    pub(crate) fn add(&self, subscriber: &ParticipantId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut tally = self.0.lock().expect("drop tally poisoned");
+        *tally.entry(subscriber.as_str().to_string()).or_insert(0) += count;
+    }
+
+    /// `subscriber`'s tally, `0` for a subscriber that never appeared in it.
+    pub(crate) fn get(&self, subscriber: &ParticipantId) -> u64 {
+        self.0
+            .lock()
+            .expect("drop tally poisoned")
+            .get(subscriber.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Drop `subscriber`'s tally — used when its delivery state is torn down.
+    pub(crate) fn forget(&self, subscriber: &ParticipantId) {
+        self.0
+            .lock()
+            .expect("drop tally poisoned")
+            .remove(subscriber.as_str());
+    }
+}
+
+impl std::fmt::Debug for DropTally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DropTally")
+            .field(&self.0.lock().expect("drop tally poisoned").len())
+            .finish()
+    }
+}
+
 /// A message on its way into a channel, before the store has given it an
 /// identity or a position.
 #[derive(Debug, Clone)]
@@ -131,6 +178,74 @@ pub enum Priming {
     /// Owed only what is published from now on. The rule for subscriber kinds
     /// that get their attach history by another route, or none at all.
     Head,
+}
+
+/// One message handed to a subscriber by [`RetentionStore::take_new`].
+#[derive(Debug, Clone)]
+pub struct TakenMessage {
+    /// The store's handle on this subscriber's copy, for the stores that issue
+    /// one. `None` when the take itself settled the message — a cursor-tracked
+    /// store advances past it and has nothing left to name.
+    pub record: Option<TargetRecord>,
+    pub envelope: Arc<MessageEnvelope>,
+}
+
+/// One subscriber's NEW window, as [`RetentionStore::take_new`] hands it over.
+#[derive(Debug, Clone)]
+pub struct TakenWindow {
+    /// Owed messages, oldest first, capped by the caller's limit.
+    pub messages: Vec<TakenMessage>,
+    /// Owed messages this take charged as dropped — the per-take overflow the
+    /// noise ladder reacts to. Nonzero only for a store whose take is also the
+    /// point where overflow is accounted; a store that accounts its drops when
+    /// they happen reports `0` here and carries them in
+    /// [`RetentionStore::dropped_total`].
+    pub dropped: u64,
+    /// The subscriber's lifetime drop total, read with the take so the pair
+    /// cannot disagree: the count reflects exactly the messages missing from
+    /// the window handed over.
+    pub dropped_total: u64,
+    /// How much this take left behind because of the cap. Exact for a store
+    /// that can count what it did not hand over; a presence flag (`0` or `1`)
+    /// for one that can only say whether more remains.
+    pub clamped_leftover: usize,
+}
+
+/// One subscriber's overflow, as the store that dropped the messages reports
+/// it.
+///
+/// Stores count overflow; the substrate enacts the noise ladder over it. An
+/// event names the party that fell behind and how many of its owed messages
+/// went undelivered, and carries no policy: what the count is worth is the
+/// caller's decision, made from the subscription's resolved noise level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverflowEvent {
+    pub subscriber: ParticipantId,
+    pub dropped: u64,
+}
+
+/// What a store did with an appended message, plus the overflow that append
+/// caused.
+///
+/// A store that retires delivery obligations as it commits (a bounded ring
+/// overwriting an unread position) reports them here, so a subscriber that
+/// never runs still has its losses escalated. A store that retires them
+/// elsewhere reports none and accounts at that point instead.
+#[derive(Debug, Clone)]
+pub struct AppendOutcome {
+    pub committed: Committed,
+    pub overflow: Vec<OverflowEvent>,
+}
+
+/// What a release pass moved into retention, plus the overflow that caused.
+///
+/// A released message enters retention exactly as an appended one does, so it
+/// can push an already-lagging subscriber's owed messages out of the window
+/// the same way; the batch's events are merged per subscriber.
+#[derive(Debug, Clone)]
+pub struct ReleaseOutcome {
+    pub released: Vec<Released>,
+    pub overflow: Vec<OverflowEvent>,
 }
 
 /// A message that has just crossed from parked to retained.
@@ -252,6 +367,61 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// `false`; it is not an error to ask.
     async fn has_deliverable(&self, subscriber: &ParticipantId) -> bool;
 
+    /// Hand `subscriber` the messages it is owed, oldest first, at most `limit`
+    /// of them — the backend push consumer's read of its queue.
+    ///
+    /// `limit` is the subscriber's resolved push depth, and the caller is its
+    /// single authority: a store holding a copy of the depth retunes it from
+    /// this argument rather than deciding the window itself. `limit = 0` is a
+    /// sampled subscriber — it takes nothing, and the call leaves no trace.
+    ///
+    /// The take advances the subscriber past the window it returns. Where that
+    /// is the whole story — a cursor-tracked store — the take *is* the ack and
+    /// the messages carry no record. A store that issues a per-subscriber
+    /// delivery record instead returns the records with them and settles when
+    /// the consumer says so, which is what keeps a durable message from being
+    /// lost to a host that dies mid-activation.
+    ///
+    /// What happens to the excess beyond `limit` is the store's own overflow
+    /// mechanic: held for the next take, or charged as a drop and gone. The
+    /// window reports which, in `clamped_leftover` and `dropped`; the cap
+    /// itself is the part every store owes the caller.
+    ///
+    /// A store that keeps an explicit per-subscriber queue panics when asked
+    /// for a subscriber that has none: taking from a queue that was never
+    /// created is a wiring bug, not an empty window. A store whose delivery
+    /// state is per-message records has no queue to miss and answers with an
+    /// empty window.
+    async fn take_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow;
+
+    /// Lifetime count of messages this store dropped out from under
+    /// `subscriber` before it could take them — the within-lifetime gap signal a
+    /// consumer reads to know its stream is incomplete.
+    ///
+    /// This is accounting, not policy: the count rises on every drop whatever
+    /// the subscription's noise level, which decides only how loudly the
+    /// substrate reacts to one. Both stores hold it in memory only, so it starts
+    /// at zero after a restart and a gap that predates the restart is not
+    /// reflected in it.
+    ///
+    /// A subscriber this store has never seen has had nothing dropped: `0`, not
+    /// an error.
+    fn dropped_total(&self, subscriber: &ParticipantId) -> u64;
+
+    /// Add `count` to `subscriber`'s metered drop tally.
+    ///
+    /// The noise ladder's counting rung, written only by the substrate's single
+    /// enactment point. The store keeps the number next to the subscriber's
+    /// other delivery state; deciding whether a drop is worth counting is the
+    /// substrate's call, never the store's.
+    fn record_metered_drops(&self, subscriber: &ParticipantId, count: u64);
+
+    /// `subscriber`'s metered drop tally: the drops the noise ladder counted —
+    /// all of them on a `metered` or `alarm` subscription, none on a `silent`
+    /// one. Distinct from [`RetentionStore::dropped_total`], which counts every
+    /// drop whatever the noise level.
+    fn metered_drops(&self, subscriber: &ParticipantId) -> u64;
+
     /// Register `subscriber`'s delivery state on this channel, or retune an
     /// existing one's push depth. Priming seeds owed messages only when the
     /// queue comes into existence; a re-registration keeps its position and
@@ -279,8 +449,9 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// and is not an error.
     async fn detach(&self, subscriber: &ParticipantId);
 
-    /// Commit a message into retention, immediately deliverable.
-    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> Committed;
+    /// Commit a message into retention, immediately deliverable, and report any
+    /// delivery obligations the commit retired.
+    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> AppendOutcome;
 
     /// Park a message until `release_at`, invisible to every read until then.
     ///
@@ -340,8 +511,8 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
 
     /// Move every message due at or before `now` into retention, in release
     /// order. Every due message is reported, including one that was parked with
-    /// no delivery targets.
-    async fn release_due(&self, now: DateTime<Utc>) -> Vec<Released>;
+    /// no delivery targets, along with any overflow the batch caused.
+    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome;
 
     /// One sender's parked messages on this channel, soonest release first.
     async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage>;

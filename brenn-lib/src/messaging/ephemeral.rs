@@ -28,7 +28,7 @@ use brenn_queue::{ReplayDecision, Resume};
 
 use crate::access::AppPolicy;
 use crate::messaging::gates::{check_body_size, publish_acl_allows, well_formed_name};
-use crate::messaging::store::ring::RetainedMessage;
+use crate::messaging::store::ring::{Appended, ReleasedBatch, RetainedMessage};
 use crate::messaging::store::{RingStore, RingStores};
 use crate::messaging::{EPHEMERAL_ADDRESS_PREFIX, ParticipantId};
 
@@ -255,6 +255,13 @@ impl EphemeralBus {
     ///
     /// Caller invariant, as for `publish`: `sender` and `policy` MUST both be
     /// derived from the same config-resolved principal, never from client input.
+    ///
+    /// Returns the append's outcome, whose `overflow` names every attached
+    /// subscriber whose owed messages this entry evicted. The caller must route
+    /// it to the noise ladder: the eviction charge is booked as reported the
+    /// moment it happens, so a discarded event is a drop no later take will ever
+    /// surface.
+    #[must_use]
     pub fn publish_prepaid(
         &self,
         sender: &ParticipantId,
@@ -263,7 +270,7 @@ impl EphemeralBus {
         body: &str,
         urgency: Urgency,
         publish_ts: DateTime<Utc>,
-    ) {
+    ) -> Appended {
         let name = well_formed_name(addr, ChannelScheme::Ephemeral).unwrap_or_else(|| {
             panic!(
                 "publish_prepaid: bound output {addr:?} is not a well-formed ephemeral: address \
@@ -308,7 +315,7 @@ impl EphemeralBus {
                 urgency,
                 envelope_type: ChannelScheme::Ephemeral,
             },
-        );
+        )
     }
 
     /// Commit an already-gated message into a channel's retention and fan it out
@@ -317,7 +324,7 @@ impl EphemeralBus {
     /// `name` is the bare channel name; the caller resolved it through the
     /// directory, so an unknown one is the directory and this bus disagreeing
     /// about which channels exist.
-    pub fn append_and_fan_out(&self, name: &str, envelope: MessageEnvelope) -> RetainedMessage {
+    pub fn append_and_fan_out(&self, name: &str, envelope: MessageEnvelope) -> Appended {
         let channel = self.channels.get(name).unwrap_or_else(|| {
             panic!(
                 "ephemeral: channel {name:?} resolved in the directory but is not a channel of \
@@ -331,11 +338,12 @@ impl EphemeralBus {
     /// `now` into retention, and fan each out to attached receivers — release and
     /// broadcast held under the same fan-out gate as [`EphemeralBus::commit`], so
     /// an attaching subscriber sees each released message either entirely in its
-    /// replay or entirely on its receiver. Returns the released count.
+    /// replay or entirely on its receiver. Returns the released messages and the
+    /// overflow the batch caused, for the caller to enact noise over.
     ///
     /// `name` is the bare channel name; an unknown one is the dispatcher and this
     /// bus disagreeing about which channels exist.
-    pub fn release_due_and_fan_out(&self, name: &str, now: DateTime<Utc>) -> usize {
+    pub fn release_due_and_fan_out(&self, name: &str, now: DateTime<Utc>) -> ReleasedBatch {
         let channel = self.channels.get(name).unwrap_or_else(|| {
             panic!(
                 "ephemeral: channel {name:?} resolved for release but is not a channel of this bus"
@@ -345,9 +353,8 @@ impl EphemeralBus {
             .fan_out_gate
             .lock()
             .expect("ephemeral: channel fan-out gate poisoned");
-        let released = channel.store.release_due(now);
-        let count = released.len();
-        for retained in released {
+        let batch = channel.store.release_due(now);
+        for retained in &batch.messages {
             // A released message becomes observable here, so this is where it
             // counts as a publish — keeping `publish_count` reconcilable with
             // what subscribers actually receive.
@@ -361,27 +368,28 @@ impl EphemeralBus {
             );
             // `send` errs only when no receiver is attached; the message is
             // already retained for a later fresh subscribe.
-            let _ = channel.tx.send(Arc::new(retained));
+            let _ = channel.tx.send(Arc::new(retained.clone()));
         }
-        count
+        batch
     }
 
     /// Append to the channel's store (which assigns the seq) and broadcast, both
     /// under the channel's fan-out gate, so a concurrent subscribe sees a message
     /// either entirely in its replay or entirely on its receiver.
-    fn commit(&self, channel: &EphemeralChannel, envelope: MessageEnvelope) -> RetainedMessage {
+    fn commit(&self, channel: &EphemeralChannel, envelope: MessageEnvelope) -> Appended {
         let message_id = envelope.message_id;
-        let retained = {
+        let (retained, overflow) = {
             let _gate = channel
                 .fan_out_gate
                 .lock()
                 .expect("ephemeral: channel fan-out gate poisoned");
-            let retained = Arc::new(channel.store.append(envelope));
+            let appended = channel.store.append(envelope);
+            let retained = Arc::new(appended.retained);
             // Best-effort fan-out: `send` errs exactly when no receiver is
             // attached, which for a best-effort bus is contract-conformant. The
             // store still retains, so a later fresh subscribe sees this message.
             let _ = channel.tx.send(Arc::clone(&retained));
-            retained
+            (retained, appended.overflow)
         };
 
         channel.publishes.fetch_add(1, Ordering::Relaxed);
@@ -393,9 +401,12 @@ impl EphemeralBus {
             "ephemeral publish"
         );
 
-        RetainedMessage {
-            seq: retained.seq,
-            envelope: Arc::clone(&retained.envelope),
+        Appended {
+            retained: RetainedMessage {
+                seq: retained.seq,
+                envelope: Arc::clone(&retained.envelope),
+            },
+            overflow,
         }
     }
 
@@ -682,6 +693,7 @@ mod tests {
                 envelope_type: ChannelScheme::Ephemeral,
             },
         )
+        .retained
         .seq
     }
 
@@ -717,6 +729,47 @@ mod tests {
         assert_eq!(retained[0].envelope.body, "hi");
         assert_eq!(store.newest_seq(), seq);
         assert_eq!(bus.publish_count("protobar"), 1);
+    }
+
+    /// A prepaid publish hands its overflow back to the caller. The ring charges
+    /// an eviction as *reported* the moment it overwrites an unread position, so
+    /// a caller that drops this outcome drops the only report there will ever be:
+    /// no later take carries it.
+    #[test]
+    fn publish_prepaid_reports_the_overflow_its_append_caused() {
+        let bus = bus_with(vec![entry("protobar", 2)], 1024);
+        let sender = pid("pub");
+        let mut policy = AppPolicy::with_grants(&[AppCapability::EphemeralPublish]);
+        policy.acls.ephemeral_publish = vec![ChannelMatcher::Exact("protobar".to_string())];
+        let absent = ParticipantId::for_wasm("absent");
+        bus.store("protobar")
+            .unwrap()
+            .attach(&absent, 4, crate::messaging::store::Priming::Head);
+
+        let publish = |body: &str| {
+            bus.publish_prepaid(
+                &sender,
+                &policy,
+                "ephemeral:protobar",
+                body,
+                Urgency::Normal,
+                Utc::now(),
+            )
+        };
+
+        // The depth-2 ring holds both; nothing is owed to anyone else yet.
+        assert!(publish("a").overflow.is_empty());
+        assert!(publish("b").overflow.is_empty());
+
+        // The third overwrites the oldest message the consumer still owes.
+        assert_eq!(
+            publish("c").overflow,
+            vec![crate::messaging::store::OverflowEvent {
+                subscriber: absent.clone(),
+                dropped: 1,
+            }]
+        );
+        assert_eq!(bus.store("protobar").unwrap().dropped_total(&absent), 1);
     }
 
     #[test]
@@ -1219,7 +1272,9 @@ mod tests {
 
         // Not due — parked message is not yet observable, so not counted.
         assert_eq!(
-            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(15)),
+            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(15))
+                .messages
+                .len(),
             0
         );
         assert!(store.retained_tail(10).is_empty());
@@ -1227,7 +1282,9 @@ mod tests {
 
         // Due — released and now counted as a publish.
         assert_eq!(
-            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(45)),
+            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(45))
+                .messages
+                .len(),
             1
         );
         assert_eq!(store.retained_tail(10).len(), 1);

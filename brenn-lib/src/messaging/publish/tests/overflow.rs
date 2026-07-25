@@ -600,10 +600,13 @@ async fn push_window_seed_truncates_excess_db_rows() {
     // DB row count = 4 (seed truncation is side-effect-free; only one overflow retire).
     assert_eq!(count_bus_push_rows(&m, 2).await, excess as i64);
 
-    // Drop counter is 1 (one overflow retire on the first publish).
     let subscriber = crate::messaging::ParticipantId::for_conversation(2);
-    // NoiseLevel::Silent means drop_counter stays 0 (no metered/alarm).
+    // One overflow retire on the first publish. NoiseLevel::Silent keeps the
+    // metered counter at zero, but the drop itself is accounted either way —
+    // silence is about how loud a drop is, not about whether the consumer's gap
+    // signal reflects it.
     assert_eq!(m.drop_counter(&channel_addr, &subscriber), 0);
+    assert_eq!(m.dropped_total(&channel_addr, &subscriber), 1);
 
     // Second publish: deque was [kept_row, pub1] (size=2=push_depth) after first.
     // This publish overflows → 1 more row retired from DB. DB: 4 + 1 - 1 = 4.

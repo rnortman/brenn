@@ -24,9 +24,9 @@ use crate::messaging::config::Depth;
 use crate::messaging::db::{self, PendingPushInsert};
 
 use super::{
-    Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage,
-    Parked, Priming, Released, ResumeCursor, RetentionStore, StoreReplay, StoreRetained,
-    TargetRecord,
+    AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget,
+    DropTally, MessageSeq, NewMessage, Parked, Priming, ReleaseOutcome, Released, ResumeCursor,
+    RetentionStore, StoreReplay, StoreRetained, TakenMessage, TakenWindow, TargetRecord,
 };
 
 fn store_retained((seq, envelope): (i64, MessageEnvelope)) -> StoreRetained {
@@ -77,6 +77,14 @@ pub struct DbStore {
     /// the caller holds the SQLite connection (the overflow methods take it), so
     /// the deque update is a brief in-memory operation under a sync mutex.
     push_windows: Mutex<HashMap<String, PushWindow>>,
+    /// Lifetime push-overflow drop count per subscriber on this channel — the
+    /// durable half of [`RetentionStore::dropped_total`]. Charged where the drop
+    /// happens, in the retirement methods below, whatever the subscription's
+    /// noise level. In memory only, like the window it accounts for.
+    dropped: DropTally,
+    /// The subset of those drops the noise ladder counted, written by the
+    /// substrate's enactment point ([`RetentionStore::record_metered_drops`]).
+    metered: DropTally,
     /// The channel's resume epoch, read from its row on first use. Immutable for
     /// the row's lifetime — it is minted with the row and dies with it, and no
     /// runtime path deletes a channel row — so one read serves every resume.
@@ -106,6 +114,8 @@ impl DbStore {
             address: address.into(),
             deferred_cap: retain_depth,
             push_windows: Mutex::new(HashMap::new()),
+            dropped: DropTally::default(),
+            metered: DropTally::default(),
             resume_epoch: OnceLock::new(),
         }
     }
@@ -172,7 +182,10 @@ impl DbStore {
         }
 
         // Window is full: retire the oldest push-claim.
-        Some(window.ids.pop_front().expect("deque non-empty after push"))
+        let retired = window.ids.pop_front().expect("deque non-empty after push");
+        drop(windows);
+        self.charge_drops(params.subscriber, 1);
+        Some(retired)
     }
 
     /// Register a batch of just-released parked push ids for one subscriber into
@@ -229,7 +242,17 @@ impl DbStore {
         while window.ids.len() > depth {
             retired.push(window.ids.pop_front().expect("deque non-empty during trim"));
         }
+        drop(windows);
+        self.charge_drops(params.subscriber, retired.len() as u64);
         retired
+    }
+
+    /// Add `count` push-overflow drops to `subscriber`'s lifetime total. Called
+    /// from the retirement methods at the moment a push claim is evicted, so the
+    /// total is charged once per lost message and never depends on how the
+    /// caller reacts to the drop.
+    fn charge_drops(&self, subscriber: &ParticipantId, count: u64) {
+        self.dropped.add(subscriber, count);
     }
 
     /// Lazy one-shot seed of a subscriber's push window from the DB. `exclude_id`
@@ -275,6 +298,15 @@ impl DbStore {
             }
         }
         window.seeded = true;
+    }
+
+    /// Test-only: charge `amount` push-overflow drops to `subscriber` without
+    /// driving a real publish through the window. Feature-gated rather than
+    /// `#[cfg(test)]` so downstream test crates reach it through
+    /// `messaging::testutils::inject_drop`.
+    #[cfg(any(test, feature = "testutils"))]
+    pub fn inject_dropped(&self, subscriber: &ParticipantId, amount: u64) {
+        self.charge_drops(subscriber, amount);
     }
 
     /// Test-only: `true` if no push window has been touched since boot. Used to
@@ -350,6 +382,57 @@ impl RetentionStore for DbStore {
         db::channel_has_deliverable_for(&conn, self.channel_uuid, subscriber)
     }
 
+    /// Claims are left pending until the consumer settles them, so a host that
+    /// dies mid-activation redelivers rather than losing the batch. Claims past
+    /// `limit` are held for the next take, not dropped: this take charges
+    /// nothing.
+    ///
+    /// The claim read and the drop total are taken under one connection hold,
+    /// so the total names exactly what is missing from the window.
+    async fn take_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow {
+        if limit == 0 {
+            // A sampled subscriber holds no claims to take (no push row is ever
+            // written for one); pending claims from before a config change are
+            // the caller's residue to retire, not this take's business.
+            return TakenWindow {
+                messages: vec![],
+                dropped: 0,
+                dropped_total: self.dropped.get(subscriber),
+                clamped_leftover: 0,
+            };
+        }
+        let conn = self.db.lock().await;
+        let claims = db::load_pending_pushes_for_channel(&conn, subscriber, self.channel_uuid);
+        let held = claims.len();
+        let messages: Vec<TakenMessage> = claims
+            .into_iter()
+            .take(usize::try_from(limit).expect("messaging: push depth out of range"))
+            .map(|(push_id, _message_id, envelope)| TakenMessage {
+                record: Some(TargetRecord(push_id)),
+                envelope: Arc::new(envelope),
+            })
+            .collect();
+        TakenWindow {
+            clamped_leftover: held - messages.len(),
+            messages,
+            dropped: 0,
+            dropped_total: self.dropped.get(subscriber),
+        }
+    }
+
+    /// Requires no connection: safe to call while the caller already holds one.
+    fn dropped_total(&self, subscriber: &ParticipantId) -> u64 {
+        self.dropped.get(subscriber)
+    }
+
+    fn record_metered_drops(&self, subscriber: &ParticipantId, count: u64) {
+        self.metered.add(subscriber, count);
+    }
+
+    fn metered_drops(&self, subscriber: &ParticipantId) -> u64 {
+        self.metered.get(subscriber)
+    }
+
     async fn attach(
         &self,
         subscriber: &ParticipantId,
@@ -386,11 +469,17 @@ impl RetentionStore for DbStore {
             .lock()
             .expect("push_windows poisoned")
             .remove(subscriber.as_str());
+        self.dropped.forget(subscriber);
+        self.metered.forget(subscriber);
     }
 
-    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> Committed {
+    /// Reports no overflow: a durable append writes a claim per target and
+    /// retires nothing, so this store's drops are charged where a claim is
+    /// actually retired — the push-window retirement pass — and are already in
+    /// [`RetentionStore::dropped_total`] by the time anyone asks.
+    async fn append(&self, msg: NewMessage, targets: &[DeliveryTarget]) -> AppendOutcome {
         let conn = self.db.lock().await;
-        Self::committed(db::insert_message_with_pushes(
+        let committed = Self::committed(db::insert_message_with_pushes(
             &conn,
             self.channel_uuid,
             &msg.source,
@@ -403,7 +492,11 @@ impl RetentionStore for DbStore {
             None,
             msg.publish_ts_ns,
             &Self::push_inserts(targets, None),
-        ))
+        ));
+        AppendOutcome {
+            committed,
+            overflow: Vec::new(),
+        }
     }
 
     async fn park(
@@ -537,12 +630,15 @@ impl RetentionStore for DbStore {
         db::earliest_channel_release(&conn, self.channel_uuid)
     }
 
-    async fn release_due(&self, now: DateTime<Utc>) -> Vec<Released> {
+    /// Reports no overflow, for the same reason [`RetentionStore::append`] does:
+    /// a released message writes claims, and a claim is retired — and charged —
+    /// by the retirement pass, not by the release.
+    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome {
         let conn = self.db.lock().await;
         // Every due message, whether or not it had anywhere to go: release moves
         // it into retention either way, so reporting only the ones with push
         // rows would hide it from the caller that accounts for the batch.
-        db::release_due_for_channel(&conn, self.channel_uuid, now)
+        let released = db::release_due_for_channel(&conn, self.channel_uuid, now)
             .into_iter()
             .map(|row| Released {
                 seq: MessageSeq(
@@ -551,7 +647,11 @@ impl RetentionStore for DbStore {
                 envelope: Arc::new(row.envelope),
                 target_records: row.push_ids.into_iter().map(TargetRecord).collect(),
             })
-            .collect()
+            .collect();
+        ReleaseOutcome {
+            released,
+            overflow: Vec::new(),
+        }
     }
 
     async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage> {

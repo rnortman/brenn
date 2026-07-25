@@ -82,17 +82,6 @@ pub fn build_app_policy(
                 "app {app_slug:?}: grant {cap:?} is not authorable on an LLM app's `grants` \
                  (surface takeover is authored as `SurfaceGrant` on a `[[surface]]`)",
             ),
-            // `ephemeral_subscribe` is not authorable on an LLM app: no delivery
-            // path carries ephemeral traffic to a conversation in v1, so the grant
-            // has no enforcement point — dead config, and dead config is a lie we
-            // fail fast on. Relaxing this is one line plus a delivery
-            // path. `ephemeral_publish` *is* authorable (LLM apps may publish
-            // ephemeral channels; a demo publisher depends on
-            // it) — it falls into the OK arm below.
-            AppCapability::EphemeralSubscribe => panic!(
-                "app {app_slug:?}: grant {cap:?} is not authorable on an LLM app's `grants` \
-                 (no ephemeral delivery path to a conversation in v1)",
-            ),
             // No delivery path carries confined `local:` traffic to a
             // conversation in v1, so the grant would be dead config.
             AppCapability::LocalSubscribe => panic!(
@@ -102,6 +91,7 @@ pub fn build_app_policy(
             AppCapability::MessagingPublish
             | AppCapability::MessagingSubscribe
             | AppCapability::DynamicSubscribe
+            | AppCapability::EphemeralSubscribe
             | AppCapability::EphemeralPublish
             | AppCapability::LocalPublish
             | AppCapability::MqttPublish
@@ -158,14 +148,14 @@ pub fn build_app_policy(
             .iter()
             .map(|m| resolve_channel(&owner, "brenn_publish", m))
             .collect(),
-        // Ephemeral ACL lists. The `ephemeral_subscribe` grant
-        // token boot-panics for LLM apps above and there is no
-        // `ephemeral_subscribe` raw field (dead-config lockstep), so
-        // the resolved `ephemeral_subscribe` list is always empty for an LLM app.
-        // `ephemeral_publish` resolves from its raw field exactly like
+        // Ephemeral ACL lists resolve from their raw fields exactly like
         // `brenn_publish` — same `resolve_channel` validation, bare-name matcher
         // values.
-        ephemeral_subscribe: Vec::new(),
+        ephemeral_subscribe: acl
+            .ephemeral_subscribe
+            .iter()
+            .map(|m| resolve_channel(&owner, "ephemeral_subscribe", m))
+            .collect(),
         ephemeral_publish: acl
             .ephemeral_publish
             .iter()
@@ -650,6 +640,7 @@ mod tests {
             ],
             brenn_publish: vec![ChannelMatcherRaw::Exact("outbox".to_string())],
             ephemeral_publish: vec![ChannelMatcherRaw::Exact("protobar-demo".to_string())],
+            ephemeral_subscribe: vec![ChannelMatcherRaw::Prefix("chatter.".to_string())],
             local_publish: vec![],
             webhook: vec![WebhookMatcherRaw {
                 endpoint: "github".to_string(),
@@ -691,6 +682,10 @@ mod tests {
             vec![ChannelMatcher::Exact("outbox".to_string())]
         );
         assert_eq!(
+            policy.acls.ephemeral_subscribe,
+            vec![ChannelMatcher::Prefix("chatter.".to_string())]
+        );
+        assert_eq!(
             policy.acls.webhook,
             vec![WebhookMatcher {
                 endpoint: "github".to_string(),
@@ -701,6 +696,9 @@ mod tests {
         assert!(policy.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
         assert!(policy.allows_brenn_dynamic_subscribe("alerts.high"));
         assert!(policy.allows_webhook_dynamic_subscribe("github"));
+        // The ephemeral matcher resolved, but the transport grant is absent, so
+        // the ephemeral dynamic-subscribe decision still denies.
+        assert!(!policy.allows_ephemeral_dynamic_subscribe("chatter.room"));
 
         // ...and the right DENY decisions, so a regression that flips a decision
         // to always-allow (or ignores the client/filter scope) is caught at the
@@ -757,13 +755,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not authorable on an LLM app")]
-    fn ephemeral_subscribe_grant_token_in_llm_grants_panics() {
-        // `ephemeral_subscribe` deserializes from an LLM `grants` list but has no
-        // enforcement point (no ephemeral delivery path to a conversation in v1) —
-        // dead config, rejected at the resolution boundary.
+    fn ephemeral_subscribe_grant_token_in_llm_grants_is_authorable() {
+        // An LLM app may hold a subscription on an `ephemeral:` channel and read
+        // its retained window, so the grant has an enforcement point and resolves
+        // like any other. Paired with its matcher list, it authorizes access.
         let grants = vec![AppCapability::EphemeralSubscribe];
-        build_app_policy("home", &grants, &AppAclRaw::default(), &clients(&[]));
+        let acl = AppAclRaw {
+            ephemeral_subscribe: vec![ChannelMatcherRaw::Exact("chatter".to_string())],
+            ..Default::default()
+        };
+        let policy = build_app_policy("home", &grants, &acl, &clients(&[]));
+        assert!(policy.has_grant(AppCapability::EphemeralSubscribe));
+        assert!(policy.allows_ephemeral_delivery("chatter"));
+        assert!(policy.allows_channel_access("ephemeral:chatter"));
+        assert!(!policy.allows_channel_access("ephemeral:other"));
     }
 
     #[test]

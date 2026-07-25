@@ -37,13 +37,20 @@ pub struct AppAclRaw {
     /// Matcher values are **bare channel names, no scheme** (`protobar-demo`,
     /// not `ephemeral:protobar-demo`) — same convention as `brenn_publish`, since
     /// `allows_channel_access`/`allows_ephemeral_publish` strip the scheme before
-    /// matching and the ACL list name carries the class. There is
-    /// **no `ephemeral_subscribe` field**: the `ephemeral_subscribe` grant token
-    /// has no LLM-app enforcement point in v1 and boot-panics in `build_app_policy`;
-    /// the serde field and the grant token stay in lockstep so
-    /// neither can exist without the other.
+    /// matching and the ACL list name carries the class.
     #[serde(default)]
     pub ephemeral_publish: Vec<ChannelMatcherRaw>,
+    /// `[[app.acl.ephemeral_subscribe]]` entries: ephemeral channel matchers.
+    ///
+    /// Bare channel names, no scheme — same convention as `ephemeral_publish`.
+    /// Scopes which `ephemeral:` channels this app may hold a subscription on and
+    /// read; combined with the `ephemeral_subscribe` grant by
+    /// `allows_ephemeral_delivery`. There is no `local_subscribe` field: that
+    /// grant token has no LLM-app path and boot-panics in `build_app_policy`, and
+    /// the serde field stays in lockstep with the token so neither can exist
+    /// without the other.
+    #[serde(default)]
+    pub ephemeral_subscribe: Vec<ChannelMatcherRaw>,
     /// `[[app.acl.local_publish]]` entries: confined (`local:`) channel matchers.
     ///
     /// Bare channel names, no scheme — same convention as `ephemeral_publish`.

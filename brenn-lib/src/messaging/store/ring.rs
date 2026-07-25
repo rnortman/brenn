@@ -32,8 +32,9 @@ use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
 use crate::messaging::db::ns_to_utc;
 use crate::messaging::store::{
-    Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget, MessageSeq, NewMessage,
-    Parked, Priming, Released, ResumeCursor, RetentionStore, StoreReplay, instant_of,
+    AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget,
+    DropTally, MessageSeq, NewMessage, OverflowEvent, Parked, Priming, ReleaseOutcome, Released,
+    ResumeCursor, RetentionStore, StoreReplay, TakenMessage, TakenWindow, instant_of,
     release_time_of,
 };
 
@@ -55,6 +56,22 @@ pub struct RetainedMessage {
     pub envelope: Arc<MessageEnvelope>,
 }
 
+/// A message that entered retention, with the overflow that entry caused.
+#[derive(Debug, Clone)]
+pub struct Appended {
+    pub retained: RetainedMessage,
+    /// One entry per subscriber whose owed messages this append evicted.
+    pub overflow: Vec<OverflowEvent>,
+}
+
+/// A release pass's messages, with the overflow the batch caused, merged per
+/// subscriber.
+#[derive(Debug, Clone)]
+pub struct ReleasedBatch {
+    pub messages: Vec<RetainedMessage>,
+    pub overflow: Vec<OverflowEvent>,
+}
+
 /// Per-channel mutable state. One lock covers all three structures, so seq
 /// assignment, ring append, and cursor bookkeeping are atomic with respect to
 /// an attach: for any attach, a message is either entirely before the cursor's
@@ -64,6 +81,49 @@ struct RingState {
     ring: RetainedRing<Arc<MessageEnvelope>, Uuid>,
     deferred: DeferredSet<Arc<MessageEnvelope>>,
     cursors: HashMap<ParticipantId, SubscriberCursor>,
+}
+
+impl RingState {
+    /// Append into the ring and charge every attached cursor whose owed
+    /// messages the append pushed out of the window.
+    ///
+    /// Accounting the eviction here, under the same lock that performed it, is
+    /// what makes a drop attributable the moment it happens: a subscriber that
+    /// never runs — wedged, starved, or simply idle — is still charged, and the
+    /// noise ladder escalates against it without waiting for a take that may
+    /// never come.
+    fn append_charging_evictions(
+        &mut self,
+        message: Arc<MessageEnvelope>,
+    ) -> (u64, Vec<OverflowEvent>) {
+        let RingState { ring, cursors, .. } = self;
+        let appended = ring.append(message);
+        if appended.evicted == 0 {
+            return (appended.seq, Vec::new());
+        }
+        let mut overflow = Vec::new();
+        for (subscriber, cursor) in cursors.iter_mut() {
+            let dropped = cursor.charge_evicted(ring);
+            if dropped > 0 {
+                overflow.push(OverflowEvent {
+                    subscriber: subscriber.clone(),
+                    dropped,
+                });
+            }
+        }
+        (appended.seq, overflow)
+    }
+}
+
+/// Fold one append's overflow into a batch's, so a subscriber that lost
+/// messages to several appends is named once with the total.
+fn merge_overflow(into: &mut Vec<OverflowEvent>, more: Vec<OverflowEvent>) {
+    for event in more {
+        match into.iter_mut().find(|e| e.subscriber == event.subscriber) {
+            Some(existing) => existing.dropped += event.dropped,
+            None => into.push(event),
+        }
+    }
 }
 
 /// The in-memory retention store for one non-durable channel.
@@ -79,6 +139,10 @@ pub struct RingStore {
     /// Resolved once from the address scheme at construction: non-durable
     /// either way, transportable only for `ephemeral:`.
     capabilities: ChannelCapabilities,
+    /// Drops the noise ladder counted for each subscriber, written by the
+    /// substrate's enactment point. The raw per-subscriber drop total lives on
+    /// the cursor, which is where the drop is accounted.
+    metered: DropTally,
     state: Mutex<RingState>,
 }
 
@@ -133,6 +197,7 @@ impl RingStore {
             channel_uuid,
             address,
             capabilities,
+            metered: DropTally::default(),
             state: Mutex::new(RingState {
                 ring: RetainedRing::new(epoch, depth),
                 deferred: DeferredSet::new(Some(depth)),
@@ -167,18 +232,24 @@ impl RingStore {
     // ── Retention ─────────────────────────────────────────────────────────
 
     /// Commit a message into retention and return it with the sequence number
-    /// the ring assigned.
+    /// the ring assigned, plus the overflow the append caused.
     ///
     /// The returned `Arc` is the retained one, so a caller that also fans the
     /// message out live shares the store's allocation instead of copying it.
     ///
-    /// Eviction of the oldest retained entries is not loss to report here: the
-    /// subscribers that were owed an evicted message account for it themselves,
-    /// on their own cursors, which is what makes overflow attributable.
-    pub fn append(&self, envelope: MessageEnvelope) -> RetainedMessage {
+    /// Evicting the oldest retained entries retires the delivery obligations of
+    /// every subscriber still owed them, and each such subscriber is charged
+    /// here, by name. The caller enacts the noise ladder over those events; the
+    /// store holds no policy about what they are worth.
+    pub fn append(&self, envelope: MessageEnvelope) -> Appended {
         let envelope = Arc::new(envelope);
-        let seq = self.state().ring.append(Arc::clone(&envelope)).seq;
-        RetainedMessage { seq, envelope }
+        let (seq, overflow) = self
+            .state()
+            .append_charging_evictions(Arc::clone(&envelope));
+        Appended {
+            retained: RetainedMessage { seq, envelope },
+            overflow,
+        }
     }
 
     /// The most recent `n` retained messages, oldest first — the channel's
@@ -237,9 +308,11 @@ impl RingStore {
         Attached::Created
     }
 
-    /// Drop a subscriber's position. Its unread obligations go with it — the
-    /// messages themselves stay retained for whoever else is owed them.
+    /// Drop a subscriber's position and drop tally. Its unread obligations go
+    /// with them — the messages themselves stay retained for whoever else is
+    /// owed them.
     pub fn detach(&self, subscriber: &ParticipantId) {
+        self.metered.forget(subscriber);
         self.state().cursors.remove(subscriber);
     }
 
@@ -353,17 +426,20 @@ impl RingStore {
     }
 
     /// Release every message due at or before `now` into retention, in release
-    /// order, and return them with the sequence numbers they were assigned.
-    pub fn release_due(&self, now: DateTime<Utc>) -> Vec<RetainedMessage> {
+    /// order, and return them with the sequence numbers they were assigned plus
+    /// the overflow the batch caused.
+    pub fn release_due(&self, now: DateTime<Utc>) -> ReleasedBatch {
         let mut state = self.state();
         let due = state.deferred.release_due(release_time_of(now));
-        due.into_iter()
-            .map(|entry| {
-                let envelope = Arc::clone(&entry.message);
-                let seq = state.ring.append(entry.message).seq;
-                RetainedMessage { seq, envelope }
-            })
-            .collect()
+        let mut messages = Vec::with_capacity(due.len());
+        let mut overflow: Vec<OverflowEvent> = Vec::new();
+        for entry in due {
+            let envelope = Arc::clone(&entry.message);
+            let (seq, evicted) = state.append_charging_evictions(entry.message);
+            messages.push(RetainedMessage { seq, envelope });
+            merge_overflow(&mut overflow, evicted);
+        }
+        ReleasedBatch { messages, overflow }
     }
 
     /// One sender's messages still parked at `now`, ordered by release time.
@@ -549,6 +625,65 @@ impl RetentionStore for RingStore {
             .is_some_and(|cursor| cursor.has_deliverable(&state.ring))
     }
 
+    /// The cursor is the ack: what this hands over, the subscriber has had, and
+    /// the messages carry no record to settle later. `limit` retunes the
+    /// cursor's push depth first, so the window the caller asked for is the
+    /// window the cursor cuts — and the drops the cut charges are charged
+    /// against that same depth.
+    ///
+    /// Panics for a subscriber with no cursor on this channel.
+    async fn take_new(&self, subscriber: &ParticipantId, limit: u64) -> TakenWindow {
+        let mut state = self.state();
+        let RingState { ring, cursors, .. } = &mut *state;
+        let cursor = cursors
+            .get_mut(subscriber)
+            .unwrap_or_else(|| Self::unattached(&self.address, subscriber));
+        cursor.set_push_depth(limit);
+        if limit == 0 {
+            // A sampled subscriber takes nothing, and a zero-depth take would
+            // charge everything it is owed as dropped.
+            return TakenWindow {
+                messages: vec![],
+                dropped: 0,
+                dropped_total: cursor.dropped_total(),
+                clamped_leftover: 0,
+            };
+        }
+        let take = cursor.take(ring);
+        TakenWindow {
+            messages: take
+                .messages
+                .into_iter()
+                .map(|envelope| TakenMessage {
+                    record: None,
+                    envelope,
+                })
+                .collect(),
+            dropped: take.dropped,
+            dropped_total: cursor.dropped_total(),
+            clamped_leftover: usize::from(cursor.has_deliverable(ring)),
+        }
+    }
+
+    /// The cursor's own count, which already covers both ring drop sources (the
+    /// push-depth clamp and eviction of an owed message). Answers `0` for an
+    /// unattached subscriber, where the inherent method panics.
+    fn dropped_total(&self, subscriber: &ParticipantId) -> u64 {
+        let state = self.state();
+        state
+            .cursors
+            .get(subscriber)
+            .map_or(0, |cursor| cursor.dropped_total())
+    }
+
+    fn record_metered_drops(&self, subscriber: &ParticipantId, count: u64) {
+        self.metered.add(subscriber, count);
+    }
+
+    fn metered_drops(&self, subscriber: &ParticipantId) -> u64 {
+        self.metered.get(subscriber)
+    }
+
     /// Cursor-tracked: the store self-determines Created vs Existing from
     /// cursor presence; `app_slug` and `fresh_queue` are unused.
     async fn attach(
@@ -568,14 +703,19 @@ impl RetentionStore for RingStore {
 
     /// Subscribers on a ring-backed channel carry their own cursors, so the
     /// target list names who was in scope at publish time and nothing is
-    /// recorded per target.
-    async fn append(&self, msg: NewMessage, _targets: &[DeliveryTarget]) -> Committed {
+    /// recorded per target. The bounded ring retires obligations as it commits,
+    /// so this is where its overflow is charged and reported.
+    async fn append(&self, msg: NewMessage, _targets: &[DeliveryTarget]) -> AppendOutcome {
         let envelope = self.envelope_of(msg);
         let message_uuid = envelope.message_id;
-        Committed {
-            message_uuid,
-            seq: MessageSeq(RingStore::append(self, envelope).seq),
-            target_records: vec![],
+        let appended = RingStore::append(self, envelope);
+        AppendOutcome {
+            committed: Committed {
+                message_uuid,
+                seq: MessageSeq(appended.retained.seq),
+                target_records: vec![],
+            },
+            overflow: appended.overflow,
         }
     }
 
@@ -617,15 +757,20 @@ impl RetentionStore for RingStore {
         RingStore::next_release(self)
     }
 
-    async fn release_due(&self, now: DateTime<Utc>) -> Vec<Released> {
-        RingStore::release_due(self, now)
-            .into_iter()
-            .map(|m| Released {
-                seq: MessageSeq(m.seq),
-                envelope: m.envelope,
-                target_records: vec![],
-            })
-            .collect()
+    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome {
+        let batch = RingStore::release_due(self, now);
+        ReleaseOutcome {
+            released: batch
+                .messages
+                .into_iter()
+                .map(|m| Released {
+                    seq: MessageSeq(m.seq),
+                    envelope: m.envelope,
+                    target_records: vec![],
+                })
+                .collect(),
+            overflow: batch.overflow,
+        }
     }
 
     async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage> {
@@ -754,8 +899,8 @@ mod tests {
     #[test]
     fn append_assigns_dense_seqs_from_one() {
         let s = store(8);
-        assert_eq!(s.append(envelope("alice", "a")).seq, 1);
-        assert_eq!(s.append(envelope("alice", "b")).seq, 2);
+        assert_eq!(s.append(envelope("alice", "a")).retained.seq, 1);
+        assert_eq!(s.append(envelope("alice", "b")).retained.seq, 2);
         assert_eq!(s.newest_seq(), 2);
     }
 
@@ -764,7 +909,10 @@ mod tests {
         let s = store(8);
         let appended = s.append(envelope("alice", "a"));
         let retained = s.retained_tail(1);
-        assert!(Arc::ptr_eq(&appended.envelope, &retained[0].envelope));
+        assert!(Arc::ptr_eq(
+            &appended.retained.envelope,
+            &retained[0].envelope
+        ));
     }
 
     #[test]
@@ -853,15 +1001,88 @@ mod tests {
         assert_eq!(s.dropped_total(&sub("fast")), 0);
     }
 
+    /// A subscriber whose owed messages the ring overwrites is charged by the
+    /// append that overwrote them, and named in that append's overflow — so the
+    /// loss is escalatable while the subscriber is still absent. The take that
+    /// eventually arrives reports nothing new.
     #[test]
-    fn eviction_of_owed_messages_is_charged_to_the_laggard() {
+    fn eviction_of_owed_messages_is_charged_to_the_laggard_at_the_append() {
         let s = store(2);
         s.attach(&sub("proc"), 8, Priming::Head);
-        publish(&s, "alice", &["a", "b", "c", "d"]);
+        publish(&s, "alice", &["a", "b"]);
+        assert_eq!(s.dropped_total(&sub("proc")), 0, "nothing evicted yet");
+
+        let evicting = s.append(envelope("alice", "c"));
+        assert_eq!(
+            evicting.overflow,
+            vec![OverflowEvent {
+                subscriber: sub("proc"),
+                dropped: 1,
+            }]
+        );
+        s.append(envelope("alice", "d"));
+        assert_eq!(s.dropped_total(&sub("proc")), 2);
 
         let take = s.take(&sub("proc"));
         assert_eq!(bodies(&take), vec!["c", "d"]);
-        assert_eq!(take.dropped, 2);
+        assert_eq!(take.dropped, 0, "both drops were already reported");
+    }
+
+    /// The overflow names only the subscribers that were actually owed the
+    /// evicted messages: a caught-up subscriber loses nothing to an eviction.
+    #[test]
+    fn eviction_overflow_names_only_the_subscribers_that_lost_messages() {
+        let s = store(2);
+        s.attach(&sub("caught-up"), 8, Priming::Head);
+        s.attach(&sub("absent"), 8, Priming::Head);
+        publish(&s, "alice", &["a", "b"]);
+        s.take(&sub("caught-up"));
+
+        let evicting = s.append(envelope("alice", "c"));
+        assert_eq!(
+            evicting.overflow,
+            vec![OverflowEvent {
+                subscriber: sub("absent"),
+                dropped: 1,
+            }]
+        );
+    }
+
+    /// A released message enters retention like any other, so it can evict an
+    /// absent subscriber's owed messages — and the batch reports that overflow
+    /// once per subscriber, whatever the batch size.
+    #[test]
+    fn a_release_batch_reports_its_evictions_merged_per_subscriber() {
+        let s = store(2);
+        s.attach(&sub("absent"), 8, Priming::Head);
+        s.attach(&sub("partial"), 8, Priming::Head);
+        publish(&s, "alice", &["a", "b"]);
+        // `partial` drains, then falls one message behind; `absent` never reads.
+        // The two now lag by different amounts, so the batch must name each with
+        // its own count rather than folding both into one entry.
+        s.take(&sub("partial"));
+        publish(&s, "alice", &["c"]);
+        s.park(envelope("alice", "x"), at(1_000)).unwrap();
+        s.park(envelope("alice", "y"), at(1_000)).unwrap();
+
+        let batch = s.release_due(at(1_000));
+        assert_eq!(batch.messages.len(), 2);
+        let mut overflow = batch.overflow;
+        overflow.sort_by(|a, b| a.subscriber.as_str().cmp(b.subscriber.as_str()));
+        assert_eq!(
+            overflow,
+            vec![
+                // Merged from both released appends.
+                OverflowEvent {
+                    subscriber: sub("absent"),
+                    dropped: 2,
+                },
+                OverflowEvent {
+                    subscriber: sub("partial"),
+                    dropped: 1,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -922,10 +1143,10 @@ mod tests {
         assert!(s.retained_tail(10).is_empty());
         assert_eq!(s.next_release(), Some(at(2_000)));
 
-        assert!(s.release_due(at(1_999)).is_empty());
+        assert!(s.release_due(at(1_999)).messages.is_empty());
         let released = s.release_due(at(2_000));
-        assert_eq!(released.len(), 1);
-        assert_eq!(released[0].seq, 1);
+        assert_eq!(released.messages.len(), 1);
+        assert_eq!(released.messages[0].seq, 1);
         assert_eq!(bodies(&s.take(&sub("proc"))), vec!["later"]);
         assert_eq!(s.next_release(), None);
     }
@@ -939,6 +1160,7 @@ mod tests {
 
         let released: Vec<String> = s
             .release_due(at(9_000))
+            .messages
             .iter()
             .map(|m| m.envelope.body.clone())
             .collect();
@@ -999,7 +1221,7 @@ mod tests {
     fn cancel_after_release_is_a_no_op() {
         let s = store(4);
         let id = s.park(envelope("alice", "a"), at(1_000)).unwrap();
-        assert_eq!(s.release_due(at(1_000)).len(), 1);
+        assert_eq!(s.release_due(at(1_000)).messages.len(), 1);
         assert!(!s.cancel_deferred("alice", id, now()));
     }
 

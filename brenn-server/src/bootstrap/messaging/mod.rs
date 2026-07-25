@@ -545,18 +545,17 @@ pub(crate) async fn build_messaging(
         &config.wasm.store_size_limit,
         resolved_mqtt_clients,
     );
-    // Only durable inputs get a messaging_subscriptions row; ring-backed inputs
-    // are attached as in-memory cursors after the Messenger is built (below).
+    // Every input registers in the directory, whatever its channel's class: the
+    // registration is where a subscription's resolved parameters (push depth,
+    // retain depth, noise rung) live, and the substrate reads them for a
+    // ring-backed subscriber exactly as for a durable one. Only *persistence* of
+    // the registration follows durability, and that split is made once, at the
+    // `messaging_subscriptions` rebuild below.
     let mut wasm_consumers_for_dir: Vec<(String, Vec<ResolvedSubscription>)> =
         resolved_wasm_consumers
             .iter()
             .map(|c| {
-                let subs = c
-                    .inputs
-                    .iter()
-                    .filter(|inp| !nondurable_uuids.contains(&inp.sub.channel_uuid))
-                    .map(|inp| inp.sub.clone())
-                    .collect();
+                let subs = c.inputs.iter().map(|inp| inp.sub.clone()).collect();
                 (c.slug.clone(), subs)
             })
             .collect();
@@ -776,10 +775,25 @@ pub(crate) async fn build_messaging(
             .map(|e| (**e).clone())
             .collect();
         messaging::db::upsert_channels(&conn, &entries);
+        // Registration persistence follows channel durability: a ring-backed
+        // subscription is meaningless after the restart that empties the ring,
+        // so it registers in the directory and nowhere else.
+        let wasm_consumers_for_db: Vec<(String, Vec<ResolvedSubscription>)> =
+            wasm_consumers_for_dir
+                .iter()
+                .map(|(slug, subs)| {
+                    let durable = subs
+                        .iter()
+                        .filter(|sub| !nondurable_uuids.contains(&sub.channel_uuid))
+                        .cloned()
+                        .collect();
+                    (slug.clone(), durable)
+                })
+                .collect();
         messaging::db::rebuild_subscriptions(
             &conn,
             &apps_with_messaging,
-            &wasm_consumers_for_dir,
+            &wasm_consumers_for_db,
             &surfaces_for_dir,
         );
         // Boot merge: the directory now holds the static + WASM
@@ -1010,11 +1024,6 @@ pub(crate) async fn build_messaging(
     // registrations never survive; a durable registration survives iff its
     // `messaging_subscriptions` row was present on the prior boot (the snapshot
     // taken before `rebuild_subscriptions` truncated the table).
-    //
-    // TODO(substrate-ring-push-depth-single-authority): the cursor's push depth is
-    // seeded here from the config value, but the sampled/triggering checks re-read
-    // the config value at snapshot time. They agree only because both derive from
-    // this source; a retune path would split them.
     //
     // TODO(substrate-priming-atomic-marker): the durable new-queue marker (the
     // `rebuild_subscriptions` row) and the seed commit inside `attach` land in

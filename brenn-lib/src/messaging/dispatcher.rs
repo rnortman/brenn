@@ -5,13 +5,13 @@
 //! eager-wake a sleeping bridge, or route to the WASM off-loop task.
 //!
 //! `spawn_dispatcher_task` / `dispatcher_loop` is the single background task
-//! that replaces `deliver_after_loop` + `deadline_loop` (design §2.3, §2.7).
-//! It folds:
-//!   - Deliver-after release scanning (`release_due_pushes`, `register_released_pushes`)
+//! that owns all time-sensitive dispatch. It folds:
+//!   - Deferred release across every channel's store (`Messenger::release_due_messages`,
+//!     `register_released_pushes`)
 //!   - Deadline scanning
 //!   - Immediate/dispatchable-row global scan (`load_all_dispatchable_pushes`)
-//!   - Per-bridge fan-out (D-a) for head-of-line isolation
-//!   - In-flight dedup (R5, D-d) via `Mutex<HashSet<String>>` keyed by subscriber
+//!   - Per-bridge fan-out for head-of-line isolation
+//!   - In-flight dedup via `Mutex<HashSet<String>>` keyed by subscriber
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,7 @@ use super::WakeRouter;
 use super::config::Depth;
 use super::db::{
     self, ReleasedPushRow, delete_pending_push_by_id, earliest_pending_deadline,
-    earliest_pending_release, load_released_push_window_rows, release_due_pushes,
+    load_released_push_window_rows,
 };
 use super::ingress::IngressOrBus;
 use super::publish::DispatchOutcome;
@@ -352,24 +352,20 @@ async fn dispatcher_loop(
     let recently_woken: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let mut fired_wakes = false;
+    // Earliest deferred release across every channel's store. Seeded by one
+    // walk here and thereafter reported by each release sweep, so a pass asks
+    // each store when its next release is due exactly once. A park that lands
+    // after the sweep kicks the loop, so a stale value never delays a release.
+    let mut next_release = messenger.next_deferred_release().await;
     loop {
-        // Compute sleep target: the earliest of the durable pending-push release,
-        // the durable deadline, and the non-durable (ring) deferred release.
-        let (next_release, next_deadline) = {
+        // Compute sleep target: the earliest deferred release, and the durable
+        // delivery deadline (a durable-only publish option, so it has no
+        // per-store question to ask).
+        let next_deadline = {
             let conn = db.lock().await;
-            (
-                earliest_pending_release(&conn),
-                earliest_pending_deadline(&conn),
-            )
+            earliest_pending_deadline(&conn)
         };
-        let next_due = [
-            next_release,
-            next_deadline,
-            messenger.earliest_ring_release(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let next_due = [next_deadline, next_release].into_iter().flatten().min();
         let sleep_dur = match next_due {
             Some(dt) => {
                 let now = Utc::now();
@@ -386,7 +382,7 @@ async fn dispatcher_loop(
         // Wait for kick, timer expiry, or the debounce (if wakes fired last pass).
         if fired_wakes {
             // Debounce: the spawned wakes take seconds to land; without this the
-            // loop would immediately re-query past-deadline rows and spin (review F4).
+            // loop would immediately re-query past-deadline rows and spin.
             // The kick still wins if a publish or drain changes state during the debounce.
             tokio::select! {
                 _ = tokio::time::sleep(PAST_DEADLINE_DEBOUNCE) => {}
@@ -400,21 +396,21 @@ async fn dispatcher_loop(
             }
         }
 
-        // Release any rows whose deliver_after has passed.
+        // Release every message whose deliver_after has passed, on every channel,
+        // through the channel's own store.
         let now = Utc::now();
-        let released_ids = {
-            let conn = db.lock().await;
-            release_due_pushes(&conn, now)
-        };
-        if !released_ids.is_empty() {
+        let sweep = messenger.release_due_messages(now).await;
+        next_release = sweep.next_release;
+        if sweep.released > 0 {
+            tracing::debug!(
+                released = sweep.released,
+                "dispatcher released parked messages"
+            );
+        }
+        if !sweep.push_ids.is_empty() {
             // Register released rows into their push windows (push-depth enforcement,
             // Gap B). Overflow-retired ids are deleted from DB and excluded from dispatch.
-            register_released_pushes(&messenger, &db, &released_ids).await;
-        }
-
-        let ring_released = messenger.release_due_ring_messages(now);
-        if ring_released > 0 {
-            tracing::debug!(ring_released, "dispatcher released ring-parked messages");
+            register_released_pushes(&messenger, &db, &sweep.push_ids).await;
         }
 
         // Wake any WASM consumer owed messages on a ring-backed channel. Ring
@@ -707,16 +703,16 @@ async fn dispatcher_loop(
 }
 
 // ---------------------------------------------------------------------------
-// register_released_pushes (moved from deliver_after.rs, design §2.7)
+// register_released_pushes
 // ---------------------------------------------------------------------------
 
 /// Register a set of just-released parked push ids into the push windows of
 /// their respective bounded-`push_depth` subscribers.
 ///
-/// Called after `release_due_pushes` clears `release_after` on a batch of
+/// Called after a release sweep clears `release_after` on a batch of
 /// rows. Each released row now counts as a live undelivered push for its
 /// subscriber; this function ensures the in-memory window is updated so the
-/// hot-path bound is enforced correctly (design §2.4 Gap B).
+/// hot-path bound is enforced correctly.
 ///
 /// Uses `record_push_batch_and_check_overflow` (not `record_push_and_check_overflow`)
 /// so that multiple released ids for the same `(channel, subscriber)` key are
@@ -830,6 +826,7 @@ pub(crate) async fn register_released_pushes(
                 delete_pending_push_by_id(&conn, *retired_id);
             }
             messenger.enact_overflow_noise(
+                db_store.as_ref(),
                 channel_addr,
                 &subscriber,
                 noise,
@@ -854,10 +851,7 @@ pub async fn run_deliver_after_pass(
     messenger: &Arc<Messenger>,
 ) -> usize {
     let now = Utc::now();
-    let released_ids = {
-        let conn = db.lock().await;
-        release_due_pushes(&conn, now)
-    };
+    let released_ids = messenger.release_due_messages(now).await.push_ids;
     if released_ids.is_empty() {
         return 0;
     }
@@ -881,13 +875,6 @@ pub async fn run_deliver_after_pass(
         }
     }
     delivered
-}
-
-/// Test-only helper: release every ring-parked message due at `Utc::now()`,
-/// returning the released count.
-#[cfg(any(test, feature = "testutils"))]
-pub fn run_ring_release_pass(messenger: &Arc<Messenger>) -> usize {
-    messenger.release_due_ring_messages(Utc::now())
 }
 
 /// Test-only helper: do one pass of the deadline scan synchronously.

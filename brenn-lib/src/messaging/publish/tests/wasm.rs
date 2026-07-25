@@ -905,7 +905,11 @@ async fn publish_from_wasm_ephemeral_deferred_parks_then_releases() {
 
     // Released at its due time: it lands in the ring.
     let released = store.release_due(release_at);
-    assert_eq!(released.len(), 1, "the message releases at its due time");
+    assert_eq!(
+        released.messages.len(),
+        1,
+        "the message releases at its due time"
+    );
     let retained = store.retained_tail(10);
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].envelope.body, "later");

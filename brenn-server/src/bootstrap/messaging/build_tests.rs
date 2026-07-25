@@ -2320,6 +2320,113 @@ async fn build_messaging_wires_wasm_ephemeral_consumer_to_a_ring_cursor() {
     );
 }
 
+/// Boot's registration split, both halves in one consumer: every input registers
+/// in the directory whatever its channel's class — that registration is where the
+/// noise rung a ring eviction escalates against is read from — while only the
+/// durable input's registration is *persisted*. Filtering non-durable inputs back
+/// out of the directory would leave every ring eviction unable to resolve a rung;
+/// persisting the ring input would make the next boot treat its queue as
+/// pre-existing and skip priming it.
+#[tokio::test]
+async fn build_messaging_registers_every_wasm_input_but_persists_only_durable_ones() {
+    use brenn_lib::access::raw::ChannelMatcherRaw;
+    use brenn_lib::config::BrennConfig;
+    use brenn_lib::db::init_db_memory;
+    use brenn_lib::messaging::SubscriberEntryKind;
+    use brenn_lib::messaging::config::{
+        ChannelConfigRaw, Depth, NoiseLevel, WasmConsumerConfigRaw, WasmConsumerSubscriptionRaw,
+    };
+
+    fn chan(address: &str, uuid: Option<&str>) -> ChannelConfigRaw {
+        ChannelConfigRaw {
+            send_rate: None,
+            uuid: uuid.map(str::to_string),
+            address: address.to_string(),
+            description: None,
+            push_depth: Some(Depth::Bounded(4)),
+            retain_depth: Some(Depth::Bounded(8)),
+            standing_retain_depth: None,
+            noise: None,
+            sink: None,
+            wake_min: None,
+        }
+    }
+    fn sub(channel: &str, port: &str) -> WasmConsumerSubscriptionRaw {
+        WasmConsumerSubscriptionRaw {
+            channel: channel.to_string(),
+            port: port.to_string(),
+            push_depth: None,
+            retain_depth: None,
+            noise: Some(NoiseLevel::Alarm),
+            wake_min: None,
+            amplification: None,
+        }
+    }
+
+    let consumer = WasmConsumerConfigRaw {
+        slug: "watcher".to_string(),
+        component_path: "/tmp/watcher.wasm".into(),
+        subscriptions: vec![sub("brenn:durable-in", "d"), sub("ephemeral:ring-in", "r")],
+        subscribe_acl: vec![ChannelMatcherRaw::Exact("durable-in".to_string())],
+        ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact("ring-in".to_string())],
+        ..minimal_wasm_consumer()
+    };
+    let config = BrennConfig {
+        channels: vec![
+            chan(
+                "brenn:durable-in",
+                Some("22222222-2222-4222-8222-222222222222"),
+            ),
+            chan("ephemeral:ring-in", None),
+        ],
+        wasm_consumers: vec![consumer],
+        ..BrennConfig::default()
+    };
+
+    let db = init_db_memory();
+    let db_probe = db.clone();
+    let result = boot_messaging(&config, db).await;
+    let messenger = result.messenger.as_ref().unwrap();
+
+    for address in ["brenn:durable-in", "ephemeral:ring-in"] {
+        let entry = messenger
+            .directory()
+            .resolve(address)
+            .unwrap_or_else(|| panic!("{address} must be in the one directory"));
+        let sub = entry
+            .subscribers
+            .iter()
+            .find(|s| matches!(&s.kind, SubscriberEntryKind::Wasm(slug) if slug == "watcher"))
+            .unwrap_or_else(|| {
+                panic!("{address} must carry the consumer's registration: {entry:?}")
+            });
+        assert_eq!(
+            sub.noise,
+            NoiseLevel::Alarm,
+            "{address}: the registration carries the resolved noise rung"
+        );
+    }
+
+    let durable_uuid = messenger
+        .directory()
+        .resolve("brenn:durable-in")
+        .expect("durable channel present")
+        .uuid;
+    let conn = db_probe.lock().await;
+    let rows: Vec<Vec<u8>> = conn
+        .prepare("SELECT channel_uuid FROM messaging_subscriptions")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![durable_uuid.as_bytes().to_vec()],
+        "only the durable input's registration is persisted"
+    );
+}
+
 /// The confined-channel mirror of the ephemeral consumer test: a WASM consumer
 /// with a `local:` input attaches an in-memory ring cursor (no durable row), a
 /// confined publish reaches the cursor, and nothing lands in the DB.

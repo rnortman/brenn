@@ -318,7 +318,7 @@ async fn publish_with_future_deliver_after_does_not_dispatch_now() {
 /// guard).
 ///
 /// The `release_after IS NULL` predicate in `load_all_dispatchable_pushes`
-/// keeps the row invisible until `release_due_pushes` clears `release_after`.
+/// keeps the row invisible until a release pass clears `release_after`.
 /// After that point, eager_wake=1 fires dispatch immediately.  If
 /// eager_wake=0 were stored here, the row would be permanently invisible to
 /// the dispatcher after release — silent deferred delivery loss.
