@@ -311,7 +311,8 @@ impl crate::messaging::WakeRouter for NoopWakeRouter {
         _: &crate::messaging::ParticipantId,
         _: &crate::messaging::MessageEnvelope,
         _push_id: i64,
-        _seq: i64,
+        _message_id: i64,
+        _retained_seq: Option<i64>,
     ) -> Result<bool, String> {
         Ok(false)
     }

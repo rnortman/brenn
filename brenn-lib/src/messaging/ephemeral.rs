@@ -1,22 +1,17 @@
-//! `EphemeralBus` — the in-memory, best-effort, non-persistent bus for
-//! `ephemeral:` channels.
+//! `EphemeralBus` — the surface transport's entry points onto the `ephemeral:`
+//! channels of the process.
 //!
-//! Unlike the durable publish pipeline (`publish/mod.rs`), ephemeral messages
-//! have no DB row: each channel's retention is a [`RingStore`] plus a
-//! `tokio::sync::broadcast` fan-out to currently-attached subscribers. Loss is
-//! detectable via `(epoch, seq)` — a per-boot `epoch` and a dense per-channel
-//! `seq`. Delivery is best-effort: a publish with no attached subscribers still
-//! assigns a seq and retains in the store, so a later fresh subscribe sees it.
-//!
-//! This module holds construction, the publish pipeline, and the
-//! subscribe/attach/detach API (store replay + live broadcast fan-out).
-//! The two pipelines share only the building-block gate helpers in `gates.rs`;
-//! orchestration is separate.
+//! Retention, seq assignment, and the live fan-out all belong to the channel's
+//! [`RingStore`]; this module is the name-keyed façade the surface session
+//! reaches them through — the prepaid batch publish and the live subscribe —
+//! plus the receiver those subscribes hand out. Loss is detectable via
+//! `(epoch, seq)`: a per-boot `epoch` and a dense per-channel `seq`. Delivery
+//! is best-effort: a publish with no attached subscriber still assigns a seq
+//! and retains in the store, so a later fresh subscribe sees it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
@@ -28,51 +23,18 @@ use brenn_queue::{ReplayDecision, Resume};
 
 use crate::access::AppPolicy;
 use crate::messaging::gates::{check_body_size, publish_acl_allows, well_formed_name};
-use crate::messaging::store::ring::{Appended, ReleasedBatch, RetainedMessage};
+use crate::messaging::store::ring::{Appended, RetainedMessage};
 use crate::messaging::store::{RingStore, RingStores};
 use crate::messaging::{EPHEMERAL_ADDRESS_PREFIX, ParticipantId};
-
-// ---------------------------------------------------------------------------
-// Sanity caps (memory) and rate-gate tuning
-// ---------------------------------------------------------------------------
-
-/// Per-channel broadcast-ring capacity.
-///
-/// `tokio::sync::broadcast::channel` pre-allocates its ring, so this is an
-/// allocation: ≈ `capacity × size_of::<slot>` per channel. It bounds how far a
-/// slow attached receiver may lag before it is charged a typed gap; it is not
-/// an operator knob.
-pub const EPHEMERAL_BROADCAST_CAPACITY: u32 = 256;
 
 // ---------------------------------------------------------------------------
 // Core types
 // ---------------------------------------------------------------------------
 
 /// A single ephemeral message plus its per-channel sequence number. Shared by
-/// the channel's retention store and the broadcast fan-out as one `Arc` — one
+/// the channel's retention store and its live fan-out as one `Arc` — one
 /// allocation per message regardless of subscriber count.
 pub type EphemeralDelivery = RetainedMessage;
-
-/// One ephemeral channel: its retention store, precomputed address, broadcast
-/// sender, and successful-publish counter.
-struct EphemeralChannel {
-    /// Per-channel retention and seq assignment.
-    store: Arc<RingStore>,
-    /// `"ephemeral:<name>"`, precomputed at construction.
-    address: String,
-    tx: broadcast::Sender<Arc<EphemeralDelivery>>,
-    /// Held across store-append + broadcast-send on publish, and across
-    /// `tx.subscribe()` + replay on attach.
-    ///
-    /// The store has its own lock, but it cannot cover the broadcast handle, and
-    /// the attach boundary needs both under one critical section: with this gate
-    /// a message is either entirely in an attaching subscriber's replay or
-    /// entirely on its receiver — never lost, never delivered twice.
-    fan_out_gate: Mutex<()>,
-    /// Successful-publish count; lock-free increment on the already-resolved
-    /// channel (no parallel map to keep in sync).
-    publishes: AtomicU64,
-}
 
 /// Component-owned observability counters, shared via `Arc`.
 struct EphemeralMetrics {
@@ -113,17 +75,17 @@ impl EphemeralMetrics {
     }
 }
 
-/// In-memory best-effort bus for `ephemeral:` channels.
+/// The `ephemeral:` façade over the process's ring stores.
 pub struct EphemeralBus {
-    /// Per-boot epoch (`Uuid::new_v4()` at construction). A resume across a
+    /// Per-boot epoch, shared by every store of the registry. A resume across a
     /// different epoch is a guaranteed gap.
     epoch: Uuid,
     /// Instance source, written into each envelope's `source`.
     source: Arc<str>,
     /// Body-size cap (same constant as durable).
     max_body_bytes: usize,
-    /// Channels keyed by bare name; immutable after boot.
-    channels: HashMap<String, EphemeralChannel>,
+    /// Transportable stores keyed by bare name; immutable after boot.
+    channels: HashMap<String, Arc<RingStore>>,
     metrics: Arc<EphemeralMetrics>,
 }
 
@@ -132,54 +94,25 @@ pub struct EphemeralBus {
 // ---------------------------------------------------------------------------
 
 impl EphemeralBus {
-    /// Construct the bus over the process's non-durable stores, one fan-out per
-    /// transportable (`ephemeral:`) channel. `local:` stores are skipped: a
-    /// confined channel never crosses the process boundary.
+    /// Index the process's transportable (`ephemeral:`) stores by bare name.
+    /// `local:` stores are skipped: a confined channel never crosses the
+    /// process boundary, so no surface entry point can name one.
     pub fn new(stores: &RingStores, source: Arc<str>, max_body_bytes: usize) -> Arc<Self> {
-        Self::with_broadcast_capacity(stores, source, max_body_bytes, EPHEMERAL_BROADCAST_CAPACITY)
-    }
-
-    /// The same bus with a chosen fan-out ring size.
-    ///
-    /// The size is not an operator knob — production always takes
-    /// [`EPHEMERAL_BROADCAST_CAPACITY`]. It is settable so that a test of
-    /// lag-and-drop behaviour can overrun a small ring instead of publishing
-    /// hundreds of real messages through the rate gate to overrun the real one.
-    pub fn with_broadcast_capacity(
-        stores: &RingStores,
-        source: Arc<str>,
-        max_body_bytes: usize,
-        broadcast_capacity: u32,
-    ) -> Arc<Self> {
         let mut channels = HashMap::with_capacity(stores.len());
-        // One epoch across every channel of the bus: they are all lost together
-        // on restart, so the registry stamps them all alike.
+        // One epoch across every channel: they are all lost together on
+        // restart, so the registry stamps them all alike.
         let epoch = stores.epoch();
 
         for store in stores.iter() {
             if !store.capabilities().transportable {
-                continue; // confined (`local:`) — no wire to fan out to
+                continue; // confined (`local:`) — no wire to reach it from
             }
             let name = store
                 .address()
                 .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
                 .expect("transportable ring store must carry the ephemeral: prefix")
                 .to_owned();
-            let address = store.address().to_owned();
-            // The initial receiver is dropped: a publish with zero attached
-            // subscribers is contract-conformant (best-effort), so `tx.send`
-            // erroring on no-receivers is expected and ignored at publish time.
-            let (tx, _rx) = broadcast::channel(broadcast_capacity as usize);
-            let displaced = channels.insert(
-                name.clone(),
-                EphemeralChannel {
-                    store: Arc::clone(store),
-                    address,
-                    tx,
-                    fan_out_gate: Mutex::new(()),
-                    publishes: AtomicU64::new(0),
-                },
-            );
+            let displaced = channels.insert(name.clone(), Arc::clone(store));
             assert!(
                 displaced.is_none(),
                 "ephemeral channel {name:?} declared twice",
@@ -206,14 +139,14 @@ impl EphemeralBus {
     /// The retention store backing a channel, by bare name (`None` for an
     /// unknown name).
     pub fn store(&self, name: &str) -> Option<&Arc<RingStore>> {
-        self.channels.get(name).map(|c| &c.store)
+        self.channels.get(name)
     }
 
-    /// Successful-publish count for a channel (0 for an unknown name).
+    /// Retention-entry count for a channel (0 for an unknown name).
     pub fn publish_count(&self, name: &str) -> u64 {
         self.channels
             .get(name)
-            .map(|c| c.publishes.load(Ordering::Relaxed))
+            .map(|store| store.publish_count())
             .unwrap_or(0)
     }
 
@@ -277,7 +210,7 @@ impl EphemeralBus {
                  — boot resolved it, so this is a broken boot invariant"
             )
         });
-        let channel = self.channels.get(name).unwrap_or_else(|| {
+        let store = self.channels.get(name).unwrap_or_else(|| {
             panic!(
                 "publish_prepaid: bound output {addr:?} is not a channel of this bus — boot \
                  validation proves every bound output exists, so this is a broken boot invariant"
@@ -300,114 +233,19 @@ impl EphemeralBus {
             );
         }
 
-        self.commit(
-            channel,
-            MessageEnvelope {
-                message_id: Uuid::new_v4(),
-                source: self.source.as_ref().into(),
-                channel: channel.address.clone(),
-                sender: sender.as_str().into(),
-                publish_ts,
-                body: body.to_string(),
-                reply_to: None,
-                delivery_deadline: None,
-                deliver_after: None,
-                urgency,
-                envelope_type: ChannelScheme::Ephemeral,
-            },
-        )
-    }
-
-    /// Commit an already-gated message into a channel's retention and fan it out
-    /// to attached receivers, atomically.
-    ///
-    /// `name` is the bare channel name; the caller resolved it through the
-    /// directory, so an unknown one is the directory and this bus disagreeing
-    /// about which channels exist.
-    pub fn append_and_fan_out(&self, name: &str, envelope: MessageEnvelope) -> Appended {
-        let channel = self.channels.get(name).unwrap_or_else(|| {
-            panic!(
-                "ephemeral: channel {name:?} resolved in the directory but is not a channel of \
-                 this bus"
-            )
-        });
-        self.commit(channel, envelope)
-    }
-
-    /// Release every message on `name` whose `deliver_after` is due at or before
-    /// `now` into retention, and fan each out to attached receivers — release and
-    /// broadcast held under the same fan-out gate as [`EphemeralBus::commit`], so
-    /// an attaching subscriber sees each released message either entirely in its
-    /// replay or entirely on its receiver. Returns the released messages and the
-    /// overflow the batch caused, for the caller to enact noise over.
-    ///
-    /// `name` is the bare channel name; an unknown one is the dispatcher and this
-    /// bus disagreeing about which channels exist.
-    pub fn release_due_and_fan_out(&self, name: &str, now: DateTime<Utc>) -> ReleasedBatch {
-        let channel = self.channels.get(name).unwrap_or_else(|| {
-            panic!(
-                "ephemeral: channel {name:?} resolved for release but is not a channel of this bus"
-            )
-        });
-        let _gate = channel
-            .fan_out_gate
-            .lock()
-            .expect("ephemeral: channel fan-out gate poisoned");
-        let batch = channel.store.release_due(now);
-        for retained in &batch.messages {
-            // A released message becomes observable here, so this is where it
-            // counts as a publish — keeping `publish_count` reconcilable with
-            // what subscribers actually receive.
-            channel.publishes.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                channel = %channel.address,
-                sender = %retained.envelope.sender,
-                seq = retained.seq,
-                message_id = %retained.envelope.message_id,
-                "ephemeral deferred release"
-            );
-            // `send` errs only when no receiver is attached; the message is
-            // already retained for a later fresh subscribe.
-            let _ = channel.tx.send(Arc::new(retained.clone()));
-        }
-        batch
-    }
-
-    /// Append to the channel's store (which assigns the seq) and broadcast, both
-    /// under the channel's fan-out gate, so a concurrent subscribe sees a message
-    /// either entirely in its replay or entirely on its receiver.
-    fn commit(&self, channel: &EphemeralChannel, envelope: MessageEnvelope) -> Appended {
-        let message_id = envelope.message_id;
-        let (retained, overflow) = {
-            let _gate = channel
-                .fan_out_gate
-                .lock()
-                .expect("ephemeral: channel fan-out gate poisoned");
-            let appended = channel.store.append(envelope);
-            let retained = Arc::new(appended.retained);
-            // Best-effort fan-out: `send` errs exactly when no receiver is
-            // attached, which for a best-effort bus is contract-conformant. The
-            // store still retains, so a later fresh subscribe sees this message.
-            let _ = channel.tx.send(Arc::clone(&retained));
-            (retained, appended.overflow)
-        };
-
-        channel.publishes.fetch_add(1, Ordering::Relaxed);
-        debug!(
-            channel = %channel.address,
-            sender = %retained.envelope.sender,
-            seq = retained.seq,
-            %message_id,
-            "ephemeral publish"
-        );
-
-        Appended {
-            retained: RetainedMessage {
-                seq: retained.seq,
-                envelope: Arc::clone(&retained.envelope),
-            },
-            overflow,
-        }
+        store.append(MessageEnvelope {
+            message_id: Uuid::new_v4(),
+            source: self.source.as_ref().into(),
+            channel: store.address().to_string(),
+            sender: sender.as_str().into(),
+            publish_ts,
+            body: body.to_string(),
+            reply_to: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            urgency,
+            envelope_type: ChannelScheme::Ephemeral,
+        })
     }
 
     /// Attach a subscriber to an `ephemeral:` channel. Returns the retained-ring
@@ -418,10 +256,8 @@ impl EphemeralBus {
     /// checked once here via `allows_channel_access`; the receiver re-checks it on each
     /// live delivery (belt-and-suspenders symmetry with the durable path).
     ///
-    /// Attach atomicity: `tx.subscribe()` and the store replay happen under the
-    /// same fan-out gate that publish holds, so every message is either
-    /// entirely in the replay or entirely on the receiver — no loss, no
-    /// duplication at the boundary.
+    /// Attach is atomic: every message is either entirely in the replay or
+    /// entirely on the receiver — no loss, no duplication at the boundary.
     ///
     /// Denial observability: unlike `publish`, the subscribe denial arms
     /// (`MalformedAddress`/`UnknownChannel`/`AclDenied`) are silent — no counter,
@@ -444,38 +280,19 @@ impl EphemeralBus {
         };
 
         // Resolve channel.
-        let channel = match self.channels.get(name) {
-            Some(c) => c,
+        let store = match self.channels.get(name) {
+            Some(store) => store,
             None => return Err(EphemeralSubscribeError::UnknownChannel(addr.to_string())),
         };
 
         // Delivery-time ACL (grant + covering matcher, deny-by-default) against
         // the full stored address, matching the durable delivery gate.
-        if !policy.allows_channel_access(&channel.address) {
+        if !policy.allows_channel_access(store.address()) {
             return Err(EphemeralSubscribeError::AclDenied(addr.to_string()));
         }
 
-        // Under the fan-out gate: subscribe + replay the store, so the split
-        // between replay and live stream is exact.
-        let (rx, replay, decision) = {
-            let _gate = channel
-                .fan_out_gate
-                .lock()
-                .expect("ephemeral: channel fan-out gate poisoned");
-            let rx = channel.tx.subscribe();
-            let replay = channel.store.replay(resume);
-            let messages = replay
-                .messages
-                .into_iter()
-                .map(|m| {
-                    Arc::new(EphemeralDelivery {
-                        seq: m.seq,
-                        envelope: m.message,
-                    })
-                })
-                .collect::<Vec<_>>();
-            (rx, messages, replay.decision)
-        };
+        let attach = store.subscribe_live(resume);
+        let (rx, replay, decision) = (attach.receiver, attach.replay, attach.decision);
 
         if let Replay::Gap(GapReason::ResumeAhead) = decision {
             // Matching epoch but a seq this epoch never assigned: impossible for
@@ -483,14 +300,14 @@ impl EphemeralBus {
             // the distinguishable reason lets a transport fronting the bus
             // escalate this as a protocol violation.
             warn!(
-                channel = %channel.address,
+                channel = %store.address(),
                 subscriber = subscriber.as_str(),
                 "ephemeral subscribe: resume seq ahead of assigned range"
             );
         }
 
         debug!(
-            channel = %channel.address,
+            channel = %store.address(),
             subscriber = subscriber.as_str(),
             ?decision,
             replay_len = replay.len(),
@@ -501,7 +318,7 @@ impl EphemeralBus {
             rx,
             subscriber,
             policy,
-            address: channel.address.clone(),
+            address: store.address().to_string(),
             metrics: Arc::clone(&self.metrics),
         };
 
@@ -675,11 +492,11 @@ mod tests {
         ParticipantId::for_app(slug, SOURCE)
     }
 
-    /// Commit one message on a channel, bypassing the publish gates.
+    /// Commit one message into a channel's store, bypassing the publish gates.
     fn commit_one(bus: &EphemeralBus, name: &str, sender: &ParticipantId, body: &str) -> u64 {
-        bus.append_and_fan_out(
-            name,
-            MessageEnvelope {
+        bus.store(name)
+            .unwrap_or_else(|| panic!("channel {name:?} is not a channel of this bus"))
+            .append(MessageEnvelope {
                 message_id: Uuid::new_v4(),
                 source: SOURCE.into(),
                 channel: format!("{EPHEMERAL_ADDRESS_PREFIX}{name}"),
@@ -691,10 +508,9 @@ mod tests {
                 deliver_after: None,
                 urgency: Urgency::Normal,
                 envelope_type: ChannelScheme::Ephemeral,
-            },
-        )
-        .retained
-        .seq
+            })
+            .retained
+            .seq
     }
 
     #[test]
@@ -822,13 +638,6 @@ mod tests {
         let expected: Vec<u64> = (1..=THREADS * PER_THREAD).collect();
         assert_eq!(all, expected);
         assert_eq!(bus.publish_count("protobar"), THREADS * PER_THREAD);
-    }
-
-    #[test]
-    #[should_panic(expected = "is not a channel of this bus")]
-    fn committing_to_an_unknown_channel_panics() {
-        let bus = one_channel_bus(1024);
-        commit_one(&bus, "nonexistent", &pid("pub"), "x");
     }
 
     // --- Subscribe / attach / detach ---
@@ -1139,11 +948,10 @@ mod tests {
         const CAPACITY: u32 = 4;
         const OVERSHOOT: u64 = 3;
         let flood = CAPACITY as u64 + OVERSHOOT;
-        let bus = EphemeralBus::with_broadcast_capacity(
-            &RingStores::build(&[entry("protobar", 0)]),
+        let bus = EphemeralBus::new(
+            &RingStores::build_with_fan_out_capacity(&[entry("protobar", 0)], CAPACITY),
             Arc::from(SOURCE),
             1024,
-            CAPACITY,
         );
         let subscriber = pid("s");
         let mut receiver = bus
@@ -1232,11 +1040,10 @@ mod tests {
         })
     }
 
-    /// A message parked on a channel's store is released and fanned out to an
-    /// attached receiver by `release_due_and_fan_out`, and only once its release
-    /// time is reached.
+    /// A parked message is released and fanned out to an attached receiver only
+    /// once its release time is reached.
     #[tokio::test]
-    async fn release_due_and_fan_out_delivers_released_messages_live() {
+    async fn a_released_message_reaches_an_attached_receiver_live() {
         let bus = one_channel_bus(1024);
         let mut receiver = bus
             .subscribe(
@@ -1272,7 +1079,8 @@ mod tests {
 
         // Not due — parked message is not yet observable, so not counted.
         assert_eq!(
-            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(15))
+            store
+                .release_due(base + chrono::Duration::seconds(15))
                 .messages
                 .len(),
             0
@@ -1282,7 +1090,8 @@ mod tests {
 
         // Due — released and now counted as a publish.
         assert_eq!(
-            bus.release_due_and_fan_out("protobar", base + chrono::Duration::seconds(45))
+            store
+                .release_due(base + chrono::Duration::seconds(45))
                 .messages
                 .len(),
             1

@@ -943,6 +943,14 @@ impl Messenger {
             return PublishResult::RateLimited;
         }
 
+        // 4a. A release time at or before now schedules nothing: the message
+        //     enters retention immediately. Deciding that once, here, is what
+        //     keeps the park decision single — every commit path below reads
+        //     this value, so a row carries a release time iff it holds no
+        //     retention position and no claims. Deciding it twice against two
+        //     clock reads is how a message ends up claimed but unpositioned.
+        let deliver_after = deliver_after.filter(|da| *da > Utc::now());
+
         // 5. Commit into the channel's retention, chosen by capability. A
         //    non-durable channel's messages live in its in-memory ring: no DB
         //    row, no push rows, no context feed (its subscribers read the ring
@@ -981,11 +989,8 @@ impl Messenger {
                 envelope_type: scheme,
             };
             let message_id = envelope.message_id;
-            // Mirrors the durable path: a future deliver_after parks the message;
-            // a past or absent one commits immediately.
-            let release = deliver_after.filter(|da| *da > Utc::now());
             if let Err(brenn_queue::QuotaExceeded { cap }) =
-                self.commit_nondurable(&channel, envelope, release)
+                self.commit_nondurable(&channel, envelope, deliver_after)
             {
                 return PublishResult::DeferredQuotaExceeded { cap };
             }
@@ -1052,13 +1057,14 @@ impl Messenger {
         // fold-0 surface subscriptions as a row-less live delivery (design §6).
         // After the lock is released — nothing owed to a disconnected session.
         //
-        // A deferred row (`deliver_after` in the future) is not fed yet: the feed
-        // is the wire analogue of publish-time delivery for immediate rows, and a
-        // deferred message must not be observable before its release (the push
-        // path parks such a row on `release_after`). The fold-0 subscriber is owed
-        // nothing now; its retained window covers the row at the next attach.
-        let feed_due = deliver_after.is_none_or(|da| da <= Utc::now());
-        if feed_due
+        // A parked row is not fed: the feed is the wire analogue of publish-time
+        // delivery for a message that entered retention, and a parked message is
+        // not observable to any subscriber, replay, query, or depth-0 feed before
+        // its release. Holding no retention position is exactly that state, so the
+        // assigned sequence is the condition — and the position the fed row's wire
+        // cursor is minted from. The fold-0 subscriber is owed nothing now; its
+        // retained window covers the row at the next attach.
+        if let Some(retained_seq) = message.retained_seq
             && !context_targets.is_empty()
             && self
                 .router
@@ -1076,15 +1082,13 @@ impl Messenger {
                 deliver_after,
                 urgency,
             );
-            self.fan_out_context_feed(&context_targets, &envelope, message.id)
+            self.fan_out_context_feed(&context_targets, &envelope, retained_seq)
                 .await;
         }
 
         // 7. Kick background tasks if we inserted suppressed or
         //    deadline-bearing rows.
-        if let Some(da) = deliver_after
-            && da > Utc::now()
-        {
+        if deliver_after.is_some() {
             self.dispatch_kick();
         }
         if delivery_deadline.is_some() {
@@ -1293,6 +1297,36 @@ impl Messenger {
         targets
     }
 
+    /// The subscribers a release pass delivers a channel's due messages to —
+    /// the same resolution the publish path runs, asked at release time instead.
+    ///
+    /// Runs the identical gate ladder (`resolve_push_targets`): depth-0
+    /// subscribers are not push targets, and every subscriber is re-authorized
+    /// against its current policy, so a subscription revoked while a message was
+    /// parked is not delivered to. The wake decision is *not* resolved here — a
+    /// release batch carries messages of several urgencies, so the target
+    /// carries its threshold and the store applies it per message.
+    pub(crate) fn resolve_release_targets(
+        &self,
+        conn: &rusqlite::Connection,
+        channel: &super::ChannelEntry,
+    ) -> Vec<super::store::ReleaseTarget> {
+        self.resolve_push_targets(conn, &channel.address, channel.subscribers.as_slice())
+            .into_iter()
+            .map(|tgt| super::store::ReleaseTarget {
+                subscriber: tgt.subscriber,
+                app_slug: tgt.app_slug,
+                wake_min: match tgt.wake {
+                    WakeEconomics::Eager => None,
+                    WakeEconomics::UrgencyGated => Some(tgt.wake_min.expect(
+                        "UrgencyGated push target carries no wake_min — \
+                         resolve_push_targets invariant violated",
+                    )),
+                },
+            })
+            .collect()
+    }
+
     /// The fold-0 (depth-0) surface subscribers on a channel — the row-less
     /// context-feed targets (design §6). A depth-0 subscription creates no push
     /// row, so `resolve_push_targets` skips it; a surface session nonetheless
@@ -1342,14 +1376,16 @@ impl Messenger {
         &self,
         targets: &[SubscriberEntryKind],
         envelope: &super::MessageEnvelope,
-        seq: i64,
+        retained_seq: i64,
     ) {
         // Build the shared envelope once; each `deliver_context` clones only the
         // `Arc` (a refcount bump), never the payload, however many fold-0
         // subscribers the channel carries.
         let shared = Arc::new(envelope.clone());
         for key in targets {
-            self.router.deliver_context(key, &shared, seq).await;
+            self.router
+                .deliver_context(key, &shared, retained_seq)
+                .await;
         }
     }
 }
@@ -1460,11 +1496,21 @@ impl Messenger {
         delivery_deadline: Option<DateTime<Utc>>,
     ) -> (InsertedMessage, RetirementPlan) {
         // Build pending-push rows + retirement correlation.
-        // track_in_window is false for parked (future deliver_after) rows —
-        // those must not be retired before they are ever delivered (design §3).
-        let mut push_target_indices: Vec<(usize, bool)> = Vec::with_capacity(push_targets.len());
+        //
+        // A parked message gets none: it is owed to nobody until it releases,
+        // and the release pass mints one claim per subscriber attached then —
+        // so a subscriber that attaches while the message waits receives it,
+        // and one that leaves is not owed it. `deliver_after` is already
+        // normalized against the clock by every caller, so its presence *is*
+        // the park: re-reading the clock here would let a release time that
+        // matured in between mint claims for a row the insert leaves unpositioned.
+        let parked = deliver_after.is_some();
+        let mut push_target_indices: Vec<usize> = Vec::with_capacity(push_targets.len());
         let mut pushes: Vec<PendingPushInsert> = Vec::with_capacity(push_targets.len());
         for (tgt_idx, tgt) in push_targets.iter().enumerate() {
+            if parked {
+                break;
+            }
             if !tgt.push_depth.is_push_enabled() {
                 continue;
             }
@@ -1479,15 +1525,6 @@ impl Messenger {
             // below-threshold publish parked invisibly for a live, attached surface
             // session.
             //
-            // The `release_after IS NULL` predicate in `load_all_dispatchable_pushes`
-            // (bus.rs) already excludes still-suppressed deferred rows from the
-            // dispatcher scan, so eager_wake=1 on a deferred row cannot fire
-            // prematurely. Once a release pass clears `release_after`, the
-            // row becomes visible to the scan and eager_wake=1 rows are dispatched
-            // immediately — this is the correct deferred-deliver-then-wake path.
-            // Setting eager_wake=false here would permanently freeze the row as
-            // parked, making it invisible to the dispatcher forever (correctness-2).
-            let release_after = deliver_after.filter(|da| *da > Utc::now());
             let eager_wake = match (tgt.wake, tgt.wake_min) {
                 (WakeEconomics::Eager, _) => true,
                 (WakeEconomics::UrgencyGated, Some(wm)) => wm.wakes(urgency),
@@ -1509,15 +1546,14 @@ impl Messenger {
                     "push row created without eager wake — parked pending subscriber's next wake",
                 );
             }
-            let track_in_window = release_after.is_none();
             pushes.push(PendingPushInsert {
                 target_subscriber: tgt.subscriber.clone(),
                 target_app_slug: tgt.app_slug.clone(),
                 eager_wake,
-                release_after,
+                release_after: None,
                 delivery_deadline,
             });
-            push_target_indices.push((tgt_idx, track_in_window));
+            push_target_indices.push(tgt_idx);
         }
 
         let inserted = insert_message_with_pushes_in_tx(
@@ -1543,12 +1579,7 @@ impl Messenger {
             "push_ids and push_target_indices must be in sync"
         );
         let mut entries = Vec::with_capacity(inserted.push_ids.len());
-        for (push_id, &(tgt_idx, track_in_window)) in
-            inserted.push_ids.iter().zip(&push_target_indices)
-        {
-            if !track_in_window {
-                continue;
-            }
+        for (push_id, &tgt_idx) in inserted.push_ids.iter().zip(&push_target_indices) {
             let tgt = &push_targets[tgt_idx];
             entries.push(RetirementPlanEntry {
                 push_id: *push_id,
@@ -1941,7 +1972,9 @@ impl Messenger {
                             None,
                             publish.urgency,
                         ),
-                        inserted.id,
+                        inserted.retained_seq.expect(
+                            "publish: an unparked durable message holds a retention position",
+                        ),
                         context_targets.clone(),
                     ));
                 }
@@ -2199,7 +2232,9 @@ impl Messenger {
                             None,
                             publish.urgency,
                         ),
-                        inserted.id,
+                        inserted.retained_seq.expect(
+                            "publish: an unparked durable message holds a retention position",
+                        ),
                         context_targets.clone(),
                     ));
                 }

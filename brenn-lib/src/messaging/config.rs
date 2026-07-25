@@ -108,6 +108,16 @@ impl Depth {
         }
     }
 
+    /// The tighter of two depths: `Unbounded` yields to any bound, and two
+    /// bounds yield the smaller.
+    pub fn narrowed_by(self, other: Depth) -> Depth {
+        match (self, other) {
+            (Depth::Unbounded, narrower) => narrower,
+            (wider, Depth::Unbounded) => wider,
+            (Depth::Bounded(a), Depth::Bounded(b)) => Depth::Bounded(a.min(b)),
+        }
+    }
+
     /// Collapses this depth to a concrete count bounded by `max`: `Unbounded`
     /// becomes `max`, a bounded depth is capped at `max`.
     pub fn clamped_to(self, max: u64) -> u64 {

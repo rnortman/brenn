@@ -53,7 +53,7 @@ use super::registry::{SessionCaps, SurfaceSessionHandle};
 use super::session::ALERT_BURST;
 use super::test_fixtures::{
     COMPONENT, EPH_ADDR, EPH_NAME, PORT, SurfaceTestHarness, TEST_MAX_BODY_BYTES, TEST_ORIGIN,
-    assert_no_alerts, deskbar_context_feed, deskbar_sub, durable_resume,
+    assert_no_alerts, deskbar_context_feed, deskbar_sub, durable_resume, durable_resume_at,
     durable_resume_with_confirm, fixture_bus, publish, publish_as, subscribe_harness,
     surface_harness,
 };
@@ -344,14 +344,11 @@ fn assert_deliver(
             // The ephemeral ring position lives in the opaque cursor; parse it to
             // recover the (bus epoch, ring seq) the delivery carries.
             match cursor::parse(&target.cursor) {
-                Ok(CursorState::Ephemeral {
-                    epoch: got_epoch,
-                    seq: got_seq,
-                }) => {
-                    assert_eq!(got_seq, seq);
-                    assert_eq!(got_epoch, epoch);
+                Ok(state) => {
+                    assert_eq!(state.seq, seq);
+                    assert_eq!(state.epoch, epoch);
                 }
-                other => panic!("expected ephemeral cursor, got {other:?}"),
+                other => panic!("expected a parseable cursor, got {other:?}"),
             }
         }
         other => panic!("expected Deliver, got {other:?}"),
@@ -1183,7 +1180,7 @@ async fn surface_ws_ephemeral_sibling_instances_each_get_their_own_subscription(
             );
             for target in targets {
                 assert!(
-                    matches!(cursor::parse(&target.cursor), Ok(CursorState::Ephemeral { epoch: got, .. }) if got == epoch),
+                    matches!(cursor::parse(&target.cursor), Ok(state) if state.epoch == epoch),
                     "an ephemeral delivery carries the bus epoch: {:?}",
                     target.cursor
                 );
@@ -1348,14 +1345,11 @@ async fn surface_ws_slow_client_drops_are_counted_exactly() {
                 let target = sole_target(&targets);
                 let dropped = target.dropped;
                 let seq = match cursor::parse(&target.cursor) {
-                    Ok(CursorState::Ephemeral {
-                        epoch: got_epoch,
-                        seq,
-                    }) => {
-                        assert_eq!(got_epoch, epoch);
-                        seq
+                    Ok(state) => {
+                        assert_eq!(state.epoch, epoch);
+                        state.seq
                     }
-                    other => panic!("expected ephemeral cursor, got {other:?}"),
+                    other => panic!("expected a parseable cursor, got {other:?}"),
                 };
                 assert!(seq > prev, "seqs strictly increase: {prev} then {seq}");
                 assert_eq!(
@@ -1444,8 +1438,8 @@ async fn surface_ws_context_feed_delivers_rows_but_never_reports_drops() {
         let seq = match next_server_frame(&mut ws).await {
             ServerFrame::Deliver { targets, .. } => {
                 let target = sole_target(&targets);
-                let Ok(CursorState::Ephemeral { seq, .. }) = cursor::parse(&target.cursor) else {
-                    panic!("expected ephemeral cursor, got {:?}", target.cursor)
+                let Ok(CursorState { seq, .. }) = cursor::parse(&target.cursor) else {
+                    panic!("expected a parseable cursor, got {:?}", target.cursor)
                 };
                 assert_eq!(
                     target.dropped, 0,
@@ -1743,26 +1737,28 @@ async fn surface_ws_subscribe_duplicate_is_violation() {
     assert_single_alert(&flusher, &alerts, "surface_protocol_violation").await;
 }
 
+/// One cursor shape serves both classes, so a durable cursor echoed on a
+/// ring-backed channel is no longer a class mismatch — its epoch is simply one
+/// that ring never assigned, answered as a gap. What *is* a violation is the one
+/// field a ring subscription can never legitimately carry: the below-water
+/// confirm set, which only the durable ack channel mints into.
 #[tokio::test]
-async fn surface_ws_subscribe_class_mismatched_resume_is_violation() {
+async fn surface_ws_subscribe_ring_resume_with_confirmations_is_violation() {
     let db = db::init_db_memory();
     let SurfaceTestHarness {
         state,
         alerts,
         flusher,
+        bus,
         ..
     } = subscribe_harness(&db, 4);
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
 
-    // A durable resume token on an ephemeral channel is a class mismatch.
     assert_frame_is_violation(
         &base,
         &token,
-        subscribe_frame(
-            EPH_ADDR,
-            Some(cursor::mint_durable(Uuid::nil(), 0, 3, vec![])),
-        ),
+        subscribe_frame(EPH_ADDR, Some(cursor::mint(0, bus.epoch(), 1, vec![3, 4]))),
         &flusher,
         &alerts,
     )
@@ -1782,7 +1778,7 @@ async fn surface_ws_subscribe_resume_ahead_is_violation() {
     let (token, _) = setup_authenticated_user(&db).await;
     // Matching epoch, but a seq far past anything this boot assigned (nothing
     // published, so newest seq is 0): impossible for an honest client.
-    let resume = Some(cursor::mint_ephemeral(bus.epoch(), 999));
+    let resume = Some(cursor::mint(0, bus.epoch(), 999, vec![]));
     let (base, _sd) = spawn_test_server(state).await;
 
     assert_frame_is_violation(
@@ -1818,7 +1814,7 @@ async fn surface_ws_subscribe_resume_exact_replays_tail() {
     // no gap.
     ws.send(subscribe_frame(
         EPH_ADDR,
-        Some(cursor::mint_ephemeral(epoch, 1)),
+        Some(cursor::mint(0, epoch, 1, vec![])),
     ))
     .await
     .expect("send Subscribe");
@@ -1867,7 +1863,7 @@ async fn surface_ws_subscribe_resume_up_to_date_no_replay() {
     // no gap.
     ws.send(subscribe_frame(
         EPH_ADDR,
-        Some(cursor::mint_ephemeral(epoch, 2)),
+        Some(cursor::mint(0, epoch, 2, vec![])),
     ))
     .await
     .expect("send Subscribe");
@@ -1903,7 +1899,7 @@ async fn surface_ws_subscribe_resume_hole_exceeds_ring_gaps() {
     // with a full-ring replay.
     ws.send(subscribe_frame(
         EPH_ADDR,
-        Some(cursor::mint_ephemeral(epoch, 1)),
+        Some(cursor::mint(0, epoch, 1, vec![])),
     ))
     .await
     .expect("send Subscribe");
@@ -1953,7 +1949,7 @@ async fn surface_ws_subscribe_resume_wrong_epoch_gaps() {
     // epoch, not the stale resume epoch.
     ws.send(subscribe_frame(
         EPH_ADDR,
-        Some(cursor::mint_ephemeral(Uuid::new_v4(), 1)),
+        Some(cursor::mint(0, Uuid::new_v4(), 1, vec![])),
     ))
     .await
     .expect("send Subscribe");
@@ -2888,6 +2884,25 @@ fn durable_channel_entry(uuid: Uuid, retain_depth: Depth) -> ChannelEntry {
     }
 }
 
+/// The below-water channel, carrying the deskbar component subscription the
+/// rig's session opens. The release pass resolves its targets from the
+/// directory, so a delayed-release message reaches this subscriber only if the
+/// channel names it.
+fn below_water_channel_entry(uuid: Uuid, retain_depth: Depth) -> ChannelEntry {
+    let mut entry = durable_channel_entry(uuid, retain_depth);
+    entry.subscribers = vec![SubscriberEntry {
+        kind: brenn_lib::messaging::SubscriberEntryKind::Surface {
+            slug: "deskbar".to_string(),
+            instance: Some(COMPONENT.to_string()),
+        },
+        push_depth: Depth::Unbounded,
+        retain_depth,
+        noise: NoiseLevel::Silent,
+        wake_min: None,
+    }];
+    entry
+}
+
 /// A `deskbar` surface with one durable subscription on `brenn:durable-demo`
 /// (retain/wake as given) and, optionally, a second ephemeral subscription. When
 /// `allow_delivery` the policy authorizes brenn delivery on the channel; when
@@ -2974,6 +2989,12 @@ async fn durable_rig(
     }
     let router = Arc::new(WakeRouterImpl::new(ActiveBridges::new()));
     register_surface_routes(&router, std::slice::from_ref(&resolved));
+    // Registered as boot does, at every principal grain: a release pass resolves
+    // its targets through the same gate the publish path uses, so an
+    // unregistered subscriber would be minted no claim.
+    let surface_policies =
+        std::collections::HashMap::from([(resolved.slug.clone(), resolved.policy.clone())]);
+    let surfaces = std::slice::from_ref(&resolved);
     let messenger = Messenger::new(
         db.clone(),
         Arc::new(MessagingDirectory::with_entries(vec![channel_entry])),
@@ -2981,7 +3002,8 @@ async fn durable_rig(
         Arc::new(indexmap::IndexMap::new()),
         router.clone() as Arc<dyn WakeRouter>,
         MessagingGlobalConfig::default(),
-    );
+    )
+    .with_subscriber_registrations(surface_registrations_all_grains(surface_policies, surfaces));
     let mut state = crate::test_support::state::test_state(db);
     state.messenger = Some(messenger.clone());
     state.surfaces = Arc::new(build_surface_runtimes(
@@ -3422,7 +3444,7 @@ async fn surface_ws_durable_context_feed_delivers_live_on_a_batch_flush() {
                 assert!(
                     matches!(
                         cursor::parse(&target.cursor),
-                        Ok(CursorState::Durable { high_water: 1, .. })
+                        Ok(CursorState { seq: 1, .. })
                     ),
                     "got {:?}",
                     target.cursor
@@ -3937,8 +3959,13 @@ async fn surface_ws_durable_publish_parks_then_drains_on_late_subscribe() {
 /// Insert a parked (undelivered) push row targeting `surface:deskbar` on the
 /// durable channel — a publish-while-detached. `eager` sets the `eager_wake` flag
 /// (a non-eager row is not dispatchable and only drains on a nudge/subscribe).
-/// Returns `(push_id, seq = message_id)`.
-async fn park_durable(messenger: &Messenger, uuid: Uuid, body: &str, eager: bool) -> (i64, i64) {
+/// Returns `(push_id, message_id)` — `push_id` is `None` for a delayed release.
+async fn park_durable(
+    messenger: &Messenger,
+    uuid: Uuid,
+    body: &str,
+    eager: bool,
+) -> (Option<i64>, i64) {
     park_durable_at(messenger, uuid, body, eager, None).await
 }
 
@@ -3951,7 +3978,7 @@ async fn park_durable_delayed(
     uuid: Uuid,
     body: &str,
     release_after: chrono::DateTime<Utc>,
-) -> (i64, i64) {
+) -> (Option<i64>, i64) {
     park_durable_at(messenger, uuid, body, true, Some(release_after)).await
 }
 
@@ -3961,7 +3988,7 @@ async fn park_durable_at(
     body: &str,
     eager: bool,
     release_after: Option<chrono::DateTime<Utc>>,
-) -> (i64, i64) {
+) -> (Option<i64>, i64) {
     let conn = messenger.db().lock().await;
     // Targeted at the subscribing *instance*, mirroring what
     // `resolve_push_targets` stamps for these fixtures' bindings: the push window
@@ -3985,14 +4012,27 @@ async fn park_durable_at(
         ChannelScheme::Brenn,
         None,
         None,
-        // Both grains of the hold, as the publish path writes them: the message
-        // row's `deliver_after` is what makes the message parked, the push row's
-        // `release_after` is what makes its claim unclaimable.
         release_after,
         utc_to_ns(Utc::now()),
-        &[push],
+        if release_after.is_some() {
+            &[]
+        } else {
+            std::slice::from_ref(&push)
+        },
     );
-    (msg.push_ids[0], msg.id)
+    (msg.push_ids.first().copied(), msg.id)
+}
+
+/// The undelivered claim on `message_id`. A parked message holds none until its
+/// release mints one, so a delayed-release case asks after releasing.
+async fn claim_id_for(db: &db::Db, message_id: i64) -> i64 {
+    let conn = db.lock().await;
+    conn.query_row(
+        "SELECT id FROM messaging_pending_pushes WHERE message_id = ?1 AND delivered_at IS NULL",
+        rusqlite::params![message_id],
+        |r| r.get(0),
+    )
+    .expect("claim exists")
 }
 
 /// Insert a retained-only message (no push row): present in the retained window
@@ -4086,12 +4126,8 @@ async fn assert_durable_deliver_to(ws: &mut SurfaceWs, instance: &str, body: &st
                 "durable deliveries carry no drop signal in v1"
             );
             match cursor::parse(&target.cursor) {
-                Ok(CursorState::Durable {
-                    high_water: got, ..
-                }) => {
-                    assert_eq!(got, seq, "durable cursor high-water")
-                }
-                other => panic!("expected durable cursor, got {other:?}"),
+                Ok(state) => assert_eq!(state.seq, seq as u64, "durable cursor high-water"),
+                other => panic!("expected a parseable durable cursor, got {other:?}"),
             }
         }
         other => panic!("expected durable Deliver, got {other:?}"),
@@ -4510,8 +4546,9 @@ struct BelowWaterRig {
     db: db::Db,
     messenger: Arc<Messenger>,
     token: String,
-    /// The below-water push row's `(push_id, message_id)`.
-    push_id: i64,
+    /// The below-water message's claim, when one exists at setup. A
+    /// delayed-release message holds none until it is released.
+    push_id: Option<i64>,
     seq: i64,
     /// Tears the test server down at the holder's scope end.
     _sd: crate::test_support::http::TestServer,
@@ -4531,7 +4568,7 @@ async fn below_water_rig_at(
     let (state, messenger) = durable_rig(
         &db,
         durable_surface(uuid, retain_depth, WakeMin::Normal, true, None),
-        durable_channel_entry(uuid, retain_depth),
+        below_water_channel_entry(uuid, retain_depth),
         fixture_bus(vec![]),
     )
     .await;
@@ -4605,7 +4642,7 @@ async fn restart_rig(rig: BelowWaterRig, uuid: Uuid, retain_depth: Depth) -> Bel
     let (state, messenger) = durable_rig(
         &db,
         durable_surface(uuid, retain_depth, WakeMin::Normal, true, None),
-        durable_channel_entry(uuid, retain_depth),
+        below_water_channel_entry(uuid, retain_depth),
         fixture_bus(vec![]),
     )
     .await;
@@ -4621,19 +4658,10 @@ async fn restart_rig(rig: BelowWaterRig, uuid: Uuid, retain_depth: Depth) -> Bel
     }
 }
 
-/// The parsed confirm set of the next durable `Deliver`.
-async fn next_deliver_confirm(ws: &mut SurfaceWs) -> (String, i64, Vec<i64>) {
-    match next_deliver(ws).await {
-        (
-            body,
-            CursorState::Durable {
-                high_water,
-                confirm,
-                ..
-            },
-        ) => (body, high_water, confirm),
-        (body, other) => panic!("expected durable cursor for {body:?}, got {other:?}"),
-    }
+/// The parsed high-water and confirm set of the next durable `Deliver`.
+async fn next_deliver_confirm(ws: &mut SurfaceWs) -> (String, u64, Vec<i64>) {
+    let (body, state) = next_deliver(ws).await;
+    (body, state.seq, state.confirm)
 }
 
 /// A below-water send (a parked row claimed below the resume high-water) is
@@ -4671,7 +4699,7 @@ async fn surface_ws_below_water_delivery_stamps_confirm_and_carries_it() {
     );
     assert_eq!(confirm, vec![s1], "its id enters the confirm set");
     assert_eq!(
-        confirm_pending_flag(&db, p1).await,
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
         1,
         "the DB row is stamped tentative before the socket write"
     );
@@ -4720,7 +4748,7 @@ async fn surface_ws_below_water_received_is_confirmed_and_not_redelivered() {
     let (replay, _gap) = next_subscribe_result(&mut ws2, DURABLE_ADDR, COMPONENT).await;
     assert_eq!(replay, 0, "a confirmed below-water row is not redelivered");
     assert_eq!(
-        confirm_pending_flag(&db, p1).await,
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
         0,
         "confirm clears the tentative flag; the row ages out via GC"
     );
@@ -4779,7 +4807,10 @@ async fn surface_ws_below_water_lost_is_redelivered_exactly_once() {
         vec![s1],
         "redelivery is itself below-water and re-stamps"
     );
-    assert_eq!(confirm_pending_flag(&db, p1).await, 1);
+    assert_eq!(
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
+        1
+    );
     assert_no_deliver(&mut ws2).await;
 }
 
@@ -4833,9 +4864,9 @@ async fn surface_ws_below_water_fresh_attach_redelivers_as_parked() {
     let (body, high_water, confirm) = next_deliver_confirm(&mut ws2).await;
     assert_eq!(body, "d", "the recovered parked row leads the replay");
     assert_eq!(
-        high_water, s1,
+        high_water, s1 as u64,
         "the fresh-attach anchor is 0; delivering the parked row advances it to \
-         the row's own id"
+         the row's own retention position"
     );
     assert_eq!(
         confirm,
@@ -4843,27 +4874,26 @@ async fn surface_ws_below_water_fresh_attach_redelivers_as_parked() {
         "the fresh-attach redelivery is force-stamped so it stays recoverable"
     );
     assert_eq!(
-        confirm_pending_flag(&db, p1).await,
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
         1,
         "the redelivered parked row is stamped tentative on the DB row"
     );
 }
 
-/// The canonical below-water producer: a delayed-release row released **live
-/// while attached**, reaching the below-water branch from the live-delivery arm
-/// rather than the subscribe replay. The row is held at id 1 while the
-/// subscription resumes at high-water 5, so when the hold clears the live send is
-/// below-water by construction: it stamps, carries the confirm set, and leaves the
-/// high-water put. Echoing that cursor confirms it — no redelivery.
+/// A delayed-release row released **live while attached** enters retention at
+/// release, so it takes the channel's *newest* position — above the high-water a
+/// session resumed at while the row was still held. It is therefore an ordinary
+/// above-water live send: it advances the high-water, carries no confirm set, and
+/// leaves no tentative stamp.
 #[tokio::test]
-async fn surface_ws_below_water_live_release_stamps_and_confirms() {
+async fn surface_ws_late_release_arrives_above_water_live() {
     let uuid = Uuid::new_v4();
     let BelowWaterRig {
         base,
         db,
         messenger,
         token,
-        push_id: p1,
+        push_id: _,
         seq: s1,
         _sd,
     } = below_water_rig_at(
@@ -4873,67 +4903,66 @@ async fn surface_ws_below_water_live_release_stamps_and_confirms() {
     )
     .await;
 
+    // The four unheld rows hold positions 1..4, so the resume anchor is 4.
+    let anchor = durable_resume_at(&db, uuid, 4, vec![]).await;
     let mut ws = open_deskbar(&base, &token).await;
-    ws.send(subscribe_frame(
-        DURABLE_ADDR,
-        Some(durable_resume(&db, 5).await),
-    ))
-    .await
-    .expect("subscribe");
+    ws.send(subscribe_frame(DURABLE_ADDR, Some(anchor)))
+        .await
+        .expect("subscribe");
     let (replay, gap) = next_subscribe_result(&mut ws, DURABLE_ADDR, COMPONENT).await;
     assert_eq!(
         replay, 0,
-        "the held row is not claimable while released_after stands"
+        "the held row is not claimable while release_after stands"
     );
     assert_eq!(gap, None);
 
-    // The hold clears and the dispatcher fans the row to the attached session:
-    // the live arm's below-water send.
+    // The hold clears and the dispatcher fans the row to the attached session.
     release_all_due(&messenger).await;
+    // The claim exists only now: release mints it for the attached subscriber.
+    let p1 = claim_id_for(&db, s1).await;
     dispatch_pending(&messenger).await;
 
     let (body, high_water, confirm) = next_deliver_confirm(&mut ws).await;
     assert_eq!(body, "d", "the released row arrives live");
     assert_eq!(
         high_water, 5,
-        "a below-water live send leaves the high-water put"
+        "release assigns the newest retention position, so the send is above water"
     );
-    assert_eq!(
-        confirm,
-        vec![s1],
-        "the live send's id enters the confirm set"
+    assert!(
+        confirm.is_empty(),
+        "an above-water send is acked by the high-water, not the confirm set"
     );
     assert_eq!(
         confirm_pending_flag(&db, p1).await,
-        1,
-        "the live path stamps the DB row before the socket write"
+        0,
+        "an above-water send leaves no tentative stamp"
     );
     drop(ws);
 
-    // The page received it and echoes the set: confirmed, never redelivered.
+    // Echoing the advanced high-water: nothing is owed.
     let mut ws2 = open_deskbar(&base, &token).await;
     ws2.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(durable_resume_with_confirm(&db, 5, vec![s1]).await),
+        Some(durable_resume_at(&db, uuid, 5, vec![]).await),
     ))
     .await
     .expect("subscribe ws2");
     let (replay, _gap) = next_subscribe_result(&mut ws2, DURABLE_ADDR, COMPONENT).await;
     assert_eq!(
         replay, 0,
-        "a confirmed live below-water row is not redelivered"
+        "the released row is behind the echoed high-water"
     );
-    assert_eq!(confirm_pending_flag(&db, p1).await, 0);
     assert_no_deliver(&mut ws2).await;
 }
 
 /// Restart survival, timing 1 — **released while attached**, then the socket dies
-/// before the page received the frame and the server restarts. The tentative row
-/// and the incarnation bump are both store state, so the pre-restart cursor
-/// resumes normally and the reconcile (no confirm set echoed → lost) redelivers
-/// the row exactly once across the boundary.
+/// before the page received the frame and the server restarts. The page's cursor
+/// still names the pre-release high-water, and the released row sits one position
+/// above it in retention, so the resume replays it exactly once across the
+/// boundary — the store window, not an ack stamp, is what recovers an above-water
+/// row.
 #[tokio::test]
-async fn surface_ws_below_water_delayed_release_attached_survives_restart_once() {
+async fn surface_ws_late_release_attached_survives_restart_once() {
     let uuid = Uuid::new_v4();
     let rig = below_water_rig_at(
         uuid,
@@ -4941,12 +4970,18 @@ async fn surface_ws_below_water_delayed_release_attached_survives_restart_once()
         Some(Utc::now() + chrono::Duration::hours(1)),
     )
     .await;
-    let (p1, s1) = (rig.push_id, rig.seq);
+    let s1 = rig.seq;
+
+    // Minted before the release and the restart — the four unheld rows hold
+    // positions 1..4 — so it is what a page holding a cursor across a deploy
+    // actually presents: pre-release position, pre-restart incarnation.
+    let pre_restart_cursor = durable_resume_at(&rig.db, uuid, 4, vec![]).await;
+    let pre_restart_incarnation = store_incarnation(&rig.db).await;
 
     let mut ws = open_deskbar(&rig.base, &rig.token).await;
     ws.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(durable_resume(&rig.db, 5).await),
+        Some(durable_resume_at(&rig.db, uuid, 4, vec![]).await),
     ))
     .await
     .expect("subscribe");
@@ -4957,16 +4992,16 @@ async fn surface_ws_below_water_delayed_release_attached_survives_restart_once()
         0
     );
     release_all_due(&rig.messenger).await;
+    // The claim exists only now: release mints it for the attached subscriber.
+    let p1 = claim_id_for(&rig.db, s1).await;
     dispatch_pending(&rig.messenger).await;
-    let (_body, _hw, confirm) = next_deliver_confirm(&mut ws).await;
-    assert_eq!(confirm, vec![s1]);
+    let (_body, hw, _confirm) = next_deliver_confirm(&mut ws).await;
+    assert_eq!(
+        hw, 5,
+        "the released row takes the newest retention position"
+    );
     // The socket dies with the frame in flight — the page never saw it.
     drop(ws);
-
-    // Minted before the restart, so it carries the pre-restart incarnation —
-    // what a page holding a cursor across a deploy actually presents.
-    let pre_restart_cursor = durable_resume(&rig.db, 5).await;
-    let pre_restart_incarnation = store_incarnation(&rig.db).await;
 
     let BelowWaterRig {
         base,
@@ -4977,8 +5012,8 @@ async fn surface_ws_below_water_delayed_release_attached_survives_restart_once()
     } = restart_rig(rig, uuid, Depth::Bounded(10)).await;
     assert_eq!(
         confirm_pending_flag(&db, p1).await,
-        1,
-        "the tentative stamp is store state and survives the restart"
+        0,
+        "an above-water send is never stamped tentative"
     );
     assert!(
         store_incarnation(&db).await > pre_restart_incarnation,
@@ -4992,9 +5027,12 @@ async fn surface_ws_below_water_delayed_release_attached_survives_restart_once()
         .expect("subscribe ws2");
     let (replay, _gap) = next_subscribe_result(&mut ws2, DURABLE_ADDR, COMPONENT).await;
     assert_eq!(replay, 1, "the lost row redelivers across the restart");
-    let (body, _hw, confirm) = next_deliver_confirm(&mut ws2).await;
+    let (body, hw, _confirm) = next_deliver_confirm(&mut ws2).await;
     assert_eq!(body, "d");
-    assert_eq!(confirm, vec![s1], "the redelivery re-stamps");
+    assert_eq!(
+        hw, 5,
+        "the redelivery advances to the released row's position"
+    );
     assert_no_deliver(&mut ws2).await;
 }
 
@@ -5003,7 +5041,7 @@ async fn surface_ws_below_water_delayed_release_attached_survives_restart_once()
 /// changes nothing about it, and the next attach drains it exactly once through
 /// the ordinary parked claim.
 #[tokio::test]
-async fn surface_ws_below_water_delayed_release_detached_survives_restart_once() {
+async fn surface_ws_late_release_detached_survives_restart_once() {
     let uuid = Uuid::new_v4();
     let rig = below_water_rig_at(
         uuid,
@@ -5011,10 +5049,11 @@ async fn surface_ws_below_water_delayed_release_detached_survives_restart_once()
         Some(Utc::now() + chrono::Duration::hours(1)),
     )
     .await;
-    let (p1, s1) = (rig.push_id, rig.seq);
+    let s1 = rig.seq;
 
     // No session attached: the release and dispatch pass find nobody.
     release_all_due(&rig.messenger).await;
+    let p1 = claim_id_for(&rig.db, s1).await;
     dispatch_pending(&rig.messenger).await;
     assert_eq!(
         confirm_pending_flag(&rig.db, p1).await,
@@ -5023,7 +5062,8 @@ async fn surface_ws_below_water_delayed_release_detached_survives_restart_once()
     );
 
     // Minted before the restart: the resumed cursor carries the lower incarnation.
-    let pre_restart_cursor = durable_resume(&rig.db, 5).await;
+    // The four unheld rows hold positions 1..4, so the anchor is 4.
+    let pre_restart_cursor = durable_resume_at(&rig.db, uuid, 4, vec![]).await;
     let pre_restart_incarnation = store_incarnation(&rig.db).await;
 
     let BelowWaterRig {
@@ -5046,8 +5086,11 @@ async fn surface_ws_below_water_delayed_release_detached_survives_restart_once()
     assert_eq!(replay, 1, "the released row drains once at the next attach");
     let (body, high_water, confirm) = next_deliver_confirm(&mut ws).await;
     assert_eq!(body, "d");
-    assert_eq!(high_water, 5, "still below the resumed high-water");
-    assert_eq!(confirm, vec![s1]);
+    assert_eq!(
+        high_water, 5,
+        "the released row entered retention above the resumed high-water"
+    );
+    assert!(confirm.is_empty(), "an above-water send carries no ack set");
     assert_no_deliver(&mut ws).await;
 }
 
@@ -5107,7 +5150,10 @@ async fn surface_ws_below_water_fresh_attach_recovers_at_depth_zero() {
         vec![s1],
         "the fresh-attach redelivery is force-stamped"
     );
-    assert_eq!(confirm_pending_flag(&db, p1).await, 1);
+    assert_eq!(
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
+        1
+    );
     assert_no_deliver(&mut ws2).await;
 }
 
@@ -5157,7 +5203,7 @@ async fn surface_ws_below_water_stale_confirm_entry_is_ignored() {
     let (replay, _gap) = next_subscribe_result(&mut ws2, DURABLE_ADDR, COMPONENT).await;
     assert_eq!(replay, 0, "the confirmed row is not redelivered");
     assert_eq!(
-        confirm_pending_flag(&db, p1).await,
+        confirm_pending_flag(&db, p1.expect("the message carries a claim")).await,
         0,
         "the stale entry is inert; the real one still confirms"
     );
@@ -5206,7 +5252,8 @@ async fn surface_ws_durable_and_ephemeral_on_one_session() {
     );
 
     // Interleave a durable live delivery and an ephemeral publish; both arrive,
-    // each with its own Pos kind (order between the two classes is unspecified).
+    // each carrying its own store position (order between the two classes is
+    // unspecified, and one cursor shape serves both, so the body names the class).
     let (_p, seq) = park_durable(&messenger, uuid, "dur", true).await;
     dispatch_pending(&messenger).await;
     publish_eph(&bus, eph, "ephemeral:ticker", "eph");
@@ -5215,18 +5262,13 @@ async fn surface_ws_durable_and_ephemeral_on_one_session() {
     let mut saw_ephemeral = false;
     for _ in 0..2 {
         let (body, state) = next_deliver(&mut ws).await;
-        match state {
-            CursorState::Durable {
-                high_water: got, ..
-            } => {
-                assert_eq!(body, "dur");
-                assert_eq!(got, seq);
+        match body.as_str() {
+            "dur" => {
+                assert_eq!(state.seq, seq as u64);
                 saw_durable = true;
             }
-            CursorState::Ephemeral { .. } => {
-                assert_eq!(body, "eph");
-                saw_ephemeral = true;
-            }
+            "eph" => saw_ephemeral = true,
+            other => panic!("unexpected delivery body {other}"),
         }
     }
     assert!(
@@ -5267,7 +5309,14 @@ async fn surface_ws_durable_floor_denied_retires_without_delivery() {
     // The parked rows were claimed (retired), not left for a later drain.
     let conn = messenger.db().lock().await;
     assert!(
-        brenn_lib::messaging::db::claim_pending_pushes(&conn, &[p1, p2]).is_empty(),
+        brenn_lib::messaging::db::claim_pending_pushes(
+            &conn,
+            &[
+                p1.expect("the message carries a claim"),
+                p2.expect("the message carries a claim")
+            ]
+        )
+        .is_empty(),
         "floor-denied rows are retired (claimed), matching the dispatcher floor"
     );
 }
@@ -5346,6 +5395,7 @@ async fn surface_ws_durable_drain_skips_already_replayed_seq() {
     // session's drain) owning the row, so this session's parked load misses it and
     // it can only reach the wire via the retained window on resume.
     let (p, s) = park_durable(&messenger, uuid, "dup", false).await;
+    let p = p.expect("the message carries a claim");
     {
         let conn = messenger.db().lock().await;
         assert_eq!(
@@ -5363,7 +5413,7 @@ async fn surface_ws_durable_drain_skips_already_replayed_seq() {
     // window re-sends S and records it in this connection's replay_sent.
     ws.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(durable_resume(&db, s - 1).await),
+        Some(durable_resume_at(&db, uuid, s as u64 - 1, vec![]).await),
     ))
     .await
     .expect("subscribe");
@@ -5416,6 +5466,7 @@ async fn surface_ws_durable_live_arm_skips_already_replayed_seq() {
     // session's parked load misses it and it reaches the wire only via the
     // retained window on resume.
     let (p, s) = park_durable(&messenger, uuid, "dup", true).await;
+    let p = p.expect("the message carries a claim");
     {
         let conn = messenger.db().lock().await;
         assert_eq!(
@@ -5433,7 +5484,7 @@ async fn surface_ws_durable_live_arm_skips_already_replayed_seq() {
     // window re-sends S and records it in this connection's replay_sent.
     ws.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(durable_resume(&db, s - 1).await),
+        Some(durable_resume_at(&db, uuid, s as u64 - 1, vec![]).await),
     ))
     .await
     .expect("subscribe");
@@ -5506,7 +5557,7 @@ async fn surface_ws_durable_resubscribe_replay_skips_already_replayed_seq() {
     // is already in replay_sent — an empty replay, no second Deliver.
     ws.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(durable_resume(&db, s - 1).await),
+        Some(durable_resume_at(&db, uuid, s as u64 - 1, vec![]).await),
     ))
     .await
     .expect("re-subscribe");
@@ -5518,34 +5569,40 @@ async fn surface_ws_durable_resubscribe_replay_skips_already_replayed_seq() {
     assert_no_deliver(&mut ws).await;
 }
 
-/// An ephemeral resume token on a durable channel is a class mismatch a correct
-/// client cannot produce — the symmetric case of the durable-resume-on-ephemeral
-/// violation. It is a protocol violation that tears the connection down.
+/// One cursor shape serves both classes, so a cursor minted under some other
+/// channel's numbering domain is no longer a class mismatch the session can
+/// recognize — it is simply an epoch the durable store never minted, which
+/// `replay_from` answers as a fresh attach with an `EpochChanged` gap. The
+/// connection survives.
 #[tokio::test]
-async fn surface_ws_durable_subscribe_ephemeral_resume_is_violation() {
+async fn surface_ws_durable_subscribe_foreign_epoch_resume_gaps() {
     let db = db::init_db_memory();
     let uuid = Uuid::new_v4();
-    let (state, _messenger) = durable_rig(
+    let (state, messenger) = durable_rig(
         &db,
         durable_surface(uuid, Depth::Unbounded, WakeMin::Normal, true, None),
         durable_channel_entry(uuid, Depth::Unbounded),
         fixture_bus(vec![]),
     )
     .await;
+    let (_p, s) = park_durable(&messenger, uuid, "retained", true).await;
     let (token, _) = setup_authenticated_user(&db).await;
     let (base, _sd) = spawn_test_server(state).await;
     let mut ws = open_deskbar(&base, &token).await;
 
     ws.send(subscribe_frame(
         DURABLE_ADDR,
-        Some(cursor::mint_ephemeral(Uuid::new_v4(), 3)),
+        Some(cursor::mint(0, Uuid::new_v4(), 3, vec![])),
     ))
     .await
     .expect("send");
-    assert!(
-        drain_until_closed(&mut ws).await,
-        "ephemeral resume on a durable channel must close the connection"
+    let (replay, gap) = next_subscribe_result(&mut ws, DURABLE_ADDR, COMPONENT).await;
+    assert_eq!(gap, Some(GapReason::EpochChanged));
+    assert_eq!(
+        replay, 1,
+        "a fresh attach replays the whole retained window"
     );
+    assert_durable_deliver_to(&mut ws, COMPONENT, "retained", s).await;
 }
 
 /// A second Subscribe to an already-active durable channel exercises the

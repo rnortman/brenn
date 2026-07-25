@@ -1,21 +1,5 @@
 # TODOs
 
-## `substrate-surface-resume-on-replay-from`
-
-The surface session's durable resume path (`brenn-server/src/routes/surface/session.rs`)
-independently implements the fresh / `id > last_seq` suffix / gap-detection decisions
-against `db::load_channel_messages_after`, duplicating `RetentionStore::replay_from`
-(`brenn-lib/src/messaging/store/`) — which is the intended single resume surface and
-whose typed `ReplayDecision`/`GapReason` contract the store parity tests pin. The
-surface copy has already grown its own gap taxonomy and will keep drifting. Collapse
-it onto `replay_from` once the surface wire shape is settled, so resume semantics have
-one source of truth. Done when the surface resume reads through `replay_from` and the
-duplicated window/gap logic in `session.rs` is gone.
-
-Code site (`TODO(substrate-surface-resume-on-replay-from)`):
-`brenn-server/src/routes/surface/session.rs` (the `match last_seq` fresh/suffix/gap
-block in the fresh-attach/resume replay).
-
 ## `substrate-unsubscribe-publish-race`
 
 `unsubscribe_dynamic` (`brenn-lib/src/messaging/subscribe.rs`) tears down a

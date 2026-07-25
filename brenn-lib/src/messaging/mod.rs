@@ -50,9 +50,8 @@ pub use config::{
 };
 pub use edit::{CancelResult, EditFields, EditResult};
 pub use ephemeral::{
-    EPHEMERAL_BROADCAST_CAPACITY, EphemeralBus, EphemeralDelivery, EphemeralEvent,
-    EphemeralReceiver, EphemeralResume, EphemeralSubscribeError, EphemeralSubscription, GapReason,
-    Replay,
+    EphemeralBus, EphemeralDelivery, EphemeralEvent, EphemeralReceiver, EphemeralResume,
+    EphemeralSubscribeError, EphemeralSubscription, GapReason, Replay,
 };
 pub use identity::{ParticipantId, SubscriberKind};
 pub use ingress::{
@@ -1060,16 +1059,22 @@ pub trait WakeRouter: Send + Sync + 'static {
     ///   the caller like `Ok(false)`).
     ///
     /// `push_id` is the `messaging_pending_pushes.id` of the row being
-    /// delivered and `seq` is its `messaging_messages.id`. The Conversation arm
-    /// ignores both; the Surface arm mints the wire cursor's high-water from
-    /// `seq` and uses `push_id` for the at-most-once DB claim.
+    /// delivered, `message_id` its `messaging_messages.id`, and `retained_seq`
+    /// the message's position in its channel's retention order (`None` only for
+    /// a row whose message holds no such position — an ingress row).
+    /// Implementations that need durable resume state mint the wire cursor's
+    /// high-water from `retained_seq`, name the row by `message_id` when
+    /// writing below-water ack evidence, and use `push_id` for the at-most-once
+    /// DB claim; implementations that do not need resume state may ignore all
+    /// three.
     async fn deliver(
         &self,
         key: &SubscriberEntryKind,
         subscriber: &ParticipantId,
         envelope: &MessageEnvelope,
         push_id: i64,
-        seq: i64,
+        message_id: i64,
+        retained_seq: Option<i64>,
     ) -> Result<bool, String>;
 
     /// Row-less deliver-if-attached context feed for a depth-0 (fold-0) surface
@@ -1078,8 +1083,9 @@ pub trait WakeRouter: Send + Sync + 'static {
     /// so a durable message reaches an attached session only as a live fan-out at
     /// publish time. A session not attached is owed nothing — its retained
     /// context arrives at the next subscribe/resume. `key` is the surface
-    /// subscriber's `SubscriberEntryKind::Surface`; `envelope` and `seq`
-    /// (`messaging_messages.id`) are the just-committed message.
+    /// subscriber's `SubscriberEntryKind::Surface`; `envelope` and
+    /// `retained_seq` (the message's position in its channel's retention order)
+    /// are the just-committed message.
     ///
     /// Default no-op: only the surface router impl fans out. Test doubles that
     /// never host surface sessions inherit the no-op.
@@ -1087,9 +1093,9 @@ pub trait WakeRouter: Send + Sync + 'static {
         &self,
         key: &SubscriberEntryKind,
         envelope: &Arc<MessageEnvelope>,
-        seq: i64,
+        retained_seq: i64,
     ) {
-        let _ = (key, envelope, seq);
+        let _ = (key, envelope, retained_seq);
     }
 
     /// Cheap precheck for the depth-0 context feed: does any currently-attached
@@ -1229,6 +1235,11 @@ pub struct Messenger {
     /// for non-durable channels, exactly as the durable row is for durable ones.
     /// Empty after a restart, by construction.
     nondurable_dynamic_subs: Mutex<HashSet<(Uuid, String)>>,
+    /// `(channel uuid, subscriber)` pairs already reported as stranded by the
+    /// wake walk — owed messages under no registration that could wake them.
+    /// The condition never clears on its own and the walk revisits it every
+    /// pass, so the set holds each pair to a single report.
+    stranded_warned: Mutex<HashSet<(Uuid, String)>>,
     /// Serializes [`Messenger::subscribe_dynamic`] and
     /// [`Messenger::unsubscribe_dynamic`] end to end.
     ///
@@ -1338,6 +1349,39 @@ fn context_from_retained(
         .collect()
 }
 
+/// The channel registration that names `subscriber`, or `None` when the
+/// subscriber holds delivery state on this channel under no registration of it.
+///
+/// Registrations are keyed by subscriber *kind*, so this is a kind comparison,
+/// never an identity-string one. `Conversation` participants match nothing: an
+/// `App(slug)` registration is keyed by app, and no rule maps a conversation
+/// back to the app whose registration it delivers under.
+///
+/// The single resolution point from a store-reported `ParticipantId` to the
+/// channel's registration for it.
+fn registered_subscriber<'a>(
+    entry: &'a ChannelEntry,
+    subscriber: &ParticipantId,
+) -> Option<&'a SubscriberEntry> {
+    let matches_kind = |kind: &SubscriberEntryKind| match (kind, subscriber.kind()) {
+        (SubscriberEntryKind::Wasm(registered), SubscriberKind::Wasm(named)) => {
+            *registered == named
+        }
+        (SubscriberEntryKind::System(registered), SubscriberKind::System(named)) => {
+            *registered == named
+        }
+        (
+            SubscriberEntryKind::Surface { slug, instance },
+            SubscriberKind::Surface {
+                slug: named_slug,
+                instance: named_instance,
+            },
+        ) => *slug == named_slug && *instance == named_instance,
+        _ => false,
+    };
+    entry.subscribers.iter().find(|sub| matches_kind(&sub.kind))
+}
+
 /// The noise level to enact for `subscriber`'s overflow on `entry`, or `None`
 /// when the backend must not enact for it.
 ///
@@ -1366,20 +1410,11 @@ fn overflow_noise_for(
     entry: &ChannelEntry,
     subscriber: &ParticipantId,
 ) -> Option<config::NoiseLevel> {
-    let matches_kind = |kind: &SubscriberEntryKind| match (kind, subscriber.kind()) {
-        (SubscriberEntryKind::Wasm(registered), SubscriberKind::Wasm(named)) => {
-            *registered == named
-        }
-        (SubscriberEntryKind::System(registered), SubscriberKind::System(named)) => {
-            *registered == named
-        }
-        _ => false,
-    };
-    entry
-        .subscribers
-        .iter()
-        .find(|sub| matches_kind(&sub.kind))
-        .map(|sub| sub.noise)
+    let registration = registered_subscriber(entry, subscriber)?;
+    match registration.kind {
+        SubscriberEntryKind::Surface { .. } => None,
+        _ => Some(registration.noise),
+    }
 }
 
 impl Messenger {
@@ -1440,6 +1475,7 @@ impl Messenger {
             ring_stores,
             db_stores: Mutex::new(HashMap::new()),
             nondurable_dynamic_subs: Mutex::new(HashSet::new()),
+            stranded_warned: Mutex::new(HashSet::new()),
             dynamic_subscribe_gate: tokio::sync::Mutex::new(()),
             surface_send_budgets: HashMap::new(),
             send_rate_buckets: Mutex::new(HashMap::new()),
@@ -1676,10 +1712,7 @@ impl Messenger {
     /// # Panics
     ///
     /// If `channel_address` resolves to no channel.
-    pub(crate) fn store_for_address(
-        &self,
-        channel_address: &str,
-    ) -> Arc<dyn store::RetentionStore> {
+    pub fn store_for_address(&self, channel_address: &str) -> Arc<dyn store::RetentionStore> {
         let entry = self.directory.resolve(channel_address).unwrap_or_else(|| {
             panic!(
                 "messaging: store requested for channel {channel_address:?} not in the directory"
@@ -1854,12 +1887,11 @@ impl Messenger {
 
     /// Commit a freshly-minted non-durable envelope into its channel's retention.
     ///
-    /// This is the one place the park / fan-out / append fork lives, so every
-    /// non-durable producer (the publish ladder, the WASM flush, and whatever the
-    /// in/out-port cycle adds) makes the same decision the same way:
-    /// - a future `release` parks the message in the ring's deferred set;
-    /// - otherwise a transportable channel commits-and-fans-out under its fan-out
-    ///   gate, and a confined channel appends straight to its ring.
+    /// This is the one place the park / append fork lives, so every non-durable
+    /// producer (the publish ladder, the WASM flush, and whatever the in/out-port
+    /// cycle adds) makes the same decision the same way: a future `release` parks
+    /// the message in the ring's deferred set, and anything else enters retention
+    /// at once.
     ///
     /// `QuotaExceeded` (deferred set at the channel-wide `retain_depth` cap) is
     /// returned for the caller to render in its own vocabulary; every other outcome
@@ -1877,20 +1909,6 @@ impl Messenger {
         match release {
             Some(release_at) => {
                 self.ring_store_for(entry).park(envelope, release_at)?;
-            }
-            None if entry.capabilities().transportable => {
-                let name = entry
-                    .address
-                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "messaging: transportable non-durable channel {:?} carries no \
-                             ephemeral: prefix",
-                            entry.address
-                        )
-                    });
-                let appended = self.ephemeral_bus.append_and_fan_out(name, envelope);
-                self.enact_overflow_events(entry, &appended.overflow);
             }
             None => {
                 let appended = self.ring_store_for(entry).append(envelope);
@@ -2155,9 +2173,15 @@ impl Messenger {
                     continue;
                 }
             }
-            let capabilities = entry.capabilities();
-            if capabilities.durable {
-                let outcome = store.release_due(now).await;
+            if entry.capabilities().durable {
+                // Who the batch is owed to is decided here, not when it was
+                // parked: a subscriber that attached while a message waited
+                // receives it, one whose subscription went away does not.
+                let targets = {
+                    let conn = self.db.lock().await;
+                    self.resolve_release_targets(&conn, &entry)
+                };
+                let outcome = store.release_due(now, &targets).await;
                 for released in &outcome.released {
                     sweep.released += 1;
                     sweep
@@ -2165,16 +2189,10 @@ impl Messenger {
                         .extend(released.target_records.iter().map(|record| record.0));
                 }
                 self.enact_overflow_events(&entry, &outcome.overflow);
-            } else if capabilities.transportable {
-                let name = entry
-                    .address
-                    .strip_prefix(EPHEMERAL_ADDRESS_PREFIX)
-                    .expect("transportable ring channel must carry the ephemeral: prefix");
-                let batch = self.ephemeral_bus.release_due_and_fan_out(name, now);
-                sweep.released += batch.messages.len();
-                self.enact_overflow_events(&entry, &batch.overflow);
             } else {
-                let outcome = store.release_due(now).await;
+                // A cursor-tracked store owes the released message to every
+                // attached subscriber by construction, so it takes no targets.
+                let outcome = store.release_due(now, &[]).await;
                 sweep.released += outcome.released.len();
                 self.enact_overflow_events(&entry, &outcome.overflow);
             }
@@ -2184,20 +2202,76 @@ impl Messenger {
         sweep
     }
 
-    /// Wake every WASM consumer owed messages on a ring-backed channel.
+    /// Wake every parked-and-woken subscriber currently owed messages, on every
+    /// channel, by asking each channel's own store who is owed.
     ///
-    /// Ring publishes and released deferrals leave no durable pending-push row,
-    /// so the dispatcher calls this each pass as their wake source. Idempotent
-    /// (`Notify` coalesces) and self-limiting (a subscriber stops being owed
-    /// once it drains).
-    pub fn wake_ring_consumers(&self) {
-        for store in self.ring_stores.iter() {
-            for subscriber in store.deliverable_subscribers() {
-                if let SubscriberKind::Wasm(slug) = subscriber.kind() {
+    /// The dispatcher's one wake source for channel-backed work. Only
+    /// [`DeliveryShape::ParkedWake`] subscribers are woken — the wake *is*
+    /// their delivery trigger. Inline-shaped subscribers are passed over: their
+    /// delivery and fallback wake belong to the dispatch scan.
+    ///
+    /// Idempotent (`Notify` coalesces) and self-limiting: a subscriber stops
+    /// being owed once it drains.
+    pub async fn wake_owed_subscribers(&self) {
+        for entry in self.directory.list() {
+            // Skip channels without a ParkedWake subscriber — asking a durable
+            // store costs a DB round trip, and a non-wakeable channel yields
+            // nothing.
+            let wakeable = entry
+                .subscribers
+                .iter()
+                .any(|sub| self.router.delivery_shape(&sub.kind) == DeliveryShape::ParkedWake);
+            if !wakeable {
+                continue;
+            }
+            let store = self.store_for(&entry);
+            for subscriber in store.deliverable_subscribers().await {
+                let Some(registration) = registered_subscriber(&entry, &subscriber) else {
+                    self.warn_stranded_subscriber(&entry, &subscriber);
+                    continue;
+                };
+                if self.router.delivery_shape(&registration.kind) == DeliveryShape::ParkedWake {
                     self.router
-                        .spawn_eager_wake(&SubscriberEntryKind::Wasm(slug), &subscriber);
+                        .spawn_eager_wake(&registration.kind, &subscriber);
                 }
             }
+        }
+    }
+
+    /// Report `subscriber` as owed messages on `entry` under no registration
+    /// that could wake it — at most once per `(channel, subscriber)` pair.
+    ///
+    /// Conversations reach this arm normally and are not reported:
+    /// registrations are keyed by subscriber kind, and an `App(slug)`
+    /// registration never names the conversation that delivers under it.
+    ///
+    /// A `Wasm`/`System` subscriber does name its own registration, so one owed
+    /// without a registration is stranded — nothing will ever take its
+    /// messages. The reachable path is a configuration change: dropping a
+    /// component's input binding leaves its undelivered claims behind, and no
+    /// boot step tears them down. That is an operator-caused, persistent state
+    /// rather than a wiring bug, so it is reported rather than fatal — and
+    /// reported once, because the wake walk revisits it on every dispatcher
+    /// pass and an unbounded repeat would bury the signal it carries.
+    fn warn_stranded_subscriber(&self, entry: &ChannelEntry, subscriber: &ParticipantId) {
+        if !matches!(
+            subscriber.kind(),
+            SubscriberKind::Wasm(_) | SubscriberKind::System(_)
+        ) {
+            return;
+        }
+        let first_report = self
+            .stranded_warned
+            .lock()
+            .expect("messaging: stranded_warned lock poisoned")
+            .insert((entry.uuid, subscriber.as_str().to_string()));
+        if first_report {
+            tracing::warn!(
+                channel = %entry.address,
+                subscriber = %subscriber.as_str(),
+                "owed messages for a parked subscriber with no registration on this channel — \
+                 nothing will wake it (reported once per subscriber per channel)",
+            );
         }
     }
 
@@ -4010,7 +4084,7 @@ mod tests {
             };
             async move {
                 store
-                    .park(msg, now + Duration::seconds(offset), &[])
+                    .park(msg, now + Duration::seconds(offset))
                     .await
                     .expect("under the cap");
             }
@@ -4086,7 +4160,7 @@ mod tests {
             };
             async move {
                 store
-                    .park(msg, now + Duration::seconds(offset), &[])
+                    .park(msg, now + Duration::seconds(offset))
                     .await
                     .expect("under the cap")
                     .message_uuid
@@ -4692,7 +4766,6 @@ mod tests {
                     publish_ts_ns: park_ts,
                 },
                 release_at,
-                &[],
             )
             .await
             .expect("an unbounded channel parks without hitting a cap");
@@ -4751,7 +4824,7 @@ mod tests {
 
         messenger
             .store_for(&channel)
-            .release_due(release_at + chrono::Duration::seconds(1))
+            .release_due(release_at + chrono::Duration::seconds(1), &[])
             .await;
 
         let released_snapshot = messenger
@@ -5073,7 +5146,8 @@ mod tests {
             _subscriber: &ParticipantId,
             _envelope: &MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             unreachable!("ring-backed WASM delivery never routes inline through deliver")
         }
@@ -5094,28 +5168,46 @@ mod tests {
         fn alarm(&self, _channel: &str, _subscriber: &ParticipantId) {}
     }
 
-    /// The dispatcher's ring-wake fires an eager wake for a WASM subscriber owed
-    /// ring messages, and only once it is owed — the wake source ring publishes
-    /// and released deferrals depend on (no durable push row exists for them).
-    #[tokio::test]
-    async fn wake_ring_consumers_wakes_only_owed_wasm_subscribers() {
-        let channel = crate::messaging::testutils::ephemeral_channel_entry("wake-ch", 8);
+    /// Build a `Messenger` over `channels` with a `RecordingWakeRouter`, wiring
+    /// each channel to the store its class calls for.
+    async fn wake_walk_messenger(
+        channels: &[ChannelEntry],
+    ) -> (Arc<Messenger>, Arc<RecordingWakeRouter>) {
+        let db = crate::db::init_db_memory();
+        let (durable, nondurable): (Vec<ChannelEntry>, Vec<ChannelEntry>) = channels
+            .iter()
+            .cloned()
+            .partition(|c| c.capabilities().durable);
+        if !durable.is_empty() {
+            let conn = db.lock().await;
+            db::upsert_channels(&conn, &durable);
+        }
         let router = Arc::new(RecordingWakeRouter::default());
-        let ring_stores = Arc::new(store::RingStores::build(std::slice::from_ref(&channel)));
         let messenger = Messenger::new(
-            crate::db::init_db_memory(),
-            Arc::new(MessagingDirectory::with_entries(vec![channel.clone()])),
+            db,
+            Arc::new(MessagingDirectory::with_entries(channels.to_vec())),
             Arc::from("test"),
             Arc::new(indexmap::IndexMap::new()),
             router.clone() as Arc<dyn WakeRouter>,
             config::MessagingGlobalConfig::default(),
         )
-        .with_ring_stores(ring_stores);
+        .with_ring_stores(Arc::new(store::RingStores::build(&nondurable)));
+        (messenger, router)
+    }
+
+    /// The wake walk fires an eager wake for a WASM subscriber owed ring
+    /// messages, and only once it is owed — the wake source ring publishes and
+    /// released deferrals depend on (no durable push row exists for them).
+    #[tokio::test]
+    async fn wake_owed_subscribers_wakes_only_owed_ring_subscribers() {
+        let mut channel = crate::messaging::testutils::ephemeral_channel_entry("wake-ch", 8);
+        channel.subscribers = vec![crate::messaging::testutils::wasm_subscriber_entry("waker")];
+        let (messenger, router) = wake_walk_messenger(std::slice::from_ref(&channel)).await;
         let wasm_sub = ParticipantId::for_wasm("waker");
         messenger.attach_ring_subscriber(&channel.uuid, &wasm_sub, 4, store::Priming::Head);
 
         // Nothing owed yet → no wake.
-        messenger.wake_ring_consumers();
+        messenger.wake_owed_subscribers().await;
         assert!(router.wakes.lock().unwrap().is_empty());
 
         // A publish leaves the subscriber owed → woken with its Wasm key.
@@ -5124,10 +5216,210 @@ mod tests {
             ChannelScheme::Ephemeral,
             "hi",
         ));
-        messenger.wake_ring_consumers();
+        messenger.wake_owed_subscribers().await;
         assert_eq!(
             *router.wakes.lock().unwrap(),
             vec![SubscriberEntryKind::Wasm("waker".to_string())]
+        );
+    }
+
+    /// One walk covers every class in one pass: a WASM subscriber owed a durable
+    /// claim and one owed a ring message are both woken by the same loop, and
+    /// both stop being woken once their work is settled. The durable half also
+    /// pins that the walk asks the store, not the dispatch scan's predicate —
+    /// nothing here ever loads a dispatchable row.
+    #[tokio::test]
+    async fn wake_owed_subscribers_wakes_both_classes_in_one_walk() {
+        let durable = (*crate::messaging::testutils::wasm_channel_entry(
+            "durable-waker",
+            "durable-wake-ch",
+            Depth::Unbounded,
+            Depth::Unbounded,
+        ))
+        .clone();
+        let mut ring = crate::messaging::testutils::local_channel_entry("dual-ring-ch", 8);
+        ring.subscribers = vec![crate::messaging::testutils::wasm_subscriber_entry(
+            "ring-waker",
+        )];
+        let (messenger, router) = wake_walk_messenger(&[durable.clone(), ring.clone()]).await;
+        let durable_sub = ParticipantId::for_wasm("durable-waker");
+        let ring_sub = ParticipantId::for_wasm("ring-waker");
+        messenger.attach_ring_subscriber(&ring.uuid, &ring_sub, 4, store::Priming::Head);
+
+        // Nothing owed anywhere → no wake.
+        messenger.wake_owed_subscribers().await;
+        assert!(router.wakes.lock().unwrap().is_empty());
+
+        let (push_id, _) = crate::messaging::testutils::insert_wasm_push(
+            &messenger,
+            &durable,
+            &durable_sub,
+            "owed",
+            ChannelScheme::Brenn,
+        )
+        .await;
+        messenger.ring_store_for(&ring).append(ring_envelope(
+            &ring.address,
+            ChannelScheme::Local,
+            "owed",
+        ));
+
+        messenger.wake_owed_subscribers().await;
+        let mut woken = router.wakes.lock().unwrap().clone();
+        woken.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(
+            woken,
+            vec![
+                SubscriberEntryKind::Wasm("durable-waker".to_string()),
+                SubscriberEntryKind::Wasm("ring-waker".to_string()),
+            ],
+            "one pass wakes both classes"
+        );
+
+        {
+            let conn = messenger.db().lock().await;
+            db::mark_pending_pushes_delivered(&conn, &[push_id]);
+        }
+        messenger.ring_store_for(&ring).take(&ring_sub);
+        router.wakes.lock().unwrap().clear();
+        messenger.wake_owed_subscribers().await;
+        assert!(
+            router.wakes.lock().unwrap().is_empty(),
+            "settled work owes nothing, so nothing wakes"
+        );
+    }
+
+    /// Counts `warn` events from the messaging module while it is the calling
+    /// thread's default subscriber.
+    struct MessagingWarnLayer(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for MessagingWarnLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if *meta.level() == tracing::Level::WARN
+                && meta.module_path().is_some_and(|m| m.contains("messaging"))
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Install [`MessagingWarnLayer`] for the rest of the test and return its
+    /// counter plus the guard that restores the previous default on drop.
+    fn capture_messaging_warns() -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber =
+            tracing_subscriber::registry().with(MessagingWarnLayer(Arc::clone(&count)));
+        let guard = tracing::subscriber::set_default(subscriber);
+        (count, guard)
+    }
+
+    /// A WASM subscriber owed claims under no registration is stranded —
+    /// nothing will ever take them — and the walk meets it again every pass, so
+    /// the report is once per `(channel, subscriber)`. An unbounded repeat
+    /// buries the one signal that names the dropped input binding behind it.
+    #[tokio::test]
+    async fn a_stranded_wasm_subscriber_is_reported_once_across_passes() {
+        let channel = (*crate::messaging::testutils::wasm_channel_entry(
+            "waker",
+            "stranded-ch",
+            Depth::Unbounded,
+            Depth::Unbounded,
+        ))
+        .clone();
+        let (messenger, _router) = wake_walk_messenger(std::slice::from_ref(&channel)).await;
+        // Owed to a subscriber this channel no longer names: what dropping a
+        // component's input binding leaves behind.
+        let ghost = ParticipantId::for_wasm("ghost");
+        crate::messaging::testutils::insert_wasm_push(
+            &messenger,
+            &channel,
+            &ghost,
+            "owed",
+            ChannelScheme::Brenn,
+        )
+        .await;
+
+        let (warns, _guard) = capture_messaging_warns();
+        messenger.wake_owed_subscribers().await;
+        messenger.wake_owed_subscribers().await;
+        assert_eq!(
+            warns.load(Ordering::SeqCst),
+            1,
+            "two passes over one stranded claim report it once"
+        );
+    }
+
+    /// A conversation owed claims reaches the same arm on every normal channel —
+    /// registrations are keyed by subscriber kind, and an `App(slug)`
+    /// registration never names the conversation delivering under it. Reporting
+    /// it would emit a warn per participant per pass for an expected condition.
+    #[tokio::test]
+    async fn an_owed_conversation_is_never_reported_as_stranded() {
+        let channel = (*crate::messaging::testutils::wasm_channel_entry(
+            "waker",
+            "conv-owed-ch",
+            Depth::Unbounded,
+            Depth::Unbounded,
+        ))
+        .clone();
+        let (messenger, _router) = wake_walk_messenger(std::slice::from_ref(&channel)).await;
+        crate::messaging::testutils::insert_wasm_push(
+            &messenger,
+            &channel,
+            &ParticipantId::for_conversation(7),
+            "owed",
+            ChannelScheme::Brenn,
+        )
+        .await;
+
+        let (warns, _guard) = capture_messaging_warns();
+        messenger.wake_owed_subscribers().await;
+        assert_eq!(
+            warns.load(Ordering::SeqCst),
+            0,
+            "a conversation under an App registration is expected, not stranded"
+        );
+    }
+
+    /// An inline-delivered subscriber is passed over by the walk — waking it
+    /// here would be a second wake source.
+    #[tokio::test]
+    async fn wake_owed_subscribers_passes_over_inline_subscribers() {
+        let mut channel = crate::messaging::testutils::test_channel_entry("inline-wake-ch", vec![]);
+        channel.subscribers = vec![SubscriberEntry {
+            kind: SubscriberEntryKind::Surface {
+                slug: "board".to_string(),
+                instance: Some("main".to_string()),
+            },
+            push_depth: Depth::Unbounded,
+            retain_depth: Depth::Unbounded,
+            noise: config::NoiseLevel::Silent,
+            wake_min: None,
+        }];
+        let (messenger, router) = wake_walk_messenger(std::slice::from_ref(&channel)).await;
+        let surface_sub = ParticipantId::for_surface_component("board", "main");
+
+        crate::messaging::testutils::insert_wasm_push(
+            &messenger,
+            &channel,
+            &surface_sub,
+            "owed",
+            ChannelScheme::Brenn,
+        )
+        .await;
+        messenger.wake_owed_subscribers().await;
+        assert!(
+            router.wakes.lock().unwrap().is_empty(),
+            "a surface session is delivered to inline, never woken by the walk"
         );
     }
 
@@ -5329,7 +5621,8 @@ mod tests {
             _subscriber: &ParticipantId,
             _envelope: &MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             unreachable!("ring-backed WASM delivery never routes inline through deliver")
         }

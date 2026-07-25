@@ -143,6 +143,18 @@ pub fn wasm_channel_entry(
     })
 }
 
+/// A single WASM-subscriber registration for a `ChannelEntry`: unbounded
+/// depths, `noise = Silent`, no per-subscription `wake_min`.
+pub fn wasm_subscriber_entry(slug: &str) -> SubscriberEntry {
+    SubscriberEntry {
+        kind: SubscriberEntryKind::Wasm(slug.to_string()),
+        push_depth: Depth::Unbounded,
+        retain_depth: Depth::Unbounded,
+        noise: config::NoiseLevel::Silent,
+        wake_min: None,
+    }
+}
+
 /// Build a default `brenn:` `ChannelEntry` with the given subscribers.
 ///
 /// Channel-level depths are `Depth::Unbounded`, `noise = Silent`, `sink = Drop`,

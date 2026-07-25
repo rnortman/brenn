@@ -30,10 +30,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope, Urgency};
-use brenn_queue::{QuotaExceeded, ReplayDecision, Resume, Retained};
+use brenn_queue::{GapReason, QuotaExceeded, ReplayDecision, Resume, Retained};
 
-use crate::messaging::ParticipantId;
 use crate::messaging::config::Depth;
+use crate::messaging::{ParticipantId, WakeMin};
 
 pub use db::DbStore;
 pub(crate) use db::PushRetireParams;
@@ -122,6 +122,28 @@ pub struct DeliveryTarget {
     pub delivery_deadline: Option<DateTime<Utc>>,
 }
 
+/// One subscriber attached to the channel when a release pass runs.
+///
+/// Distinct from [`DeliveryTarget`] because a release batch carries several
+/// messages of different urgencies: the wake decision cannot be resolved before
+/// the store knows which message it is making, so the target carries the
+/// threshold and the store applies it per message.
+#[derive(Debug, Clone)]
+pub struct ReleaseTarget {
+    pub subscriber: ParticipantId,
+    pub app_slug: String,
+    /// `None` — wake on every released message. `Some(min)` — wake only for a
+    /// message whose urgency meets the threshold.
+    pub wake_min: Option<WakeMin>,
+}
+
+impl ReleaseTarget {
+    /// Whether a released message of this urgency wakes the target.
+    pub fn wakes(&self, urgency: Urgency) -> bool {
+        self.wake_min.is_none_or(|min| min.wakes(urgency))
+    }
+}
+
 /// A store-assigned position, ascending within the store's lifetime. Comparable
 /// only against other sequence numbers from the same store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,14 +166,13 @@ pub struct Committed {
 
 /// What a store did with a parked message.
 ///
-/// No sequence number: a parked message holds no position in retention until it
-/// releases, and the position it will get then is not knowable now.
+/// No sequence number and no delivery records: a parked message holds no
+/// position in retention until it releases, and it is owed to nobody until then
+/// — the subscribers attached when the release pass runs are the ones it is
+/// delivered to.
 #[derive(Debug, Clone)]
 pub struct Parked {
     pub message_uuid: Uuid,
-    /// One per [`DeliveryTarget`] passed in, same order. Empty for stores that
-    /// track subscriber positions by cursor rather than by record.
-    pub target_records: Vec<TargetRecord>,
 }
 
 /// Whether a subscriber's delivery state already existed when it attached.
@@ -314,6 +335,34 @@ pub struct StoreReplay {
     pub decision: ReplayDecision,
 }
 
+/// Narrow `replay` to `limit`, keeping the newest messages — the consumer's
+/// window bound applied to a store that answered over a wider one.
+///
+/// Trimming the front of an `Exact` suffix loses messages the cursor was owed,
+/// which is the same condition the retained window itself reports, so the
+/// decision becomes `Gap(BeyondRetained)`. Every other decision keeps its
+/// meaning: a `Fresh` consumer is owed nothing older than its own window, and a
+/// gap stays the gap it already was.
+///
+/// For a store that can push the bound into its own read this is a fallback,
+/// not the mechanism — it exists so a store whose window is already in memory
+/// spends nothing to honor the same contract.
+pub(crate) fn clamp_replay(mut replay: StoreReplay, limit: Depth) -> StoreReplay {
+    let Depth::Bounded(n) = limit else {
+        return replay;
+    };
+    let n = usize::try_from(n).expect("messaging: replay limit out of range");
+    if replay.messages.len() <= n {
+        return replay;
+    }
+    let excess = replay.messages.len() - n;
+    replay.messages.drain(..excess);
+    if let ReplayDecision::Exact = replay.decision {
+        replay.decision = ReplayDecision::Gap(GapReason::BeyondRetained);
+    }
+    replay
+}
+
 /// Where a channel's messages live between publish and delivery.
 ///
 /// One implementation per durability class, chosen once at channel
@@ -455,6 +504,10 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
 
     /// Park a message until `release_at`, invisible to every read until then.
     ///
+    /// Takes no targets: a parked message is owed to nobody, so nothing is
+    /// resolved or recorded per subscriber until release, when the attached set
+    /// is asked again.
+    ///
     /// Rejects at the channel-wide cap rather than evicting the oldest parked
     /// message: silently cancelling scheduled work is worse than refusing to
     /// schedule more. Takes no clock: the cap counts unreleased messages, and
@@ -464,7 +517,6 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
         &self,
         msg: NewMessage,
         release_at: DateTime<Utc>,
-        targets: &[DeliveryTarget],
     ) -> Result<Parked, QuotaExceeded>;
 
     /// The most recent retained messages, oldest first, capped by `limit` — the
@@ -491,12 +543,18 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     /// client and is reported as its own gap reason so a transport can escalate
     /// it.
     ///
+    /// `limit` is the consumer's own window cap, narrowing the channel's
+    /// retention bound for this answer: the store returns at most that many
+    /// messages, keeping the newest. Truncating a cursor's owed suffix is a
+    /// loss like any other, so an `Exact` that does not fit `limit` becomes
+    /// `Gap(BeyondRetained)`.
+    ///
     /// Serves resume-style consumers that own their cursor; backend push
     /// consumers advance by taking their window instead. Both stores answer over
     /// a dense per-channel sequence assigned in retention order, so a
     /// late-released message sorts newest on either — the ring by construction,
     /// the durable store by assigning its sequence at release.
-    async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay;
+    async fn replay_from(&self, cursor: Option<ResumeCursor>, limit: Depth) -> StoreReplay;
 
     /// When this channel's next unreleased message comes due, or `None` when
     /// nothing is parked.
@@ -510,9 +568,15 @@ pub trait RetentionStore: Send + Sync + std::fmt::Debug {
     async fn next_release(&self) -> Option<DateTime<Utc>>;
 
     /// Move every message due at or before `now` into retention, in release
-    /// order. Every due message is reported, including one that was parked with
-    /// no delivery targets, along with any overflow the batch caused.
-    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome;
+    /// order, delivering it to `targets` — the subscribers attached now. Every
+    /// due message is reported, including one released to no target at all,
+    /// along with any overflow the batch caused.
+    ///
+    /// Targeting happens here rather than at park time, so a subscriber that
+    /// attached while the message was parked receives it and one that left does
+    /// not. Stores whose subscribers carry their own cursor ignore the list:
+    /// their attached set is already the target set.
+    async fn release_due(&self, now: DateTime<Utc>, targets: &[ReleaseTarget]) -> ReleaseOutcome;
 
     /// One sender's parked messages on this channel, soonest release first.
     async fn deferred_for_sender(&self, sender: &str, now: DateTime<Utc>) -> Vec<DeferredMessage>;

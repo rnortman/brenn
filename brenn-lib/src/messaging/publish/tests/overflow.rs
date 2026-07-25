@@ -185,7 +185,9 @@ async fn publish_and_release_paths_enforce_one_push_depth_bound() {
         "a full-but-not-over window drops nothing"
     );
 
-    // A parked claim already due, released through the dispatcher path.
+    // A parked message already due, released through the dispatcher path. It
+    // holds no claim: the release mints one for the subscriber attached then,
+    // which is the claim that lands in the window.
     let channel_uuid = m
         .directory
         .resolve(&channel_addr)
@@ -206,13 +208,7 @@ async fn publish_and_release_paths_enforce_one_push_depth_bound() {
             None,
             Some(release_at),
             utc_to_ns(Utc::now()),
-            &[PendingPushInsert {
-                target_subscriber: subscriber.clone(),
-                target_app_slug: "pa-alice".to_string(),
-                eager_wake: false,
-                release_after: Some(release_at),
-                delivery_deadline: None,
-            }],
+            &[],
         );
     }
 
@@ -404,11 +400,12 @@ async fn push_overflow_fatal_panics_unreachable_backstop() {
     }
 }
 
-/// A push row for a future deliver_after must not be retired by push-overflow
-/// (design §3 in-flight exclusion). With push_depth=1 and one parked row already
-/// present, a second immediate publish must not touch the parked row.
+/// A parked message cannot be retired by push-overflow, because it holds no
+/// claim to retire: claims are minted at release, for the subscribers attached
+/// then. With push_depth=1 the immediate publish that follows a park therefore
+/// overflows nothing.
 #[tokio::test]
-async fn deliver_after_parked_row_not_retired_on_push_overflow() {
+async fn a_parked_message_holds_no_claim_to_retire_on_push_overflow() {
     let push_depth = 1u64;
     let (m, channel_addr, _router) = build_bounded_messenger(push_depth, NoiseLevel::Silent).await;
 
@@ -426,11 +423,14 @@ async fn deliver_after_parked_row_not_retired_on_push_overflow() {
             None,
         )
         .await;
-    // One push row exists, parked (release_after set).
-    assert_eq!(count_bus_push_rows(&m, 2).await, 1, "parked row must exist");
+    assert_eq!(
+        count_bus_push_rows(&m, 2).await,
+        0,
+        "a parked message is owed to nobody, so it holds no claim"
+    );
 
-    // Second publish: immediate → new row. push_depth=1, but the parked row
-    // is in-flight and must not be retired; total rows = 2.
+    // Second publish: immediate → one claim. push_depth=1 and there is no
+    // parked claim competing for the window, so nothing is retired.
     let _ = m
         .publish(
             crate::messaging::PublishOrigin::Conversation { id: 1 },
@@ -445,8 +445,19 @@ async fn deliver_after_parked_row_not_retired_on_push_overflow() {
         .await;
     assert_eq!(
         count_bus_push_rows(&m, 2).await,
+        1,
+        "the immediate publish's claim is the only one, and nothing is retired"
+    );
+
+    // The parked message's claim is minted at release, past the window the
+    // immediate publish filled — the release pass, not the park, is where it
+    // competes for push depth.
+    m.release_due_messages(future_da + chrono::Duration::seconds(1))
+        .await;
+    assert_eq!(
+        count_bus_push_rows(&m, 2).await,
         2,
-        "parked in-flight row must not be retired by push-overflow (design §3)"
+        "release mints the parked message's claim"
     );
 }
 

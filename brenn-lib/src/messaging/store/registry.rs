@@ -52,6 +52,15 @@ impl RingStores {
     /// its configuration promised otherwise. Also if two entries name the same
     /// channel.
     pub fn build(entries: &[ChannelEntry]) -> Self {
+        Self::build_with_fan_out_capacity(entries, super::ring::RING_FAN_OUT_CAPACITY)
+    }
+
+    /// The same registry with a chosen live-fan-out ring size on every store.
+    ///
+    /// Production always takes the default; a test that wants to overrun a
+    /// consumer's fan-out ring builds a small one here rather than committing
+    /// hundreds of messages.
+    pub fn build_with_fan_out_capacity(entries: &[ChannelEntry], fan_out_capacity: u32) -> Self {
         let epoch = Uuid::new_v4();
         let mut by_uuid = HashMap::with_capacity(entries.len());
         let mut by_address = HashMap::with_capacity(entries.len());
@@ -61,11 +70,12 @@ impl RingStores {
                 "messaging stores: channel {:?} is durable and must not be ring-backed",
                 entry.address,
             );
-            let store = Arc::new(RingStore::with_epoch(
+            let store = Arc::new(RingStore::with_fan_out_capacity(
                 entry.uuid,
                 entry.address.clone(),
                 entry.resolved_channel.retain_depth,
                 epoch,
+                fan_out_capacity,
             ));
             let displaced = by_uuid.insert(entry.uuid, store);
             assert!(

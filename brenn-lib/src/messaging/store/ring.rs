@@ -1,9 +1,11 @@
 //! `RingStore` — the in-memory retention store for non-durable channels.
 //!
-//! One store per `ephemeral:` or `local:` channel. It owns three things, all of
+//! One store per `ephemeral:` or `local:` channel. It owns four things, all of
 //! them `brenn-queue` mechanics wrapped in the backend's identity and locking:
-//! a bounded drop-oldest retained ring, one cursor per attached subscriber, and
-//! a release-time-ordered set of parked messages.
+//! a bounded drop-oldest retained ring, one cursor per attached subscriber, a
+//! release-time-ordered set of parked messages, and — on a transportable
+//! channel — a broadcast fan-out to consumers that read the channel as a live
+//! stream rather than from a cursor.
 //!
 //! The store holds no policy. Whether a subscriber's fresh cursor is primed
 //! with the retained tail, whether a publish is allowed at all, and what a
@@ -16,16 +18,19 @@
 //! how to read.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use tokio::sync::broadcast;
+use tracing::debug;
 use uuid::Uuid;
 
 use brenn_envelope::{ChannelCapabilities, ChannelScheme, MessageEnvelope};
 use brenn_queue::{
-    Deferred, DeferredId, DeferredSet, NoSuchDeferred, QuotaExceeded, Replay, Resume, RetainedRing,
-    SubscriberCursor, Take,
+    Deferred, DeferredId, DeferredSet, NoSuchDeferred, QuotaExceeded, Replay, ReplayDecision,
+    Resume, RetainedRing, SubscriberCursor, Take,
 };
 
 use crate::messaging::ParticipantId;
@@ -33,9 +38,9 @@ use crate::messaging::config::Depth;
 use crate::messaging::db::ns_to_utc;
 use crate::messaging::store::{
     AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget,
-    DropTally, MessageSeq, NewMessage, OverflowEvent, Parked, Priming, ReleaseOutcome, Released,
-    ResumeCursor, RetentionStore, StoreReplay, TakenMessage, TakenWindow, instant_of,
-    release_time_of,
+    DropTally, MessageSeq, NewMessage, OverflowEvent, Parked, Priming, ReleaseOutcome,
+    ReleaseTarget, Released, ResumeCursor, RetentionStore, StoreReplay, TakenMessage, TakenWindow,
+    instant_of, release_time_of,
 };
 
 /// Maximum retained-ring depth accepted at construction.
@@ -45,6 +50,14 @@ use crate::messaging::store::{
 /// independently. Worst-case live retention at the cap is
 /// `depth × max_body_bytes` per channel.
 pub const MAX_RING_RETAIN_DEPTH: u64 = 4_096;
+
+/// Per-channel live fan-out capacity.
+///
+/// `tokio::sync::broadcast::channel` pre-allocates its ring, so this is an
+/// allocation: ≈ `capacity × size_of::<slot>` per transportable channel. It
+/// bounds how far a slow live consumer may lag before it is charged a typed
+/// gap; it is not an operator knob.
+pub const RING_FAN_OUT_CAPACITY: u32 = 256;
 
 /// A message that has entered retention, with the sequence number the ring
 /// assigned it.
@@ -70,6 +83,17 @@ pub struct Appended {
 pub struct ReleasedBatch {
     pub messages: Vec<RetainedMessage>,
     pub overflow: Vec<OverflowEvent>,
+}
+
+/// A live consumer's attach point: what it is owed from the retained window,
+/// why (the replay decision), and the stream of everything committed after.
+///
+/// The split between the two halves is exact — a message is either entirely in
+/// `replay` or entirely on `receiver`, never both and never neither.
+pub struct LiveAttach {
+    pub replay: Vec<Arc<RetainedMessage>>,
+    pub decision: ReplayDecision,
+    pub receiver: broadcast::Receiver<Arc<RetainedMessage>>,
 }
 
 /// Per-channel mutable state. One lock covers all three structures, so seq
@@ -143,6 +167,20 @@ pub struct RingStore {
     /// substrate's enactment point. The raw per-subscriber drop total lives on
     /// the cursor, which is where the drop is accounted.
     metered: DropTally,
+    /// Live fan-out to consumers that read this channel as a stream. `None` on
+    /// a confined channel: it never leaves the process, so no receiver is ever
+    /// issued for it and none can be.
+    live: Option<broadcast::Sender<Arc<RetainedMessage>>>,
+    /// Held across a message's entry into retention and its fan-out, and across
+    /// a live attach's `subscribe()` + replay.
+    ///
+    /// The state lock cannot cover the broadcast handle, and the attach
+    /// boundary needs both under one critical section: with this gate a message
+    /// is either entirely in an attaching consumer's replay or entirely on its
+    /// receiver — never lost, never delivered twice.
+    fan_out_gate: Mutex<()>,
+    /// Messages that entered retention on this channel, appended or released.
+    publishes: AtomicU64,
     state: Mutex<RingState>,
 }
 
@@ -168,6 +206,28 @@ impl RingStore {
         retain_depth: Depth,
         epoch: Uuid,
     ) -> Self {
+        Self::with_fan_out_capacity(
+            channel_uuid,
+            address,
+            retain_depth,
+            epoch,
+            RING_FAN_OUT_CAPACITY,
+        )
+    }
+
+    /// The same store with a chosen live-fan-out ring size.
+    ///
+    /// The size is not an operator knob — production always takes
+    /// [`RING_FAN_OUT_CAPACITY`]. It is settable so that a test of
+    /// lag-and-drop behaviour can overrun a small ring instead of committing
+    /// hundreds of messages to overrun the real one.
+    pub fn with_fan_out_capacity(
+        channel_uuid: Uuid,
+        address: impl Into<String>,
+        retain_depth: Depth,
+        epoch: Uuid,
+        fan_out_capacity: u32,
+    ) -> Self {
         let address = address.into();
         // A ring-backed durable channel would be a mis-wiring that loses data on
         // restart, so it is rejected here rather than at the first read.
@@ -192,12 +252,22 @@ impl RingStore {
              {MAX_RING_RETAIN_DEPTH}"
         );
 
+        // The initial receiver is dropped: a commit with no live consumer
+        // attached is contract-conformant (the message is retained for a later
+        // attach), so `send` erroring on no-receivers is expected and ignored.
+        let live = capabilities
+            .transportable
+            .then(|| broadcast::channel(fan_out_capacity as usize).0);
+
         Self {
             epoch,
             channel_uuid,
             address,
             capabilities,
             metered: DropTally::default(),
+            live,
+            fan_out_gate: Mutex::new(()),
+            publishes: AtomicU64::new(0),
             state: Mutex::new(RingState {
                 ring: RetainedRing::new(epoch, depth),
                 deferred: DeferredSet::new(Some(depth)),
@@ -229,13 +299,81 @@ impl RingStore {
             .unwrap_or_else(|_| panic!("messaging store: {} state lock poisoned", self.address))
     }
 
+    fn fan_out_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.fan_out_gate
+            .lock()
+            .unwrap_or_else(|_| panic!("messaging store: {} fan-out gate poisoned", self.address))
+    }
+
+    /// Count, log, and fan out a message that just entered retention. The
+    /// caller holds the fan-out gate, so an attach cannot split the boundary.
+    fn announce(&self, retained: &RetainedMessage) {
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        debug!(
+            channel = %self.address,
+            sender = %retained.envelope.sender,
+            seq = retained.seq,
+            message_id = %retained.envelope.message_id,
+            "ring retention entry"
+        );
+        if let Some(tx) = &self.live {
+            // `send` errs exactly when no receiver is attached, which is
+            // contract-conformant: the message is retained, so a later attach
+            // still sees it in its replay.
+            let _ = tx.send(Arc::new(retained.clone()));
+        }
+    }
+
+    /// Messages that have entered this channel's retention — appended
+    /// immediately, or released from the deferred set. A parked message is not
+    /// counted until it releases, which is when it becomes observable.
+    pub fn publish_count(&self) -> u64 {
+        self.publishes.load(Ordering::Relaxed)
+    }
+
+    /// Attach a live consumer: the retained window it is owed at `resume`, the
+    /// decision explaining that window, and the stream of everything committed
+    /// after the attach.
+    ///
+    /// # Panics
+    ///
+    /// If the channel is confined. A `local:` channel never crosses the process
+    /// boundary, so the handle a serializer would need is never issued — asking
+    /// for one is a wiring bug.
+    pub fn subscribe_live(&self, resume: Option<Resume<Uuid>>) -> LiveAttach {
+        let tx = self.live.as_ref().unwrap_or_else(|| {
+            panic!(
+                "messaging store: {} is confined and issues no live receiver",
+                self.address
+            )
+        });
+        let _gate = self.fan_out_gate();
+        let receiver = tx.subscribe();
+        let replay = self.replay(resume);
+        LiveAttach {
+            replay: replay
+                .messages
+                .into_iter()
+                .map(|m| {
+                    Arc::new(RetainedMessage {
+                        seq: m.seq,
+                        envelope: m.message,
+                    })
+                })
+                .collect(),
+            decision: replay.decision,
+            receiver,
+        }
+    }
+
     // ── Retention ─────────────────────────────────────────────────────────
 
-    /// Commit a message into retention and return it with the sequence number
-    /// the ring assigned, plus the overflow the append caused.
+    /// Commit a message into retention, fan it out to attached live consumers,
+    /// and return it with the sequence number the ring assigned plus the
+    /// overflow the append caused.
     ///
-    /// The returned `Arc` is the retained one, so a caller that also fans the
-    /// message out live shares the store's allocation instead of copying it.
+    /// The returned `Arc` is the retained one, so a caller that reads the
+    /// message back shares the store's allocation instead of copying it.
     ///
     /// Evicting the oldest retained entries retires the delivery obligations of
     /// every subscriber still owed them, and each such subscriber is charged
@@ -243,13 +381,13 @@ impl RingStore {
     /// store holds no policy about what they are worth.
     pub fn append(&self, envelope: MessageEnvelope) -> Appended {
         let envelope = Arc::new(envelope);
+        let _gate = self.fan_out_gate();
         let (seq, overflow) = self
             .state()
             .append_charging_evictions(Arc::clone(&envelope));
-        Appended {
-            retained: RetainedMessage { seq, envelope },
-            overflow,
-        }
+        let retained = RetainedMessage { seq, envelope };
+        self.announce(&retained);
+        Appended { retained, overflow }
     }
 
     /// The most recent `n` retained messages, oldest first — the channel's
@@ -426,9 +564,14 @@ impl RingStore {
     }
 
     /// Release every message due at or before `now` into retention, in release
-    /// order, and return them with the sequence numbers they were assigned plus
-    /// the overflow the batch caused.
+    /// order, fan each out to attached live consumers, and return them with the
+    /// sequence numbers they were assigned plus the overflow the batch caused.
+    ///
+    /// Release and fan-out run under the same gate an append holds, so an
+    /// attaching consumer sees each released message either entirely in its
+    /// replay or entirely on its receiver.
     pub fn release_due(&self, now: DateTime<Utc>) -> ReleasedBatch {
+        let _gate = self.fan_out_gate();
         let mut state = self.state();
         let due = state.deferred.release_due(release_time_of(now));
         let mut messages = Vec::with_capacity(due.len());
@@ -438,6 +581,10 @@ impl RingStore {
             let (seq, evicted) = state.append_charging_evictions(entry.message);
             messages.push(RetainedMessage { seq, envelope });
             merge_overflow(&mut overflow, evicted);
+        }
+        drop(state);
+        for retained in &messages {
+            self.announce(retained);
         }
         ReleasedBatch { messages, overflow }
     }
@@ -723,14 +870,10 @@ impl RetentionStore for RingStore {
         &self,
         msg: NewMessage,
         release_at: DateTime<Utc>,
-        _targets: &[DeliveryTarget],
     ) -> Result<Parked, QuotaExceeded> {
         let envelope = self.envelope_of(msg);
         let message_uuid = RingStore::park(self, envelope, release_at)?;
-        Ok(Parked {
-            message_uuid,
-            target_records: vec![],
-        })
+        Ok(Parked { message_uuid })
     }
 
     async fn retained_tail(&self, limit: Depth) -> Vec<Arc<MessageEnvelope>> {
@@ -744,20 +887,25 @@ impl RetentionStore for RingStore {
             .collect()
     }
 
-    async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay {
+    async fn replay_from(&self, cursor: Option<ResumeCursor>, limit: Depth) -> StoreReplay {
         let replay = self.replay(cursor);
-        StoreReplay {
-            epoch: self.epoch,
-            messages: replay.messages,
-            decision: replay.decision,
-        }
+        super::clamp_replay(
+            StoreReplay {
+                epoch: self.epoch,
+                messages: replay.messages,
+                decision: replay.decision,
+            },
+            limit,
+        )
     }
 
     async fn next_release(&self) -> Option<DateTime<Utc>> {
         RingStore::next_release(self)
     }
 
-    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome {
+    /// Ignores `targets`: every attached cursor is owed the released message the
+    /// moment it enters the ring, so the attached set is already the target set.
+    async fn release_due(&self, now: DateTime<Utc>, _targets: &[ReleaseTarget]) -> ReleaseOutcome {
         let batch = RingStore::release_due(self, now);
         ReleaseOutcome {
             released: batch
@@ -936,6 +1084,92 @@ mod tests {
             .collect();
         assert_eq!(tail, vec!["b", "c"]);
         assert_eq!(s.newest_seq(), 3);
+    }
+
+    // ── Live fan-out ──────────────────────────────────────────────────────
+
+    fn confined_store(retain_depth: u64) -> RingStore {
+        RingStore::new(Uuid::new_v4(), "local:room", Depth::Bounded(retain_depth))
+    }
+
+    /// Everything that enters retention reaches an attached live consumer, in
+    /// retention order, whether it was appended directly or released from the
+    /// deferred set.
+    #[tokio::test]
+    async fn a_live_consumer_receives_appends_and_releases_in_order() {
+        let s = store(8);
+        let mut receiver = s.subscribe_live(None).receiver;
+
+        s.append(envelope("alice", "now"));
+        s.park(envelope("alice", "later"), at(60_000))
+            .expect("park");
+        // Parked is not retained, so nothing is fanned out for it yet.
+        s.release_due(at(30_000));
+        s.release_due(at(90_000));
+
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            bodies.push(
+                receiver
+                    .recv()
+                    .await
+                    .expect("delivery")
+                    .envelope
+                    .body
+                    .clone(),
+            );
+        }
+        assert_eq!(bodies, vec!["now", "later"]);
+    }
+
+    /// The retained window and the live stream partition the channel: an attach
+    /// hands over what is already retained and streams only what comes after.
+    #[tokio::test]
+    async fn an_attach_replays_the_window_and_streams_the_rest() {
+        let s = store(8);
+        publish(&s, "alice", &["a", "b"]);
+
+        let attach = s.subscribe_live(None);
+        let replayed: Vec<u64> = attach.replay.iter().map(|m| m.seq).collect();
+        assert_eq!(replayed, vec![1, 2]);
+        assert_eq!(attach.decision, ReplayDecision::Fresh);
+
+        let mut receiver = attach.receiver;
+        s.append(envelope("alice", "c"));
+        assert_eq!(receiver.recv().await.expect("delivery").seq, 3);
+    }
+
+    /// Every entry into retention is counted where it becomes observable: a
+    /// parked message counts at release, not at park.
+    #[test]
+    fn publish_count_counts_retention_entries() {
+        let s = store(8);
+        assert_eq!(s.publish_count(), 0);
+        s.append(envelope("alice", "a"));
+        s.park(envelope("alice", "later"), at(60_000))
+            .expect("park");
+        assert_eq!(s.publish_count(), 1);
+        s.release_due(at(90_000));
+        assert_eq!(s.publish_count(), 2);
+    }
+
+    /// A confined channel never leaves the process, so the handle a serializer
+    /// would need is never issued — asking for one is a wiring bug, not a
+    /// tolerable no-op.
+    #[test]
+    #[should_panic(expected = "is confined and issues no live receiver")]
+    fn a_confined_store_issues_no_live_receiver() {
+        confined_store(4).subscribe_live(None);
+    }
+
+    /// A confined channel still retains and still serves its cursor consumers —
+    /// only the live stream is absent.
+    #[test]
+    fn a_confined_store_retains_without_a_fan_out() {
+        let s = confined_store(4);
+        assert_eq!(s.append(envelope("alice", "a")).retained.seq, 1);
+        assert_eq!(s.retained_tail(10).len(), 1);
+        assert_eq!(s.publish_count(), 1);
     }
 
     // ── Subscribers ───────────────────────────────────────────────────────

@@ -110,6 +110,16 @@ pub fn insert_message_with_pushes_in_tx(
     let dd = delivery_deadline.map(format_ts_for_db);
     let da = deliver_after.map(format_ts_for_db);
 
+    // A parked row holds no retention position, and every read that serves an
+    // owed claim needs one. A claim written against it must therefore be held
+    // (`release_after` set) rather than immediately deliverable: an owed,
+    // unparked claim on a positionless message is a row no consumer can be
+    // served, and the reads that meet it panic.
+    assert!(
+        deliver_after.is_none() || pending_pushes.iter().all(|p| p.release_after.is_some()),
+        "messaging: deliverable push claims written for a parked message on channel \
+         {channel_uuid}"
+    );
     let retained_seq = match deliver_after {
         None => Some(allocate_retained_seq(tx, channel_uuid)),
         Some(_) => None,
@@ -938,10 +948,10 @@ pub fn load_confirm_pending_pushes(
     conn: &Connection,
     subscriber: &ParticipantId,
     channel_uuid: Uuid,
-) -> Vec<(i64, i64)> {
+) -> Vec<TentativePushRow> {
     let mut stmt = conn
         .prepare(
-            "SELECT pp.id, pp.message_id
+            "SELECT pp.id, pp.message_id, m.retained_seq
              FROM messaging_pending_pushes pp
              JOIN messaging_messages m ON pp.message_id = m.id
              WHERE pp.target_subscriber = ?1
@@ -952,11 +962,30 @@ pub fn load_confirm_pending_pushes(
     let rows = stmt
         .query_map(
             rusqlite::params![subscriber.as_str(), channel_uuid.as_bytes().to_vec()],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                Ok(TentativePushRow {
+                    push_id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    retained_seq: row.get(2)?,
+                })
+            },
         )
         .expect("query load_confirm_pending_pushes");
     rows.map(|r| r.expect("read confirm-pending push"))
         .collect()
+}
+
+/// One tentative (delivered, unconfirmed) push row, as
+/// [`load_confirm_pending_pushes`] hands it over.
+///
+/// `retained_seq` is `None` only for a row whose message left retention order —
+/// impossible for a delivered bus row. Callers may treat an absent position as
+/// unresumable rather than matching it against a cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TentativePushRow {
+    pub push_id: i64,
+    pub message_id: i64,
+    pub retained_seq: Option<i64>,
 }
 
 /// Confirm tentative push rows: clear `confirm_pending` back to 0, leaving them
@@ -989,7 +1018,7 @@ pub fn unclaim_confirm_pending_pushes(conn: &Connection, push_ids: &[i64]) {
 /// `load_pending_pushes_for_drain`: same predicate
 /// (`delivered_at IS NULL AND release_after IS NULL`) and ordering, plus a
 /// `m.channel_uuid = ?` filter, bus rows only (inner join on
-/// `messaging_channels`). Returns `(push_id, message_id, envelope)` triples.
+/// `messaging_channels`).
 ///
 /// Ingress rows never reach this path (surfaces bind only `brenn:`/`ephemeral:`
 /// channels, and ingress rows carry no such channel); a stray ingress row would
@@ -999,7 +1028,7 @@ pub fn load_pending_pushes_for_channel(
     conn: &Connection,
     subscriber: &ParticipantId,
     channel_uuid: Uuid,
-) -> Vec<(i64, i64, MessageEnvelope)> {
+) -> Vec<ChannelPushRow> {
     // Cached: one call per input port on every WASM drain step.
     let mut stmt = conn
         .prepare_cached(
@@ -1008,7 +1037,7 @@ pub fn load_pending_pushes_for_channel(
                     m.urgency AS msg_urgency,
                     m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
                     c.address, rc.address, m.envelope_type, pp.message_id,
-                    pp.target_app_slug
+                    pp.target_app_slug, m.retained_seq
              FROM messaging_pending_pushes pp
              JOIN messaging_messages m ON pp.message_id = m.id
              JOIN messaging_channels c ON c.uuid = m.channel_uuid
@@ -1036,9 +1065,39 @@ pub fn load_pending_pushes_for_channel(
                 row.push_id
             ),
         };
-        (row.push_id, row.message_id, envelope)
+        let retained_seq = row.retained_seq.unwrap_or_else(|| {
+            panic!(
+                "messaging: push {} is owed and unparked but its message {} holds no \
+                 retention position",
+                row.push_id, row.message_id
+            )
+        });
+        ChannelPushRow {
+            push_id: row.push_id,
+            message_id: row.message_id,
+            retained_seq,
+            envelope,
+        }
     })
     .collect()
+}
+
+/// One owed, deliverable push row on one channel, as
+/// [`load_pending_pushes_for_channel`] hands it over: the claim to settle, the
+/// message's identity, its position in the channel's retention order, and the
+/// payload. Two of the three ids are `i64`, so they travel named rather than
+/// positionally.
+#[derive(Debug, Clone)]
+pub struct ChannelPushRow {
+    /// `messaging_pending_pushes.id` — the claim.
+    pub push_id: i64,
+    /// `messaging_messages.id` — the message's identity, which the below-water
+    /// ack evidence is written against.
+    pub message_id: i64,
+    /// `messaging_messages.retained_seq` — the message's position in this
+    /// channel's retention order, which a resume cursor names.
+    pub retained_seq: i64,
+    pub envelope: MessageEnvelope,
 }
 
 /// Owed, deliverable pending-push rows held for `subscriber` on channels other
@@ -1153,64 +1212,6 @@ pub fn channel_has_deliverable_for(
     )
     .expect("query channel_has_deliverable_for")
         != 0
-}
-
-/// Load the newest `clamp` messages of `channel_uuid` with `m.id > after_id`,
-/// returned in `m.id ASC` order as `(message_id, envelope)` pairs. Used for the
-/// `Resume::Durable` retained re-send: it reads `messaging_messages` directly
-/// (not pending-push rows), so it serves messages whose push rows were already
-/// delivered or GC-retired. `clamp` is the resolved `retain_depth` window;
-/// `Depth::Unbounded` imposes no window.
-///
-/// The window is taken as the newest `clamp` rows (`ORDER BY m.id DESC LIMIT`)
-/// and then reversed to ascending for in-order delivery — the same
-/// newest-window-then-emit shape as `MessageQuery`.
-///
-/// Messages with a future `deliver_after` are excluded: the parked loader honours
-/// the same hold (via `pp.release_after`), and re-sending an unreleased message
-/// from the retained window would deliver it before its scheduled release time.
-/// Such rows arrive live through the normal path when the release fires.
-pub fn load_channel_messages_after(
-    conn: &Connection,
-    channel_uuid: Uuid,
-    after_id: i64,
-    clamp: crate::messaging::config::Depth,
-) -> Vec<(i64, MessageEnvelope)> {
-    // Column layout matches query::row_to_envelope (0-12); m.id is column 13.
-    let limit: i64 = match clamp {
-        crate::messaging::config::Depth::Unbounded => -1, // SQLite: no limit
-        crate::messaging::config::Depth::Bounded(n) => n as i64,
-    };
-    let now = format_ts_for_db(Utc::now());
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency,
-                    m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
-                    c.address, rc.address, m.envelope_type, m.id
-             FROM messaging_messages m
-             JOIN messaging_channels c ON c.uuid = m.channel_uuid
-             LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
-             WHERE m.channel_uuid = ?1 AND m.id > ?2
-               AND (m.deliver_after IS NULL OR m.deliver_after <= ?4)
-             ORDER BY m.id DESC LIMIT ?3",
-        )
-        .expect("prepare load_channel_messages_after");
-    let rows = stmt
-        .query_map(
-            rusqlite::params![channel_uuid.as_bytes().to_vec(), after_id, limit, now],
-            |row| {
-                let envelope = crate::messaging::query::row_to_envelope(row)?;
-                let id: i64 = row.get(13)?;
-                Ok((id, envelope))
-            },
-        )
-        .expect("query load_channel_messages_after");
-    let mut out: Vec<(i64, MessageEnvelope)> = rows
-        .map(|r| r.expect("read channel message after"))
-        .collect();
-    // Query returned newest-first; deliver oldest-first.
-    out.reverse();
-    out
 }
 
 /// The retained suffix strictly after retention sequence `after_seq`, oldest
@@ -1348,32 +1349,6 @@ pub fn load_channel_retained_tail(
     .collect()
 }
 
-/// Smallest `messaging_messages.id` still retained for `channel_uuid`, or `None`
-/// when the channel holds no messages. GC evicts oldest-first, so this is the
-/// oldest surviving message; the durable-resume gap rule compares a client's
-/// `last_seq` against it to decide whether replay can reach back that far.
-pub fn channel_min_message_id(conn: &Connection, channel_uuid: Uuid) -> Option<i64> {
-    conn.query_row(
-        "SELECT MIN(id) FROM messaging_messages WHERE channel_uuid = ?1",
-        rusqlite::params![channel_uuid.as_bytes().to_vec()],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .expect("messaging: query channel_min_message_id")
-}
-
-/// The current maximum `messaging_messages.id` on a channel, or `None` when the
-/// channel holds no rows. A durable resume cursor whose high-water exceeds this
-/// proves the rowid space regressed under the cursor — a store restored from
-/// backup and reconnected before new rows re-climbed the id space.
-pub fn channel_max_message_id(conn: &Connection, channel_uuid: Uuid) -> Option<i64> {
-    conn.query_row(
-        "SELECT MAX(id) FROM messaging_messages WHERE channel_uuid = ?1",
-        rusqlite::params![channel_uuid.as_bytes().to_vec()],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .expect("messaging: query channel_max_message_id")
-}
-
 /// The highest retention sequence this channel ever assigned — its persisted
 /// resume high-water, carried on the channel row and surviving eviction of every
 /// retained message. `0` means nothing was ever retained.
@@ -1453,7 +1428,7 @@ pub fn load_pushes_by_ids(conn: &Connection, ids: &[i64]) -> Vec<PendingPushRow>
                 m.urgency AS msg_urgency,
                 m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
                 c.address, rc.address, m.envelope_type, pp.message_id,
-                pp.target_app_slug
+                pp.target_app_slug, m.retained_seq
          FROM messaging_pending_pushes pp
          JOIN messaging_messages m ON pp.message_id = m.id
          JOIN messaging_channels c ON c.uuid = m.channel_uuid
@@ -1484,7 +1459,7 @@ pub(crate) const LOAD_ALL_DISPATCHABLE_PUSHES_SQL: &str = "SELECT pp.id, pp.targ
                     c.address, rc.address, m.envelope_type,
                     m.ingress_source, m.ingress_summary,
                     (pp.delivery_deadline IS NOT NULL AND pp.delivery_deadline <= ?1) AS deadline_expired,
-                    pp.message_id, pp.target_app_slug
+                    pp.message_id, pp.target_app_slug, m.retained_seq
              FROM messaging_pending_pushes pp
              JOIN messaging_messages m ON pp.message_id = m.id
              LEFT JOIN messaging_channels c ON c.uuid = m.channel_uuid
@@ -1547,6 +1522,7 @@ pub fn load_all_dispatchable_pushes(
 /// - 16: deadline_expired (0 or 1)
 /// - 17: pp.message_id
 /// - 18: pp.target_app_slug
+/// - 19: m.retained_seq (NULL for ingress and for a still-parked message)
 ///
 /// Handles `brenn`, `webhook`, and `ingress` envelope types, matching the
 /// drain-path decoder. Bus rows produce `IngressOrBus::Bus(MessageEnvelope)`;
@@ -1573,6 +1549,7 @@ fn row_to_dispatchable_push(row: &rusqlite::Row) -> rusqlite::Result<(PendingPus
     // col 15: m.ingress_summary (NULL for bus rows)
     let deadline_expired: bool = row.get::<_, i64>(16)? != 0;
     let message_id: i64 = row.get(17)?;
+    let retained_seq: Option<i64> = row.get(19)?;
 
     // Build IngressOrBus::Bus(MessageEnvelope) from the common row columns.
     // Shared by the `brenn` and `webhook` arms — structurally identical.
@@ -1672,6 +1649,7 @@ fn row_to_dispatchable_push(row: &rusqlite::Row) -> rusqlite::Result<(PendingPus
         PendingPushRow {
             push_id,
             message_id,
+            retained_seq,
             payload,
             target_subscriber,
             target_app_slug,
@@ -1698,7 +1676,8 @@ fn row_to_dispatchable_push(row: &rusqlite::Row) -> rusqlite::Result<(PendingPus
 /// That is acceptable for bus-only paths; the dispatcher uses `row_to_dispatchable_push`
 /// instead.
 ///
-/// Column 14 is `pp.message_id`; column 15 is `pp.target_app_slug`.
+/// Column 14 is `pp.message_id`; column 15 is `pp.target_app_slug`; column 16 is
+/// `m.retained_seq` (NULL while the message is parked).
 fn row_to_pending_push(row: &rusqlite::Row) -> rusqlite::Result<PendingPushRow> {
     let push_id: i64 = row.get(0)?;
     let target_subscriber_str: String = row.get(1)?;
@@ -1721,6 +1700,7 @@ fn row_to_pending_push(row: &rusqlite::Row) -> rusqlite::Result<PendingPushRow> 
     let reply_to: Option<String> = row.get(12)?;
     let envelope_type_str: String = row.get(13)?;
     let message_id: i64 = row.get(14)?;
+    let retained_seq: Option<i64> = row.get(16)?;
 
     let urgency = Urgency::parse(&msg_urgency_str).unwrap_or_else(|| {
         panic!("messaging: message for push {push_id} has invalid urgency {msg_urgency_str:?}")
@@ -1761,6 +1741,7 @@ fn row_to_pending_push(row: &rusqlite::Row) -> rusqlite::Result<PendingPushRow> 
     Ok(PendingPushRow {
         push_id,
         message_id,
+        retained_seq,
         payload: IngressOrBus::Bus(envelope),
         target_subscriber,
         target_app_slug,
@@ -1783,6 +1764,10 @@ pub struct MessageLookup {
     pub undelivered_count: u32,
     /// Pushes with `delivered_at IS NOT NULL` (genuine delivery, not cancel).
     pub delivered_count: u32,
+    /// The message is still parked behind a `deliver_after`. A parked message
+    /// carries no push rows — release mints them for the subscribers attached
+    /// then — so it is pending despite `undelivered_count` being zero.
+    pub parked: bool,
 }
 
 /// Look up a message by UUID for authorship / status checks.
@@ -1792,7 +1777,8 @@ pub fn lookup_message_for_authorship(conn: &Connection, uuid: Uuid) -> Option<Me
     conn.query_row(
         "SELECT m.id, m.sender,
                 COUNT(CASE WHEN pp.id IS NOT NULL AND pp.delivered_at IS NULL THEN 1 END),
-                COUNT(CASE WHEN pp.id IS NOT NULL AND pp.delivered_at IS NOT NULL THEN 1 END)
+                COUNT(CASE WHEN pp.id IS NOT NULL AND pp.delivered_at IS NOT NULL THEN 1 END),
+                m.deliver_after IS NOT NULL
          FROM messaging_messages m
          LEFT JOIN messaging_pending_pushes pp ON pp.message_id = m.id
          WHERE m.uuid = ?1
@@ -1804,6 +1790,7 @@ pub fn lookup_message_for_authorship(conn: &Connection, uuid: Uuid) -> Option<Me
                 sender: row.get(1)?,
                 undelivered_count: row.get::<_, i64>(2)? as u32,
                 delivered_count: row.get::<_, i64>(3)? as u32,
+                parked: row.get(4)?,
             })
         },
     )
@@ -1838,6 +1825,49 @@ pub fn cancel_pending_pushes_for_message(
         )
         .expect("messaging: cancel_pending_pushes_for_message");
     affected as u32
+}
+
+/// Withdraw a parked message: delete the row itself, and any push claims still
+/// attached to it.
+///
+/// Cancelling a parked message must erase it rather than unschedule it. Its
+/// `deliver_after` is the only thing hiding it from retention reads, so a row
+/// left behind would surface as ambience — and be minted claims — at its
+/// release time, delivering exactly what the sender cancelled.
+///
+/// `caller_sender` is re-checked here as defence in depth, as in
+/// [`cancel_pending_pushes_for_message`]. Returns the number of push claims
+/// deleted with it, or `None` when the message is no longer parked (a release
+/// pass took it between the caller's lookup and this call).
+pub fn withdraw_parked_message(
+    conn: &Connection,
+    message_id: i64,
+    caller_sender: &str,
+) -> Option<u32> {
+    let tx = conn
+        .unchecked_transaction()
+        .expect("messaging: begin withdraw_parked_message tx");
+    let claims = tx
+        .execute(
+            "DELETE FROM messaging_pending_pushes
+             WHERE message_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM messaging_messages
+                   WHERE id = ?1 AND sender = ?2 AND deliver_after IS NOT NULL
+               )",
+            rusqlite::params![message_id, caller_sender],
+        )
+        .expect("messaging: withdraw parked push rows");
+    let removed = tx
+        .execute(
+            "DELETE FROM messaging_messages
+             WHERE id = ?1 AND sender = ?2 AND deliver_after IS NOT NULL",
+            rusqlite::params![message_id, caller_sender],
+        )
+        .expect("messaging: withdraw parked message row");
+    tx.commit()
+        .expect("messaging: commit withdraw_parked_message");
+    (removed > 0).then_some(claims as u32)
 }
 
 /// Resolved fields for an in-place message edit. `None` means "leave column
@@ -1896,22 +1926,22 @@ pub fn update_message_and_pending_pushes(
     // fires under the same lock scope as the UPDATE. The caller's prior
     // lookup_message_for_authorship runs outside this transaction, so a
     // concurrent mutation (however unlikely) would be caught here.
-    let stored_sender: Option<String> = tx
+    let stored: Option<(String, bool)> = tx
         .query_row(
-            "SELECT sender FROM messaging_messages WHERE id = ?1",
+            "SELECT sender, deliver_after IS NOT NULL FROM messaging_messages WHERE id = ?1",
             rusqlite::params![message_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .expect("messaging: sender fetch failed");
-    match stored_sender {
+    let parked = match stored {
         None => panic!("messaging: edit row missing — message_id={message_id}"),
-        Some(ref stored) if stored != caller_sender => panic!(
+        Some((ref stored, _)) if stored != caller_sender => panic!(
             "messaging: edit sender mismatch — caller_sender={caller_sender:?} \
              stored={stored:?} message_id={message_id}"
         ),
-        Some(_) => {}
-    }
+        Some((_, parked)) => parked,
+    };
 
     // A3: fail if any push has been delivered. Merged into one query using
     // FILTER (WHERE ...) expressions (SQLite ≥3.30) to halve index seeks.
@@ -1929,7 +1959,9 @@ pub fn update_message_and_pending_pushes(
         tx.rollback().expect("messaging: rollback edit tx");
         return EditUpdateResult::AnyDelivered;
     }
-    if undelivered_count == 0 {
+    // A parked message is editable while holding no claims at all: it is owed to
+    // nobody until release mints them.
+    if undelivered_count == 0 && !parked {
         tx.commit().expect("messaging: commit edit tx (no pushes)");
         return EditUpdateResult::NoPendingPushes;
     }
@@ -1952,6 +1984,15 @@ pub fn update_message_and_pending_pushes(
     if let Some(da) = &fields.deliver_after {
         set_clauses.push("deliver_after = ?");
         params.push(Box::new(da.map(format_ts_for_db)));
+        if da.is_some() {
+            // Parking a message that already entered retention withdraws it from
+            // retention: a parked message holds no position, and release assigns
+            // it a fresh one above every entry made while it waited. Leaving the
+            // old position behind would keep the message replayable during its
+            // park, hand it a second position at release, and expose it to a GC
+            // pass that only ever evicts positioned rows.
+            set_clauses.push("retained_seq = NULL");
+        }
     }
     if let Some(dd) = &fields.delivery_deadline {
         set_clauses.push("delivery_deadline = ?");
@@ -2117,9 +2158,13 @@ pub(super) fn row_to_message_envelope(
 /// Load pending messages for a sender. Returns `MessageEnvelope`s sorted
 /// ascending by `deliver_after NULLS FIRST, publish_ts_ns ASC`.
 ///
+/// Pending means undelivered: a message with an undelivered push claim, or one
+/// still parked behind a `deliver_after` — a parked message holds no claim
+/// (release mints them for the subscribers attached then) and is the case this
+/// listing exists to make editable.
+///
 /// `channel_uuid_filter`: caller has already resolved the channel address →
-/// UUID. Per design §2.11 an unresolvable address short-circuits before
-/// calling this function.
+/// UUID; an unresolvable address short-circuits before calling this function.
 pub fn list_pending_messages_for_sender(
     conn: &Connection,
     sender: &str,
@@ -2132,8 +2177,9 @@ pub fn list_pending_messages_for_sender(
          FROM messaging_messages m
          JOIN messaging_channels c ON c.uuid = m.channel_uuid
          LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
-         WHERE EXISTS (SELECT 1 FROM messaging_pending_pushes pp
-                       WHERE pp.message_id = m.id AND pp.delivered_at IS NULL)
+         WHERE (m.deliver_after IS NOT NULL
+                OR EXISTS (SELECT 1 FROM messaging_pending_pushes pp
+                           WHERE pp.message_id = m.id AND pp.delivered_at IS NULL))
            AND m.sender = ?
          ",
     );

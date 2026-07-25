@@ -1158,11 +1158,15 @@ pub(crate) fn assert_unique_store_paths(
 /// new subscriber kind silently inherits nothing and strands its messages"
 /// unrepresentable — such an entry cannot get past boot. A missing registration
 /// would fail-close ACL at delivery (silent drop); a missing binding would panic
-/// at dispatch. Named boot failure beats both.
+/// at dispatch. Named boot failure beats both. A third check pairs the two: a
+/// parked subscriber must declare eager wake economics — its wake source
+/// cannot honour urgency gating.
 fn assert_every_subscriber_wired(
     messenger: &brenn_lib::messaging::Messenger,
     router: &crate::messaging_router::WakeRouterImpl,
 ) {
+    use brenn_lib::messaging::{DeliveryShape, WakeEconomics, WakeRouter};
+
     for channel in messenger.directory().list() {
         for sub in &channel.subscribers {
             assert!(
@@ -1179,6 +1183,20 @@ fn assert_every_subscriber_wired(
                 sub.kind,
                 channel.address,
             );
+            // A parked subscriber's wake source cannot honour a per-message
+            // `wake_min` threshold. Every claim an Eager subscriber holds is
+            // eager by construction, so the two are compatible. UrgencyGated
+            // would silently wake for messages its threshold says to hold.
+            if router.delivery_shape(&sub.kind) == DeliveryShape::ParkedWake {
+                assert_eq!(
+                    messenger.subscriber_wake_economics(&sub.kind),
+                    Some(WakeEconomics::Eager),
+                    "boot cross-check: parked-and-woken subscriber {:?} on channel {:?} declares \
+                     urgency-gated wake economics, which its wake source cannot honour",
+                    sub.kind,
+                    channel.address,
+                );
+            }
         }
     }
 }
@@ -1315,6 +1333,27 @@ mod tests {
         fn missing_binding_panics() {
             let messenger = messenger(registered());
             let router = WakeRouterImpl::new(ActiveBridges::new());
+            assert_every_subscriber_wired(&messenger, &router);
+        }
+
+        /// A parked-and-woken subscriber registered as urgency-gated fails the
+        /// cross-check: its wake source cannot honour a `wake_min` threshold.
+        #[test]
+        #[should_panic(expected = "urgency-gated wake economics")]
+        fn urgency_gated_parked_subscriber_panics() {
+            let regs = HashMap::from([(
+                wasm_key(),
+                SubscriberRegistration {
+                    policy: Arc::new(AppPolicy::default()),
+                    wake: brenn_lib::messaging::WakeEconomics::UrgencyGated,
+                },
+            )]);
+            let messenger = messenger(regs);
+            let router = WakeRouterImpl::new(ActiveBridges::new());
+            router.register_delivery_binding(
+                wasm_key(),
+                DeliveryBinding::ParkedNotify(Arc::new(tokio::sync::Notify::new())),
+            );
             assert_every_subscriber_wired(&messenger, &router);
         }
 

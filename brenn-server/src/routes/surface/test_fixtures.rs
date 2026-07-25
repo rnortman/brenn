@@ -298,9 +298,9 @@ pub(super) fn commit_eph(
     sender: &ParticipantId,
     body: &str,
 ) {
-    bus.append_and_fan_out(
-        name,
-        brenn_lib::messaging::MessageEnvelope {
+    bus.store(name)
+        .unwrap_or_else(|| panic!("channel {name:?} is not a channel of this bus"))
+        .append(brenn_lib::messaging::MessageEnvelope {
             message_id: uuid::Uuid::new_v4(),
             source: "test".into(),
             channel: addr.to_string(),
@@ -312,8 +312,7 @@ pub(super) fn commit_eph(
             deliver_after: None,
             urgency: Urgency::Normal,
             envelope_type: brenn_lib::messaging::ChannelScheme::Ephemeral,
-        },
-    );
+        });
 }
 
 /// Publish one message onto the fixture channel `EPH_ADDR` as a distinct
@@ -322,25 +321,54 @@ pub(crate) fn publish(bus: &EphemeralBus, body: &str) {
     publish_as(bus, "publisher", EPH_ADDR, EPH_NAME, body, 1);
 }
 
-/// Mint a durable resume cursor carrying the store's real identity, so it is not
-/// caught by the stale-store arms when echoed back to a live durable subscribe.
-/// Tests simulating a reconnect for a known high-water id use this.
-pub(crate) async fn durable_resume(db: &db::Db, hw: i64) -> brenn_surface_proto::Cursor {
-    durable_resume_with_confirm(db, hw, vec![]).await
+/// Mint the resume cursor a page would hold after receiving the message
+/// `message_id`: the message's own channel, epoch, and retention position, under
+/// the store's real incarnation, so it is not caught as stale when echoed back to
+/// a live durable subscribe.
+pub(crate) async fn durable_resume(db: &db::Db, message_id: i64) -> brenn_surface_proto::Cursor {
+    durable_resume_with_confirm(db, message_id, vec![]).await
 }
 
 /// Like [`durable_resume`] but carrying a below-water confirm set — the ack
 /// evidence a page echoes for a below-water row it received.
 pub(crate) async fn durable_resume_with_confirm(
     db: &db::Db,
-    hw: i64,
+    message_id: i64,
     confirm: Vec<i64>,
 ) -> brenn_surface_proto::Cursor {
-    let id = {
+    let (channel_uuid, seq) = {
         let conn = db.lock().await;
-        brenn_lib::messaging::db::read_store_identity(&conn)
+        conn.query_row(
+            "SELECT channel_uuid, retained_seq FROM messaging_messages WHERE id = ?1",
+            rusqlite::params![message_id],
+            |row| {
+                let uuid: Vec<u8> = row.get(0)?;
+                let seq: i64 = row.get(1)?;
+                Ok((uuid::Uuid::from_slice(&uuid).expect("channel uuid"), seq))
+            },
+        )
+        .unwrap_or_else(|e| panic!("no retained message {message_id} to resume from: {e}"))
     };
-    super::cursor::mint_durable(id.generation, id.incarnation, hw, confirm)
+    durable_resume_at(db, channel_uuid, seq as u64, confirm).await
+}
+
+/// Mint a resume cursor naming an arbitrary position in a channel's retention
+/// order — including `0`, the anchor a page carries before it has received
+/// anything on the channel.
+pub(crate) async fn durable_resume_at(
+    db: &db::Db,
+    channel_uuid: uuid::Uuid,
+    seq: u64,
+    confirm: Vec<i64>,
+) -> brenn_surface_proto::Cursor {
+    let (incarnation, epoch) = {
+        let conn = db.lock().await;
+        (
+            brenn_lib::messaging::db::read_store_identity(&conn).incarnation,
+            brenn_lib::messaging::db::channel_resume_epoch(&conn, channel_uuid),
+        )
+    };
+    super::cursor::mint(incarnation, epoch, seq, confirm)
 }
 
 /// Drain the capturing alerter's channel, then assert no security event was

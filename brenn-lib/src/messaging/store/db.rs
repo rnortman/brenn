@@ -25,8 +25,9 @@ use crate::messaging::db::{self, PendingPushInsert};
 
 use super::{
     AppendOutcome, Attached, Committed, DeferralOutcome, DeferredMessage, DeliveryTarget,
-    DropTally, MessageSeq, NewMessage, Parked, Priming, ReleaseOutcome, Released, ResumeCursor,
-    RetentionStore, StoreReplay, StoreRetained, TakenMessage, TakenWindow, TargetRecord,
+    DropTally, MessageSeq, NewMessage, Parked, Priming, ReleaseOutcome, ReleaseTarget, Released,
+    ResumeCursor, RetentionStore, StoreReplay, StoreRetained, TakenMessage, TakenWindow,
+    TargetRecord,
 };
 
 fn store_retained((seq, envelope): (i64, MessageEnvelope)) -> StoreRetained {
@@ -247,6 +248,20 @@ impl DbStore {
         retired
     }
 
+    /// Drop `ids` from whichever push windows hold them, without charging a
+    /// drop: these claims left the DB because they were never owed, not because
+    /// a subscriber fell behind. A window that still counted them would retire
+    /// live claims early.
+    fn forget_pushes(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut windows = self.push_windows.lock().expect("push_windows poisoned");
+        for window in windows.values_mut() {
+            window.ids.retain(|id| !ids.contains(id));
+        }
+    }
+
     /// Add `count` push-overflow drops to `subscriber`'s lifetime total. Called
     /// from the retirement methods at the moment a push claim is evicted, so the
     /// total is charged once per lost message and never depends on how the
@@ -319,17 +334,14 @@ impl DbStore {
             .is_empty()
     }
 
-    fn push_inserts(
-        targets: &[DeliveryTarget],
-        release_after: Option<DateTime<Utc>>,
-    ) -> Vec<PendingPushInsert> {
+    fn push_inserts(targets: &[DeliveryTarget]) -> Vec<PendingPushInsert> {
         targets
             .iter()
             .map(|t| PendingPushInsert {
                 target_subscriber: t.subscriber.clone(),
                 target_app_slug: t.app_slug.clone(),
                 eager_wake: t.eager_wake,
-                release_after,
+                release_after: None,
                 delivery_deadline: t.delivery_deadline,
             })
             .collect()
@@ -407,9 +419,9 @@ impl RetentionStore for DbStore {
         let messages: Vec<TakenMessage> = claims
             .into_iter()
             .take(usize::try_from(limit).expect("messaging: push depth out of range"))
-            .map(|(push_id, _message_id, envelope)| TakenMessage {
-                record: Some(TargetRecord(push_id)),
-                envelope: Arc::new(envelope),
+            .map(|row| TakenMessage {
+                record: Some(TargetRecord(row.push_id)),
+                envelope: Arc::new(row.envelope),
             })
             .collect();
         TakenWindow {
@@ -491,7 +503,7 @@ impl RetentionStore for DbStore {
             msg.delivery_deadline,
             None,
             msg.publish_ts_ns,
-            &Self::push_inserts(targets, None),
+            &Self::push_inserts(targets),
         ));
         AppendOutcome {
             committed,
@@ -499,11 +511,13 @@ impl RetentionStore for DbStore {
         }
     }
 
+    /// Writes the message row alone: a parked message holds no push claims, so
+    /// there is nothing for a mid-park attach to miss or a mid-park departure to
+    /// leave behind. Claims are minted by [`RetentionStore::release_due`].
     async fn park(
         &self,
         msg: NewMessage,
         release_at: DateTime<Utc>,
-        targets: &[DeliveryTarget],
     ) -> Result<Parked, QuotaExceeded> {
         let conn = self.db.lock().await;
         if let Depth::Bounded(cap) = self.deferred_cap {
@@ -525,11 +539,10 @@ impl RetentionStore for DbStore {
             msg.delivery_deadline,
             Some(release_at),
             msg.publish_ts_ns,
-            &Self::push_inserts(targets, Some(release_at)),
+            &[],
         );
         Ok(Parked {
             message_uuid: inserted.uuid,
-            target_records: inserted.push_ids.into_iter().map(TargetRecord).collect(),
         })
     }
 
@@ -541,12 +554,13 @@ impl RetentionStore for DbStore {
             .collect()
     }
 
-    async fn replay_from(&self, cursor: Option<ResumeCursor>) -> StoreReplay {
+    async fn replay_from(&self, cursor: Option<ResumeCursor>, limit: Depth) -> StoreReplay {
         let conn = self.db.lock().await;
         let epoch = self.resume_epoch(&conn);
+        let cap = self.deferred_cap.narrowed_by(limit);
 
         let window = || -> Vec<StoreRetained> {
-            db::load_channel_retained_window_seq(&conn, self.channel_uuid, self.deferred_cap)
+            db::load_channel_retained_window_seq(&conn, self.channel_uuid, cap)
                 .into_iter()
                 .map(store_retained)
                 .collect()
@@ -601,20 +615,16 @@ impl RetentionStore for DbStore {
             after,
         ))
         .expect("messaging: negative retained-row count");
-        let fits = match self.deferred_cap {
+        let fits = match cap {
             Depth::Unbounded => true,
             Depth::Bounded(cap) => owed <= cap,
         };
         if present == owed && fits {
-            let messages = db::load_channel_messages_after_seq(
-                &conn,
-                self.channel_uuid,
-                after,
-                self.deferred_cap,
-            )
-            .into_iter()
-            .map(store_retained)
-            .collect();
+            let messages =
+                db::load_channel_messages_after_seq(&conn, self.channel_uuid, after, cap)
+                    .into_iter()
+                    .map(store_retained)
+                    .collect();
             StoreReplay {
                 epoch,
                 messages,
@@ -630,15 +640,24 @@ impl RetentionStore for DbStore {
         db::earliest_channel_release(&conn, self.channel_uuid)
     }
 
+    /// Mints one claim per target for each released message, so the attached set
+    /// at release is exactly the set the message is delivered to. Claims
+    /// predating the release — a message re-parked by an edit after it was
+    /// published live — are stale by that rule and are dropped from the DB and
+    /// from their subscriber's push window.
+    ///
     /// Reports no overflow, for the same reason [`RetentionStore::append`] does:
     /// a released message writes claims, and a claim is retired — and charged —
     /// by the retirement pass, not by the release.
-    async fn release_due(&self, now: DateTime<Utc>) -> ReleaseOutcome {
+    async fn release_due(&self, now: DateTime<Utc>, targets: &[ReleaseTarget]) -> ReleaseOutcome {
         let conn = self.db.lock().await;
-        // Every due message, whether or not it had anywhere to go: release moves
+        // Every due message, whether or not it has anywhere to go: release moves
         // it into retention either way, so reporting only the ones with push
         // rows would hide it from the caller that accounts for the batch.
-        let released = db::release_due_for_channel(&conn, self.channel_uuid, now)
+        let batch = db::release_due_for_channel(&conn, self.channel_uuid, now, targets);
+        self.forget_pushes(&batch.stale_claims);
+        let released = batch
+            .released
             .into_iter()
             .map(|row| Released {
                 seq: MessageSeq(

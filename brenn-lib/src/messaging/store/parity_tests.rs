@@ -25,7 +25,7 @@ use crate::messaging::config::{Depth, Sink};
 use crate::messaging::db::{bus_gc_evict_channel, upsert_channels, utc_to_ns};
 use crate::messaging::store::{
     Attached, DbStore, DeferralOutcome, DeliveryTarget, NewMessage, OverflowEvent, Priming,
-    PushRetireParams, ResumeCursor, RetentionStore, RingStore, StoreReplay,
+    PushRetireParams, ReleaseTarget, ResumeCursor, RetentionStore, RingStore, StoreReplay,
 };
 use crate::messaging::testutils::test_channel_entry;
 
@@ -94,6 +94,16 @@ fn target(slug: &str) -> DeliveryTarget {
         app_slug: slug.to_string(),
         eager_wake: true,
         delivery_deadline: None,
+    }
+}
+
+/// The same subscriber, as a release pass names it: no wake threshold, so every
+/// released message wakes it.
+fn release_target(slug: &str) -> ReleaseTarget {
+    ReleaseTarget {
+        subscriber: ParticipantId::for_wasm(slug),
+        app_slug: slug.to_string(),
+        wake_min: None,
     }
 }
 
@@ -205,10 +215,7 @@ async fn parked_messages_are_not_observable_before_release() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let msg = message_for(&*store, "alice", "later");
-        store
-            .park(msg, release_at, &[target("proc")])
-            .await
-            .expect("within cap");
+        store.park(msg, release_at).await.expect("within cap");
 
         assert!(
             retained_bodies(&*store).await.is_empty(),
@@ -224,7 +231,7 @@ async fn parked_messages_are_not_observable_before_release() {
         );
         assert!(
             store
-                .release_due(release_at - Duration::seconds(1))
+                .release_due(release_at - Duration::seconds(1), &[])
                 .await
                 .released
                 .is_empty(),
@@ -239,12 +246,9 @@ async fn released_messages_enter_retention_and_are_reported() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let msg = message_for(&*store, "alice", "later");
-        let parked = store
-            .park(msg, release_at, &[target("proc")])
-            .await
-            .expect("within cap");
+        let parked = store.park(msg, release_at).await.expect("within cap");
 
-        let released = store.release_due(release_at).await.released;
+        let released = store.release_due(release_at, &[]).await.released;
         assert_eq!(released.len(), 1, "{}", store.address());
         assert_eq!(
             released[0].envelope.message_id,
@@ -272,19 +276,15 @@ async fn release_reports_messages_parked_without_targets() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let lonely = store
-            .park(message_for(&*store, "alice", "lonely"), release_at, &[])
+            .park(message_for(&*store, "alice", "lonely"), release_at)
             .await
             .expect("within cap");
         store
-            .park(
-                message_for(&*store, "alice", "watched"),
-                release_at,
-                &[target("proc")],
-            )
+            .park(message_for(&*store, "alice", "watched"), release_at)
             .await
             .expect("within cap");
 
-        let released = store.release_due(release_at).await.released;
+        let released = store.release_due(release_at, &[]).await.released;
         let bodies: Vec<String> = released.iter().map(|r| r.envelope.body.clone()).collect();
         assert_eq!(bodies, vec!["lonely", "watched"], "{}", store.address());
         assert!(
@@ -313,7 +313,7 @@ async fn deferred_view_is_sender_scoped_and_release_ordered() {
         ] {
             let msg = message_for(&*store, sender, body);
             store
-                .park(msg, base + Duration::seconds(offset), &[target("proc")])
+                .park(msg, base + Duration::seconds(offset))
                 .await
                 .expect("within cap");
         }
@@ -341,16 +341,10 @@ async fn deferred_cap_is_channel_wide_and_shared_across_senders() {
     for store in stores(2).await {
         for sender in ["alice", "bob"] {
             let msg = message_for(&*store, sender, "parked");
-            store
-                .park(msg, soon(), &[target("proc")])
-                .await
-                .expect("within cap");
+            store.park(msg, soon()).await.expect("within cap");
         }
         let over = message_for(&*store, "alice", "over");
-        let err = store
-            .park(over, soon(), &[target("proc")])
-            .await
-            .expect_err("cap reached");
+        let err = store.park(over, soon()).await.expect_err("cap reached");
         assert_eq!(err.cap, 2, "{}", store.address());
         assert_eq!(store.deferred_len().await, 2, "{}", store.address());
     }
@@ -365,11 +359,7 @@ async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
     for store in stores(1).await {
         let release_at = soon();
         store
-            .park(
-                message_for(&*store, "alice", "parked"),
-                release_at,
-                &[target("proc")],
-            )
+            .park(message_for(&*store, "alice", "parked"), release_at)
             .await
             .expect("within cap");
 
@@ -385,7 +375,6 @@ async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
             .park(
                 message_for(&*store, "alice", "over"),
                 after + Duration::seconds(60),
-                &[target("proc")],
             )
             .await
             .expect_err("the matured message still holds the only slot");
@@ -393,7 +382,7 @@ async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
 
         // Releasing it is what frees the slot, on both stores.
         assert_eq!(
-            store.release_due(after).await.released.len(),
+            store.release_due(after, &[]).await.released.len(),
             1,
             "{}",
             store.address()
@@ -403,7 +392,6 @@ async fn a_matured_but_unreleased_message_still_holds_its_cap_slot() {
             .park(
                 message_for(&*store, "alice", "next"),
                 after + Duration::seconds(60),
-                &[target("proc")],
             )
             .await
             .expect("slot freed by the release");
@@ -418,11 +406,7 @@ async fn next_release_reports_a_deadline_already_past() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         store
-            .park(
-                message_for(&*store, "alice", "overdue"),
-                release_at,
-                &[target("proc")],
-            )
+            .park(message_for(&*store, "alice", "overdue"), release_at)
             .await
             .expect("within cap");
 
@@ -434,7 +418,9 @@ async fn next_release_reports_a_deadline_already_past() {
             "{}",
             store.address()
         );
-        store.release_due(release_at + Duration::seconds(5)).await;
+        store
+            .release_due(release_at + Duration::seconds(5), &[])
+            .await;
         assert!(store.next_release().await.is_none(), "{}", store.address());
     }
 }
@@ -443,10 +429,7 @@ async fn next_release_reports_a_deadline_already_past() {
 async fn zero_retain_depth_parks_nothing() {
     for store in stores(0).await {
         let msg = message_for(&*store, "alice", "a");
-        let err = store
-            .park(msg, soon(), &[target("proc")])
-            .await
-            .expect_err("cap of zero");
+        let err = store.park(msg, soon()).await.expect_err("cap of zero");
         assert_eq!(err.cap, 0, "{}", store.address());
     }
 }
@@ -456,10 +439,7 @@ async fn cancel_removes_the_parked_message_entirely() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let msg = message_for(&*store, "alice", "a");
-        let parked = store
-            .park(msg, release_at, &[target("proc")])
-            .await
-            .expect("within cap");
+        let parked = store.park(msg, release_at).await.expect("within cap");
 
         assert_eq!(
             store
@@ -473,7 +453,7 @@ async fn cancel_removes_the_parked_message_entirely() {
         // A cancelled message must not resurface as retained ambience when its
         // release time passes.
         assert!(
-            store.release_due(release_at).await.released.is_empty(),
+            store.release_due(release_at, &[]).await.released.is_empty(),
             "{}",
             store.address()
         );
@@ -492,11 +472,8 @@ async fn cancel_after_release_is_a_no_op() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let msg = message_for(&*store, "alice", "a");
-        let parked = store
-            .park(msg, release_at, &[target("proc")])
-            .await
-            .expect("within cap");
-        store.release_due(release_at).await;
+        let parked = store.park(msg, release_at).await.expect("within cap");
+        store.release_due(release_at, &[]).await;
 
         assert_eq!(
             store
@@ -527,7 +504,7 @@ async fn edit_replaces_the_body_and_reschedules() {
         let base = soon();
         let msg = message_for(&*store, "alice", "original");
         let parked = store
-            .park(msg, base + Duration::seconds(30), &[target("proc")])
+            .park(msg, base + Duration::seconds(30))
             .await
             .expect("within cap");
         let moved_to = base + Duration::seconds(5);
@@ -559,7 +536,7 @@ async fn edit_replaces_the_body_and_reschedules() {
             store.address()
         );
         assert_eq!(
-            store.release_due(moved_to).await.released.len(),
+            store.release_due(moved_to, &[]).await.released.len(),
             1,
             "{}",
             store.address()
@@ -575,10 +552,7 @@ async fn edit_can_push_a_release_further_out() {
     for store in stores(DEPTH).await {
         let originally = soon();
         let msg = message_for(&*store, "alice", "a");
-        let parked = store
-            .park(msg, originally, &[target("proc")])
-            .await
-            .expect("within cap");
+        let parked = store.park(msg, originally).await.expect("within cap");
         let moved_to = originally + Duration::seconds(60);
 
         assert_eq!(
@@ -590,13 +564,13 @@ async fn edit_can_push_a_release_further_out() {
             store.address()
         );
         assert!(
-            store.release_due(originally).await.released.is_empty(),
+            store.release_due(originally, &[]).await.released.is_empty(),
             "the original release time must no longer be due: {}",
             store.address()
         );
         assert_eq!(store.deferred_len().await, 1, "{}", store.address());
         assert_eq!(
-            store.release_due(moved_to).await.released.len(),
+            store.release_due(moved_to, &[]).await.released.len(),
             1,
             "{}",
             store.address()
@@ -609,11 +583,8 @@ async fn edit_after_release_is_a_no_op() {
     for store in stores(DEPTH).await {
         let release_at = soon();
         let msg = message_for(&*store, "alice", "a");
-        let parked = store
-            .park(msg, release_at, &[target("proc")])
-            .await
-            .expect("within cap");
-        store.release_due(release_at).await;
+        let parked = store.park(msg, release_at).await.expect("within cap");
+        store.release_due(release_at, &[]).await;
 
         assert_eq!(
             store
@@ -638,10 +609,7 @@ async fn edit_after_release_is_a_no_op() {
 async fn cancel_across_senders(index: usize) {
     let store = stores(DEPTH).await.remove(index);
     let msg = message_for(&*store, "bob", "b");
-    let parked = store
-        .park(msg, soon(), &[target("proc")])
-        .await
-        .expect("within cap");
+    let parked = store.park(msg, soon()).await.expect("within cap");
     store
         .cancel_deferred("alice", parked.message_uuid, now())
         .await;
@@ -1101,11 +1069,7 @@ async fn ring_eviction_charges_the_drop_total_without_a_take() {
 async fn a_parked_message_owes_no_subscriber_until_release() {
     for store in stores(DEPTH).await {
         store
-            .park(
-                message_for(&*store, "alice", "later"),
-                soon(),
-                &[target("proc")],
-            )
+            .park(message_for(&*store, "alice", "later"), soon())
             .await
             .expect("within cap");
         assert!(
@@ -1121,17 +1085,147 @@ async fn a_parked_message_owes_no_subscriber_until_release() {
     }
 }
 
+/// Targeting happens at release, not at park: a subscriber that attached while
+/// the message waited is owed it.
+#[tokio::test]
+async fn a_subscriber_attached_mid_park_receives_the_message_at_release() {
+    for store in stores(DEPTH).await {
+        let release_at = soon();
+        store
+            .park(message_for(&*store, "alice", "later"), release_at)
+            .await
+            .expect("within cap");
+
+        // Attaches after the park, so nothing about it was knowable then.
+        let latecomer = wasm_sub("proc");
+        store
+            .attach(&latecomer, "proc", DEPTH, Priming::Head, true)
+            .await;
+
+        store
+            .release_due(release_at, &[release_target("proc")])
+            .await;
+
+        let window = store.take_new(&latecomer, DEPTH).await;
+        assert_eq!(
+            taken_bodies(&window),
+            vec!["later"],
+            "attached mid-park and owed the release: {}",
+            store.address()
+        );
+    }
+}
+
+/// A claim minted before the message was parked does not survive the park: an
+/// edit that re-parks a live message hands targeting back to the release, so a
+/// subscriber that is no longer a target is not delivered to.
+///
+/// The departed subscriber's push window must lose the claim with it, and lose
+/// it *uncharged*: the claim left because it was never owed, not because its
+/// subscriber fell behind. A window still counting it would retire the next live
+/// claim early, and charging it would report a loss that never happened.
+#[tokio::test]
+async fn a_claim_predating_the_park_is_replaced_at_release() {
+    let (store, db) = durable_store(DEPTH).await;
+    let departed = wasm_sub("gone");
+    let params = PushRetireParams {
+        app_slug: "gone",
+        subscriber: &departed,
+        push_depth: Depth::Bounded(1),
+    };
+
+    // Live publish claimed for a subscriber that later goes away, then the
+    // message is re-parked underneath the claim.
+    let committed = store
+        .append(message("alice", "a"), &[target("gone")])
+        .await
+        .committed;
+    // Through the publish path's accounting, so the release finds a real window
+    // entry to forget rather than an empty map.
+    {
+        let conn = db.lock().await;
+        assert!(
+            store
+                .record_push_and_check_overflow(&params, committed.target_records[0].0, &conn)
+                .is_none(),
+            "the first claim fits a depth-1 window"
+        );
+    }
+    let release_at = soon();
+    {
+        let conn = db.lock().await;
+        conn.execute(
+            "UPDATE messaging_messages SET deliver_after = ?2, retained_seq = NULL \
+             WHERE uuid = ?1",
+            rusqlite::params![
+                committed.message_uuid.as_bytes().to_vec(),
+                crate::db::format_ts_for_db(release_at)
+            ],
+        )
+        .expect("re-park the live message");
+    }
+
+    store
+        .release_due(release_at, &[release_target("proc")])
+        .await;
+
+    let claimants: Vec<String> = {
+        let conn = db.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_subscriber FROM messaging_pending_pushes \
+                 WHERE delivered_at IS NULL",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| row.get(0))
+            .expect("query")
+            .map(|r| r.expect("read subscriber"))
+            .collect()
+    };
+    assert_eq!(
+        claimants,
+        vec![wasm_sub("proc").as_str().to_string()],
+        "the release-time target set is the whole target set"
+    );
+    assert!(
+        !store.has_deliverable(&departed).await,
+        "a subscriber that is no longer a target keeps no claim"
+    );
+
+    let window = store.take_new(&wasm_sub("proc"), DEPTH).await;
+    assert_eq!(taken_bodies(&window), vec!["a"]);
+
+    assert_eq!(
+        store.dropped_total(&departed),
+        0,
+        "a claim withdrawn because it was never owed is not a loss its subscriber suffered"
+    );
+    let next = store
+        .append(message("alice", "b"), &[target("gone")])
+        .await
+        .committed;
+    let conn = db.lock().await;
+    assert!(
+        store
+            .record_push_and_check_overflow(&params, next.target_records[0].0, &conn)
+            .is_none(),
+        "a window still counting the withdrawn claim would retire this live one"
+    );
+}
+
 #[tokio::test]
 async fn a_released_durable_push_makes_its_target_owed() {
     let (store, _db) = durable_store(DEPTH).await;
     let release_at = soon();
     store
-        .park(message("alice", "later"), release_at, &[target("proc")])
+        .park(message("alice", "later"), release_at)
         .await
         .expect("within cap");
     assert!(store.deliverable_subscribers().await.is_empty());
 
-    store.release_due(release_at).await;
+    store
+        .release_due(release_at, &[release_target("proc")])
+        .await;
     assert_eq!(
         store.deliverable_subscribers().await,
         vec![wasm_sub("proc")]
@@ -1156,22 +1250,27 @@ async fn push_row_count(db: &crate::db::Db) -> i64 {
     .expect("count pending pushes")
 }
 
-/// Cancelling erases the delivery records too. A leftover push row is one the
-/// dispatcher's global release loop can still pick up — delivering the message
-/// its sender explicitly cancelled.
+/// A parked message holds no delivery records, and cancelling it means none are
+/// ever minted. A cancelled message that still released would be delivered to
+/// whoever is attached then — exactly what its sender cancelled.
 #[tokio::test]
-async fn cancel_deletes_the_durable_push_rows() {
+async fn a_cancelled_parked_message_mints_no_claim_at_release() {
     let (store, db) = durable_store(DEPTH).await;
+    let release_at = soon();
     let cancelled = store
-        .park(message("alice", "a"), soon(), &[target("proc")])
+        .park(message("alice", "a"), release_at)
         .await
         .expect("within cap");
     // A second parked message keeps the count from being trivially zero.
     store
-        .park(message("alice", "b"), soon(), &[target("other")])
+        .park(message("alice", "b"), release_at)
         .await
         .expect("within cap");
-    assert_eq!(push_row_count(&db).await, 2);
+    assert_eq!(
+        push_row_count(&db).await,
+        0,
+        "a parked message is owed to nobody, so it holds no claim"
+    );
 
     assert_eq!(
         store
@@ -1179,10 +1278,61 @@ async fn cancel_deletes_the_durable_push_rows() {
             .await,
         DeferralOutcome::Applied
     );
+    let released = store
+        .release_due(release_at, &[release_target("proc")])
+        .await
+        .released;
+    assert_eq!(released.len(), 1, "only the surviving message releases");
     assert_eq!(
         push_row_count(&db).await,
         1,
-        "the cancelled message's push rows must go with it"
+        "the surviving message mints one claim; the cancelled one none"
+    );
+}
+
+/// A release target carries a wake *threshold*, not a resolved decision, and the
+/// store applies it per message: one release pass carries whatever urgencies were
+/// parked. A claim minted eager for a below-threshold message wakes a phone for
+/// traffic the threshold exists to keep quiet; one minted non-eager for a
+/// qualifying message waits for the next poll instead of dispatching.
+#[tokio::test]
+async fn a_release_target_threshold_gates_the_minted_wake_per_message() {
+    let (store, db) = durable_store(DEPTH).await;
+    let release_at = soon();
+    for (body, urgency) in [("quiet", Urgency::Low), ("loud", Urgency::Normal)] {
+        let mut msg = message("alice", body);
+        msg.urgency = urgency;
+        store.park(msg, release_at).await.expect("within cap");
+    }
+
+    store
+        .release_due(
+            release_at,
+            &[ReleaseTarget {
+                subscriber: wasm_sub("proc"),
+                app_slug: "proc".to_string(),
+                wake_min: Some(crate::messaging::WakeMin::Normal),
+            }],
+        )
+        .await;
+
+    let wakes: Vec<(String, bool)> = {
+        let conn = db.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.body, pp.eager_wake FROM messaging_pending_pushes pp \
+                 JOIN messaging_messages m ON m.id = pp.message_id ORDER BY pp.id",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .map(|r| r.expect("read claim"))
+            .collect()
+    };
+    assert_eq!(
+        wakes,
+        vec![("quiet".to_string(), false), ("loud".to_string(), true)],
+        "the threshold decides per message, not per batch"
     );
 }
 
@@ -1242,19 +1392,15 @@ async fn detach_clears_the_durable_push_window() {
     );
 }
 
-/// Rescheduling moves both grains. If only the message row moved, the message
-/// would enter retention on time while its push row kept the stale, later hold
-/// — released with nothing to wake, so the rescheduled timer never fires.
+/// Rescheduling moves the release, and the claim is minted at the moved-to
+/// instant. A reschedule that left the delivery behind would release the
+/// message with nothing to wake, so the rescheduled timer would never fire.
 #[tokio::test]
-async fn edit_reschedules_the_durable_push_rows() {
+async fn edit_reschedules_the_durable_release() {
     let (store, _db) = durable_store(DEPTH).await;
     let base = soon();
     let parked = store
-        .park(
-            message("alice", "a"),
-            base + Duration::seconds(60),
-            &[target("proc")],
-        )
+        .park(message("alice", "a"), base + Duration::seconds(60))
         .await
         .expect("within cap");
     let moved_to = base + Duration::seconds(5);
@@ -1265,12 +1411,15 @@ async fn edit_reschedules_the_durable_push_rows() {
             .await,
         DeferralOutcome::Applied
     );
-    let released = store.release_due(moved_to).await.released;
+    let released = store
+        .release_due(moved_to, &[release_target("proc")])
+        .await
+        .released;
     assert_eq!(released.len(), 1);
     assert_eq!(
         released[0].target_records.len(),
         1,
-        "the push row must come due with the message it delivers"
+        "the claim must be minted with the message it delivers"
     );
 }
 
@@ -1297,7 +1446,7 @@ fn replay_bodies(replay: &StoreReplay) -> Vec<String> {
 
 /// A cursor factory bound to the store's own epoch.
 async fn cursor_of(store: &dyn RetentionStore) -> impl Fn(u64) -> ResumeCursor {
-    let epoch = store.replay_from(None).await.epoch;
+    let epoch = store.replay_from(None, Depth::Unbounded).await.epoch;
     move |seq| ResumeCursor { epoch, seq }
 }
 
@@ -1309,19 +1458,25 @@ async fn replay_scenarios(store: Arc<dyn RetentionStore>) {
     let cursor = cursor_of(&*store).await;
     let addr = store.address().to_string();
 
-    let fresh = store.replay_from(None).await;
+    let fresh = store.replay_from(None, Depth::Unbounded).await;
     assert_eq!(fresh.decision, ReplayDecision::Fresh, "{addr}");
     assert_eq!(replay_bodies(&fresh), ["m1", "m2", "m3", "m4"], "{addr}");
 
-    let up_to_date = store.replay_from(Some(cursor(seqs[3]))).await;
+    let up_to_date = store
+        .replay_from(Some(cursor(seqs[3])), Depth::Unbounded)
+        .await;
     assert_eq!(up_to_date.decision, ReplayDecision::UpToDate, "{addr}");
     assert!(up_to_date.messages.is_empty(), "{addr}");
 
-    let exact = store.replay_from(Some(cursor(seqs[1]))).await;
+    let exact = store
+        .replay_from(Some(cursor(seqs[1])), Depth::Unbounded)
+        .await;
     assert_eq!(exact.decision, ReplayDecision::Exact, "{addr}");
     assert_eq!(replay_bodies(&exact), ["m3", "m4"], "{addr}");
 
-    let ahead = store.replay_from(Some(cursor(seqs[3] + 5))).await;
+    let ahead = store
+        .replay_from(Some(cursor(seqs[3] + 5)), Depth::Unbounded)
+        .await;
     assert_eq!(
         ahead.decision,
         ReplayDecision::Gap(GapReason::ResumeAhead),
@@ -1338,13 +1493,66 @@ async fn replay_gap_on_overflow(store: Arc<dyn RetentionStore>) {
     let cursor = cursor_of(&*store).await;
     let addr = store.address().to_string();
 
-    let gap = store.replay_from(Some(cursor(seqs[0]))).await;
+    let gap = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Unbounded)
+        .await;
     assert_eq!(
         gap.decision,
         ReplayDecision::Gap(GapReason::BeyondRetained),
         "{addr}"
     );
     assert_eq!(replay_bodies(&gap), ["m3", "m4"], "{addr}");
+}
+
+/// A consumer whose window is narrower than the channel's gets the newest
+/// `limit` messages, and an owed suffix that no longer fits comes back as the
+/// loss it is rather than as a silently short `Exact`.
+async fn replay_honors_a_narrower_consumer_window(store: Arc<dyn RetentionStore>) {
+    let seqs = append_all(&*store, &["m1", "m2", "m3", "m4"]).await;
+    let cursor = cursor_of(&*store).await;
+    let addr = store.address().to_string();
+
+    let fresh = store.replay_from(None, Depth::Bounded(2)).await;
+    assert_eq!(fresh.decision, ReplayDecision::Fresh, "{addr}");
+    assert_eq!(replay_bodies(&fresh), ["m3", "m4"], "{addr}");
+
+    // Owed three, window carries two: the oldest is dropped, so the answer is a
+    // gap rather than an exact suffix.
+    let clamped = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Bounded(2))
+        .await;
+    assert_eq!(
+        clamped.decision,
+        ReplayDecision::Gap(GapReason::BeyondRetained),
+        "{addr}"
+    );
+    assert_eq!(replay_bodies(&clamped), ["m3", "m4"], "{addr}");
+
+    // Owed two, window carries two: nothing is lost, so the suffix stays exact.
+    let fitting = store
+        .replay_from(Some(cursor(seqs[1])), Depth::Bounded(2))
+        .await;
+    assert_eq!(fitting.decision, ReplayDecision::Exact, "{addr}");
+    assert_eq!(replay_bodies(&fitting), ["m3", "m4"], "{addr}");
+
+    // Nothing owed: a limit narrows a window, it does not manufacture one.
+    let up_to_date = store
+        .replay_from(Some(cursor(seqs[3])), Depth::Bounded(1))
+        .await;
+    assert_eq!(up_to_date.decision, ReplayDecision::UpToDate, "{addr}");
+    assert!(up_to_date.messages.is_empty(), "{addr}");
+}
+
+#[tokio::test]
+async fn ring_replay_from_honors_a_narrower_consumer_window() {
+    let ring = RingStore::new(Uuid::new_v4(), "ephemeral:parity", Depth::Bounded(DEPTH));
+    replay_honors_a_narrower_consumer_window(Arc::new(ring)).await;
+}
+
+#[tokio::test]
+async fn durable_replay_from_honors_a_narrower_consumer_window() {
+    let (db_store, _db) = durable_store(DEPTH).await;
+    replay_honors_a_narrower_consumer_window(Arc::new(db_store)).await;
 }
 
 #[tokio::test]
@@ -1382,23 +1590,23 @@ async fn replay_parked_then_released(store: Arc<dyn RetentionStore>) {
     let addr = store.address().to_string();
 
     store
-        .park(
-            message_for(&*store, "s1", "parked"),
-            soon(),
-            &[target("proc")],
-        )
+        .park(message_for(&*store, "s1", "parked"), soon())
         .await
         .expect("park within cap");
 
     // Parked message is not owed: a cursor at the newest retained is up to date.
-    let before = store.replay_from(Some(cursor(seqs[3]))).await;
+    let before = store
+        .replay_from(Some(cursor(seqs[3])), Depth::Unbounded)
+        .await;
     assert_eq!(before.decision, ReplayDecision::UpToDate, "{addr}");
     assert!(before.messages.is_empty(), "{addr}");
 
-    store.release_due(soon()).await;
+    store.release_due(soon(), &[]).await;
 
     // After release the same cursor is owed exactly the released message.
-    let after = store.replay_from(Some(cursor(seqs[3]))).await;
+    let after = store
+        .replay_from(Some(cursor(seqs[3])), Depth::Unbounded)
+        .await;
     assert_eq!(after.decision, ReplayDecision::Exact, "{addr}");
     assert_eq!(replay_bodies(&after), ["parked"], "{addr}");
 }
@@ -1424,18 +1632,22 @@ async fn replay_escalated_loss(store: Arc<dyn RetentionStore>) {
     let addr = store.address().to_string();
 
     store
-        .park(message_for(&*store, "s1", "A"), soon(), &[target("proc")])
+        .park(message_for(&*store, "s1", "A"), soon())
         .await
         .expect("park within cap");
     let seqs = append_all(&*store, &["B"]).await;
 
-    let at_b = store.replay_from(Some(cursor(seqs[0]))).await;
+    let at_b = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Unbounded)
+        .await;
     assert_eq!(at_b.decision, ReplayDecision::UpToDate, "{addr}");
 
-    let released = store.release_due(soon()).await.released;
+    let released = store.release_due(soon(), &[]).await.released;
     assert_eq!(released.len(), 1, "{addr}");
 
-    let owed = store.replay_from(Some(cursor(seqs[0]))).await;
+    let owed = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Unbounded)
+        .await;
     assert_eq!(owed.decision, ReplayDecision::Exact, "{addr}");
     assert_eq!(replay_bodies(&owed), ["A"], "{addr}");
     // The sequence the release reported is the one replay answers with, so a
@@ -1467,14 +1679,14 @@ async fn durable_replay_owes_a_late_released_message() {
 async fn retained_tail_orders_late_release_last(store: Arc<dyn RetentionStore>) {
     let addr = store.address().to_string();
     store
-        .park(message_for(&*store, "s1", "late"), soon(), &[])
+        .park(message_for(&*store, "s1", "late"), soon())
         .await
         .expect("park within cap");
     append_all(&*store, &["a", "b"]).await;
-    store.release_due(soon()).await;
+    store.release_due(soon(), &[]).await;
     assert_eq!(retained_bodies(&*store).await, ["a", "b", "late"], "{addr}");
 
-    let fresh = store.replay_from(None).await;
+    let fresh = store.replay_from(None, Depth::Unbounded).await;
     assert_eq!(fresh.decision, ReplayDecision::Fresh, "{addr}");
     assert_eq!(replay_bodies(&fresh), ["a", "b", "late"], "{addr}");
     let highest = fresh
@@ -1516,11 +1728,13 @@ async fn durable_replay_exact_excludes_a_due_but_unreleased_parked_row() {
     // seq-keyed loader must not leak it.
     let past = DateTime::from_timestamp(1_000_000_000, 0).expect("representable");
     store
-        .park(message("s1", "due-unreleased"), past, &[target("proc")])
+        .park(message("s1", "due-unreleased"), past)
         .await
         .expect("park within cap");
 
-    let exact = store.replay_from(Some(cursor(seqs[0]))).await;
+    let exact = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Unbounded)
+        .await;
     assert_eq!(exact.decision, ReplayDecision::Exact);
     assert_eq!(replay_bodies(&exact), ["m2"]);
 }
@@ -1537,7 +1751,7 @@ async fn durable_replay_reports_epoch_changed_for_a_foreign_epoch() {
         epoch: Uuid::new_v4(),
         seq: 1,
     };
-    let replay = store.replay_from(Some(foreign)).await;
+    let replay = store.replay_from(Some(foreign), Depth::Unbounded).await;
     assert_eq!(
         replay.decision,
         ReplayDecision::Gap(GapReason::EpochChanged)
@@ -1556,15 +1770,15 @@ async fn durable_empty_window_is_decided_by_the_persisted_high_water() {
     let (store, _db) = durable_store(DEPTH).await;
     let cursor = cursor_of(&store).await;
     store
-        .park(message("s1", "parked"), soon(), &[target("proc")])
+        .park(message("s1", "parked"), soon())
         .await
         .expect("park within cap");
 
-    let up_to_date = store.replay_from(Some(cursor(0))).await;
+    let up_to_date = store.replay_from(Some(cursor(0)), Depth::Unbounded).await;
     assert_eq!(up_to_date.decision, ReplayDecision::UpToDate);
     assert!(up_to_date.messages.is_empty());
 
-    let ahead = store.replay_from(Some(cursor(5))).await;
+    let ahead = store.replay_from(Some(cursor(5)), Depth::Unbounded).await;
     assert_eq!(ahead.decision, ReplayDecision::Gap(GapReason::ResumeAhead));
 }
 
@@ -1609,17 +1823,17 @@ async fn durable_empty_window_after_eviction_discriminates_by_high_water() {
         assert_eq!(evicted, 4, "all four retained rows evicted");
     }
 
-    let at_hw = store.replay_from(Some(cursor(4))).await;
+    let at_hw = store.replay_from(Some(cursor(4)), Depth::Unbounded).await;
     assert_eq!(at_hw.decision, ReplayDecision::UpToDate);
     assert!(at_hw.messages.is_empty());
 
-    let below = store.replay_from(Some(cursor(2))).await;
+    let below = store.replay_from(Some(cursor(2)), Depth::Unbounded).await;
     assert_eq!(
         below.decision,
         ReplayDecision::Gap(GapReason::BeyondRetained)
     );
 
-    let above = store.replay_from(Some(cursor(9))).await;
+    let above = store.replay_from(Some(cursor(9)), Depth::Unbounded).await;
     assert_eq!(above.decision, ReplayDecision::Gap(GapReason::ResumeAhead));
 }
 
@@ -1652,12 +1866,12 @@ async fn durable_replay_is_immune_to_sparse_rowids() {
 
     s1.append(message("s", "a1"), &[]).await; // ch1 seq 1
     s2.append(message("s", "x"), &[]).await;
-    s1.park(message("s", "p"), soon(), &[]).await.expect("park"); // rowid, no seq
+    s1.park(message("s", "p"), soon()).await.expect("park"); // rowid, no seq
     s1.append(message("s", "a2"), &[]).await; // ch1 seq 2
     s2.append(message("s", "y"), &[]).await;
     s1.append(message("s", "a3"), &[]).await; // ch1 seq 3
 
-    let replay = s1.replay_from(Some(cursor(1))).await;
+    let replay = s1.replay_from(Some(cursor(1)), Depth::Unbounded).await;
     assert_eq!(replay.decision, ReplayDecision::Exact);
     assert_eq!(replay_bodies(&replay), ["a2", "a3"]);
 }
@@ -1671,16 +1885,20 @@ async fn durable_replay_from_is_exact_on_an_unbounded_retain_depth() {
     let seqs = append_all(&store, &["m1", "m2", "m3", "m4"]).await;
     let cursor = cursor_of(&store).await;
 
-    let fresh = store.replay_from(None).await;
+    let fresh = store.replay_from(None, Depth::Unbounded).await;
     assert_eq!(fresh.decision, ReplayDecision::Fresh);
     assert_eq!(replay_bodies(&fresh), ["m1", "m2", "m3", "m4"]);
 
     // The window edge: a cursor at the oldest retained message is owed the rest.
-    let from_edge = store.replay_from(Some(cursor(seqs[0]))).await;
+    let from_edge = store
+        .replay_from(Some(cursor(seqs[0])), Depth::Unbounded)
+        .await;
     assert_eq!(from_edge.decision, ReplayDecision::Exact);
     assert_eq!(replay_bodies(&from_edge), ["m2", "m3", "m4"]);
 
-    let up_to_date = store.replay_from(Some(cursor(seqs[3]))).await;
+    let up_to_date = store
+        .replay_from(Some(cursor(seqs[3])), Depth::Unbounded)
+        .await;
     assert_eq!(up_to_date.decision, ReplayDecision::UpToDate);
 }
 
@@ -1740,7 +1958,7 @@ async fn durable_replay_reports_a_gap_when_eviction_left_a_hole() {
 
     // Cursor at the protected row: seqs 2 and 3 are gone, so it is not an exact
     // suffix even though the surviving window reaches back past the cursor.
-    let holed = store.replay_from(Some(cursor(1))).await;
+    let holed = store.replay_from(Some(cursor(1)), Depth::Unbounded).await;
     assert_eq!(
         holed.decision,
         ReplayDecision::Gap(GapReason::BeyondRetained),
@@ -1748,7 +1966,9 @@ async fn durable_replay_reports_a_gap_when_eviction_left_a_hole() {
     );
 
     // A cursor above the hole is still an exact suffix.
-    let clean = store.replay_from(Some(cursor(seqs[1]))).await;
+    let clean = store
+        .replay_from(Some(cursor(seqs[1])), Depth::Unbounded)
+        .await;
     assert_eq!(clean.decision, ReplayDecision::Exact);
     assert_eq!(replay_bodies(&clean), ["m4"]);
 }

@@ -791,17 +791,24 @@ mod tests {
             "the append takes the next seq"
         );
 
-        let epoch = store.replay_from(None).await.epoch;
+        let epoch = store
+            .replay_from(None, crate::messaging::config::Depth::Unbounded)
+            .await
+            .epoch;
         let cursor = |seq| ResumeCursor { epoch, seq };
 
-        let up_to_date = store.replay_from(Some(cursor(3))).await;
+        let up_to_date = store
+            .replay_from(Some(cursor(3)), crate::messaging::config::Depth::Unbounded)
+            .await;
         assert_eq!(
             up_to_date.decision,
             brenn_queue::ReplayDecision::UpToDate,
             "a cursor at the high-water over migrated data is up to date"
         );
 
-        let trailing = store.replay_from(Some(cursor(1))).await;
+        let trailing = store
+            .replay_from(Some(cursor(1)), crate::messaging::config::Depth::Unbounded)
+            .await;
         assert_eq!(trailing.decision, brenn_queue::ReplayDecision::Exact);
         let bodies: Vec<String> = trailing
             .messages

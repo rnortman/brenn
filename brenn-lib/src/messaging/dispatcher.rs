@@ -60,13 +60,14 @@ const PAST_DEADLINE_DEBOUNCE: Duration = Duration::from_secs(5);
 ///   (ingress). `Ok(true)` ⇒ `Delivered` (or `DeliveredNoRemark` when the
 ///   binding marks its own delivery); no bridge / bridge-died-mid-send →
 ///   eager-wake if `Immediate` or `deadline_expired`, then `Parked`.
-/// - `ParkedWake` → route to the off-loop parked task via `spawn_eager_wake`;
-///   `router.deliver()` is never called (WASM/system subscribers).
+/// - `ParkedWake` → `router.deliver()` is never called (WASM/system
+///   subscribers). A channel-backed row must not be woken here (it has a
+///   single external wake source); only a channel-less ingress row fires
+///   `spawn_eager_wake`.
 ///
 /// `deadline_expired`: when `true`, the `wake_kind`-gated eager-wake
 /// check is overridden — a past-deadline row always triggers an eager wake
-/// on the no-bridge / error branches regardless of `wake_kind` (R6 deadline
-/// override, design §2.4).
+/// on the no-bridge / error branches regardless of `wake_kind`.
 ///
 /// `wake_gated`: when `true`, an eager wake is suppressed for `eager_wake` rows
 /// (the caller's wake cooldown is active). Delivery is never gated — only the
@@ -89,12 +90,13 @@ pub async fn dispatch_row(
     let key = registration_key(&row.target_subscriber, &row.target_app_slug);
 
     // ParkedWake: never call router.deliver() for these targets (it panics by
-    // design). Route to the off-loop dispatch task via spawn_eager_wake and
-    // mirror the no-bridge eager-wake condition — only `Immediate` rows (or
-    // deadline-expired rows) wake here.
+    // design). Bus rows must not be woken here — each has a single external
+    // wake source; waking again would double-fire. Only an ingress row (no
+    // channel, no store) fires its eager wake here.
     let marks_own_delivery = match router.delivery_shape(&key) {
         DeliveryShape::ParkedWake => {
-            let should_wake = (row.eager_wake && !wake_gated) || deadline_expired;
+            let should_wake =
+                !row.payload.is_bus() && ((row.eager_wake && !wake_gated) || deadline_expired);
             if should_wake {
                 router.spawn_eager_wake(&key, &row.target_subscriber);
             }
@@ -115,6 +117,7 @@ pub async fn dispatch_row(
                     envelope,
                     row.push_id,
                     row.message_id,
+                    row.retained_seq,
                 )
                 .await
         }
@@ -346,9 +349,9 @@ async fn dispatcher_loop(
     // gets its fan-out and per-row dispatch_row, so a live durable/bridge delivery
     // is never delayed by the cooldown. Armed on a fresh wake, cleared when a
     // delivery proves the subscriber live, and left untouched (to expire via
-    // elapsed()) on a gated pass. Only Conversation groups are ever gated —
-    // surface/wasm wakes are free notify_one calls, and for wasm the notify is the
-    // delivery trigger, so gating them would reintroduce delivery latency.
+    // elapsed()) on a gated pass. Only Conversation groups are ever gated — a
+    // surface wake is a free notify_one, and a parked subscriber's channel-backed
+    // wake does not come from a fan-out task at all.
     let recently_woken: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let mut fired_wakes = false;
@@ -413,12 +416,9 @@ async fn dispatcher_loop(
             register_released_pushes(&messenger, &db, &sweep.push_ids).await;
         }
 
-        // Wake any WASM consumer owed messages on a ring-backed channel. Ring
-        // publishes and released deferrals leave no durable pending-push row, so
-        // the durable-row scan below never sees them — this is their wake source.
-        // Runs every pass, before the durable early-continue, so an immediate
-        // ephemeral publish (which kicks this loop) reaches its consumer.
-        messenger.wake_ring_consumers();
+        // Before the scan's early-continue, so a publish on any class (which
+        // kicks this loop) reaches its consumer at once.
+        messenger.wake_owed_subscribers().await;
 
         // Load all currently-dispatchable rows.
         // Predicate: delivered_at IS NULL AND release_after IS NULL AND
@@ -500,9 +500,9 @@ async fn dispatcher_loop(
             // `UrgencyGated` subscriber woken within POLL_INTERVAL. This gates only
             // the wake (a CC spawn) — the group is never skipped, so every row's
             // dispatch_row delivery attempt still runs. Only `UrgencyGated` groups
-            // are gated: `Eager` (surface/wasm/system) wakes are free notify_one
-            // calls, and for parked consumers the notify is the delivery trigger, so
-            // gating it would delay delivery. The gate reads the subscriber's
+            // are gated: an `Eager` surface wake is a free notify_one, and a parked
+            // consumer's channel-backed wake is the store walk's, not this task's.
+            // The gate reads the subscriber's
             // declared wake economics per participant (via the registry), not its
             // identity prefix. Deadline-expired rows still wake unconditionally (the
             // override lives per-row inside dispatch_row).
@@ -959,7 +959,8 @@ mod tests {
             _subscriber: &crate::messaging::ParticipantId,
             _envelope: &crate::messaging::MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             self.deliver_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.active.load(Ordering::SeqCst) == 1)
@@ -1002,7 +1003,8 @@ mod tests {
             _subscriber: &crate::messaging::ParticipantId,
             _envelope: &crate::messaging::MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             Ok(false)
         }
@@ -1107,6 +1109,25 @@ mod tests {
         channel_uuid: uuid::Uuid,
         push_depth: crate::messaging::config::Depth,
     ) -> Arc<Messenger> {
+        make_messenger_with_router(
+            db,
+            dir,
+            channel_uuid,
+            push_depth,
+            Arc::new(FakeRouter::default()),
+        )
+    }
+
+    /// `make_messenger_with_depth` with the `WakeRouter` supplied, for tests
+    /// that assert on wakes the `Messenger` itself fires (the store walk) rather
+    /// than on wakes driven through a router handed to a dispatcher pass.
+    fn make_messenger_with_router(
+        db: &Db,
+        dir: MessagingDirectory,
+        channel_uuid: uuid::Uuid,
+        push_depth: crate::messaging::config::Depth,
+        router: Arc<dyn super::super::WakeRouter>,
+    ) -> Arc<Messenger> {
         use crate::messaging::MessagingGlobalConfig;
         use crate::messaging::config::{NoiseLevel, ResolvedMessagingConfig, ResolvedSubscription};
         use crate::messaging::test_support::test_app_config;
@@ -1130,7 +1151,6 @@ mod tests {
         let mut apps: IndexMap<String, crate::config::AppConfig> = IndexMap::new();
         apps.insert("target".to_string(), app);
 
-        let router: Arc<dyn super::super::WakeRouter> = Arc::new(FakeRouter::default());
         Messenger::new(
             db.clone(),
             Arc::new(dir),
@@ -1311,6 +1331,17 @@ mod tests {
 
     /// Noise-parameterized variant of `make_bounded_messenger`. The supplied
     /// router is used so callers can inspect alarm counts.
+    /// The subscriber a release pass resolves for the `target` app: its singleton
+    /// conversation, which is what `resolve_push_targets` names when it mints a
+    /// claim. Tests that read the window or the drop counter must ask for the
+    /// same identity the release wrote.
+    async fn target_conversation_subscriber(db: &Db) -> crate::messaging::ParticipantId {
+        let conn = db.lock().await;
+        crate::messaging::ParticipantId::for_conversation(
+            crate::conversation::get_or_create_singleton_conversation(&conn, 1, "target").id,
+        )
+    }
+
     fn make_bounded_messenger_with_noise(
         db: &Db,
         dir: MessagingDirectory,
@@ -1373,7 +1404,6 @@ mod tests {
         ensure_user_and_conv(&conn, 1);
         ensure_user_and_conv(&conn, 2);
         let (dir, channel_uuid) = make_bounded_directory_and_channel(&conn, push_depth);
-        let subscriber = crate::messaging::ParticipantId::for_conversation(2);
         let channel_addr = canonical_address("test");
 
         // Insert one parked row (past deadline → releases immediately).
@@ -1390,15 +1420,10 @@ mod tests {
             None,
             Some(release_at),
             utc_to_ns(Utc::now()),
-            &[PendingPushInsert {
-                target_subscriber: subscriber.clone(),
-                target_app_slug: "target".to_string(),
-                eager_wake: false,
-                release_after: Some(release_at),
-                delivery_deadline: None,
-            }],
+            &[],
         );
         drop(conn);
+        let subscriber = target_conversation_subscriber(&db).await;
 
         let messenger = make_bounded_messenger(&db, dir, channel_uuid, push_depth);
         let fake = Arc::new(FakeRouter::default());
@@ -1595,7 +1620,6 @@ mod tests {
         )
         .unwrap();
         let (dir, channel_uuid) = make_bounded_directory_and_channel(&conn, push_depth);
-        let subscriber = crate::messaging::ParticipantId::for_conversation(2);
         let channel_addr = canonical_address("test");
 
         let release_at = Utc::now() - chrono::Duration::seconds(1);
@@ -1611,13 +1635,7 @@ mod tests {
             None,
             Some(release_at),
             utc_to_ns(Utc::now()),
-            &[PendingPushInsert {
-                target_subscriber: subscriber.clone(),
-                target_app_slug: "target".to_string(),
-                eager_wake: false,
-                release_after: Some(release_at),
-                delivery_deadline: None,
-            }],
+            &[],
         );
         drop(conn);
 
@@ -1682,7 +1700,6 @@ mod tests {
         ensure_user_and_conv(&conn, 1);
         ensure_user_and_conv(&conn, 2);
         let (dir, channel_uuid) = make_bounded_directory_and_channel(&conn, push_depth);
-        let subscriber = crate::messaging::ParticipantId::for_conversation(2);
         let release_at = Utc::now() - chrono::Duration::seconds(1);
 
         let n_parked = push_depth + 2;
@@ -1699,13 +1716,7 @@ mod tests {
                 None,
                 Some(release_at),
                 utc_to_ns(Utc::now()) + i as i64,
-                &[PendingPushInsert {
-                    target_subscriber: subscriber.clone(),
-                    target_app_slug: "target".to_string(),
-                    eager_wake: false,
-                    release_after: Some(release_at),
-                    delivery_deadline: None,
-                }],
+                &[],
             );
         }
         drop(conn);
@@ -1749,7 +1760,6 @@ mod tests {
         ensure_user_and_conv(&conn, 2);
         let (dir, channel_uuid) =
             make_bounded_directory_and_channel_with_noise(&conn, push_depth, NoiseLevel::Metered);
-        let subscriber = crate::messaging::ParticipantId::for_conversation(2);
         let channel_addr = canonical_address("test");
 
         // Insert push_depth+1 past-due parked rows → releasing all will cause 1 overflow.
@@ -1767,16 +1777,11 @@ mod tests {
                 None,
                 Some(release_at),
                 utc_to_ns(Utc::now()) + i as i64,
-                &[PendingPushInsert {
-                    target_subscriber: subscriber.clone(),
-                    target_app_slug: "target".to_string(),
-                    eager_wake: false,
-                    release_after: Some(release_at),
-                    delivery_deadline: None,
-                }],
+                &[],
             );
         }
         drop(conn);
+        let subscriber = target_conversation_subscriber(&db).await;
 
         let alarm_router = Arc::new(AlarmCountingRouter::default());
         let messenger = make_bounded_messenger_with_noise(
@@ -1817,7 +1822,6 @@ mod tests {
         ensure_user_and_conv(&conn, 2);
         let (dir, channel_uuid) =
             make_bounded_directory_and_channel_with_noise(&conn, push_depth, NoiseLevel::Alarm);
-        let subscriber = crate::messaging::ParticipantId::for_conversation(2);
         let channel_addr = canonical_address("test");
 
         let release_at = Utc::now() - chrono::Duration::seconds(1);
@@ -1834,16 +1838,11 @@ mod tests {
                 None,
                 Some(release_at),
                 utc_to_ns(Utc::now()) + i as i64,
-                &[PendingPushInsert {
-                    target_subscriber: subscriber.clone(),
-                    target_app_slug: "target".to_string(),
-                    eager_wake: false,
-                    release_after: Some(release_at),
-                    delivery_deadline: None,
-                }],
+                &[],
             );
         }
         drop(conn);
+        let subscriber = target_conversation_subscriber(&db).await;
 
         let alarm_router = Arc::new(AlarmCountingRouter::default());
         let messenger = make_bounded_messenger_with_noise(
@@ -1875,14 +1874,13 @@ mod tests {
     #[tokio::test]
     async fn run_deliver_after_pass_wasm_subscriber_parks_not_delivered() {
         use crate::messaging::config::{Depth, NoiseLevel};
-        use crate::messaging::{ParticipantId, SubscriberEntry, SubscriberEntryKind};
+        use crate::messaging::{SubscriberEntry, SubscriberEntryKind};
 
         let wasm_slug = "test-wasm-consumer";
         let db = init_db_memory();
         let conn = db.lock().await;
 
         let channel_uuid = Uuid::new_v4();
-        let wasm_sub = ParticipantId::for_wasm(wasm_slug);
         let entry = ChannelEntry {
             uuid: channel_uuid,
             address: canonical_address("wasm-deliver-after-ch"),
@@ -1922,19 +1920,29 @@ mod tests {
             None,
             Some(release_at),
             utc_to_ns(Utc::now()),
-            &[PendingPushInsert {
-                target_subscriber: wasm_sub.clone(),
-                target_app_slug: wasm_slug.to_string(),
-                eager_wake: true,
-                release_after: Some(release_at),
-                delivery_deadline: None,
-            }],
+            &[],
         );
         drop(conn);
 
-        let messenger = make_messenger(&db, dir, channel_uuid);
         let fake = Arc::new(FakeRouter::default());
         let router: Arc<dyn super::super::WakeRouter> = fake.clone();
+        let messenger = make_messenger_with_router(
+            &db,
+            dir,
+            channel_uuid,
+            crate::messaging::config::Depth::Unbounded,
+            router.clone(),
+        )
+        .with_subscriber_registrations(crate::messaging::testutils::wasm_registrations(
+            [(
+                wasm_slug.to_string(),
+                crate::messaging::test_support::brenn_delivery_policy(
+                    crate::access::acl::ChannelMatcher::Prefix(String::new()),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        ));
 
         let n = run_deliver_after_pass(&db, &router, &messenger).await;
 
@@ -1944,8 +1952,15 @@ mod tests {
         );
         assert_eq!(
             fake.eager_wakes.load(Ordering::SeqCst),
+            0,
+            "the scan does not wake a channel-backed parked row — the store walk does",
+        );
+
+        messenger.wake_owed_subscribers().await;
+        assert_eq!(
+            fake.eager_wakes.load(Ordering::SeqCst),
             1,
-            "Immediate-wake Wasm row must fire exactly one eager wake on deliver-after release",
+            "the store walk must fire exactly one eager wake for the released row",
         );
     }
 
@@ -2136,7 +2151,8 @@ mod tests {
             _subscriber: &crate::messaging::ParticipantId,
             _envelope: &crate::messaging::MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             Err("simulated flush failure (D1 acceptance test)".to_string())
         }
@@ -2349,7 +2365,8 @@ mod tests {
             _subscriber: &crate::messaging::ParticipantId,
             _envelope: &crate::messaging::MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             self.deliver_calls.fetch_add(1, Ordering::SeqCst);
             // Block until a permit is available (simulates slow CC flush).
@@ -2977,6 +2994,7 @@ mod tests {
 
     fn bus_row(push_id: i64, subscriber: ParticipantId, channel: &str) -> db::PendingPushRow {
         db::PendingPushRow {
+            retained_seq: Some(1),
             push_id,
             message_id: push_id,
             payload: IngressOrBus::Bus(MessageEnvelope {
@@ -3297,6 +3315,7 @@ mod tests {
         // Deny-everything messenger; an ingress row must still pass (not gated).
         let messenger = make_messenger_with_policy(&db, dir, crate::access::AppPolicy::default());
         let row = db::PendingPushRow {
+            retained_seq: Some(1),
             push_id: 1,
             message_id: 1,
             payload: IngressOrBus::Ingress(Event {

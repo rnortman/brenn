@@ -36,6 +36,10 @@ pub(super) fn make_directory() -> (MessagingDirectory, Uuid) {
 
 /// Helper: insert a message with N push rows (one per conversation_id provided).
 /// Returns (message internal id, message uuid).
+///
+/// A claim on a scheduled message is held for the same instant the message is:
+/// a claim owed *now* against a message that has not entered retention is a row
+/// no read can serve, whether or not the scheduled instant has passed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_msg(
     conn: &Connection,
@@ -64,7 +68,7 @@ pub(super) fn insert_msg(
                 target_subscriber: ParticipantId::for_conversation(cid),
                 target_app_slug: "app".to_string(),
                 eager_wake: false,
-                release_after: deliver_after.filter(|da| *da > Utc::now()),
+                release_after: deliver_after,
                 delivery_deadline: None,
             })
             .collect::<Vec<_>>(),

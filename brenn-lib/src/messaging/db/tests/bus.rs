@@ -312,22 +312,22 @@ fn release_due_for_channel_clears_and_returns_ids() {
         None,
         Some(release_at),
         utc_to_ns(Utc::now()),
-        &[PendingPushInsert {
-            target_subscriber: ParticipantId::for_conversation(2),
-            target_app_slug: "pa".to_string(),
-            eager_wake: true,
-            release_after: Some(release_at),
-            delivery_deadline: None,
-        }],
+        &[],
     );
     assert!(inserted.id > 0);
     let now = Utc::now();
-    let released = crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now);
-    assert_eq!(released.len(), 1);
+    let targets = [crate::messaging::store::ReleaseTarget {
+        subscriber: ParticipantId::for_conversation(2),
+        app_slug: "pa".to_string(),
+        wake_min: None,
+    }];
+    let released =
+        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now, &targets);
+    assert_eq!(released.released.len(), 1);
     assert_eq!(
-        released[0].push_ids.len(),
+        released.released[0].push_ids.len(),
         1,
-        "the held push row comes with it"
+        "release mints a claim for the target attached now"
     );
     // Release clears the message grain too, so the row stops claiming it is
     // parked. A later release pass must not find it due again and dispatch it
@@ -345,7 +345,9 @@ fn release_due_for_channel_clears_and_returns_ids() {
         "a released message must not keep its deliver_after"
     );
     assert!(
-        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now).is_empty(),
+        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, now, &[])
+            .released
+            .is_empty(),
         "a second release pass must not re-release what the first released"
     );
 }
@@ -1130,7 +1132,9 @@ fn earliest_channel_release_is_none_after_release() {
         &[1],
     );
     assert_eq!(
-        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, Utc::now()).len(),
+        crate::messaging::db::release_due_for_channel(&conn, channel_uuid, Utc::now(), &[])
+            .released
+            .len(),
         1
     );
 
@@ -1960,20 +1964,15 @@ fn bus_gc_retire_pushes_ranks_by_retention_order() {
     let late = insert_parked_bus_msg(&conn, &ch_uuid_bytes, 500, "2020-01-01T00:00:00+00:00");
     let oldest_push = insert_bus_push(&conn, oldest, "app-a");
     let newest_push = insert_bus_push(&conn, newest, "app-a");
-    conn.execute(
-        "INSERT INTO messaging_pending_pushes
-           (message_id, target_subscriber, target_app_slug, eager_wake, release_after, created_at)
-         VALUES (?1, 'conversation:1', 'app-a', 0, '2020-01-01T00:00:00+00:00', '2024-01-01')",
-        rusqlite::params![late],
-    )
-    .expect("insert parked push");
-    let late_push = conn.last_insert_rowid();
-
+    let targets = [crate::messaging::store::ReleaseTarget {
+        subscriber: ParticipantId::from_stored("conversation:1".to_string()),
+        app_slug: "app-a".to_string(),
+        wake_min: None,
+    }];
     let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-    assert_eq!(
-        crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now).len(),
-        1
-    );
+    let batch = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now, &targets);
+    assert_eq!(batch.released.len(), 1);
+    let late_push = batch.released[0].push_ids[0];
     assert_eq!(
         retained_seq_of(&conn, late),
         Some(3),
@@ -2208,8 +2207,12 @@ fn bus_gc_evicts_lowest_retained_seq_first_late_release_survives() {
 
     // Release: enters retention as seq 4 despite the oldest publish_ts.
     let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now);
-    assert_eq!(released.len(), 1, "the due parked message releases");
+    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now, &[]);
+    assert_eq!(
+        released.released.len(),
+        1,
+        "the due parked message releases"
+    );
     assert_eq!(
         retained_seq_of(&conn, late),
         Some(4),
@@ -2295,8 +2298,8 @@ fn bus_gc_never_evicts_parked_row_which_later_releases() {
     // It releases with a fresh seq (3), continuing the dense high-water past the
     // evicted 1 and 2.
     let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
-    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now);
-    assert_eq!(released.len(), 1);
+    let released = crate::messaging::db::release_due_for_channel(&conn, ch_uuid, now, &[]);
+    assert_eq!(released.released.len(), 1);
     assert_eq!(retained_seq_of(&conn, parked), Some(3));
     assert_eq!(last_retained_seq_of(&conn, ch_uuid), 3);
 }
@@ -3046,8 +3049,8 @@ fn unclaim_pending_pushes_reparks() {
 }
 
 /// `load_pending_pushes_for_channel` returns only undelivered, unparked bus
-/// rows for `(subscriber, channel)`, in `publish_ts_ns ASC` order, carrying the
-/// correct `(push_id, message_id, envelope)` triple.
+/// rows for `(subscriber, channel)`, in `publish_ts_ns ASC` order, carrying each
+/// row's claim, message identity, retention position, and payload.
 #[test]
 fn load_pending_pushes_for_channel_scopes_and_orders() {
     let db = init_db_memory();
@@ -3071,75 +3074,20 @@ fn load_pending_pushes_for_channel_scopes_and_orders() {
     let rows = load_pending_pushes_for_channel(&conn, &sub, chan_a);
     assert_eq!(rows.len(), 2, "only the two live A rows for sub");
     // publish_ts_ns ASC → a-early (100) first, a-late (200) second.
-    assert_eq!(rows[0].0, p_a1);
-    assert_eq!(rows[0].1, m_a1, "message_id (seq) matches inserted id");
-    assert_eq!(rows[0].2.body, "a-early");
-    assert_eq!(rows[1].0, p_a2);
-    assert_eq!(rows[1].1, m_a2);
-    assert_eq!(rows[1].2.body, "a-late");
-}
-
-/// `load_channel_messages_after` reads `messaging_messages` directly (not push
-/// rows): it returns messages with `m.id > after_id` on the channel, ordered
-/// ascending, clamped to the newest `clamp` window, excluding other channels.
-#[test]
-fn load_channel_messages_after_window_and_order() {
-    let db = init_db_memory();
-    let conn = db.blocking_lock();
-    let (chan_a, chan_b) = upsert_two_channels(&conn);
-    let sub = ParticipantId::for_surface("deskbar");
-
-    // Interleave inserts across channels so message ids are globally mixed.
-    let (m_a1, _) = insert_one_push(&conn, chan_a, &sub, "a1", 100, None);
-    let (_m_b1, _) = insert_one_push(&conn, chan_b, &sub, "b1", 110, None);
-    let (m_a2, _) = insert_one_push(&conn, chan_a, &sub, "a2", 120, None);
-    let (m_a3, _) = insert_one_push(&conn, chan_a, &sub, "a3", 130, None);
-
-    // Unbounded, after m_a1 → the two later A messages, ascending, no B rows.
-    let after_a1 = load_channel_messages_after(&conn, chan_a, m_a1, Depth::Unbounded);
-    let ids: Vec<i64> = after_a1.iter().map(|(id, _)| *id).collect();
+    assert_eq!(rows[0].push_id, p_a1);
     assert_eq!(
-        ids,
-        vec![m_a2, m_a3],
-        "ascending, id > after, channel-scoped"
+        rows[0].message_id, m_a1,
+        "message identity matches inserted id"
     );
-    assert_eq!(after_a1[0].1.body, "a2");
-    assert_eq!(after_a1[1].1.body, "a3");
-    // Assert several distinct decoded fields (not just body) so a column-index
-    // slip in this query's hand-written SELECT — which sits outside the
-    // `SELECT_ENVELOPE_BASE` golden test — misaligns `row_to_envelope` and fails
-    // here rather than silently corrupting a durable resume replay at runtime.
-    assert_eq!(after_a1[0].1.sender, "sender");
-    assert_eq!(after_a1[0].1.source, "src");
-    assert_eq!(after_a1[0].1.urgency, Urgency::Low);
-
-    // Clamp to newest 1 among {a2, a3} → just a3.
-    let clamped = load_channel_messages_after(&conn, chan_a, m_a1, Depth::Bounded(1));
-    let clamped_ids: Vec<i64> = clamped.iter().map(|(id, _)| *id).collect();
-    assert_eq!(clamped_ids, vec![m_a3], "newest-1 window");
-
-    // after the channel's own max id → empty.
-    let after_max = load_channel_messages_after(&conn, chan_a, m_a3, Depth::Unbounded);
-    assert!(after_max.is_empty(), "nothing after the max id");
-}
-
-/// `channel_min_message_id` returns the oldest surviving message id per channel,
-/// and `None` for a channel with no messages — the durable-resume gap oracle.
-#[test]
-fn channel_min_message_id_reports_oldest_per_channel() {
-    let db = init_db_memory();
-    let conn = db.blocking_lock();
-    let (chan_a, chan_b) = upsert_two_channels(&conn);
-    let sub = ParticipantId::for_surface("deskbar");
-
-    // chan_b has no messages → None.
-    assert_eq!(channel_min_message_id(&conn, chan_b), None);
-
-    let (m_a1, _) = insert_one_push(&conn, chan_a, &sub, "a1", 100, None);
-    let (_m_a2, _) = insert_one_push(&conn, chan_a, &sub, "a2", 110, None);
-    // Oldest of chan_a is its first insert; chan_b still empty.
-    assert_eq!(channel_min_message_id(&conn, chan_a), Some(m_a1));
-    assert_eq!(channel_min_message_id(&conn, chan_b), None);
+    assert_eq!(rows[0].envelope.body, "a-early");
+    assert_eq!(rows[1].push_id, p_a2);
+    assert_eq!(rows[1].message_id, m_a2);
+    assert_eq!(rows[1].envelope.body, "a-late");
+    assert!(
+        rows[0].retained_seq > rows[1].retained_seq,
+        "retention position is assigned at insert, so a-late (inserted first) \
+         holds the lower one even though it sorts second by publish_ts_ns"
+    );
 }
 
 /// The below-water ack channel's DB helpers: a `confirm_pending` stamp
@@ -3159,9 +3107,11 @@ fn confirm_pending_stamp_survives_gc_until_confirmed() {
 
     // Stamp the older tentative and read it back.
     assert_eq!(stamp_confirm_pending(&conn, &sub, m_old), 1);
+    let tentative = load_confirm_pending_pushes(&conn, &sub, chan);
+    assert_eq!(tentative.len(), 1);
     assert_eq!(
-        load_confirm_pending_pushes(&conn, &sub, chan),
-        vec![(p_old, m_old)]
+        (tentative[0].push_id, tentative[0].message_id),
+        (p_old, m_old)
     );
 
     // GC keeping only the newest row would retire the older, but the tentative
@@ -3223,10 +3173,15 @@ fn confirm_pending_row_survives_channel_eviction() {
     );
     assert_eq!(msgs, 1, "only the non-tentative old message is evicted");
     assert_eq!(pushes, 1, "the tentative push row is spared");
+    let surviving = load_confirm_pending_pushes(&conn, &sub, chan);
     assert_eq!(
-        load_confirm_pending_pushes(&conn, &sub, chan),
-        vec![(p_old, m_old)],
+        surviving.len(),
+        1,
         "the recovery evidence survives channel eviction"
+    );
+    assert_eq!(
+        (surviving[0].push_id, surviving[0].message_id),
+        (p_old, m_old)
     );
 
     // Once confirmed, the flag clears and the next eviction reaps it normally.
@@ -3266,7 +3221,10 @@ fn unclaim_confirm_pending_makes_a_row_redeliverable() {
     assert!(load_confirm_pending_pushes(&conn, &sub, chan).is_empty());
     let redeliverable = load_pending_pushes_for_channel(&conn, &sub, chan);
     assert_eq!(redeliverable.len(), 1);
-    assert_eq!(redeliverable[0].1, m, "the unclaimed row redelivers");
+    assert_eq!(
+        redeliverable[0].message_id, m,
+        "the unclaimed row redelivers"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3376,9 +3334,9 @@ fn release_assigns_seq_in_release_order_making_a_late_release_newest() {
         "parking allocates nothing"
     );
 
-    let released = release_due_for_channel(&conn, a, Utc::now());
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].message_id, p);
+    let released = release_due_for_channel(&conn, a, Utc::now(), &[]);
+    assert_eq!(released.released.len(), 1);
+    assert_eq!(released.released[0].message_id, p);
 
     assert_eq!(
         retained_seq_of(&conn, p),
@@ -3408,9 +3366,13 @@ fn a_release_pass_assigns_seqs_in_release_order() {
     let b1 = park_with_push(&conn, b, "b1", older);
 
     let now = Utc::now();
-    let released_a = crate::messaging::db::release_due_for_channel(&conn, a, now);
-    let released_b = crate::messaging::db::release_due_for_channel(&conn, b, now);
-    assert_eq!(released_a.len() + released_b.len(), 3, "all three come due");
+    let released_a = crate::messaging::db::release_due_for_channel(&conn, a, now, &[]);
+    let released_b = crate::messaging::db::release_due_for_channel(&conn, b, now, &[]);
+    assert_eq!(
+        released_a.released.len() + released_b.released.len(),
+        3,
+        "all three come due"
+    );
 
     assert_eq!(retained_seq_of(&conn, a1), Some(1));
     assert_eq!(

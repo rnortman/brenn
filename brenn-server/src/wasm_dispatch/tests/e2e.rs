@@ -362,18 +362,14 @@ async fn call_order_flush_monotonic_timestamps() {
     }
 }
 
-/// Design §4 "chaining wake": a published row for a second WASM subscriber is
-/// an `Immediate`-wake WASM push row. When the dispatcher processes it via
-/// `dispatch_row`, `spawn_eager_wake` is called for the downstream subscriber.
+/// Chaining wake: a row one component publishes for a second WASM subscriber is
+/// an eager-wake push row, and the wake walk calls `spawn_eager_wake` for that
+/// downstream subscriber.
 ///
-/// Test structure: drain → verify the output push row is `Immediate`-wake →
-/// call `dispatch_row` with a capturing router → assert `spawn_eager_wake` fires.
-/// This exercises the full pipeline: `publish_from_wasm` lands the row, then
-/// the dispatcher step that the background task would run.
+/// Test structure: drain → verify the output push row is eager-wake → run the
+/// wake walk against a capturing router → assert `spawn_eager_wake` fires.
 #[tokio::test]
-async fn chaining_wake_dispatch_row_fires_eager_wake_for_downstream_subscriber() {
-    use brenn_lib::messaging::dispatcher;
-
+async fn chaining_wake_store_walk_fires_eager_wake_for_downstream_subscriber() {
     let slug = "e2e-chain";
     let out_slug = "e2e-chain-out";
     let (messenger, in_entry, _out_entry, wasm_sub, out_sub, cfg, _alert_handle, _db) =
@@ -439,7 +435,8 @@ async fn chaining_wake_dispatch_row_fires_eager_wake_for_downstream_subscriber()
             _: &ParticipantId,
             _: &brenn_lib::messaging::MessageEnvelope,
             _push_id: i64,
-            _seq: i64,
+            _message_id: i64,
+            _retained_seq: Option<i64>,
         ) -> Result<bool, String> {
             Ok(false)
         }
@@ -470,15 +467,25 @@ async fn chaining_wake_dispatch_row_fires_eager_wake_for_downstream_subscriber()
         fn alarm(&self, _: &str, _: &ParticipantId) {}
     }
 
-    let capturing_router = CapturingWakeRouter {
+    // Drive the wake through a Messenger whose router captures wakes (the
+    // fixture's router is a noop).
+    let capturing_router = Arc::new(CapturingWakeRouter {
         woken: Mutex::new(Vec::new()),
-    };
-    dispatcher::dispatch_row(&capturing_router, &push_row, false, false).await;
+    });
+    let walker = brenn_lib::messaging::Messenger::new(
+        messenger.db().clone(),
+        Arc::clone(messenger.directory()),
+        Arc::from("test"),
+        Arc::new(IndexMap::new()),
+        Arc::clone(&capturing_router) as Arc<dyn WakeRouter>,
+        brenn_lib::messaging::config::MessagingGlobalConfig::default(),
+    );
+    walker.wake_owed_subscribers().await;
 
     let woken = capturing_router.woken.lock().unwrap();
     assert!(
         woken.iter().any(|s| s == out_sub.as_str()),
-        "dispatch_row must call spawn_eager_wake for the downstream WASM subscriber {:?}; \
+        "the store walk must call spawn_eager_wake for the downstream WASM subscriber {:?}; \
          got woken={woken:?}",
         out_sub.as_str()
     );
