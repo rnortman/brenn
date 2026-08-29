@@ -35,6 +35,8 @@ pub mod resolve;
 /// The far side of resolution: what a document means once references, strings,
 /// classes and assemblies are gone.
 pub mod resolved;
+/// Guest source generated from a component specification.
+pub mod scaffold;
 pub mod unparser;
 
 use fltk_serde_core::ParseToTargetError;

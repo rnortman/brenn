@@ -2974,22 +2974,6 @@ fn check_scheme(text: &str, span: &Span) -> Result<(), Diagnostic> {
 // implies. The two forms with parameters — agents and assemblies — are
 // expansion's, and are skipped here.
 
-/// The artifact shapes a component class may declare.
-///
-/// The two the runtime accepts. Which one a class is decides where an instance
-/// of it may be placed, so an unknown word is refused at the class rather than
-/// carried to a placement rule that cannot read it.
-const ABIS: [&str; 2] = ["dom", "processor"];
-
-/// The abi a word names, or nothing where it names none.
-fn parse_abi(word: &str) -> Option<Abi> {
-    match word {
-        "dom" => Some(Abi::Dom),
-        "processor" => Some(Abi::Processor),
-        _ => None,
-    }
-}
-
 /// The keys a component instance inside a surface admits.
 ///
 /// The scalar fields of the runtime's surface component, minus the three the
@@ -3126,12 +3110,12 @@ fn class_ref(
         class.name.value()
     );
     let word = &class.attrs.abi.value.name;
-    let Some(parsed) = parse_abi(word.value()) else {
+    let Some(parsed) = Abi::parse(word.value()) else {
         errors.push(Diagnostic::at(
             format!(
                 "`{}` is not an abi; expected one of {}",
                 word.value(),
-                ABIS.join(", ")
+                Abi::ALL.map(Abi::as_str).join(", ")
             ),
             word.span().clone(),
         ));

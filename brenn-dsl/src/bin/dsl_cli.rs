@@ -1,11 +1,12 @@
 //! Grammar-development ergonomics: read a document and say what came out.
 //!
-//! Two subcommands, and the difference between them is the whole pipeline.
-//! `parse` reads one file through the front end: a document it accepts can
-//! still name things that do not exist. `check` compiles a tree from its root
-//! and reports everything the compiler can validate today.
+//! Three subcommands. `parse` reads one file through the front end: a document
+//! it accepts can still name things that do not exist. `check` compiles a tree
+//! from its root and reports everything the compiler can validate today.
+//! `scaffold` reads one component specification and writes the Rust module its
+//! guest crate compiles against.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use brenn_dsl::diag::render_all;
@@ -38,6 +39,18 @@ enum Command {
         /// Print the derived configuration.
         #[arg(long)]
         dump: bool,
+    },
+    /// Generate the guest module for one component specification.
+    Scaffold {
+        /// The `.brenn` specification to generate from.
+        spec: PathBuf,
+        /// Which component class to take, where the module declares more than
+        /// one.
+        #[arg(long, value_name = "NAME")]
+        class: Option<String>,
+        /// Where to write the generated Rust source.
+        #[arg(short = 'o', long = "out", value_name = "FILE")]
+        out: PathBuf,
     },
 }
 
@@ -76,5 +89,40 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Scaffold { spec, class, out } => scaffold(&spec, class.as_deref(), &out),
+    }
+}
+
+/// Generate one guest module, or report why the specification cannot produce
+/// one.
+///
+/// The basename is what the generated header names, so the module says which
+/// document it came from without carrying a build-tree path that means nothing
+/// to a reader.
+fn scaffold(spec: &Path, class: Option<&str>, out: &Path) -> ExitCode {
+    let filename = spec.display().to_string();
+    let basename = spec
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| filename.clone());
+    let generated = brenn_dsl::parse_file(spec)
+        .and_then(|file| brenn_dsl::scaffold::generate(&file, class, &basename, &filename));
+    match generated {
+        Ok(source) => {
+            // Nothing downstream can tell a truncated module from a short one,
+            // so a write that does not land is a failure here rather than a
+            // compile error somewhere else.
+            match std::fs::write(out, source) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{}: {error}", out.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(diagnostic) => {
+            eprintln!("{}", diagnostic.render());
+            ExitCode::FAILURE
+        }
     }
 }
