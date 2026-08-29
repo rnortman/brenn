@@ -146,6 +146,21 @@ rust_binary(
 )
 
 rust_binary(
+    name = "grant_parity",
+    srcs = ["src/bin/grant_parity.rs"],
+    crate_root = "src/bin/grant_parity.rs",
+    edition = "2024",
+    # `grant_parity_test` runs this from every packaged processor component and
+    # from the surface-hosted processor kind.
+    visibility = ["//visibility:public"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
+        ":brenn-dsl",
+        "//brenn-envelope",
+    ],
+)
+
+rust_binary(
     name = "dsl_cli",
     srcs = ["src/bin/dsl_cli.rs"],
     crate_root = "src/bin/dsl_cli.rs",

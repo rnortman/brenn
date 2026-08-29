@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use brenn_envelope::grants::ComponentGrant;
 use brenn_wasm::{
     Capability, ProcessorActivation, ProcessorComponent, ProcessorLoadSpec,
     store::DEFAULT_MAX_PAGE_COUNT,
@@ -372,6 +373,51 @@ fn drift_guard_all_fixture_imports_recognized() {
 }
 
 // ── Item 9: map round-trip + semver unit tests ───────────────────────────────
+
+/// The linker's capability set and the authored grant vocabulary cover the same
+/// ground, modulo the one grant that names no interface.
+///
+/// Both directions. A capability with no grant word would be a right no
+/// configuration can express; a linkable grant with no capability would be a
+/// word an operator can write that no linker acts on, and — since the
+/// build-time specification parity check reads `wit_import` while the host
+/// links by `Capability` — a specification could then require an interface the
+/// host never provides.
+#[test]
+fn the_linker_capabilities_and_the_grant_words_are_the_same_set() {
+    for cap in Capability::ALL {
+        assert_eq!(
+            cap.import_name(),
+            cap.grant()
+                .wit_import()
+                .expect("a linkable capability links an interface"),
+            "{:?} and its grant word disagree about the interface",
+            cap.grant_name()
+        );
+    }
+    for grant in ComponentGrant::ALL {
+        let Some(import) = grant.wit_import() else {
+            assert_eq!(
+                grant,
+                ComponentGrant::Takeover,
+                "an unlinked grant is takeover"
+            );
+            continue;
+        };
+        let cap = Capability::from_import_name(import).unwrap_or_else(|| {
+            panic!(
+                "`{}` links {import}, which no capability claims",
+                grant.word()
+            )
+        });
+        assert_eq!(
+            cap.grant(),
+            grant,
+            "`{}` resolves to a different capability",
+            grant.word()
+        );
+    }
+}
 
 /// grant_name / import_name / from_import_name round-trip over ALL capabilities.
 #[test]

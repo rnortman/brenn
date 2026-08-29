@@ -40,6 +40,7 @@ pub use brenn::replay::store::StoreError;
 pub use brenn::replay::types::Header;
 
 use brenn_common::sanitize_untrusted_str;
+use brenn_envelope::grants::ComponentGrant;
 
 /// Grace period added on top of SKEW_WINDOW_MS when computing the `last` namespace prune cutoff.
 ///
@@ -2184,17 +2185,27 @@ impl Capability {
         Capability::Tools,
     ];
 
+    /// The authored grant word this capability is, in the one vocabulary the
+    /// configuration front end, the surface kernel and this host all share.
+    ///
+    /// The correspondence is stated once, here, and the word and the import key
+    /// below both read through it. `Takeover` has no counterpart on this side:
+    /// it names no interface, so a linker has nothing to decide about it.
+    pub fn grant(self) -> ComponentGrant {
+        match self {
+            Capability::Ports => ComponentGrant::Ports,
+            Capability::Store => ComponentGrant::Store,
+            Capability::Log => ComponentGrant::Log,
+            Capability::Alert => ComponentGrant::Alert,
+            Capability::Config => ComponentGrant::Config,
+            Capability::Mqtt => ComponentGrant::Mqtt,
+            Capability::Tools => ComponentGrant::Tools,
+        }
+    }
+
     /// Operator-facing grant name (`"ports"`, `"store"`, …).
     pub fn grant_name(self) -> &'static str {
-        match self {
-            Capability::Ports => "ports",
-            Capability::Store => "store",
-            Capability::Log => "log",
-            Capability::Alert => "alert",
-            Capability::Config => "config",
-            Capability::Mqtt => "mqtt",
-            Capability::Tools => "tools",
-        }
+        self.grant().word()
     }
 
     /// Canonical host-side import key at the host's WIT version.
@@ -2202,16 +2213,19 @@ impl Capability {
     /// Used for diagnostics and the drift-guard test (§8 item 8).
     /// Semver-compatible matching (not exact-string) is used in
     /// `from_import_name` — see `semver_compat_match`.
+    ///
+    /// Delegated rather than tabulated: the build-time check that holds a
+    /// specification's `requires` list equal to an artifact's imports reads the
+    /// same mapping, and two tables would let the linker gate and that check
+    /// disagree about what a word links.
     pub fn import_name(self) -> &'static str {
-        match self {
-            Capability::Ports => "brenn:processor/ports@0.1.0",
-            Capability::Store => "brenn:processor/store@0.1.0",
-            Capability::Log => "brenn:processor/log@0.1.0",
-            Capability::Alert => "brenn:processor/alert@0.1.0",
-            Capability::Config => "brenn:processor/config@0.1.0",
-            Capability::Mqtt => "brenn:processor/mqtt@0.1.0",
-            Capability::Tools => "brenn:processor/tools@0.1.0",
-        }
+        let grant = self.grant();
+        grant.wit_import().unwrap_or_else(|| {
+            panic!(
+                "`{}` is a linkable capability but names no interface",
+                grant.word()
+            )
+        })
     }
 
     /// Match an import key to a capability using semver-compatible version matching.

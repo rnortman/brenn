@@ -562,6 +562,98 @@ _wasi_import_test = rule(
     test = True,
 )
 
+def _grant_parity_test_impl(ctx):
+    component = ctx.file.component
+    check = ctx.file._check
+    wit_lib = ctx.file._wit_lib
+    parity = ctx.executable._grant_parity
+    script = _check_wrapper(
+        ctx,
+        check,
+        [
+            ctx.file._wasm_tools.short_path,
+            wit_lib.short_path,
+            parity.short_path,
+            component.short_path,
+            ctx.file.spec.short_path,
+        ],
+    )
+    return [DefaultInfo(
+        executable = script,
+        runfiles = ctx.runfiles(files = [
+            component,
+            ctx.file.spec,
+            ctx.file._wasm_tools,
+            check,
+            wit_lib,
+            parity,
+        ]).merge(ctx.attr._grant_parity[DefaultInfo].default_runfiles),
+    )]
+
+_grant_parity_test = rule(
+    implementation = _grant_parity_test_impl,
+    doc = """Hold a specification's `requires` list equal to its artifact's imports.
+
+    The third edge of the triangle. The deployment compile holds an instance's
+    grants against the class's `requires`, and the host holds the artifact's
+    imports against those same grants at load; without this, a specification
+    that misstates its own component reaches a deployment before anything
+    contradicts it, and fails there as the deployer's problem.
+
+    A test rather than a step inside the package emitter: the emit script would
+    have to learn the grant vocabulary, which lives in Rust and is single-sourced
+    with the host's linker gating. `make check` runs the whole test graph and CD
+    re-runs it against the pinned ref, so this gates every release either way.
+    """,
+    attrs = {
+        "component": attr.label(
+            allow_single_file = [".wasm"],
+            mandatory = True,
+            doc = "The built artifact whose imports are read.",
+        ),
+        "spec": attr.label(
+            allow_single_file = [".brenn"],
+            mandatory = True,
+            doc = "The authored specification the component's package carries.",
+        ),
+        "_check": attr.label(
+            allow_single_file = True,
+            default = Label("//bazel/wasm:grant_parity_check.sh"),
+        ),
+        "_grant_parity": attr.label(
+            cfg = "exec",
+            default = Label("//brenn-dsl:grant_parity"),
+            executable = True,
+        ),
+        "_wasm_tools": attr.label(
+            allow_single_file = True,
+            cfg = "exec",
+            default = Label("//bazel/tools:wasm-tools"),
+        ),
+        "_wit_lib": attr.label(
+            allow_single_file = True,
+            default = Label("//bazel/wasm:wit_lib.sh"),
+        ),
+    },
+    test = True,
+)
+
+def grant_parity_test(name, component, spec):
+    """The specification-against-artifact gate for one processor component.
+
+    Args:
+        name: target name.
+        component: the `wasm_component` target holding the built artifact.
+        spec: the authored `.brenn` specification label.
+    """
+    _grant_parity_test(
+        name = name,
+        component = component,
+        spec = spec,
+        size = "small",
+        target_compatible_with = HOST_ONLY,
+    )
+
 def _deployed_components_test_impl(ctx):
     packaged = [t[ComponentPackageInfo].package for t in ctx.attr.packages]
     check = ctx.file._check
