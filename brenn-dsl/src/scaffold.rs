@@ -362,7 +362,12 @@ fn doctype_note(decl: &PortDecl) -> Result<Option<String>, Diagnostic> {
         // consumer, so the note is dropped rather than the module refused.
         StrLike::Fstr(_) => return Ok(None),
     };
-    if text.contains('\n') {
+    // Any control character, not just a newline: the note is written into a
+    // `///` line comment, and a bare CR ends that comment as surely as a LF
+    // does — as a lexer error inside a generated file, with no span to point
+    // at the specification. The DSL's escapes decode `\r` and `\0` as well as
+    // `\n`, so all three reach here.
+    if text.contains(char::is_control) {
         return Ok(None);
     }
     Ok(Some(text))

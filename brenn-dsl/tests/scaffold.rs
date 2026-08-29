@@ -165,6 +165,24 @@ fn a_collision_in_one_namespace_alone_is_still_a_collision() {
     );
 }
 
+/// Two outbound ports collide in the accessor namespace alone: neither is
+/// inbound, so no variant is minted, and the constant spellings differ. Without
+/// this the accessor arm of the collision check could be dead and both other
+/// cases would stay green — leaving the emitter free to write two `pub const
+/// fn` of one name, a compile error inside generated source.
+#[test]
+fn outbound_ports_differing_only_in_punctuation_collide_as_accessors() {
+    let error = refusal(&processor("  out push-events;\n  out push_events;\n"), None);
+    assert!(
+        error
+            .message
+            .contains("both map to the accessor function `push_events`"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.related.len(), 1, "{}", error.render());
+}
+
 #[test]
 fn an_outbound_port_spelling_a_keyword_is_refused() {
     let error = refusal(&processor("  out match;\n"), None);
@@ -279,6 +297,22 @@ fn an_interpolated_doctype_carries_no_note() {
     let module = module(&source, None);
     assert!(!module.contains("Doctype:"), "{module}");
     assert!(module.contains("InPort::Orders"), "{module}");
+}
+
+/// A doctype carrying any control character carries no note. It would be
+/// written into a `///` line comment, where a bare CR ends the comment as
+/// surely as a LF does — and the failure would be a lexer error inside a
+/// generated file rather than anything a reader can trace to a specification.
+#[test]
+fn a_doctype_carrying_a_control_character_carries_no_note() {
+    for escape in ["\\r", "\\n", "\\0"] {
+        let module = module(
+            &processor(&format!("  in orders: \"brenn{escape}.orders\";\n")),
+            None,
+        );
+        assert!(!module.contains("Doctype:"), "{escape}: {module}");
+        assert!(module.contains("InPort::Orders"), "{escape}: {module}");
+    }
 }
 
 #[test]

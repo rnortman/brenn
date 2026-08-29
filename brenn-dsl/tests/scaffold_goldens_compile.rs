@@ -7,8 +7,8 @@
 //! shape would be where the emitter's mistake surfaced.
 //!
 //! Only the dom emission is here: the processor goldens name the guest SDK,
-//! which builds for wasm32 alone, and the ten in-tree components already
-//! compile that half.
+//! which builds for wasm32 alone, so they are compiled by
+//! `scaffold_processor_goldens` under a transition instead.
 
 #[path = "corpus/scaffold/dom-full.rs"]
 mod dom_full;

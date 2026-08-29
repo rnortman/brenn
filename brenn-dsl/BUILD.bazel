@@ -1,7 +1,9 @@
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@fltk//:rust.bzl", "generate_rust_parser")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc_test", "rust_library", "rust_test")
+load("//bazel/platforms:defs.bzl", "WASM32_ONLY")
 load("//bazel/policy:defs.bzl", "policy_srcs")
+load("//bazel/wasm:defs.bzl", "wasm32_build")
 load(":defs.bzl", "dsl_test", "format_goldens", "scaffold_goldens")
 
 policy_srcs()
@@ -187,8 +189,7 @@ scaffold_goldens(name = "dom-no-ports")
 # asks rustc or clippy whether the emitter's output is valid Rust — and the
 # shapes no in-tree component has (an uninhabited port enum, a class with no
 # ports) are exactly the ones an out-of-tree author would meet first. The dom
-# emission is the half that can be compiled here: it names no guest SDK, so it
-# needs neither the wasm32 target nor the component hub.
+# emission needs no wasm32 target and no component hub: it names no guest SDK.
 rust_library(
     name = "scaffold_goldens_compile",
     srcs = [
@@ -199,4 +200,31 @@ rust_library(
     ],
     crate_root = "tests/scaffold_goldens_compile.rs",
     edition = "2024",
+)
+
+# The processor goldens, compiled the only way they can be: against the guest
+# SDK, for wasm32. The in-tree components cover the shapes they happen to have,
+# and no in-tree processor has zero inbound ports — so the uninhabited enum with
+# its `match self {}` name function and its always-`None` `from_name` would
+# otherwise be diffed and never built, and the first deferred-only component
+# would be where the emitter's mistake surfaced.
+rust_library(
+    name = "scaffold_processor_goldens",
+    srcs = [
+        "tests/corpus/scaffold/no-inbound.rs",
+        "tests/corpus/scaffold/no-outbound.rs",
+        "tests/corpus/scaffold/processor-full.rs",
+        "tests/scaffold_processor_goldens.rs",
+    ],
+    crate_root = "tests/scaffold_processor_goldens.rs",
+    edition = "2024",
+    target_compatible_with = WASM32_ONLY,
+    deps = ["//brenn-wasm/components/guest:brenn-guest"],
+)
+
+# What reaches the library above from a host-configured build; without it the
+# wasm32-only target is skipped rather than compiled.
+wasm32_build(
+    name = "scaffold_processor_goldens_wasm32",
+    target = ":scaffold_processor_goldens",
 )

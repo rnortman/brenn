@@ -320,6 +320,38 @@ fn superset_grants_loads() {
     });
 }
 
+/// A load spec carrying a word that names no WIT interface is a caller that
+/// built its grant set wrong, and `load` refuses it by name.
+///
+/// The collapse of the linker's own capability enum into [`ComponentGrant`]
+/// widened `grants` to the authored vocabulary, which contains `takeover` — a
+/// page capability consented to at a binding on a surface, which no backend
+/// linker can bind. The named assert in `load` is the only thing standing
+/// between that word and the `unreachable!()` inside the linker loop, and
+/// `superset_grants_loads` deliberately filters it out, so without this nothing
+/// exercises the guard at all.
+#[test]
+#[should_panic(expected = "names no WIT interface")]
+fn a_page_capability_in_a_load_spec_is_refused() {
+    let grants: BTreeSet<ComponentGrant> = [ComponentGrant::Ports, ComponentGrant::Takeover].into();
+    let _comp = ProcessorComponent::load(ProcessorLoadSpec {
+        component_path: &component_path("brenn_processor_demo"),
+        slug: "demo-page-capability",
+        output_ports: std::collections::HashMap::new(),
+        input_amplification_mt: common::amp_in(),
+        mqtt_sinks: std::collections::HashMap::new(),
+        config: std::collections::HashMap::new(),
+        grants,
+        store_path: None,
+        max_page_count: DEFAULT_MAX_PAGE_COUNT,
+        max_payload_bytes: 1024 * 1024,
+        alerter: noop_alerter(),
+        output_acl: common::allow_all(),
+        mqtt_publish: None,
+        tool_host: None,
+    });
+}
+
 // ── Item 8: drift guard ──────────────────────────────────────────────────────
 
 /// For every built fixture component, every import name either satisfies

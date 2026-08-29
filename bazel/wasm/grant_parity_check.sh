@@ -27,13 +27,19 @@ export WASM_TOOLS="$wasm_tools"
 
 imports="$(mktemp)"
 trap 'rm -f "$imports"' EXIT
-wit_imports "$artifact" > "$imports"
+# Versions kept: the comparison judges an import against the exact canonical
+# name the host links, so a stripped list would hide a version drift the host
+# refuses at load.
+wit_imports_versioned "$artifact" > "$imports"
 
+# The CLI's own rendered diagnostic is the diagnosis — it distinguishes drift
+# from a specification this check cannot read at all, and this script cannot.
+# All that is added here is the input the diagnostic was formed against, which
+# is not reproducible from a Bazel log otherwise.
 if ! "$dsl_cli" grant-parity --spec "$spec" --imports "$imports"; then
     echo
-    echo "The specification packaged with this component and the component's own imports"
-    echo "state different needs. Both are authored: the specification is what a deployment"
-    echo "grants against, and the imports are what the code actually reaches for."
+    echo "The check above refused this component; its message says why. The import list it"
+    echo "was given, scraped from the built artifact:"
     echo "--- $artifact imports ---"
     cat "$imports"
     exit 1

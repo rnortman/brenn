@@ -300,6 +300,32 @@ _wasm_component = rule(
     },
 )
 
+def _wasm32_build_impl(ctx):
+    return [DefaultInfo(files = depset(transitive = [
+        target[DefaultInfo].files
+        for target in ctx.attr.target
+    ]))]
+
+wasm32_build = rule(
+    implementation = _wasm32_build_impl,
+    doc = """Build a wasm32-only target from a host-configured command line.
+
+    A crate marked `target_compatible_with = WASM32_ONLY` is skipped, not built,
+    by `bazel build //...` on a host platform — every guest crate in the tree is
+    reached instead through a component's incoming transition. A wasm32 library
+    that no component depends on has no such reacher, so it would sit in the
+    tree compiled by nothing. This is that reacher: it transitions its target
+    into the wasm32 configuration and forwards what the target produced.
+    """,
+    attrs = {
+        "target": attr.label(
+            cfg = _wasm32_transition,
+            mandatory = True,
+            doc = "The wasm32-only target to build.",
+        ),
+    },
+)
+
 def wasm_component(name, module, visibility = None):
     """A WIT component plus the WASI-import gate that every component must pass.
 

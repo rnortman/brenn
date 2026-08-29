@@ -21,10 +21,17 @@
 //! The types interface is excluded: every component carries it, it is no
 //! capability, and no grant word names it.
 //!
-//! Versions are stripped from both sides before comparing. The scrape this is
-//! fed from drops them already, and the canonical names carry the host's
-//! version, so a byte comparison would answer a question about versions that
-//! the host's own semver-matching linker does not ask.
+//! Names are compared *with* their versions, byte for byte against the
+//! canonical name each grant word links. That is deliberately stricter than
+//! the host, which resolves an import by semver compatibility, so this check
+//! can refuse an artifact the host would have accepted — never the reverse.
+//! An unversioned or differently-versioned import is exactly the shape whose
+//! boot outcome this check exists to front-run: the host would either bind it
+//! under a rule this module does not implement, or refuse the component at
+//! load and blame the deployment. Refusing it here, loudly, at build time, with
+//! the canonical name in the message, is the answer that cannot be wrong. If an
+//! interface version ever moves, the host's matching rule and this check are
+//! updated together.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -37,7 +44,11 @@ use crate::resolved::Abi;
 use crate::scaffold::select_class;
 
 /// The types-only interface every component imports and no grant names.
-const TYPES_INTERFACE: &str = "brenn:processor/types";
+///
+/// Versioned, like every other name this module compares: an artifact carrying
+/// some other version of it is not carrying this one, and the host resolves it
+/// by the same rule it resolves a capability interface by.
+const TYPES_INTERFACE: &str = "brenn:processor/types@0.1.0";
 
 /// Which side of the equality a name failed on.
 ///
@@ -54,12 +65,12 @@ pub struct Mismatch {
 
 /// Hold one class's `requires` list equal to one artifact's import profile.
 ///
-/// `imports` is the artifact's fully-qualified import names, in any order, with
-/// or without version suffixes.
+/// `imports` is the artifact's fully-qualified import names, in any order,
+/// carrying the versions the artifact declares them at.
 pub fn compare(requires: &[ComponentGrant], imports: &[String]) -> Result<(), Mismatch> {
     let imported: BTreeSet<&str> = imports
         .iter()
-        .map(|name| strip_version(name))
+        .map(String::as_str)
         .filter(|name| *name != TYPES_INTERFACE)
         .collect();
     let mut required: BTreeSet<&str> = BTreeSet::new();
@@ -73,7 +84,6 @@ pub fn compare(requires: &[ComponentGrant], imports: &[String]) -> Result<(), Mi
         let Some(interface) = grant.wit_import() else {
             continue;
         };
-        let interface = strip_version(interface);
         required.insert(interface);
         if !imported.contains(interface) {
             unimported.push(*grant);
@@ -93,10 +103,13 @@ pub fn compare(requires: &[ComponentGrant], imports: &[String]) -> Result<(), Mi
     })
 }
 
-/// Drop a WIT name's `@version` suffix, keeping package and interface.
+/// A WIT name without its `@version` suffix.
 ///
 /// Splits at the first `@`: a legal WIT name carries at most one, after the
-/// interface segment.
+/// interface segment. Used only to *explain* a mismatch — never to decide one —
+/// so that an import differing from a canonical name in its version alone is
+/// reported as the version drift it is rather than as an interface nobody
+/// names.
 fn strip_version(name: &str) -> &str {
     name.split_once('@').map_or(name, |(base, _)| base)
 }
@@ -205,16 +218,29 @@ fn report(
     let name = class.name.value();
     let mut lines: Vec<String> = Vec::new();
     for import in &mismatch.undeclared {
-        let word = ComponentGrant::ALL
+        let exact = ComponentGrant::ALL
             .into_iter()
-            .find(|grant| grant.wit_import().map(strip_version) == Some(import.as_str()));
-        match word {
-            Some(grant) => lines.push(format!(
+            .find(|grant| grant.wit_import() == Some(import.as_str()));
+        // A name that matches a canonical interface but not its version is its
+        // own diagnosis: proposing a grant word for it would be advice that
+        // does not fix it, and calling it unnamed would be false.
+        let versioned = ComponentGrant::ALL
+            .into_iter()
+            .find(|grant| grant.wit_import().map(strip_version) == Some(strip_version(import)));
+        match (exact, versioned) {
+            (Some(grant), _) => lines.push(format!(
                 "the artifact imports `{import}`, which `{name}` does not require; add `{}` to \
                  its `requires`, or stop importing the interface",
                 grant.word()
             )),
-            None => lines.push(format!(
+            (None, Some(grant)) => lines.push(format!(
+                "the artifact imports `{import}`, but this host links `{}` for `{}`; the two \
+                 versions must be the same name, or the host resolves the import under a rule \
+                 this check does not implement",
+                grant.wit_import().unwrap_or_default(),
+                grant.word()
+            )),
+            (None, None) => lines.push(format!(
                 "the artifact imports `{import}`, which no capability word names; the host \
                  links nothing for it and refuses the component at load"
             )),
@@ -278,11 +304,11 @@ mod tests {
     #[test]
     fn an_import_the_spec_does_not_require_is_drift() {
         let requires = [ComponentGrant::Ports];
-        let imports = names(&["brenn:processor/ports", "brenn:processor/store"]);
+        let imports = names(&["brenn:processor/ports@0.1.0", "brenn:processor/store@0.1.0"]);
         assert_eq!(
             compare(&requires, &imports),
             Err(Mismatch {
-                undeclared: vec!["brenn:processor/store".to_string()],
+                undeclared: vec!["brenn:processor/store@0.1.0".to_string()],
                 unimported: Vec::new(),
             })
         );
@@ -291,7 +317,7 @@ mod tests {
     #[test]
     fn a_requirement_the_artifact_does_not_import_is_drift() {
         let requires = [ComponentGrant::Ports, ComponentGrant::Alert];
-        let imports = names(&["brenn:processor/ports"]);
+        let imports = names(&["brenn:processor/ports@0.1.0"]);
         assert_eq!(
             compare(&requires, &imports),
             Err(Mismatch {
@@ -304,36 +330,63 @@ mod tests {
     #[test]
     fn drift_in_both_directions_is_reported_at_once() {
         let requires = [ComponentGrant::Alert];
-        let imports = names(&["brenn:processor/store"]);
+        let imports = names(&["brenn:processor/store@0.1.0"]);
         assert_eq!(
             compare(&requires, &imports),
             Err(Mismatch {
-                undeclared: vec!["brenn:processor/store".to_string()],
+                undeclared: vec!["brenn:processor/store@0.1.0".to_string()],
                 unimported: vec![ComponentGrant::Alert],
             })
         );
     }
 
-    /// The scrape this is fed from strips versions and the canonical names
-    /// carry them; a comparison sensitive to that would fail every real
-    /// artifact.
+    /// The host binds an import by semver compatibility; this check binds it
+    /// by name. A version the canonical name does not carry is therefore drift
+    /// here even where the host would have resolved it — the strict direction,
+    /// which turns a boot-time refusal blamed on a deployment into a build-time
+    /// refusal naming the artifact.
     #[test]
-    fn a_version_suffix_on_either_side_does_not_change_the_answer() {
+    fn an_import_at_another_version_is_drift() {
         let requires = [ComponentGrant::Config];
-        for spelling in ["brenn:processor/config", "brenn:processor/config@0.1.0"] {
-            assert_eq!(compare(&requires, &names(&[spelling])), Ok(()));
+        for spelling in [
+            "brenn:processor/config",
+            "brenn:processor/config@0.2.0",
+            "brenn:processor/config@0.1.1",
+        ] {
+            assert_eq!(
+                compare(&requires, &names(&[spelling])),
+                Err(Mismatch {
+                    undeclared: vec![spelling.to_string()],
+                    unimported: vec![ComponentGrant::Config],
+                }),
+                "{spelling}"
+            );
         }
+    }
+
+    /// The types interface gets no exemption from the version rule: a component
+    /// carrying another version of it is one the host refuses at load.
+    #[test]
+    fn the_types_interface_at_another_version_is_drift() {
+        let imports = names(&["brenn:processor/types@0.2.0"]);
+        assert_eq!(
+            compare(&[], &imports),
+            Err(Mismatch {
+                undeclared: vec!["brenn:processor/types@0.2.0".to_string()],
+                unimported: Vec::new(),
+            })
+        );
     }
 
     /// A foreign interface cannot pass as a host one: the package namespace is
     /// part of the name on both sides.
     #[test]
     fn a_foreign_interface_spelling_a_capability_word_is_undeclared() {
-        let imports = names(&["wasi:logging/log"]);
+        let imports = names(&["wasi:logging/log@0.1.0"]);
         assert_eq!(
             compare(&[ComponentGrant::Log], &imports),
             Err(Mismatch {
-                undeclared: vec!["wasi:logging/log".to_string()],
+                undeclared: vec!["wasi:logging/log@0.1.0".to_string()],
                 unimported: vec![ComponentGrant::Log],
             })
         );
@@ -343,7 +396,7 @@ mod tests {
     /// — is one import, not a second undeclared name.
     #[test]
     fn a_repeated_import_is_counted_once() {
-        let imports = names(&["brenn:processor/ports", "brenn:processor/ports@0.1.0"]);
+        let imports = names(&["brenn:processor/ports@0.1.0", "brenn:processor/ports@0.1.0"]);
         assert_eq!(compare(&[ComponentGrant::Ports], &imports), Ok(()));
     }
 
@@ -375,7 +428,7 @@ mod tests {
     fn a_dom_class_is_not_held_against_an_import_list() {
         let message = refusal(
             "component Panel {\n    abi = dom; requires = [ports];\n}\n",
-            &["brenn:processor/ports"],
+            &["brenn:processor/ports@0.1.0"],
         );
         assert!(message.contains("`abi = dom`"), "{message}");
     }
@@ -384,10 +437,10 @@ mod tests {
     fn one_report_carries_both_halves_of_the_drift() {
         let message = refusal(
             "component Sink {\n    abi = processor; requires = [alert];\n}\n",
-            &["brenn:processor/store", "brenn:processor/types"],
+            &["brenn:processor/store@0.1.0", "brenn:processor/types@0.1.0"],
         );
         assert!(
-            message.contains("imports `brenn:processor/store`"),
+            message.contains("imports `brenn:processor/store@0.1.0`"),
             "{message}"
         );
         assert!(message.contains("requires `alert`"), "{message}");
@@ -399,7 +452,7 @@ mod tests {
     fn an_undeclared_import_names_the_word_that_declares_it() {
         let message = refusal(
             "component Sink {\n    abi = processor; requires = [];\n}\n",
-            &["brenn:processor/tools", "brenn:processor/types"],
+            &["brenn:processor/tools@0.1.0", "brenn:processor/types@0.1.0"],
         );
         assert!(message.contains("add `tools`"), "{message}");
     }
@@ -410,7 +463,7 @@ mod tests {
     fn a_required_word_naming_no_interface_is_refused() {
         let message = refusal(
             "component Sink {\n    abi = processor; requires = [ports, takeover];\n}\n",
-            &["brenn:processor/ports", "brenn:processor/types"],
+            &["brenn:processor/ports@0.1.0", "brenn:processor/types@0.1.0"],
         );
         assert!(
             message.contains("`takeover` names no WIT interface"),
@@ -424,8 +477,23 @@ mod tests {
     fn an_import_no_word_names_is_reported_as_unlinkable() {
         let message = refusal(
             "component Sink {\n    abi = processor; requires = [];\n}\n",
-            &["wasi:clocks/monotonic-clock"],
+            &["wasi:clocks/monotonic-clock@0.2.0"],
         );
         assert!(message.contains("no capability word names"), "{message}");
+    }
+
+    /// An import that is a capability interface at some other version says so,
+    /// rather than proposing a grant word that would not fix it or claiming
+    /// nothing names the interface.
+    #[test]
+    fn a_version_drifted_import_is_reported_as_a_version() {
+        let message = refusal(
+            "component Sink {\n    abi = processor; requires = [ports];\n}\n",
+            &["brenn:processor/ports@0.2.0", "brenn:processor/types@0.1.0"],
+        );
+        assert!(
+            message.contains("this host links `brenn:processor/ports@0.1.0` for `ports`"),
+            "{message}"
+        );
     }
 }

@@ -667,7 +667,7 @@ impl ChromeCore {
 }
 
 use crate::spec::InPort;
-use crate::spec::port::{LAYOUT, LINK_STATE, OVERLAY_STATE, SURFACE_STATE, THEME};
+use crate::spec::port::OVERLAY_STATE;
 
 /// How a chrome port's new slice is folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,12 +690,23 @@ enum FoldClass {
 /// number of re-renders and warns. `takeover` (request/release pairing) and
 /// `toast` are streams of distinct facts; dropping any of them loses an event.
 ///
-/// An unknown port takes the event-stream path so the unbound-port warn in
-/// [`fold`] fires once per message.
-fn fold_class(port: &str) -> FoldClass {
+/// Exhaustive over [`InPort`], like [`fold`] and [`input_port_doc`]: a port
+/// added to the specification fails to compile here until it is classified,
+/// rather than defaulting to the event stream and replaying stale retained
+/// state on every activation where a latest-wins fold was meant. An unknown
+/// port takes the event-stream path so the unbound-port warn in [`fold`] fires
+/// once per message.
+fn fold_class(port: Option<InPort>) -> FoldClass {
     match port {
-        LAYOUT | THEME | LINK_STATE | SURFACE_STATE => FoldClass::LatestWins,
-        _ => FoldClass::EventStream,
+        Some(InPort::Layout)
+        | Some(InPort::Theme)
+        | Some(InPort::LinkState)
+        | Some(InPort::SurfaceState) => FoldClass::LatestWins,
+        // Chrome's own deferred self-wake never reaches the fold, and an
+        // unbound name is reported message by message.
+        Some(InPort::Takeover) | Some(InPort::Toast) | Some(InPort::ToastTick) | None => {
+            FoldClass::EventStream
+        }
     }
 }
 
@@ -818,7 +829,7 @@ pub fn fold(core: &mut ChromeCore, port: &str, body: &str, now_ms: u64) -> Vec<C
 /// way.
 pub fn fold_window(core: &mut ChromeCore, window: &PortWindow, now_ms: u64) -> Vec<ChromeAction> {
     let mut actions = Vec::new();
-    match fold_class(&window.port) {
+    match fold_class(InPort::from_name(&window.port)) {
         FoldClass::LatestWins => {
             if let Some(message) = window.latest_wins_misconfiguration() {
                 actions.push(ChromeAction::Log {
@@ -844,7 +855,9 @@ pub fn fold_window(core: &mut ChromeCore, window: &PortWindow, now_ms: u64) -> V
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::spec::port::{TAKEOVER, TOAST};
+    use crate::spec::port::{
+        LAYOUT, LINK_STATE, SURFACE_STATE, TAKEOVER, THEME, TOAST, TOAST_TICK,
+    };
     use brenn_surface_schema::{CONTROL_PLANE_VERSION, LOCAL_TOAST_CHANNEL, SurfaceStateInstance};
     use serde_json::json;
 
@@ -1480,9 +1493,10 @@ mod tests {
             (SURFACE_STATE, FoldClass::LatestWins),
             (TAKEOVER, FoldClass::EventStream),
             (TOAST, FoldClass::EventStream),
+            (TOAST_TICK, FoldClass::EventStream),
             ("no-such-port", FoldClass::EventStream),
         ] {
-            assert_eq!(fold_class(port), class, "port {port:?}");
+            assert_eq!(fold_class(InPort::from_name(port)), class, "port {port:?}");
         }
     }
 

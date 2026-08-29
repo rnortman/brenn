@@ -137,9 +137,12 @@ compiles.
 
 Layout is rustfmt's, not the emitter's: the build rule formats the generator's
 output, so the emitter states the code and the toolchain states how it looks.
-The dom goldens are additionally compiled by `//brenn-dsl:scaffold_goldens_compile`,
-which is what puts rustc and clippy on the shapes no in-tree component
-has — an uninhabited port enum, a class with no ports at all.
+The goldens are additionally compiled, which is what puts rustc and clippy on
+the shapes no in-tree component has — an uninhabited port enum, a class with no
+ports at all. The dom half builds on the host
+(`//brenn-dsl:scaffold_goldens_compile`); the processor half names the guest SDK
+and so builds for wasm32, reached from a host command line through
+`//brenn-dsl:scaffold_processor_goldens_wasm32`.
 
 One consequence to expect while working in a checkout: `rustfmt` cannot be run
 by hand over a crate whose `mod spec;` target is absent from the worktree.
@@ -168,9 +171,16 @@ The grant-to-import mapping is single-sourced in
 linker gates on those same words — there is no parallel capability enum to
 drift from them. A word naming no interface (`takeover`, which is consented to
 at a page binding) is refused in a processor class's `requires` rather than
-skipped, so the equality is total over the list. Names are compared with versions
-stripped on both sides, because the host's linker matches on semver and a byte
-comparison would ask a question it does not.
+skipped, so the equality is total over the list.
+
+Names are compared *with* their versions, byte for byte against the canonical
+name each word links. That is stricter than the host, which resolves an import
+by semver compatibility, so the check can refuse an artifact the host would have
+bound — never the reverse. The alternative, comparing version-stripped names,
+lets an artifact built against another version of an interface pass here and
+then be refused at load, which is the failure this edge exists to move to build
+time. If an interface version ever moves, the host's matching rule and this
+check are updated together.
 
 Making it a test rather than a packaging step keeps the emit script free of
 grant knowledge and still gates every release: `make check` runs the full test
