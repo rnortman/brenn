@@ -62,17 +62,33 @@ impl InPort {
     }
 }
 
-/// A typed publish handle for the `results` port. Bind the payload type once:
+/// The payload types this guest publishes on the `results` port. Bind a type to
+/// the port once, as an impl:
+/// `impl spec::ResultsPayload for Body<'_> {}`
+pub trait ResultsPayload: serde::Serialize {}
+
+/// A typed publish handle for the `results` port, over any payload bound to it
+/// by `ResultsPayload`. An owned payload binds through a `const`:
 /// `const OUT: OutPort<Body> = spec::results();`
+/// A borrowed payload cannot be named in one, so publish it inline:
+/// `spec::results().publish(&body)?`.
 ///
 /// Doctype: `brenn.scaffold.results@1`.
-pub const fn results<T: serde::Serialize>() -> brenn_guest::OutPort<T> {
+pub const fn results<T: ResultsPayload>() -> brenn_guest::OutPort<T> {
     brenn_guest::OutPort::new("results")
 }
 
-/// A typed publish handle for the `tick` port. Bind the payload type once:
+/// The payload types this guest publishes on the `tick` port. Bind a type to
+/// the port once, as an impl:
+/// `impl spec::TickPayload for Body<'_> {}`
+pub trait TickPayload: serde::Serialize {}
+
+/// A typed publish handle for the `tick` port, over any payload bound to it
+/// by `TickPayload`. An owned payload binds through a `const`:
 /// `const OUT: OutPort<Body> = spec::tick();`
-pub const fn tick<T: serde::Serialize>() -> brenn_guest::OutPort<T> {
+/// A borrowed payload cannot be named in one, so publish it inline:
+/// `spec::tick().publish(&body)?`.
+pub const fn tick<T: TickPayload>() -> brenn_guest::OutPort<T> {
     brenn_guest::OutPort::new("tick")
 }
 

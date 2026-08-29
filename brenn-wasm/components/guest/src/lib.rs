@@ -455,15 +455,31 @@ fn urgency_to_wit(u: Urgency) -> bindings::brenn::processor::ports::Urgency {
     }
 }
 
-/// Typed publish handle. Declare as a `const`; type parameter encodes the
-/// payload type.
+/// Typed publish handle: the type parameter is the payload type, and a handle
+/// publishes nothing else.
 ///
 /// **Requires grant:** `"ports"` in `[[wasm_consumer]]` grants.
+///
+/// An owned payload binds through a `const`:
 ///
 /// ```rust,ignore
 /// const OUT: brenn_guest::OutPort<MyMessage> = brenn_guest::OutPort::new("out");
 /// OUT.publish(&my_message)?;
 /// ```
+///
+/// A payload that borrows cannot be named in a `const` — its lifetime has no
+/// spelling there — so construct the handle at the call instead, where the
+/// lifetime is inferred:
+///
+/// ```rust,ignore
+/// brenn_guest::OutPort::new("out").publish(&MyMessage { text })?;
+/// ```
+///
+/// A guest with a specification-generated module reaches both idioms through
+/// its handle accessors rather than through `new`, and there the type parameter
+/// is bounded by the port's own payload marker trait — so the payload type is
+/// bound to the port once, by an impl, and every publish site is checked
+/// against that binding.
 pub struct OutPort<T> {
     name: &'static str,
     _marker: PhantomData<fn() -> T>,

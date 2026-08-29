@@ -54,9 +54,22 @@ The abi is read from the class's `abi` attribute, not passed as a flag.
   undeclared port is not bad input but host misbehavior, since the artifact is
   hash-bound to the specification that generated the module, so it fails the
   activation.
-- **A `const fn` publish handle per outbound port** (`out` and `io`), generic
-  over the payload: `const OUT: OutPort<Body> = spec::results();` binds the
-  type once and the name never.
+- **A payload marker trait and a `const fn` publish handle per outbound port**
+  (`out` and `io`). The handle's type parameter is bounded by the port's own
+  trait, so the guest binds a payload type to a port once, as an impl:
+
+  ```rust
+  impl spec::ResultsPayload for Body<'_> {}
+  ```
+
+  and then publishes through either idiom — a `const` for an owned payload,
+  `const OUT: OutPort<Body> = spec::results();`, or an inline call for a
+  borrowed one, `spec::results().publish(&body)?`, whose lifetime no `const`
+  can name. Publishing a type that is not bound to the port does not compile.
+  Two types may bind to one port; two message shapes on one channel is
+  expressible, and the impls are the visible record of it. The SDK's own
+  `OutPort::new` stays public and unbounded, for a guest with no generated
+  module.
 - **One capability re-export per declared grant word that names an SDK
   module** — `store`, `log`, `alert`, `config`, `tools`, `mqtt`. Reaching a
   capability through `spec::` means deleting the word from the specification
@@ -82,10 +95,14 @@ Port names are kebab-case on the wire. They map to:
 | namespace | form | `self-tick` becomes |
 |---|---|---|
 | `InPort` variant | `CamelCase` | `InPort::SelfTick` |
+| payload marker trait | `CamelCase` + `Payload` | `spec::SelfTickPayload` |
 | publish handle | `snake_case` | `spec::self_tick()` |
 | `port` constant | `SCREAMING_SNAKE_CASE` | `spec::port::SELF_TICK` |
 
-The three namespaces cannot collide with each other, only within themselves.
+The three namespaces — type name, function, constant — cannot collide with
+each other, only within themselves. The variant and the payload trait share the
+type namespace, so no reader is asked to tell one `SelfTickPayload` from
+another.
 
 ## What the generator refuses
 

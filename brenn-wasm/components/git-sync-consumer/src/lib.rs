@@ -29,7 +29,7 @@
 mod spec;
 
 use crate::spec::{InPort, alert, config, log, store, tools};
-use brenn_guest::{Activation, Error, Processor, publish_json, serde_json};
+use brenn_guest::{Activation, Error, Processor, serde_json};
 use serde::{Deserialize, Serialize};
 
 /// The async tool this consumer holds a grant for.
@@ -101,6 +101,10 @@ struct OutcomeEvent<'a> {
     call_id: &'a str,
     repos: &'a [serde_json::Value],
 }
+
+// `OutcomeEvent` is what this component publishes on `outcomes`; the impl is
+// the binding, and the port's publish handle takes nothing else.
+impl spec::OutcomesPayload for OutcomeEvent<'_> {}
 
 /// Args for the `git-repo-pull` async tool.
 #[derive(Serialize)]
@@ -258,14 +262,11 @@ fn handle_tool_result(body: &str) -> Result<(), Error> {
             for repo in &ok.repos {
                 report_repo(repo)?;
             }
-            publish_json(
-                spec::port::OUTCOMES,
-                &OutcomeEvent {
-                    v: 1,
-                    call_id: &result.call_id,
-                    repos: &ok.repos,
-                },
-            )?;
+            spec::outcomes().publish(&OutcomeEvent {
+                v: 1,
+                call_id: &result.call_id,
+                repos: &ok.repos,
+            })?;
         }
     }
     Ok(())

@@ -6,8 +6,9 @@
 //! spelled as a free string on both sides of the ABI today, so a typo is caught
 //! at first publish rather than at compile. This module turns the class into a
 //! Rust module the guest crate compiles: an enum over the inbound ports, a
-//! typed accessor per outbound port, the raw names for the string-taking parts
-//! of the SDK, and a re-export per capability the spec declares.
+//! payload marker trait and a typed publish handle per outbound port, the raw
+//! names for the string-taking parts of the SDK, and a re-export per capability
+//! the spec declares.
 //!
 //! The specification is the source of truth, and the bytes generated from are
 //! the bytes the package embeds and the host hash-binds at boot, so a guest
@@ -118,8 +119,8 @@ pub fn generate(
     write_header(&mut out, spec_basename, class.doc.as_ref());
     let publishes = abi == Abi::Processor && ports.outbound().next().is_some();
     if publishes {
-        // The publish handles are generic over the payload's `Serialize`, and
-        // the SDK re-exports the trait so a guest crate needs no serde
+        // Each port's payload marker trait has `Serialize` as its supertrait,
+        // and the SDK re-exports that trait so a guest crate needs no serde
         // dependency of its own to compile the module.
         out.push_str("\nuse brenn_guest::serde;\n");
     }
@@ -168,6 +169,10 @@ struct PortName {
     variant: String,
     accessor: String,
     constant: String,
+    /// The marker trait an outbound port's payload types implement. It is what
+    /// binds a Rust type to this port: the publish handle takes only
+    /// implementors, so the type cannot be chosen afresh at a call site.
+    payload_trait: String,
     dir: PortDir,
     /// The doctype the specification annotates it with, decoded, where it
     /// annotates one with a plain string. An interpolated doctype names
@@ -210,22 +215,31 @@ impl PortNames {
     }
 
     /// Two ports whose names differ only in punctuation map to one identifier.
-    /// Each namespace is checked on its own: the variant, accessor and constant
+    /// Each namespace is checked on its own: the type, function and constant
     /// spellings cannot collide with each other, only within themselves.
     fn check_collisions(&self, class: &ComponentClass) -> Result<(), Diagnostic> {
         for namespace in Namespace::ALL {
-            let mut seen: Vec<(&str, &str)> = Vec::new();
+            let mut seen: Vec<(&str, &str, &'static str)> = Vec::new();
             for port in &self.ports {
-                let Some(identifier) = namespace.spelling(port) else {
-                    continue;
-                };
-                if let Some((prior, _)) =
-                    seen.iter().find(|(_, other)| *other == identifier).copied()
-                {
-                    let what = namespace.what();
-                    return Err(collision(class, &port.raw, prior, identifier, what));
+                for (identifier, what) in namespace.spellings(port) {
+                    if let Some((prior, _, prior_what)) = seen
+                        .iter()
+                        .find(|(_, other, _)| *other == identifier)
+                        .copied()
+                    {
+                        // Where the two ports reach the same name by different
+                        // spellings — one port's variant, another's payload
+                        // trait — neither word names the clash, so the
+                        // namespace does.
+                        let what = if prior_what == what {
+                            what
+                        } else {
+                            namespace.what()
+                        };
+                        return Err(collision(class, &port.raw, prior, identifier, what));
+                    }
+                    seen.push((port.raw.as_str(), identifier, what));
                 }
-                seen.push((port.raw.as_str(), identifier));
             }
         }
         Ok(())
@@ -235,34 +249,58 @@ impl PortNames {
 /// One of the three Rust namespaces a port name reaches.
 ///
 /// A collision is a collision within one of them; the three cannot collide with
-/// each other, because a variant, a function and a constant are three different
-/// kinds of name.
+/// each other, because a type, a function and a constant are three different
+/// kinds of name. The type namespace holds two spellings — an inbound port's
+/// enum variant and an outbound port's payload marker trait — kept together so
+/// a reader is never asked to tell one `FooPayload` from another.
 #[derive(Clone, Copy)]
 enum Namespace {
-    Variant,
+    TypeName,
     Accessor,
     Constant,
 }
 
 impl Namespace {
-    const ALL: [Namespace; 3] = [Namespace::Variant, Namespace::Accessor, Namespace::Constant];
+    // The accessor is checked first: two outbound ports that differ only in
+    // punctuation collide as handles and as payload traits both, and the handle
+    // is the plainer of the two names to be told about.
+    const ALL: [Namespace; 3] = [
+        Namespace::Accessor,
+        Namespace::TypeName,
+        Namespace::Constant,
+    ];
 
-    /// What a refusal calls this namespace.
+    /// What a refusal calls this namespace, where the two ports reach it by
+    /// different spellings.
     fn what(self) -> &'static str {
         match self {
-            Namespace::Variant => "enum variant",
+            Namespace::TypeName => "type name",
             Namespace::Accessor => "accessor function",
             Namespace::Constant => "port-name constant",
         }
     }
 
-    /// The identifier a port takes here, where it takes one at all: only an
-    /// inbound port is a variant, and only an outbound port is a function.
-    fn spelling(self, port: &PortName) -> Option<&str> {
+    /// The identifiers a port takes here, each with what a refusal calls it.
+    /// Only an inbound port is a variant, and only an outbound port is a
+    /// publish handle and a payload trait.
+    fn spellings(self, port: &PortName) -> Vec<(&str, &'static str)> {
         match self {
-            Namespace::Variant => port.inbound().then_some(port.variant.as_str()),
-            Namespace::Accessor => port.outbound().then_some(port.accessor.as_str()),
-            Namespace::Constant => Some(port.constant.as_str()),
+            Namespace::TypeName => {
+                let mut out = Vec::new();
+                if port.inbound() {
+                    out.push((port.variant.as_str(), "enum variant"));
+                }
+                if port.outbound() {
+                    out.push((port.payload_trait.as_str(), "payload marker trait"));
+                }
+                out
+            }
+            Namespace::Accessor => port
+                .outbound()
+                .then_some((port.accessor.as_str(), "accessor function"))
+                .into_iter()
+                .collect(),
+            Namespace::Constant => vec![(port.constant.as_str(), "port-name constant")],
         }
     }
 }
@@ -314,6 +352,7 @@ fn map_port(decl: &PortDecl) -> Result<PortName, Diagnostic> {
         .collect::<String>();
     let accessor = words.join("_");
     let constant = accessor.to_uppercase();
+    let payload_trait = format!("{variant}Payload");
     // Only the spellings this port actually emits are checked: an inbound port
     // named `in` emits the variant `In` and the constant `IN`, and no function,
     // so the keyword its accessor would have been is never written.
@@ -344,6 +383,7 @@ fn map_port(decl: &PortDecl) -> Result<PortName, Diagnostic> {
         variant,
         accessor,
         constant,
+        payload_trait,
         dir: dir.clone(),
         doctype: doctype_note(decl)?,
     })
@@ -588,23 +628,40 @@ fn write_in_port(out: &mut String, ports: &PortNames, abi: Abi) {
     out.push_str("}\n");
 }
 
+/// The payload marker trait and the publish handle for each outbound port.
+///
+/// The pair is what makes the port's payload type checkable rather than merely
+/// named: the trait is the port's own, the guest binds a type to it once as an
+/// impl, and the handle takes only implementors — so a publish of some other
+/// type does not compile, wherever it is written.
 fn write_out_accessors(out: &mut String, ports: &PortNames) {
     for port in ports.outbound() {
         let _ = write!(
             out,
-            "\n/// A typed publish handle for the `{}` port. Bind the payload type once:\n\
-             /// `const OUT: OutPort<Body> = spec::{}();`\n",
-            port.raw, port.accessor
+            "\n/// The payload types this guest publishes on the `{}` port. Bind a type to\n\
+             /// the port once, as an impl:\n\
+             /// `impl spec::{} for Body<'_> {{}}`\n\
+             pub trait {}: serde::Serialize {{}}\n",
+            port.raw, port.payload_trait, port.payload_trait
+        );
+        let _ = write!(
+            out,
+            "\n/// A typed publish handle for the `{}` port, over any payload bound to it\n\
+             /// by `{}`. An owned payload binds through a `const`:\n\
+             /// `const OUT: OutPort<Body> = spec::{}();`\n\
+             /// A borrowed payload cannot be named in one, so publish it inline:\n\
+             /// `spec::{}().publish(&body)?`.\n",
+            port.raw, port.payload_trait, port.accessor, port.accessor
         );
         if let Some(doctype) = &port.doctype {
             let _ = write!(out, "///\n/// Doctype: `{doctype}`.\n");
         }
         let _ = write!(
             out,
-            "pub const fn {}<T: serde::Serialize>() -> brenn_guest::OutPort<T> {{\n\
+            "pub const fn {}<T: {}>() -> brenn_guest::OutPort<T> {{\n\
              \x20   brenn_guest::OutPort::new(\"{}\")\n\
              }}\n",
-            port.accessor, port.raw
+            port.accessor, port.payload_trait, port.raw
         );
     }
 }

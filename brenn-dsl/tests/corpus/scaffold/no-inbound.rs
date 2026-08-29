@@ -45,9 +45,17 @@ impl InPort {
     }
 }
 
-/// A typed publish handle for the `beats` port. Bind the payload type once:
+/// The payload types this guest publishes on the `beats` port. Bind a type to
+/// the port once, as an impl:
+/// `impl spec::BeatsPayload for Body<'_> {}`
+pub trait BeatsPayload: serde::Serialize {}
+
+/// A typed publish handle for the `beats` port, over any payload bound to it
+/// by `BeatsPayload`. An owned payload binds through a `const`:
 /// `const OUT: OutPort<Body> = spec::beats();`
-pub const fn beats<T: serde::Serialize>() -> brenn_guest::OutPort<T> {
+/// A borrowed payload cannot be named in one, so publish it inline:
+/// `spec::beats().publish(&body)?`.
+pub const fn beats<T: BeatsPayload>() -> brenn_guest::OutPort<T> {
     brenn_guest::OutPort::new("beats")
 }
 

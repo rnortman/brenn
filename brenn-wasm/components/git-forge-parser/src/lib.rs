@@ -24,7 +24,7 @@ mod spec;
 
 use crate::spec::{InPort, log};
 use brenn_guest::{
-    Activation, Error, MessageEnvelopeExt, Processor, WebhookEnvelope, publish_json, serde_json,
+    Activation, Error, MessageEnvelopeExt, Processor, WebhookEnvelope, serde_json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,10 @@ struct PushEvent<'a> {
     remotes: Vec<String>,
     received_at: String,
 }
+
+// `PushEvent` is what this component publishes on `push-events`; the impl is
+// the binding, and the port's publish handle takes nothing else.
+impl spec::PushEventsPayload for PushEvent<'_> {}
 
 struct GitForgeParser;
 
@@ -151,7 +155,7 @@ impl Processor for GitForgeParser {
                     remotes,
                     received_at: env.received_at.to_rfc3339(),
                 };
-                publish_json(spec::port::PUSH_EVENTS, &event)?;
+                spec::push_events().publish(&event)?;
             }
         }
         Ok(())
