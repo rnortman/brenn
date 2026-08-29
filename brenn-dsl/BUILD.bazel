@@ -150,6 +150,9 @@ rust_binary(
     srcs = ["src/bin/dsl_cli.rs"],
     crate_root = "src/bin/dsl_cli.rs",
     edition = "2024",
+    # `guest_spec_scaffold` runs this from every specification-bearing
+    # component's package.
+    visibility = ["//visibility:public"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True) + [
         ":brenn-dsl",

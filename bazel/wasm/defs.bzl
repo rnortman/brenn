@@ -6,7 +6,8 @@ the guest crate hub, the globbed sources — so a crate's BUILD.bazel states onl
 what is specific to it.
 
 Above them sits the component pipeline: `wit_bindgen_rust` generates a raw
-crate's bindings, `wasm_component` transitions a core module into the wasm32
+crate's bindings, `guest_spec_scaffold` generates a specification-bearing
+crate's port module, `wasm_component` transitions a core module into the wasm32
 configuration and wraps it with `wasm-tools component new`, and
 `wasi_import_test` asserts the result imports nothing from `wasi:`.
 """
@@ -43,6 +44,7 @@ def wasm_guest_cdylib(
         deps = [],
         compile_data = [],
         bindings = None,
+        spec_scaffold = None,
         visibility = None):
     """A component crate's core WASM module, built for wasm32-unknown-unknown.
 
@@ -57,11 +59,17 @@ def wasm_guest_cdylib(
         bindings: for a raw-WIT crate, the `wit_bindgen_rust` target supplying
             `src/bindings.rs`. The committed copy of that file is dropped from
             the source glob so the generated one is what compiles.
+        spec_scaffold: for a specification-bearing component, the
+            `guest_spec_scaffold` target supplying `src/spec.rs`. Nothing is
+            committed under that name, so the glob filter is a guard against
+            one appearing.
         visibility: target visibility.
     """
     srcs = native.glob(["src/**/*.rs"])
     if bindings:
         srcs = [s for s in srcs if s != "src/bindings.rs"] + [bindings]
+    if spec_scaffold:
+        srcs = [s for s in srcs if s != "src/spec.rs"] + [spec_scaffold]
 
     rust_shared_library(
         name = name,
@@ -133,6 +141,60 @@ wit_bindgen_rust = rule(
             allow_single_file = True,
             cfg = "exec",
             default = Label("//bazel/tools:wit-bindgen"),
+        ),
+    },
+)
+
+# ---------------------------------------------------------------------------
+# spec scaffolding
+# ---------------------------------------------------------------------------
+
+def _guest_spec_scaffold_impl(ctx):
+    out = ctx.actions.declare_file("src/spec.rs")
+
+    args = ctx.actions.args()
+    args.add("scaffold")
+    if ctx.attr.class_name:
+        args.add("--class", ctx.attr.class_name)
+    args.add("-o", out)
+    args.add(ctx.file.spec)
+
+    ctx.actions.run(
+        outputs = [out],
+        inputs = [ctx.file.spec],
+        executable = ctx.executable._dsl_cli,
+        arguments = [args],
+        mnemonic = "GuestSpecScaffold",
+        progress_message = "Scaffolding %s from %s" % (ctx.label, ctx.file.spec.basename),
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+guest_spec_scaffold = rule(
+    implementation = _guest_spec_scaffold_impl,
+    doc = """Generate a component crate's `src/spec.rs` from its specification.
+
+    The output is untracked: the specification label is an action input, so
+    editing the specification rebuilds the module and every guest that has not
+    kept up stops compiling. That is the drift gate a committed copy would need
+    a parity test for.
+
+    The label taken here is the same one the component's package embeds and the
+    host hash-binds at boot, so the bytes that generate this code are the bytes
+    the running system checks.
+    """,
+    attrs = {
+        "spec": attr.label(
+            allow_single_file = [".brenn"],
+            mandatory = True,
+            doc = "The authored specification to generate from.",
+        ),
+        "class_name": attr.string(
+            doc = "Which component class to generate from, where the document declares more than one.",
+        ),
+        "_dsl_cli": attr.label(
+            cfg = "exec",
+            default = Label("//brenn-dsl:dsl_cli"),
+            executable = True,
         ),
     },
 )

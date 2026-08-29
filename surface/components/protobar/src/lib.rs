@@ -10,5 +10,8 @@ pub mod help;
 pub mod logic;
 pub mod markdown;
 
+/// The port surface, generated from this component's authored specification.
+pub mod spec;
+
 #[cfg(target_arch = "wasm32")]
 mod component;

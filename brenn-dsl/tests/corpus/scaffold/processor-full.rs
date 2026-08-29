@@ -12,6 +12,8 @@
 
 #![allow(dead_code, unused_imports)]
 
+use brenn_guest::serde;
+
 /// The ports the specification declares as inbound — `in` and `io`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InPort {

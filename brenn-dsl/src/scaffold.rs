@@ -110,6 +110,13 @@ pub fn generate(
 
     let mut out = String::new();
     write_header(&mut out, spec_basename, class.doc.as_ref());
+    let publishes = abi == Abi::Processor && ports.outbound().next().is_some();
+    if publishes {
+        // The publish handles are generic over the payload's `Serialize`, and
+        // the SDK re-exports the trait so a guest crate needs no serde
+        // dependency of its own to compile the module.
+        out.push_str("\nuse brenn_guest::serde;\n");
+    }
     write_in_port(&mut out, &ports, abi);
     if abi == Abi::Processor {
         write_out_accessors(&mut out, &ports);
