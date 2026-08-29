@@ -56,8 +56,6 @@ struct PushEvent<'a> {
     received_at: String,
 }
 
-// `PushEvent` is what this component publishes on `push-events`; the impl is
-// the binding, and the port's publish handle takes nothing else.
 impl spec::PushEventsPayload for PushEvent<'_> {}
 
 struct GitForgeParser;

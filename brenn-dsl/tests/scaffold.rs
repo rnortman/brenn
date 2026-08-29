@@ -183,12 +183,8 @@ fn outbound_ports_differing_only_in_punctuation_collide_as_accessors() {
     assert_eq!(error.related.len(), 1, "{}", error.render());
 }
 
-/// An inbound port's variant and an outbound port's payload trait are one
-/// spelling space, so a specification cannot mint `PushEventsPayload` twice.
-/// Neither the handle namespace nor the constant namespace sees this pair —
-/// only one port is outbound, and the constants differ — so without the shared
-/// type namespace the emitter would write a trait beside an identically named
-/// variant and leave a reader to tell them apart.
+/// An inbound port's variant and an outbound port's payload trait share one
+/// type namespace, so a specification cannot mint `PushEventsPayload` twice.
 #[test]
 fn a_variant_and_a_payload_trait_of_one_spelling_collide() {
     let error = refusal(

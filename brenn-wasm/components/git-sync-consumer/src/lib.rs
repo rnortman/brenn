@@ -102,8 +102,6 @@ struct OutcomeEvent<'a> {
     repos: &'a [serde_json::Value],
 }
 
-// `OutcomeEvent` is what this component publishes on `outcomes`; the impl is
-// the binding, and the port's publish handle takes nothing else.
 impl spec::OutcomesPayload for OutcomeEvent<'_> {}
 
 /// Args for the `git-repo-pull` async tool.
