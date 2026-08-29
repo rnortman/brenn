@@ -248,7 +248,6 @@ fn the_dom_emission_names_no_guest_sdk() {
     // dom SDK is free functions over `&str`, so there is nothing to name.
     assert!(!module.contains("brenn_guest"), "{module}");
     assert!(!module.contains("pub const fn overlay_state"), "{module}");
-    // The names it does carry cover every direction.
     assert!(
         module.contains("pub const OVERLAY_STATE: &str = \"overlay-state\";"),
         "{module}"

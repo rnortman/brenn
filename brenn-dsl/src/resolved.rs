@@ -458,7 +458,7 @@ pub enum Abi {
 }
 
 impl Abi {
-    /// Every abi a class may declare, in the order they are listed.
+    /// Every abi a class may declare.
     pub const ALL: [Abi; 2] = [Abi::Dom, Abi::Processor];
 
     /// The word this abi is written with.
