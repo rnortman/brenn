@@ -69,7 +69,11 @@ The abi is read from the class's `abi` attribute, not passed as a flag.
   Two types may bind to one port; two message shapes on one channel is
   expressible, and the impls are the visible record of it. The SDK's own
   `OutPort::new` stays public and unbounded, for a guest with no generated
-  module.
+  module. The binding covers publishes through the handle and nothing else:
+  the string-taking SDK surface — `publish_json`, `publish`,
+  `publish_deferred` — takes any payload and is deliberately left that way,
+  which is the idiom for a raw-string body. There the generated module is
+  name-only, through the `port` constant.
 - **One capability re-export per declared grant word that names an SDK
   module** — `store`, `log`, `alert`, `config`, `tools`, `mqtt`. Reaching a
   capability through `spec::` means deleting the word from the specification

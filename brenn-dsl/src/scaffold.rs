@@ -660,7 +660,9 @@ fn write_in_port(out: &mut String, ports: &PortNames, abi: Abi) {
 /// The pair is what makes the port's payload type checkable rather than merely
 /// named: the trait is the port's own, the guest binds a type to it once as an
 /// impl, and the handle takes only implementors — so a publish of some other
-/// type does not compile, wherever it is written.
+/// type does not compile, wherever it is published through the handle. The
+/// string-taking SDK surface stays unchecked; there the generated module gives
+/// the name alone.
 fn write_publish_handles(out: &mut String, ports: &PortNames) {
     for port in ports.outbound() {
         let _ = write!(

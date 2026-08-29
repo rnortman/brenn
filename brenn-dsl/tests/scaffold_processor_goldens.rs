@@ -43,6 +43,8 @@ pub mod payload_binding {
     }
 
     impl processor_full::ResultsPayload for Owned {}
+    // Two types bound to one port: the documented multi-impl case, compiled.
+    impl processor_full::ResultsPayload for Body<'_> {}
     impl processor_full::TickPayload for Body<'_> {}
     impl no_inbound::BeatsPayload for Body<'_> {}
 
@@ -54,6 +56,7 @@ pub mod payload_binding {
 
     pub fn borrowed(text: &str) -> Result<(), brenn_guest::Error> {
         processor_full::tick().publish(&Body { text })?;
+        processor_full::results().publish(&Body { text })?;
         no_inbound::beats().publish(&Body { text })
     }
 }

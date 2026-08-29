@@ -122,10 +122,19 @@ fn a_module_with_no_class_is_refused() {
 // ── identifier mapping ───────────────────────────────────────────────────────
 
 #[test]
-fn names_map_to_three_spellings() {
+fn names_map_to_four_spellings() {
     let module = module(&processor("  io push-events;\n"), None);
     assert!(module.contains("InPort::PushEvents"), "{module}");
-    assert!(module.contains("pub const fn push_events<"), "{module}");
+    assert!(
+        module.contains("pub trait PushEventsPayload: serde::Serialize {}"),
+        "{module}"
+    );
+    // The handle's type parameter is the port's own trait, not a caller-chosen
+    // `Serialize`: that bound is what makes the payload checkable.
+    assert!(
+        module.contains("pub const fn push_events<T: PushEventsPayload>"),
+        "{module}"
+    );
     assert!(
         module.contains("pub const PUSH_EVENTS: &str = \"push-events\";"),
         "{module}"
@@ -201,6 +210,24 @@ fn a_variant_and_a_payload_trait_of_one_spelling_collide() {
     assert_eq!(error.related.len(), 1, "{}", error.render());
 }
 
+/// Two outbound ports whose words differ but whose camel-case spellings do not
+/// collide as payload traits and nowhere else: the handles (`a_1b`, `a1b`) and
+/// the constants differ, so only the type namespace catches this, and it names
+/// the trait rather than the namespace because both ports reach it the same
+/// way.
+#[test]
+fn outbound_ports_colliding_only_as_payload_traits_are_refused() {
+    let error = refusal(&processor("  out a-1b;\n  out a1b;\n"), None);
+    assert!(
+        error
+            .message
+            .contains("both map to the payload marker trait `A1bPayload`"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.related.len(), 1, "{}", error.render());
+}
+
 /// A dom class writes neither publish handle nor payload trait, so neither
 /// spelling can collide there: `in foo-payload; out foo;` mints one
 /// `FooPayload` under the processor abi and none under dom. The refusal follows
@@ -215,7 +242,11 @@ fn a_dom_class_is_not_refused_for_a_spelling_it_never_emits() {
         module.contains("pub const MATCH: &str = \"match\";"),
         "{module}"
     );
-    assert!(!module.contains("Payload:"), "{module}");
+    assert!(!module.contains("pub trait"), "{module}");
+    assert!(!module.contains("pub const fn foo"), "{module}");
+    // The serde import exists for the trait's supertrait alone, so its absence
+    // is the other half of the same branch.
+    assert!(!module.contains("use brenn_guest::serde"), "{module}");
 }
 
 #[test]
