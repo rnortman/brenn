@@ -779,7 +779,7 @@ const PANEL: &str = concat!(
 );
 
 /// A processor class a top-level instance is made of. Every port is `optional`
-/// for the reason `SINK` states.
+/// for the reason `sink` states.
 fn relay_class(requires: &str) -> String {
     format!(
         "{}component Relay {{\n    {}\n    optional in inbound;\n    \
