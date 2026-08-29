@@ -99,10 +99,10 @@ Port names are kebab-case on the wire. They map to:
 | publish handle | `snake_case` | `spec::self_tick()` |
 | `port` constant | `SCREAMING_SNAKE_CASE` | `spec::port::SELF_TICK` |
 
-The three namespaces — type name, function, constant — cannot collide with
-each other, only within themselves. The variant and the payload trait share the
-type namespace, so no reader is asked to tell one `SelfTickPayload` from
-another.
+The three namespaces — type name, publish handle, constant — cannot collide
+with each other, only within themselves. The variant and the payload trait
+share the type namespace, so no reader is asked to tell one `SelfTickPayload`
+from another.
 
 ## What the generator refuses
 
@@ -116,10 +116,12 @@ Each refusal is a diagnostic with a span into the specification.
 - A port name that does not map to a legal Rust identifier, that collides with
   another port's mapped identifier within one namespace (two ports differing
   only in `-` versus `_`), or whose mapped identifier would be a Rust keyword.
-  The keyword check is per *emitted* identifier, not per port: an inbound port
-  named `in` emits `InPort::In` and `port::IN` and no function, so it
-  generates. There is no raw-identifier escape hatch — refusal keeps names
-  boring.
+  Both checks are per *emitted* identifier, not per port: an inbound port named
+  `in` emits `InPort::In` and `port::IN` and no function, so the keyword its
+  handle would have been is never written; and a dom class emits no publish
+  handle and no payload trait at all, so `in foo-payload; out foo;` is one
+  `FooPayload` under the processor abi and a collision only there. There is no
+  raw-identifier escape hatch — refusal keeps names boring.
 
 The generator's validation stops there, deliberately. The compiler — class
 resolution, the grant lists, the spec fit check — remains the sole authority on

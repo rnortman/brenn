@@ -165,18 +165,18 @@ fn a_collision_in_one_namespace_alone_is_still_a_collision() {
     );
 }
 
-/// Two outbound ports collide in the accessor namespace alone: neither is
+/// Two outbound ports collide in the publish-handle namespace alone: neither is
 /// inbound, so no variant is minted, and the constant spellings differ. Without
-/// this the accessor arm of the collision check could be dead and both other
+/// this the handle arm of the collision check could be dead and both other
 /// cases would stay green — leaving the emitter free to write two `pub const
 /// fn` of one name, a compile error inside generated source.
 #[test]
-fn outbound_ports_differing_only_in_punctuation_collide_as_accessors() {
+fn outbound_ports_differing_only_in_punctuation_collide_as_handles() {
     let error = refusal(&processor("  out push-events;\n  out push_events;\n"), None);
     assert!(
         error
             .message
-            .contains("both map to the accessor function `push_events`"),
+            .contains("both map to the publish handle `push_events`"),
         "{}",
         error.message
     );
@@ -199,6 +199,23 @@ fn a_variant_and_a_payload_trait_of_one_spelling_collide() {
         error.message
     );
     assert_eq!(error.related.len(), 1, "{}", error.render());
+}
+
+/// A dom class writes neither publish handle nor payload trait, so neither
+/// spelling can collide there: `in foo-payload; out foo;` mints one
+/// `FooPayload` under the processor abi and none under dom. The refusal follows
+/// what the emitter writes, not what the mapping could name.
+#[test]
+fn a_dom_class_is_not_refused_for_a_spelling_it_never_emits() {
+    let source = "component Fixture {\n  abi = dom;\n  requires = [ports];\n  \
+                  in foo-payload;\n  out foo;\n  out match;\n}\n";
+    let module = module(source, None);
+    assert!(module.contains("InPort::FooPayload"), "{module}");
+    assert!(
+        module.contains("pub const MATCH: &str = \"match\";"),
+        "{module}"
+    );
+    assert!(!module.contains("Payload:"), "{module}");
 }
 
 #[test]
@@ -243,7 +260,7 @@ fn declared_capabilities_are_re_exported() {
     let module = module(source, None);
     assert!(module.contains("pub use brenn_guest::log;"), "{module}");
     assert!(module.contains("pub use brenn_guest::store;"), "{module}");
-    // `ports` is embodied by the accessors, so it names no module.
+    // `ports` is embodied by the publish handles, so it names no module.
     assert!(!module.contains("brenn_guest::ports"), "{module}");
 }
 
