@@ -212,9 +212,7 @@ fn a_variant_and_a_payload_trait_of_one_spelling_collide() {
 
 /// Two outbound ports whose words differ but whose camel-case spellings do not
 /// collide as payload traits and nowhere else: the handles (`a_1b`, `a1b`) and
-/// the constants differ, so only the type namespace catches this, and it names
-/// the trait rather than the namespace because both ports reach it the same
-/// way.
+/// the constants differ, so only the type namespace catches this.
 #[test]
 fn outbound_ports_colliding_only_as_payload_traits_are_refused() {
     let error = refusal(&processor("  out a-1b;\n  out a1b;\n"), None);
