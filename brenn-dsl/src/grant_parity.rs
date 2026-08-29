@@ -404,11 +404,8 @@ mod tests {
         assert!(message.contains("add `tools`"), "{message}");
     }
 
-    /// A word with no interface behind it cannot be held against imports, and
-    /// the resolver does not refuse it on a processor class: `class_grants`
-    /// runs the host legality check only where the abi fixes the host, which
-    /// `processor` does not. So the check refuses it here rather than dropping
-    /// it and reporting a set equality it did not compute.
+    /// A word naming no WIT interface is refused rather than silently dropped,
+    /// so the set equality is never partial.
     #[test]
     fn a_required_word_naming_no_interface_is_refused() {
         let message = refusal(

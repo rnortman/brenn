@@ -2217,7 +2217,7 @@ fn add_capability_to_linker(
             _,
             HasSelf<ProcessorData>,
         >(linker, |d| d),
-        // Refused at the loop that calls this, which knows the component.
+        // Callers must not pass a word that names no interface.
         ComponentGrant::Takeover => unreachable!("`takeover` links no interface"),
     }
 }

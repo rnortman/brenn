@@ -134,12 +134,9 @@ pub(crate) fn lower_consumer_load_parts(
             )
         })
         .collect();
-    // The loader takes the authored vocabulary as it is; the words a resolved
-    // consumer carries are the words the host links. `takeover` is the one that
-    // names no interface — it is consented to at a page binding, not linked —
-    // and cannot reach a top-level consumer: the config front end refuses the
-    // word there. Refused again here because a hand-built config reaches this
-    // loader without passing through that refusal.
+    // `takeover` names no interface and cannot reach a top-level consumer.
+    // Asserted here because a hand-built config reaches this loader without
+    // passing through the config front end's refusal.
     let grants: BTreeSet<ComponentGrant> = consumer
         .grants
         .iter()

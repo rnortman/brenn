@@ -91,10 +91,9 @@ impl Guest for ProcessorMqttTest {
         // retracted by the trap (§3.1); the test pins this via a host-callback
         // counter that records exactly one invocation despite the trap.
         //
-        // This one call goes through the SDK wrapper rather than the raw import:
-        // it is the fixture's only expect-Ok publish, and it is what puts
-        // `brenn_guest::mqtt` on a host callback end to end. The loop below
-        // stays raw, because it is about the host's own error variants.
+        // SDK wrapper here exercises `brenn_guest::mqtt` end to end; the loop
+        // below stays on the raw import because it is about the host's own
+        // error variants.
         if first_new.is_some_and(|s| s.contains(TRAP_AFTER_PUBLISH)) {
             match brenn_guest::mqtt::publish("test-client", "test/topic", &payload, None, 0, false)
             {
