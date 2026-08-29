@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brenn_budget::MAX_PUBLISH_CALLS_PER_ACTIVATION;
 use brenn_wasm::{
-    Capability, MqttPublishFn, MqttPublishOutcome, ProcessorActivation, ProcessorComponent,
+    ComponentGrant, MqttPublishFn, MqttPublishOutcome, ProcessorActivation, ProcessorComponent,
     ProcessorLoadSpec, ProcessorOutcome, ProcessorPortWindow, store::DEFAULT_MAX_PAGE_COUNT,
 };
 
@@ -66,7 +66,7 @@ fn trap_after_publish_activation() -> ProcessorActivation {
 
 /// Load the mqtt-test fixture with a given `mqtt_publish` callback.
 fn load_mqtt_test(mqtt_publish: MqttPublishFn) -> ProcessorComponent {
-    let grants: BTreeSet<Capability> = [Capability::Mqtt].into_iter().collect();
+    let grants: BTreeSet<ComponentGrant> = [ComponentGrant::Mqtt].into_iter().collect();
     ProcessorComponent::load(ProcessorLoadSpec {
         component_path: &component_path(),
         slug: "mqtt-test",

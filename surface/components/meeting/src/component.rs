@@ -37,10 +37,10 @@ use web_sys::HtmlElement;
 
 use crate::logic::dismiss_body;
 use crate::logic::{
-    ACKS, AckAction, AckKind, AckTarget, MeetingState, Recompute, SNOOZE_SECS, TAKEOVER,
-    WarningLevel, ack_request_body, parse_ack_request, snooze_body,
+    AckAction, AckKind, AckTarget, MeetingState, Recompute, SNOOZE_SECS, WarningLevel,
+    ack_request_body, parse_ack_request, snooze_body,
 };
-use crate::spec::port::TICK;
+use crate::spec::port::{ACKS, TAKEOVER, TICK};
 
 /// This component's kind — its config `kind`, its element-tag stem
 /// (`brenn-<kind>`), and the `component` field of its panic events.

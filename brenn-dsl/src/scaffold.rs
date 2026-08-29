@@ -13,6 +13,12 @@
 //! the bytes the package embeds and the host hash-binds at boot, so a guest
 //! that compiles is a guest whose ports agree with what a deployment can wire.
 //!
+//! Layout is not this module's problem: what it writes is run through rustfmt
+//! by the build rule that generates the file, so the emitter states the code
+//! and the toolchain states how it looks. Predicting the layout here would be a
+//! second copy of rustfmt's heuristics, correct only for the shapes a fixture
+//! happens to cover.
+//!
 //! Validation here is deliberately minimal. The compiler — class resolution in
 //! [`crate::resolve`] — remains the sole authority on what a specification may
 //! say; this module refuses only what it cannot emit, so it never becomes a
@@ -390,9 +396,6 @@ fn capitalize(word: &str) -> String {
     }
 }
 
-/// The line length rustfmt lays code out to.
-const MAX_WIDTH: usize = 100;
-
 /// Every word Rust reserves, strict and reserved alike, across editions.
 const KEYWORDS: [&str; 51] = [
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -453,8 +456,8 @@ fn grant_modules(class: &ComponentClass) -> Result<Vec<&'static str>, Diagnostic
             declared.push(grant);
         }
     }
-    // Alphabetical rather than vocabulary order: rustfmt sorts a run of `use`
-    // statements, and the emitted file is compared against a golden.
+    // Alphabetical rather than vocabulary order, which is the order a reader of
+    // the emitted file finds them in.
     let mut modules: Vec<&'static str> = ComponentGrant::ALL
         .into_iter()
         .filter(|grant| declared.contains(grant))
@@ -514,20 +517,12 @@ fn write_in_port(out: &mut String, ports: &PortNames, abi: Abi) {
         .iter()
         .map(|port| format!("InPort::{}", port.variant))
         .collect();
-    let opening = format!("    pub const ALL: [InPort; {}] = [", inbound.len());
-    let one_line = format!("{opening}{}];", variants.join(", "));
-    // Reproducing what rustfmt would do to the array rather than leaving it to
-    // be reflowed: the generated file is compared against a golden, and a
-    // golden that is not already canonical is a diff waiting to happen.
-    if one_line.chars().count() <= MAX_WIDTH {
-        let _ = writeln!(out, "{one_line}");
-    } else {
-        let _ = writeln!(out, "{opening}");
-        for variant in &variants {
-            let _ = writeln!(out, "        {variant},");
-        }
-        out.push_str("    ];\n");
-    }
+    let _ = writeln!(
+        out,
+        "    pub const ALL: [InPort; {}] = [{}];",
+        inbound.len(),
+        variants.join(", ")
+    );
     out.push('\n');
 
     out.push_str("    /// The name this port is published and bound under.\n");

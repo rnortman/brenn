@@ -27,10 +27,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::{Document, Element, Event, HtmlElement};
 
-use crate::logic::{
-    BannerState, ChromeAction, ChromeCore, LayoutPlacement, OVERLAY_STATE, Theme, fold_window,
-};
-use crate::spec::port::TOAST_TICK;
+use crate::logic::{BannerState, ChromeAction, ChromeCore, LayoutPlacement, Theme, fold_window};
+use crate::spec::port::{OVERLAY_STATE, TOAST_TICK};
 
 /// This component's kind — its config `kind`, its element-tag stem
 /// (`brenn-<kind>`), and the `component` field of its panic events.
@@ -564,7 +562,8 @@ fn toast_source_str(source: ToastSource) -> &'static str {
 mod tests {
     use super::*;
 
-    use crate::logic::{TOAST, TOAST_TTL_MS};
+    use crate::logic::TOAST_TTL_MS;
+    use crate::spec::port::TOAST;
     use brenn_surface_schema::{CONTROL_PLANE_VERSION, ToastBody};
     use brenn_surface_test_fixtures::browser::{activation_json, mount, record_ops, take_recorded};
     use wasm_bindgen::JsValue;

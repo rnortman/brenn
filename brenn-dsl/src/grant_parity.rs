@@ -65,10 +65,11 @@ pub fn compare(requires: &[ComponentGrant], imports: &[String]) -> Result<(), Mi
     let mut required: BTreeSet<&str> = BTreeSet::new();
     let mut unimported: Vec<ComponentGrant> = Vec::new();
     for grant in requires {
-        // A grant naming no interface cannot be held against an import list at
-        // all. `takeover` is the only one, it is dom vocabulary, and a
-        // processor class stating it is refused before this point — so this
-        // skip is unreachable rather than lenient.
+        // A grant naming no interface has nothing on the import side to be
+        // equal to. `required_grants` refuses such a word before it reaches
+        // here, so this is a guard on the direct callers of `compare` rather
+        // than a path the check takes; skipping is the only answer that does
+        // not invent an interface for a word that names none.
         let Some(interface) = grant.wit_import() else {
             continue;
         };
@@ -131,6 +132,11 @@ pub fn check_class(class: &ComponentClass, imports: &[String]) -> Result<(), Dia
 /// the page, not by a linker over an import list, so holding one against an
 /// artifact's imports would compare two unrelated things and call the result
 /// drift.
+///
+/// A word naming no WIT interface is refused rather than skipped. The resolver
+/// admits it — a processor class's words are host-checked at the instance, not
+/// at the class — so it reaches here, and dropping it silently would make the
+/// set equality partial over exactly the word the author got wrong.
 fn required_grants(
     class: &ComponentClass,
 ) -> Result<Vec<(ComponentGrant, crate::Span)>, Diagnostic> {
@@ -171,6 +177,17 @@ fn required_grants(
                 word.name.span().clone(),
             ));
         };
+        if grant.wit_import().is_none() {
+            return Err(Diagnostic::at(
+                format!(
+                    "`{}` names no WIT interface, so a processor class cannot require it: it \
+                     is a page capability, consented to at a binding, and no artifact can \
+                     import it",
+                    word.name.value()
+                ),
+                word.name.span().clone(),
+            ));
+        }
         grants.push((grant, word.name.span().clone()));
     }
     Ok(grants)
@@ -385,6 +402,23 @@ mod tests {
             &["brenn:processor/tools", "brenn:processor/types"],
         );
         assert!(message.contains("add `tools`"), "{message}");
+    }
+
+    /// A word with no interface behind it cannot be held against imports, and
+    /// the resolver does not refuse it on a processor class: `class_grants`
+    /// runs the host legality check only where the abi fixes the host, which
+    /// `processor` does not. So the check refuses it here rather than dropping
+    /// it and reporting a set equality it did not compute.
+    #[test]
+    fn a_required_word_naming_no_interface_is_refused() {
+        let message = refusal(
+            "component Sink {\n    abi = processor; requires = [ports, takeover];\n}\n",
+            &["brenn:processor/ports", "brenn:processor/types"],
+        );
+        assert!(
+            message.contains("`takeover` names no WIT interface"),
+            "{message}"
+        );
     }
 
     /// An import no word names is a component the host refuses at load, and the

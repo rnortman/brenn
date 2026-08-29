@@ -20,7 +20,7 @@ use serde::Deserialize;
 use brenn_surface_component_support::parse_delivery;
 pub use brenn_surface_component_support::{ContractViolation, FaultReport};
 
-pub(crate) use crate::spec::port::{CONFIG, THEME};
+use crate::spec::port::CONFIG;
 
 /// Minutes in a wall-clock day. Membership and boundary math are done in
 /// minutes-since-local-midnight, so no timezone arithmetic is ever needed.

@@ -18,8 +18,9 @@ use brenn_surface_schema::{
 };
 
 use crate::logic::{
-    CONFIG, DEFAULT_DARK_START, DEFAULT_LIGHT_START, Mode, RawConfig, RawSchedule, THEME, fmt_hhmm,
+    DEFAULT_DARK_START, DEFAULT_LIGHT_START, Mode, RawConfig, RawSchedule, fmt_hhmm,
 };
+use crate::spec::port::{CONFIG, THEME};
 
 /// Mode-clock's help sidecar, in full.
 pub fn help_markdown() -> String {

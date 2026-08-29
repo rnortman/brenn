@@ -18,10 +18,11 @@ use brenn_surface_schema::LOCAL_TAKEOVER_CHANNEL;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::logic::{
-    ACKS, AGENDA, AckTarget, DEFAULT_CRITICAL_SECS, DEFAULT_OVERDUE_SECS, DEFAULT_TAKEOVER_SECS,
-    DisplayState, ESCALATION_LADDER, RETIRE_AFTER_SECS, RawEscalation, RawMeeting, RawSnapshot,
-    SNOOZE_SECS, TAKEOVER, dismiss_body, snooze_body,
+    AckTarget, DEFAULT_CRITICAL_SECS, DEFAULT_OVERDUE_SECS, DEFAULT_TAKEOVER_SECS, DisplayState,
+    ESCALATION_LADDER, RETIRE_AFTER_SECS, RawEscalation, RawMeeting, RawSnapshot, SNOOZE_SECS,
+    dismiss_body, snooze_body,
 };
+use crate::spec::port::{ACKS, AGENDA, TAKEOVER};
 
 /// Meeting's help sidecar, in full.
 pub fn help_markdown() -> String {

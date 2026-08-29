@@ -1,10 +1,11 @@
 //! Grammar-development ergonomics: read a document and say what came out.
 //!
-//! Three subcommands. `parse` reads one file through the front end: a document
+//! Four subcommands. `parse` reads one file through the front end: a document
 //! it accepts can still name things that do not exist. `check` compiles a tree
 //! from its root and reports everything the compiler can validate today.
 //! `scaffold` reads one component specification and writes the Rust module its
-//! guest crate compiles against.
+//! guest crate compiles against. `grant-parity` holds one specification's
+//! `requires` list equal to what its built artifact imports.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,6 +53,23 @@ enum Command {
         #[arg(short = 'o', long = "out", value_name = "FILE")]
         out: PathBuf,
     },
+    /// Hold one specification's `requires` list equal to its artifact's
+    /// imports.
+    ///
+    /// The import list arrives as a file of names rather than being scraped
+    /// here, because scraping it is the build's job and the build already does
+    /// it once for every artifact it packages. A second reader of `wasm-tools`
+    /// output would be one more thing to keep in step, and the one that fell
+    /// behind would find nothing to compare — which for a set equality reads as
+    /// a specification requiring everything it should not.
+    GrantParity {
+        /// The `.brenn` specification the component's package carries.
+        #[arg(long, value_name = "FILE")]
+        spec: PathBuf,
+        /// A file of the artifact's imported interface names, one per line.
+        #[arg(long, value_name = "FILE")]
+        imports: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -90,6 +108,48 @@ fn main() -> ExitCode {
             }
         },
         Command::Scaffold { spec, class, out } => scaffold(&spec, class.as_deref(), &out),
+        Command::GrantParity { spec, imports } => grant_parity(&spec, &imports),
+    }
+}
+
+/// Compare one specification against one artifact's import list.
+///
+/// Exit status is the whole interface: zero when the two agree, non-zero with a
+/// rendered diagnostic when they do not.
+fn grant_parity(spec: &Path, imports: &Path) -> ExitCode {
+    let text = match std::fs::read_to_string(imports) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{}: {error}", imports.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let names: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    // An empty list is refused rather than compared. Every component imports
+    // the types interface at minimum, so nothing legitimately scrapes to
+    // nothing; an empty file means the scrape found no imports it could read,
+    // and comparing against it would report every requirement as unimported
+    // drift and every clean component as broken.
+    if names.is_empty() {
+        eprintln!(
+            "{}: no imports listed. Every component imports at least the types interface, \
+             so an empty list is a scrape that read nothing rather than an artifact that \
+             imports nothing.",
+            imports.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    match brenn_dsl::grant_parity::check_file(spec, &names) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(diagnostic) => {
+            eprintln!("{}", diagnostic.render());
+            ExitCode::FAILURE
+        }
     }
 }
 

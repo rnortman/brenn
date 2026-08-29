@@ -34,8 +34,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::HtmlElement;
 
-use crate::logic::{ConfigNote, ModeClock, THEME};
-use crate::spec::port::TICK;
+use crate::logic::{ConfigNote, ModeClock};
+use crate::spec::port::{THEME, TICK};
 
 /// This component's kind — its config `kind`, its element-tag stem
 /// (`brenn-<kind>`), and the `component` field of its panic events.

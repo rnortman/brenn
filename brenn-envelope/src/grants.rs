@@ -395,8 +395,8 @@ pub fn bindable_schemes(kind: EntityKind, plane: Plane) -> &'static [ChannelSche
 /// This is the **unified** capability enum spanning LLM conversations and WASM
 /// components. The full variant set is defined now so later phases need not
 /// widen it. Named `AppCapability` — **not** `Capability` — to avoid colliding
-/// with `brenn-wasm`'s own `Capability` enum and with the DSL's own narrower
-/// `Capability`.
+/// with the DSL's own narrower `Capability`, which spans the words an entity of
+/// any kind may hold.
 ///
 /// `Ord` is derived so a `GrantSet` (a `BTreeSet<AppCapability>`) iterates in a
 /// stable order once a later phase's logging needs it.

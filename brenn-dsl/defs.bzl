@@ -10,8 +10,8 @@ load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
 # The toolchain's own rustfmt, reached directly rather than through the aspect:
-# the aspect formats a target's sources, and what needs formatting here is a
-# committed golden that no target compiles.
+# the aspect formats what a target compiles, and what needs formatting here is a
+# generator's output on its way to a byte comparison.
 _RUSTFMT = "@rules_rust//tools/upstream_wrapper:rustfmt"
 
 def dsl_test(name):
@@ -137,14 +137,13 @@ def format_check(name, src):
     )
 
 def scaffold_goldens(name, class_name = None):
-    """The generated guest module for one specification, pinned two ways.
+    """The generated guest module for one specification, pinned to a golden.
 
-    The golden IS the definition of what `dsl_cli scaffold` emits: editing the
-    emitter fails the first direction until the golden is regenerated
-    deliberately. The second direction runs rustfmt over the golden and demands
-    it change nothing, so format drift in the emitter is caught here rather than
-    across every component that compiles a generated module — the build's
-    rustfmt aspect formats only hand-written sources, so nothing else asks.
+    The golden IS the definition of what a component crate compiles: editing the
+    emitter fails this until the golden is regenerated deliberately. The
+    generator's output is run through rustfmt exactly as `guest_spec_scaffold`
+    does before it is compared, so the golden is what a real component gets,
+    byte for byte, and the emitter is never in the business of guessing layout.
 
     Args:
         name: the fixture basename, for `tests/corpus/scaffold/<name>.brenn`
@@ -160,11 +159,15 @@ def scaffold_goldens(name, class_name = None):
         name = "{}_scaffold_generated".format(name),
         srcs = [spec],
         outs = ["{}.scaffold-generated.rs".format(name)],
-        cmd = "$(location //brenn-dsl:dsl_cli) scaffold{} -o $@ $(location {})".format(
+        cmd = "$(location //brenn-dsl:dsl_cli) scaffold{} -o $@ $(location {}) && $(location {}) --edition 2024 $@".format(
             select,
             spec,
+            _RUSTFMT,
         ),
-        tools = ["//brenn-dsl:dsl_cli"],
+        tools = [
+            "//brenn-dsl:dsl_cli",
+            _RUSTFMT,
+        ],
     )
 
     diff_test(
@@ -173,19 +176,3 @@ def scaffold_goldens(name, class_name = None):
         file2 = golden,
     )
 
-    native.genrule(
-        name = "{}_scaffold_formatted".format(name),
-        srcs = [golden],
-        outs = ["{}.scaffold-formatted.rs".format(name)],
-        cmd = "cp $(location {}) $@ && chmod u+w $@ && $(location {}) --edition 2024 $@".format(
-            golden,
-            _RUSTFMT,
-        ),
-        tools = [_RUSTFMT],
-    )
-
-    diff_test(
-        name = "{}_scaffold_format_test".format(name),
-        file1 = ":{}_scaffold_formatted".format(name),
-        file2 = golden,
-    )

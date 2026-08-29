@@ -38,13 +38,31 @@ def wasm_guest_library(name, edition = "2024", deps = [], compile_data = [], vis
         deps = all_crate_deps(normal = True) + deps,
     )
 
+def replace_generated(srcs, generated):
+    """Swap generated modules into a crate's globbed source list.
+
+    One statement of the swap for every generator: a module generated into the
+    crate takes the path it occupies there, and the committed file at that path
+    — where one exists at all — is dropped so the generated one is what
+    compiles. A new generator is a new entry at a call site, not a new keyword
+    argument here.
+
+    Args:
+        srcs: the globbed source list.
+        generated: `{"src/<module>.rs": <label>}` — the path each generated
+            module occupies in the crate, and the target that produces it.
+
+    Returns:
+        The source list with each generated module in its crate path's place.
+    """
+    return [s for s in srcs if s not in generated] + generated.values()
+
 def wasm_guest_cdylib(
         name,
         edition = "2024",
         deps = [],
         compile_data = [],
-        bindings = None,
-        spec_scaffold = None,
+        generated_srcs = {},
         visibility = None):
     """A component crate's core WASM module, built for wasm32-unknown-unknown.
 
@@ -56,20 +74,13 @@ def wasm_guest_cdylib(
         edition: Rust edition; must equal the crate's Cargo.toml edition.
         deps: first-party dependencies. Third-party ones come from the hub.
         compile_data: files read at macro-expansion time (WIT worlds).
-        bindings: for a raw-WIT crate, the `wit_bindgen_rust` target supplying
-            `src/bindings.rs`. The committed copy of that file is dropped from
-            the source glob so the generated one is what compiles.
-        spec_scaffold: for a specification-bearing component, the
-            `guest_spec_scaffold` target supplying `src/spec.rs`. Nothing is
-            committed under that name, so the glob filter is a guard against
-            one appearing.
+        generated_srcs: modules generated into this crate, keyed by the path
+            each occupies — `{"src/bindings.rs": ":bindings"}` for a raw-WIT
+            crate, `{"src/spec.rs": ":spec"}` for a specification-bearing one.
+            See `replace_generated`.
         visibility: target visibility.
     """
-    srcs = native.glob(["src/**/*.rs"])
-    if bindings:
-        srcs = [s for s in srcs if s != "src/bindings.rs"] + [bindings]
-    if spec_scaffold:
-        srcs = [s for s in srcs if s != "src/spec.rs"] + [spec_scaffold]
+    srcs = replace_generated(native.glob(["src/**/*.rs"]), generated_srcs)
 
     rust_shared_library(
         name = name,
@@ -153,16 +164,32 @@ def _guest_spec_scaffold_impl(ctx):
     out = ctx.actions.declare_file("src/spec.rs")
 
     args = ctx.actions.args()
-    args.add("scaffold")
-    if ctx.attr.class_name:
-        args.add("--class", ctx.attr.class_name)
-    args.add("-o", out)
+    args.add(ctx.executable._dsl_cli)
+    args.add(ctx.executable._rustfmt)
+    args.add(out)
     args.add(ctx.file.spec)
+    args.add(ctx.attr.class_name)
 
-    ctx.actions.run(
+    # The emitter writes valid Rust and rustfmt decides how it is laid out.
+    # Predicting the layout in the emitter instead would put a copy of rustfmt's
+    # heuristics there, one construct at a time, and every shape no fixture
+    # covers would emit code the toolchain reformats.
+    ctx.actions.run_shell(
         outputs = [out],
         inputs = [ctx.file.spec],
-        executable = ctx.executable._dsl_cli,
+        tools = [
+            ctx.attr._dsl_cli[DefaultInfo].files_to_run,
+            ctx.attr._rustfmt[DefaultInfo].files_to_run,
+        ],
+        command = """
+set -eu
+if [ -n "$5" ]; then
+    "$1" scaffold --class "$5" -o "$3" "$4"
+else
+    "$1" scaffold -o "$3" "$4"
+fi
+"$2" --edition 2024 "$3"
+""",
         arguments = [args],
         mnemonic = "GuestSpecScaffold",
         progress_message = "Scaffolding %s from %s" % (ctx.label, ctx.file.spec.basename),
@@ -194,6 +221,11 @@ guest_spec_scaffold = rule(
         "_dsl_cli": attr.label(
             cfg = "exec",
             default = Label("//brenn-dsl:dsl_cli"),
+            executable = True,
+        ),
+        "_rustfmt": attr.label(
+            cfg = "exec",
+            default = Label("@rules_rust//tools/upstream_wrapper:rustfmt"),
             executable = True,
         ),
     },
@@ -566,14 +598,14 @@ def _grant_parity_test_impl(ctx):
     component = ctx.file.component
     check = ctx.file._check
     wit_lib = ctx.file._wit_lib
-    parity = ctx.executable._grant_parity
+    dsl_cli = ctx.executable._dsl_cli
     script = _check_wrapper(
         ctx,
         check,
         [
             ctx.file._wasm_tools.short_path,
             wit_lib.short_path,
-            parity.short_path,
+            dsl_cli.short_path,
             component.short_path,
             ctx.file.spec.short_path,
         ],
@@ -586,8 +618,8 @@ def _grant_parity_test_impl(ctx):
             ctx.file._wasm_tools,
             check,
             wit_lib,
-            parity,
-        ]).merge(ctx.attr._grant_parity[DefaultInfo].default_runfiles),
+            dsl_cli,
+        ]).merge(ctx.attr._dsl_cli[DefaultInfo].default_runfiles),
     )]
 
 _grant_parity_test = rule(
@@ -620,9 +652,9 @@ _grant_parity_test = rule(
             allow_single_file = True,
             default = Label("//bazel/wasm:grant_parity_check.sh"),
         ),
-        "_grant_parity": attr.label(
+        "_dsl_cli": attr.label(
             cfg = "exec",
-            default = Label("//brenn-dsl:grant_parity"),
+            default = Label("//brenn-dsl:dsl_cli"),
             executable = True,
         ),
         "_wasm_tools": attr.label(

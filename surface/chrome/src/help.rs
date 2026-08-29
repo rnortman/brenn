@@ -107,7 +107,7 @@ fn default_layout_paragraph(out: &mut String) {
         "A surface with no `{layout}` binding renders the default layout: the first \
          three mounted instances in configured order, laid out by count (1 → `{one}`, \
          2 → `{two}`, 3 or more → `{three}`).",
-        layout = crate::logic::LAYOUT,
+        layout = crate::spec::port::LAYOUT,
         one = kind_for(1),
         two = kind_for(2),
         three = kind_for(3),

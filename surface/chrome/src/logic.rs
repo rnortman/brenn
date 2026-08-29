@@ -666,9 +666,8 @@ impl ChromeCore {
     }
 }
 
-pub use crate::spec::port::{LAYOUT, LINK_STATE, SURFACE_STATE, TAKEOVER, THEME, TOAST};
-
 use crate::spec::InPort;
+use crate::spec::port::{LAYOUT, LINK_STATE, OVERLAY_STATE, SURFACE_STATE, THEME};
 
 /// How a chrome port's new slice is folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,11 +698,6 @@ fn fold_class(port: &str) -> FoldClass {
         _ => FoldClass::EventStream,
     }
 }
-
-/// Chrome's one output port: overlay holdership onto
-/// `local:brenn/overlay-state`, where the kernel reads it into the surface's
-/// status report.
-pub use crate::spec::port::OVERLAY_STATE;
 
 /// What to bind a chrome port to.
 pub enum PortChannel {
@@ -850,6 +844,7 @@ pub fn fold_window(core: &mut ChromeCore, window: &PortWindow, now_ms: u64) -> V
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::spec::port::{TAKEOVER, TOAST};
     use brenn_surface_schema::{CONTROL_PLANE_VERSION, LOCAL_TOAST_CHANNEL, SurfaceStateInstance};
     use serde_json::json;
 

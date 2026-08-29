@@ -113,14 +113,17 @@ and the resolver refuses fails at deployment compile, as it always did.
 ## The build wiring
 
 `guest_spec_scaffold(name, spec, class_name = ...)` in `bazel/wasm/defs.bzl`
-runs the generator in the exec configuration and declares `src/spec.rs` as its
-output. Crates take it through a `spec_scaffold` parameter, which filters the
-name out of the source glob and appends the generated file:
+runs the generator in the exec configuration, runs rustfmt over what it wrote,
+and declares `src/spec.rs` as its output. Crates take it through the
+`generated_srcs` parameter — `{"src/spec.rs": ":spec"}`, the path a generated
+module occupies in the crate mapped to the target producing it — which filters
+that path out of the source glob and appends the generated file:
 `wasm_guest_cdylib` for backend components, `surface_wasm_crate` for surface
-ones — feeding both its host `rust_library` and its wasm32
-`rust_shared_library`, since the generated module is plain Rust. A dom kind's
-specification label is derived from its package directory, so
-`surface_component` wires this with no per-component editing.
+ones, feeding both its host `rust_library` and its wasm32
+`rust_shared_library`, since the generated module is plain Rust. A raw-WIT
+crate's `src/bindings.rs` rides the same parameter. A dom kind's specification
+label is derived from its package directory, so `surface_component` wires this
+with no per-component editing.
 
 **The output is untracked.** `.gitignore` covers `src/spec.rs` under both
 component trees. Bazel's dependency tracking replaces a drift gate: the
@@ -128,9 +131,15 @@ specification label is an action input, so editing the specification rebuilds
 the module and every stale guest fails to compile. There are no committed
 copies and no parity test over the output. What is pinned instead is the
 generator itself — `brenn-dsl/tests/corpus/scaffold/` holds specifications and
-their expected modules as committed goldens, and each golden is additionally
-diffed against rustfmt's rendering of itself, so format drift in the emitter
-fails there rather than across ten component builds.
+their expected modules as committed goldens, generated and formatted exactly as
+a component's module is, so a golden is byte-for-byte what a real crate
+compiles.
+
+Layout is rustfmt's, not the emitter's: the build rule formats the generator's
+output, so the emitter states the code and the toolchain states how it looks.
+The dom goldens are additionally compiled by `//brenn-dsl:scaffold_goldens_compile`,
+which is what puts rustc and clippy on the shapes no in-tree component
+has — an uninhabited port enum, a class with no ports at all.
 
 One consequence to expect while working in a checkout: `rustfmt` cannot be run
 by hand over a crate whose `mod spec;` target is absent from the worktree.
@@ -156,8 +165,10 @@ excluded, as everywhere.
 
 The grant-to-import mapping is single-sourced in
 `brenn-envelope/src/grants.rs` (`ComponentGrant::wit_import`), and the host
-linker's own capability table delegates through the same correspondence, so
-there is no second hand-held table to drift. Names are compared with versions
+linker gates on those same words — there is no parallel capability enum to
+drift from them. A word naming no interface (`takeover`, which is consented to
+at a page binding) is refused in a processor class's `requires` rather than
+skipped, so the equality is total over the list. Names are compared with versions
 stripped on both sides, because the host's linker matches on semver and a byte
 comparison would ask a question it does not.
 

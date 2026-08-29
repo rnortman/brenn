@@ -78,21 +78,6 @@ pub fn processor_header(words: &str) -> String {
     format!("abi = processor; requires = [{words}];")
 }
 
-/// The words an instance body grants, as a class's `requires` list.
-///
-/// A processor class needs exactly what its instance is given, so a fixture
-/// parameterized over the grant would otherwise state one list twice and drift.
-/// The body is fixture text, so the shape read here is the shape a fixture
-/// writes: `grants = [...]`, or no key at all.
-pub fn granted_words(body: &str) -> &str {
-    let Some((_, rest)) = body.split_once("grants = [") else {
-        return "";
-    };
-    rest.split_once(']')
-        .expect("a fixture body that opens a `grants` list closes it")
-        .0
-}
-
 /// The fence a fixture writes around the class declarations that have to live
 /// in a packaged module.
 ///
@@ -258,19 +243,6 @@ mod tests {
             crate::dom_any!(),
             any_header(),
             "a grant word joined or left the vocabulary; the fixture header says otherwise"
-        );
-    }
-
-    #[test]
-    fn a_bodys_grants_read_back_as_a_needs_list() {
-        assert_eq!(
-            crate::fixture_text::granted_words("    grants = [ports, log];\n    out x -> y;\n"),
-            "ports, log"
-        );
-        assert_eq!(crate::fixture_text::granted_words("    grants = [];\n"), "");
-        assert_eq!(
-            crate::fixture_text::granted_words("    slug = \"s\";\n"),
-            ""
         );
     }
 

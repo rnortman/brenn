@@ -15,7 +15,7 @@ guest_spec_scaffold(
 
 wasm_guest_cdylib(
     name = "brenn-git-forge-parser",
-    spec_scaffold = ":spec",
+    generated_srcs = {"src/spec.rs": ":spec"},
     visibility = ["//visibility:public"],
     deps = [
         "//brenn-wasm/components/guest:brenn-guest",

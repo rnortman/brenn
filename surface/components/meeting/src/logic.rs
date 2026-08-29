@@ -27,7 +27,7 @@ use brenn_surface_component_support::parse_delivery;
 pub use brenn_surface_component_support::{ContractViolation, FaultReport};
 use brenn_surface_contract::PortWindow;
 
-pub(crate) use crate::spec::port::{ACKS, AGENDA, TAKEOVER};
+use crate::spec::port::{ACKS, AGENDA};
 
 /// Escalation ladder defaults (seconds), used when a meeting carries no
 /// `escalation` override or an invalid one. `takeover > critical` is the ordering
