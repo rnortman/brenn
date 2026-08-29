@@ -351,10 +351,7 @@ fn mqtt_publish_quota_exceeded_propagates_to_guest() {
 
 // ── the guest SDK's own mqtt surface ─────────────────────────────────────────
 
-/// An activation carrying one envelope whose body is `body`.
-///
-/// The fixture keys its paths on substrings of that body, so this is how a test
-/// selects which of them runs.
+/// A single envelope as JSON, with the given `body`.
 fn envelope_with_body(body: &str) -> String {
     format!(
         r#"{{"message_id":"00000000-0000-0000-0000-000000000003","source":"test","channel":"brenn:test","sender":"test-sender","publish_ts":"2026-01-01T00:00:00Z","body":"{body}","urgency":"normal","envelope_type":"brenn"}}"#

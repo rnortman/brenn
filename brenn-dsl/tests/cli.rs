@@ -122,9 +122,8 @@ fn a_secondary_location_prints_as_file_line_column() {
 
 /// A private directory to write fixture inputs and generator output into.
 ///
-/// Both subcommands take paths and one of them writes a file, so exercising the
-/// binary means having somewhere to put them. `TEST_TMPDIR` is the runner's own
-/// scratch, cleaned up for us; the fallback is for a run outside one.
+/// `TEST_TMPDIR` is the runner's own scratch, cleaned up for us; the fallback
+/// is for a run outside one.
 fn scratch(name: &str) -> PathBuf {
     let base = std::env::var_os("TEST_TMPDIR")
         .map(PathBuf::from)
@@ -134,7 +133,6 @@ fn scratch(name: &str) -> PathBuf {
     base
 }
 
-/// Write `text` to `dir/name` and hand back the path.
 fn write(dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
