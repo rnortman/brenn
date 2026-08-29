@@ -10,16 +10,19 @@ mod support;
 use brenn_dsl::derive::wire_kind;
 use brenn_dsl::derived::DAclSet;
 use brenn_dsl::diag::Diagnostic;
-use brenn_dsl::{dom_any, processor_any};
+use brenn_dsl::fixture_text::processor_header;
+use brenn_dsl::{dom_any, processor_needs};
 use support::{
     derive_errors, derive_refusal, derive_refusals, derived, derived_tree, durable, nondurable,
     packaged, prefix_tuning, tuning,
 };
 
-/// A fixture class's header: its abi, and grant declarations permitting
-/// everything its host admits so the spec fit answers nothing this suite asks.
+/// A fixture class's header: its abi, and grant declarations answering nothing
+/// this suite asks. The dom form permits everything a surface admits; the
+/// processor form has no `optional` to permit with, so it needs nothing and the
+/// instances beside it grant nothing.
 const DOM: &str = dom_any!();
-const PROCESSOR: &str = processor_any!();
+const PROCESSOR: &str = processor_needs!("");
 
 // ── roles: which blocks declare and which tune ───────────────────────────────
 
@@ -617,7 +620,7 @@ fn a_top_level_instance_takes_no_kind() {
     let config = derived(concat!(
         packaged!(),
         "component ModeClock { ",
-        processor_any!(),
+        processor_needs!(""),
         " }\n",
         packaged!(),
         "new clock: ModeClock { grants = []; }\n",
@@ -1390,12 +1393,17 @@ new bob: Pod(slug = \"bob\");
 /// body carries its own `grants`, so a case can leave a consumer inert.
 fn linked(collector: &str, indexer: &str, doctypes: (&str, &str)) -> String {
     let (source, sink) = doctypes;
+    // A processor class needs exactly what its instance grants, and each body
+    // here grants what its case is about, so the two lists are read off the
+    // bodies rather than written twice.
+    let source_class = processor_header(brenn_dsl::fixture_text::granted_words(collector));
+    let sink_class = processor_header(brenn_dsl::fixture_text::granted_words(indexer));
     format!(
         "// ── packaged ──\n\
-         component Source {{ {PROCESSOR} optional out events{source}; }}\n\
+         component Source {{ {source_class} optional out events{source}; }}\n\
          // ── packaged ──\n\
          // ── packaged ──\n\
-          component Sink {{ {PROCESSOR} optional io feed{sink}; optional in quiet; }}\n\
+          component Sink {{ {sink_class} optional io feed{sink}; optional in quiet; }}\n\
           // ── packaged ──\n\
          link relay;\n\
          new collector: Source {{\n    slug = \"collector\";\n    \
@@ -1584,14 +1592,15 @@ fn a_link_named_where_a_channel_is_required_says_it_names_a_link() {
 fn a_stamped_link_named_where_a_channel_is_required_says_it_names_a_link() {
     let refusals = support::refusals(&format!(
         "// ── packaged ──\n\
-         component Sink {{ {PROCESSOR} optional io feed; }}\n\
+         component Sink {{ {} optional io feed; }}\n\
          // ── packaged ──\n\
          assembly Pod() {{\n    link relay;\n    \
          new inner: Sink {{\n        slug = \"inner\";\n        \
          \n        grants = [subscribe, ports];\n        \
          acl subscribe [exact relay];\n        \
          io feed <-> relay {{ push_depth = 1; retain_depth = 1; }}\n    }}\n}}\n\
-         new pod: Pod();\n"
+         new pod: Pod();\n",
+        processor_needs!("ports")
     ));
     assert!(
         refusals

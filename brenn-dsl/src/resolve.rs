@@ -3207,6 +3207,27 @@ fn class_grants(
             class.name.span().clone(),
         ));
     }
+    // A processor's capabilities are WIT imports, and the host links an
+    // interface only where the instance was granted it. An artifact cannot
+    // import conditionally, so an optional grant is unexercisable in both
+    // directions: an artifact that imports the interface panics at load under
+    // an instance that omits the word, and one that does not import it is
+    // unchanged by holding it. The word is refused rather than recorded as
+    // meaningless.
+    if matches!(abi, Abi::Processor) {
+        for word in &optional {
+            errors.push(Diagnostic::at(
+                format!(
+                    "`{}` cannot be optional on a processor class: a processor reaches a \
+                     capability through a WIT import the host links only where the instance \
+                     grants it, and an artifact cannot import conditionally, so the word is \
+                     either in `requires` or not in the spec",
+                    word.value()
+                ),
+                word.span().clone(),
+            ));
+        }
+    }
     // A dom class can only ever be surface-placed, so a word no surface admits
     // is a spec no legal placement satisfies. A processor class admits both
     // hosts, and its instances' words are host-checked where they are written.
