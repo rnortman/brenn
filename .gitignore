@@ -9,8 +9,7 @@
 /.rules_rust_analyzer/
 brenn-wasm/components/target/
 brenn-wasm/target/
-# Guest port modules, generated from each component's authored specification.
-# Bazel writes them into its output tree; nothing generated is tracked.
+# Generated guest port modules (Bazel output, not tracked).
 brenn-wasm/components/*/src/spec.rs
 surface/components/*/src/spec.rs
 surface/chrome/src/spec.rs

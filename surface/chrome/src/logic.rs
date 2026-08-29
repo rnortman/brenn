@@ -800,9 +800,8 @@ pub fn fold(core: &mut ChromeCore, port: &str, body: &str, now_ms: u64) -> Vec<C
         Some(InPort::SurfaceState) => core.on_surface_state(body, now_ms),
         Some(InPort::Takeover) => core.on_takeover(body, now_ms),
         Some(InPort::Toast) => core.on_toast(body, now_ms),
-        // `toast-tick` is chrome's own wake, intercepted by the activation seam
-        // before the fold; reaching here means it was published at chrome by
-        // something else, which is as unbound as a name nothing declares.
+        // Consumed by the activation seam before reaching fold; arriving
+        // here is unexpected, so treat it as unbound.
         Some(InPort::ToastTick) | None => vec![ChromeAction::Log {
             level: LogLevel::Warn,
             message: format!("chrome received on unbound port {port:?}"),

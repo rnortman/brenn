@@ -22,7 +22,7 @@
 
 pub mod help;
 
-/// The port surface, generated from this component's authored specification.
+/// Port names and types from this component's specification.
 pub mod spec;
 
 /// The browser-only component: custom-element registration, DOM rendering,
