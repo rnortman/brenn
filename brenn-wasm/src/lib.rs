@@ -2014,13 +2014,13 @@ fn log_and_convert_store_error(slug: &str, op: &str, e: StoreError) -> Processor
 }
 
 // ---------------------------------------------------------------------------
-// Capability map (§3.1) — single source of truth for grant ↔ WIT interface
+// Capability map — single source of truth for grant ↔ WIT interface
 // ---------------------------------------------------------------------------
 
 /// Grantable capability interfaces of `world processor`.
 ///
-/// One source of truth used by the linker gating (§3.3) and the import-reflection
-/// check (§3.4); they share this table so they cannot drift.
+/// One source of truth used by the linker gating and the import-reflection
+/// check; they share this table so they cannot drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capability {
     Ports,
@@ -2210,7 +2210,7 @@ impl Capability {
 
     /// Canonical host-side import key at the host's WIT version.
     ///
-    /// Used for diagnostics and the drift-guard test (§8 item 8).
+    /// Used for diagnostics and the drift-guard test.
     /// Semver-compatible matching (not exact-string) is used in
     /// `from_import_name` — see `semver_compat_match`.
     ///

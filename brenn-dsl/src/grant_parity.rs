@@ -1,14 +1,13 @@
 //! A component specification's `requires` list against what its artifact
 //! actually imports.
 //!
-//! Three statements bound what a component may reach, and until this module
-//! there were only two edges between them. The deployment compile holds an
-//! instance's `grants` against its class's `requires`, and the host holds the
-//! artifact's reflected imports against that same instance's grants at load.
-//! Nothing held the specification against the artifact directly, so a class
-//! requiring a capability its code never imports — or importing one it never
-//! declared — travelled all the way to a deployment before anything noticed,
-//! and surfaced there as the deployer's problem rather than the author's.
+//! Three statements bound what a component may reach, and this module closes
+//! the triangle. The deployment compile holds an instance's `grants` against
+//! its class's `requires`, and the host holds the artifact's reflected imports
+//! against that same instance's grants at load. This module holds the
+//! specification against the artifact directly, so a class requiring a
+//! capability its code never imports — or importing one it never declared —
+//! is caught at build time rather than at deployment.
 //!
 //! The comparison is set equality in both directions, and both directions are
 //! drift:
@@ -285,7 +284,6 @@ mod tests {
         );
     }
 
-    /// Both halves are reported from one run.
     #[test]
     fn drift_in_both_directions_is_reported_at_once() {
         let requires = [ComponentGrant::Alert];
@@ -365,7 +363,6 @@ mod tests {
         assert!(message.contains("`abi = dom`"), "{message}");
     }
 
-    /// The report names both halves in one message.
     #[test]
     fn one_report_carries_both_halves_of_the_drift() {
         let message = refusal(

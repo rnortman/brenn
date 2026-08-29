@@ -1,4 +1,4 @@
-// Integration tests for the grant-check mechanism (§8 items 1-10).
+// Integration tests for the grant-check mechanism.
 //
 // Tests cover:
 //   1. Ungranted known capability → named panic at load.
