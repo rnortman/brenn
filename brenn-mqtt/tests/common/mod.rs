@@ -38,9 +38,7 @@ use brenn_lib::messaging::Urgency;
 use brenn_lib::mqtt::config::{MqttClientConfig, MqttClientIdentity, TlsVersionMin};
 use brenn_mqtt::service::IngressSubscribeOutcome;
 use brenn_mqtt::state::{ConnectorHealthLabel, IngressSubscription, MqttClientHandle};
-use brenn_mqtt::{
-    ArrivingFilters, InboundPayload, MqttEventRouter, MqttService, register_and_spawn,
-};
+use brenn_mqtt::{ArrivingFilters, MqttEventRouter, MqttService, register_and_spawn};
 use rumqttc::{AsyncClient, MqttOptions, Transport};
 use tokio::sync::mpsc;
 
@@ -459,14 +457,12 @@ pub async fn subscribe_live_confirmed(
     )
     .await;
     assert!(
-        msg.topic == topic
-            && msg.client == client_slug
-            && msg.payload == InboundPayload::new(barrier.clone(), None),
+        msg.topic == topic && msg.client == client_slug && msg.payload_is(barrier.clone()),
         "subscribe_live_confirmed: expected the barrier on {topic:?} for client \
          {client_slug:?}, got a delivery on {:?} for {:?}: {:?}",
         msg.topic,
         msg.client,
-        msg.payload
+        msg.publish
     );
 
     outcome

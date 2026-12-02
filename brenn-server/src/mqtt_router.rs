@@ -3,10 +3,8 @@
 //! Implements `brenn_mqtt::MqttEventRouter` against `AppState`. Mirrors
 //! `webhook_router.rs`: an inbound MQTT message is published to its
 //! `mqtt:<client>:<topic>` bus channel via `Messenger::publish_transport_ingress`
-//! — wrapped in a typed `MqttEnvelope` on a text-only channel, or as the payload
-//! itself with `TransportMeta::Mqtt` on a channel declared `non_text`. There is
-//! no singleton conversation, no `submit_ingress`, and no per-app conversation
-//! cache.
+//! — the payload itself as the body (or, over the body cap, as the `payload`
+//! attachment) with `TransportMeta::Mqtt` beside it.
 //!
 //! Uses the same deferred-state pattern as `WebhookEventRouterImpl`: the
 //! `AppState` is not yet constructed when the connection supervisors are spawned,
@@ -26,26 +24,28 @@
 //!
 //! A replayed retained message — the PUBLISH's RETAIN flag set — is not stored
 //! in a channel whose newest row for its topic already holds the same value; a
-//! live message is stored unread.
+//! live message is stored unread. The transport carries the RETAIN flag, and the
+//! PUBLISH's Response Topic, Correlation Data and user properties within
+//! [`MAX_MQTT_SIDECAR_PROPERTY_BYTES`].
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use brenn_common::sanitize_untrusted_str;
-use brenn_envelope::body::MAX_CONTENT_TYPE_LEN;
 use brenn_envelope::topic_template::topic_name_has_wildcard;
-use brenn_lib::messaging::{
-    BodyError, ChannelEntry, MessageBody, MqttEnvelope, MqttPayloadBody, MqttTransport,
-    TransportMeta, Urgency,
-};
+use brenn_lib::messaging::{ChannelEntry, MqttTransport, TransportMeta, Urgency};
 use brenn_lib::mqtt::topic_filter;
-use brenn_messaging::{IngressAppend, IngressMessage};
-use brenn_mqtt::payload::{InboundClass, InboundPayload, classify_inbound};
+use brenn_messaging::{BlobRefusal, IngressAppend, IngressOutcome, IngressPayload, IngressRefusal};
+use brenn_mqtt::payload::InboundPublish;
 use brenn_mqtt::service::{InboundRouting, MqttEventRouter, SessionFault};
 use brenn_obs::alerting::AlertSeverity;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::state::AppState;
+
+/// The most bytes an inbound PUBLISH's Response Topic, Correlation Data and
+/// user properties may take together in the stored transport's JSON, framing
+/// and escapes included. A message over it is dropped.
+pub const MAX_MQTT_SIDECAR_PROPERTY_BYTES: usize = 8192;
 
 /// One resolved ingress route. Built from a `ResolvedMqttIngressChannel` at
 /// `set_state` time. An inbound copy selects the route whose
@@ -226,9 +226,7 @@ impl MqttEventRouter for MqttEventRouterImpl {
         &self,
         client_slug: &str,
         topic: &str,
-        payload: InboundPayload,
-        qos: u8,
-        retained: bool,
+        publish: InboundPublish,
         routing: InboundRouting,
     ) {
         // A supervisor is spawned only against a ready router, so a delivery
@@ -242,6 +240,34 @@ impl MqttEventRouter for MqttEventRouterImpl {
             )
         });
         let state = &router_state.app_state;
+
+        let transport = MqttTransport {
+            client_slug: client_slug.to_string(),
+            topic: topic.to_string(),
+            qos: publish.qos,
+            received_at: chrono::Utc::now(),
+            retained: publish.retained,
+            response_topic: publish.response_topic.clone(),
+            correlation_data_base64: publish.correlation_data_base64(),
+            user_properties: publish.user_properties.clone(),
+        };
+
+        // The publisher's metadata lands in every subscriber's header and in a
+        // conversation's context, so the JSON it takes there is bounded.
+        // Delivering the message without some of it would present a different
+        // message from the one published: the whole message is dropped.
+        let property_bytes = transport.publisher_properties().stored_bytes();
+        if property_bytes > MAX_MQTT_SIDECAR_PROPERTY_BYTES {
+            tracing::warn!(
+                client = client_slug,
+                topic,
+                property_bytes,
+                limit = MAX_MQTT_SIDECAR_PROPERTY_BYTES,
+                "mqtt_router: inbound PUBLISH's Response Topic, Correlation Data and user \
+                 properties exceed the bound — dropped"
+            );
+            return;
+        }
 
         // A PUBLISH topic name holding `+` or `#` is malformed MQTT, and the match
         // below requires a wildcard-free topic. Broker input: warn and drop, never
@@ -329,8 +355,6 @@ impl MqttEventRouter for MqttEventRouterImpl {
             return;
         }
 
-        let received_at = chrono::Utc::now();
-
         let messenger = state.messenger.as_ref().unwrap_or_else(|| {
             panic!(
                 "mqtt_router: Messenger not present in AppState while delivering on client \
@@ -339,11 +363,10 @@ impl MqttEventRouter for MqttEventRouterImpl {
             )
         });
 
-        // Each shape's body is built at most once per message and shared by every
-        // matched channel of that shape: the wrapper JSON on the first wrapped
-        // channel, a raw body once per distinct typing among the raw channels.
-        let mut wrapped: Option<String> = None;
-        let mut raw_bodies: Vec<RawMemo> = Vec::new();
+        // The ingress payload is classified at most once per distinct typing
+        // among the matched channels and shared by every channel of that typing,
+        // so an over-cap payload is written to the blob store once per typing.
+        let mut payloads: Vec<PayloadMemo> = Vec::new();
 
         for route in matches {
             // Resolve the mqtt:<client>:<topic> channel by its derived UUID. It was
@@ -360,99 +383,65 @@ impl MqttEventRouter for MqttEventRouterImpl {
                     )
                 });
 
-            // The shape is the channel entry's, read from the entry the message is
-            // published on.
-            let message = if channel.resolved_channel.non_text {
-                let typing = raw_typing(&payload, &channel);
-                let memo = raw_bodies
-                    .iter()
-                    .find(|((ct, source), _)| ct.as_deref() == typing.0 && *source == typing.1);
-                let built = match memo {
-                    Some((_, built)) => built.clone(),
-                    None => {
-                        let built = raw_body(&payload, typing, messenger.max_body_bytes());
-                        raw_bodies.push(((typing.0.map(str::to_owned), typing.1), built.clone()));
-                        built
-                    }
-                };
-                match built {
-                    Ok(body) => IngressMessage::Raw {
-                        body,
-                        transport: TransportMeta::Mqtt(MqttTransport {
-                            client_slug: client_slug.to_string(),
-                            topic: topic.to_string(),
-                            qos,
-                            received_at,
-                        }),
-                    },
-                    Err(refusal) => {
-                        tracing::warn!(
-                            client = client_slug,
-                            topic,
-                            channel = %channel.address,
-                            size = payload.bytes.len(),
-                            reason = %refusal,
-                            "mqtt_router: inbound payload refused for a raw channel — dropped \
-                             for this channel"
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                let json = wrapped.get_or_insert_with(|| {
-                    // A binary payload is a placeholder in the wrapper; its bytes
-                    // are not carried.
-                    let payload_body =
-                        match classify_inbound(&payload.bytes, payload.content_type.as_deref()) {
-                            InboundClass::Text(text) => MqttPayloadBody::Text {
-                                text: text.to_owned(),
-                            },
-                            InboundClass::Binary => MqttPayloadBody::Binary {
-                                binary_placeholder: true,
-                                content_type: payload.content_type.clone(),
-                            },
-                        };
-                    serde_json::to_string(&MqttEnvelope {
-                        client_slug: client_slug.to_string(),
-                        topic: topic.to_string(),
-                        payload: payload_body,
-                        received_at,
-                        qos,
-                    })
-                    .expect("MqttEnvelope serialization is infallible")
-                });
-                IngressMessage::Wrapped(json.clone())
-            };
-
             // A replay repeats nothing the channel holds as the newest value for
             // its topic; a live message is appended unread.
-            // TODO(mqtt-retained-replay-repeated-on-resubscribe): a non-text
-            // payload on a wrapped channel is a placeholder with no value to
-            // compare, so its replay is appended every time.
-            let append = if retained {
+            let append = if publish.retained {
                 IngressAppend::UnlessRepeatsNewestForTopic
             } else {
                 IngressAppend::Always
             };
+
+            let typing = typing(&publish, &channel);
+            let memo = payloads
+                .iter()
+                .find(|((ct, source), _)| ct.as_deref() == typing.0 && *source == typing.1);
+            let built = match memo {
+                Some((_, built)) => built.clone(),
+                None => {
+                    let built = messenger
+                        .ingress_payload(typing.0, publish.bytes.clone())
+                        .map(Arc::new);
+                    payloads.push(((typing.0.map(str::to_owned), typing.1), built.clone()));
+                    built
+                }
+            };
+            let ingress = match built {
+                Ok(ingress) => ingress,
+                Err(refusal) => {
+                    tracing::warn!(
+                        client = client_slug,
+                        topic,
+                        channel = %channel.address,
+                        size = publish.bytes.len(),
+                        typed_by = typing.1.describe(),
+                        reason = %refusal,
+                        "mqtt_router: inbound payload refused — dropped for this channel"
+                    );
+                    continue;
+                }
+            };
             // source == "mqtt:<client>:<topic>", sender == client_slug (provenance).
-            let written = messenger
+            let outcome = messenger
                 .publish_transport_ingress(
                     channel,
                     &route.channel_address,
                     client_slug,
-                    message,
+                    &ingress,
+                    TransportMeta::Mqtt(transport.clone()),
                     route.urgency,
                     append,
                 )
                 .await;
-            if !written {
-                tracing::debug!(
-                    client = client_slug,
+            match outcome {
+                IngressOutcome::Appended => {}
+                IngressOutcome::Repeat => log_repeat(client_slug, topic, &route.channel_address),
+                IngressOutcome::BlobRefused(refusal) => log_blob_refused(
+                    client_slug,
                     topic,
-                    channel = %route.channel_address,
-                    "mqtt_router: replayed retained message repeats the channel's newest value \
-                     for its topic — no row written"
-                );
+                    &route.channel_address,
+                    &ingress,
+                    &refusal,
+                ),
             }
         }
     }
@@ -509,118 +498,94 @@ fn session_fault_alert(client_slug: &str, fault: &SessionFault) -> (AlertSeverit
     }
 }
 
-/// Whose statement typed a raw payload.
+/// A replayed retained message that repeats the channel's newest value for
+/// its topic, not written.
+fn log_repeat(client_slug: &str, topic: &str, channel: &str) {
+    tracing::debug!(
+        client = client_slug,
+        topic,
+        channel,
+        "mqtt_router: replayed retained message repeats the channel's newest value for its \
+         topic — no row written"
+    );
+}
+
+/// A payload whose blob the store refused, dropped for `channel`. A refusal
+/// of size or budget is `warn`; a failed write is `error`.
+fn log_blob_refused(
+    client_slug: &str,
+    topic: &str,
+    channel: &str,
+    payload: &IngressPayload,
+    refusal: &BlobRefusal,
+) {
+    let size = payload.len();
+    match refusal {
+        BlobRefusal::TooLarge { .. } | BlobRefusal::BudgetExhausted { .. } => tracing::warn!(
+            client = client_slug,
+            topic,
+            channel,
+            size,
+            reason = %refusal,
+            "mqtt_router: the blob store refused an inbound payload over the body cap — dropped \
+             for this channel"
+        ),
+        BlobRefusal::Io { .. } => tracing::error!(
+            client = client_slug,
+            topic,
+            channel,
+            size,
+            reason = %refusal,
+            "mqtt_router: writing an inbound payload over the body cap to the blob store failed \
+             — dropped for this channel"
+        ),
+    }
+}
+
+/// Whose statement typed a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TypeSource {
     /// The broker delivered the publisher's Content-Type.
     Publisher,
     /// The payload had none; the channel's `untyped_content_type` typed it.
     Channel,
-    /// The payload had none and the channel declares none: untyped text.
+    /// The payload had none and the channel declares none.
     Untyped,
 }
 
-/// Why a payload was not published on a raw channel. Outside input, so a
-/// log line and a drop, never a panic.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RawRefusal {
-    /// Longer than the bus's body cap.
-    OverCap { cap: usize },
-    /// The content type is not a media type the bus accepts.
-    InvalidContentType {
-        content_type: String,
-        source: TypeSource,
-    },
-    /// The payload is typed as text and is not UTF-8.
-    NotUtf8 {
-        content_type: Option<String>,
-        source: TypeSource,
-    },
-}
-
-impl std::fmt::Display for RawRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let origin = |source: &TypeSource| match source {
+impl TypeSource {
+    /// Whose statement the typing is, for a log line.
+    fn describe(self) -> &'static str {
+        match self {
             TypeSource::Publisher => "the publisher's Content-Type",
             TypeSource::Channel => "the channel's untyped_content_type",
             TypeSource::Untyped => "no content type",
-        };
-        match self {
-            RawRefusal::OverCap { cap } => {
-                write!(f, "payload is over the {cap}-byte messaging.max_body_bytes")
-            }
-            RawRefusal::InvalidContentType {
-                content_type,
-                source,
-            } => write!(
-                f,
-                "content type \"{content_type}\" ({}) is not a media type the bus accepts",
-                origin(source)
-            ),
-            RawRefusal::NotUtf8 {
-                content_type: Some(content_type),
-                source,
-            } => write!(
-                f,
-                "payload typed \"{content_type}\" ({}) is a text type and is not UTF-8",
-                origin(source)
-            ),
-            RawRefusal::NotUtf8 {
-                content_type: None, ..
-            } => f.write_str(
-                "payload has no Content-Type and is not UTF-8, so it is not untyped text; \
-                 state untyped_content_type in the channel's tuning block to type such payloads",
-            ),
         }
     }
 }
 
-/// The content type a raw payload is typed with and whose statement it is:
-/// the publisher's Content-Type when the broker delivered one, otherwise the
-/// channel's `untyped_content_type`, otherwise none (untyped text).
-type RawTyping<'a> = (Option<&'a str>, TypeSource);
+/// The content type a payload is typed with and whose statement it is: the
+/// publisher's Content-Type when the broker delivered one, otherwise the
+/// channel's `untyped_content_type`, otherwise none.
+type Typing<'a> = (Option<&'a str>, TypeSource);
 
-/// A raw body already built for one message, by the typing it was built under.
-type RawMemo = (
+/// An ingress payload already classified for one message, by the typing it was
+/// classified under.
+type PayloadMemo = (
     (Option<String>, TypeSource),
-    Result<MessageBody, RawRefusal>,
+    Result<Arc<IngressPayload>, IngressRefusal>,
 );
 
-/// The typing of `payload` on the raw channel `channel`.
-fn raw_typing<'a>(payload: &'a InboundPayload, channel: &'a ChannelEntry) -> RawTyping<'a> {
+/// The typing of `publish`'s payload on `channel`.
+fn typing<'a>(publish: &'a InboundPublish, channel: &'a ChannelEntry) -> Typing<'a> {
     match (
-        payload.content_type.as_deref(),
+        publish.content_type.as_deref(),
         channel.resolved_channel.untyped_content_type.as_deref(),
     ) {
         (Some(ct), _) => (Some(ct), TypeSource::Publisher),
         (None, Some(ct)) => (Some(ct), TypeSource::Channel),
         (None, None) => (None, TypeSource::Untyped),
     }
-}
-
-/// The raw body of `payload` under `typing`, judged by the bus's own rule. A
-/// logged content type is truncated to the bus's content-type limit.
-fn raw_body(
-    payload: &InboundPayload,
-    (content_type, source): RawTyping<'_>,
-    max_body_bytes: usize,
-) -> Result<MessageBody, RawRefusal> {
-    if payload.bytes.len() > max_body_bytes {
-        return Err(RawRefusal::OverCap {
-            cap: max_body_bytes,
-        });
-    }
-    let logged = || content_type.map(|ct| sanitize_untrusted_str(ct, MAX_CONTENT_TYPE_LEN));
-    MessageBody::from_parts(content_type, &payload.bytes).map_err(|error| match error {
-        BodyError::InvalidContentType { .. } => RawRefusal::InvalidContentType {
-            content_type: logged().unwrap_or_default(),
-            source,
-        },
-        BodyError::NotUtf8 { .. } => RawRefusal::NotUtf8 {
-            content_type: logged(),
-            source,
-        },
-    })
 }
 
 #[cfg(test)]
@@ -635,7 +600,7 @@ mod tests {
     use brenn_lib::mqtt::config::parsed_address_canonical;
     use brenn_messaging::config::{Depth, Sink};
     use brenn_messaging_store::db::upsert_channels;
-    use brenn_mqtt::payload::InboundPayload;
+    use brenn_mqtt::payload::InboundPublish;
     use brenn_mqtt::service::{InboundRouting, MqttEventRouter};
     use indexmap::IndexMap;
 
@@ -667,7 +632,7 @@ mod tests {
                 noise: NoiseLevel::Silent,
                 sink: Sink::Drop,
                 wake_min: WakeMin::Normal,
-                non_text: false,
+                non_text: true,
                 untyped_content_type: None,
             },
             subscribers,
@@ -792,10 +757,11 @@ mod tests {
         }
     }
 
-    /// Delivery stores an `MqttEnvelope` JSON body with `envelope_type='mqtt'`,
-    /// a non-NULL `channel_uuid`, and the correct provenance fields.
+    /// Delivery stores the payload as the body with `envelope_type='mqtt'`, the
+    /// `channel_uuid` derived from the canonical address, and the provenance in
+    /// the `mqtt` transport.
     #[tokio::test]
-    async fn deliver_inbound_stores_typed_mqtt_envelope() {
+    async fn deliver_inbound_stores_the_payload_with_its_transport() {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
         state.messenger = Some(messenger_with_channels(
             db.clone(),
@@ -812,20 +778,18 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("22.5", None),
-                1,
-                false,
+                InboundPublish::new("22.5", None, 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
 
-        let (envelope_type, body, channel_uuid_bytes): (String, String, Vec<u8>) = {
+        let (envelope_type, channel_uuid_bytes): (String, Vec<u8>) = {
             let conn = db.lock().await;
             conn.query_row(
-                "SELECT envelope_type, body, channel_uuid \
+                "SELECT envelope_type, channel_uuid \
                  FROM messaging_messages ORDER BY id DESC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?)),
+                |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .expect("message must have been inserted")
         };
@@ -843,77 +807,28 @@ mod tests {
             "channel_uuid must be derived from the canonical mqtt:<client>:<topic> address"
         );
 
-        let envelope: MqttEnvelope =
-            serde_json::from_str(&body).expect("body must be a valid MqttEnvelope JSON");
-        assert_eq!(envelope.client_slug, "homeassistant");
+        let rows = stored_rows(&db, "mqtt:homeassistant:home/+/state").await;
+        assert_eq!(rows.len(), 1);
+        let (body, content_type, transport) = &rows[0];
+        assert_eq!(body, b"22.5");
+        assert_eq!(content_type, &None);
+        let transport: TransportMeta =
+            serde_json::from_str(transport.as_deref().expect("transport is stored")).unwrap();
+        let TransportMeta::Mqtt(transport) = transport else {
+            panic!("expected mqtt transport, got {transport:?}");
+        };
+        assert_eq!(transport.client_slug, "homeassistant");
         assert_eq!(
-            envelope.topic, "home/kitchen/state",
+            transport.topic, "home/kitchen/state",
             "the actual topic, not the filter"
         );
-        assert_eq!(envelope.qos, 1);
-        match envelope.payload {
-            MqttPayloadBody::Text { text } => assert_eq!(text, "22.5"),
-            other => panic!("expected text payload, got {other:?}"),
-        }
-    }
-
-    /// Binary payloads are represented as a placeholder; raw bytes never appear.
-    #[tokio::test]
-    async fn deliver_inbound_binary_payload_is_placeholder() {
-        let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
-        state.messenger = Some(messenger_with_channels(
-            db.clone(),
-            vec![mqtt_channel_entry("mqtt:broker1:data/#", None)],
-            None,
-        ));
-        let router = MqttEventRouterImpl::new();
-        router.set_state(state, vec![route("broker1", "data/#", Urgency::Low)]);
-
-        router
-            .deliver_inbound(
-                "broker1",
-                "data/blob",
-                InboundPayload::new(
-                    vec![0u8, 1, 2],
-                    Some("application/octet-stream".to_string()),
-                ),
-                0,
-                false,
-                InboundRouting::ByTopic,
-            )
-            .await;
-
-        let body: String = {
-            let conn = db.lock().await;
-            conn.query_row(
-                "SELECT body FROM messaging_messages WHERE envelope_type='mqtt' \
-                 ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .expect("mqtt message must have been inserted")
-        };
-        assert!(
-            !body.contains("AAEC"),
-            "raw base64 bytes must NOT appear in the stored envelope (got: {body})"
-        );
-        let envelope: MqttEnvelope = serde_json::from_str(&body).expect("valid MqttEnvelope JSON");
-        match envelope.payload {
-            MqttPayloadBody::Binary {
-                binary_placeholder,
-                content_type,
-            } => {
-                assert!(binary_placeholder, "binary_placeholder must be true");
-                assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
-            }
-            other => panic!("expected binary placeholder, got {other:?}"),
-        }
+        assert_eq!(transport.qos, 1);
     }
 
     /// End-to-end MQTT receive for a WASM consumer: a real inbound MQTT message
     /// delivered through the router reaches the `wasm:` subscriber's push window
     /// when its policy carries a covering `mqtt_subscribe_acl`, and the pushed row
-    /// carries the `MqttEnvelope` (envelope_type='mqtt').
+    /// is of envelope_type='mqtt'.
     #[tokio::test]
     async fn deliver_inbound_reaches_wasm_subscriber_when_covered() {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
@@ -937,9 +852,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("22.5", None),
-                1,
-                false,
+                InboundPublish::new("22.5", None, 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -953,7 +866,7 @@ mod tests {
         assert_eq!(
             envelope_type.as_deref(),
             Some("mqtt"),
-            "the committed message must carry the MqttEnvelope"
+            "the committed message must be an mqtt message"
         );
     }
 
@@ -991,9 +904,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("22.5", None),
-                1,
-                false,
+                InboundPublish::new("22.5", None, 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1042,9 +953,7 @@ mod tests {
                 .deliver_inbound(
                     "homeassistant",
                     "home/kitchen/state",
-                    InboundPayload::new(reading.to_string(), None),
-                    1,
-                    false,
+                    InboundPublish::new(reading.to_string(), None, 1, false),
                     InboundRouting::ByTopic,
                 )
                 .await;
@@ -1108,9 +1017,7 @@ mod tests {
             .deliver_inbound(
                 "b1",
                 "home/kitchen/state",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1188,9 +1095,7 @@ mod tests {
             .deliver_inbound(
                 "c1",
                 topic,
-                InboundPayload::new("x", None),
-                1,
-                false,
+                InboundPublish::new("x", None, 1, false),
                 InboundRouting::BySubscription(filters.iter().map(|f| f.to_string()).collect()),
             )
             .await;
@@ -1244,9 +1149,7 @@ mod tests {
             .deliver_inbound(
                 "c1",
                 "a/b",
-                InboundPayload::new("x", None),
-                1,
-                false,
+                InboundPublish::new("x", None, 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1272,9 +1175,7 @@ mod tests {
             .deliver_inbound(
                 "c2",
                 "a/b",
-                InboundPayload::new("x", None),
-                1,
-                false,
+                InboundPublish::new("x", None, 1, false),
                 InboundRouting::BySubscription(vec!["a/b".to_string()]),
             )
             .await;
@@ -1302,9 +1203,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state/extra",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1348,9 +1247,7 @@ mod tests {
                 .deliver_inbound(
                     "homeassistant",
                     topic,
-                    InboundPayload::new("x", None),
-                    0,
-                    false,
+                    InboundPublish::new("x", None, 0, false),
                     InboundRouting::ByTopic,
                 )
                 .await;
@@ -1361,9 +1258,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1395,9 +1290,7 @@ mod tests {
             .deliver_inbound(
                 "other-client",
                 "home/kitchen/state",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1438,9 +1331,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("pre", None),
-                0,
-                false,
+                InboundPublish::new("pre", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1457,9 +1348,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("post", None),
-                0,
-                false,
+                InboundPublish::new("post", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1504,9 +1393,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1556,9 +1443,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("pre", None),
-                0,
-                false,
+                InboundPublish::new("pre", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1575,9 +1460,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("post", None),
-                0,
-                false,
+                InboundPublish::new("post", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1611,9 +1494,7 @@ mod tests {
             .deliver_inbound(
                 "broker1",
                 "home/kitchen/state",
-                InboundPayload::new("x", None),
-                0,
-                false,
+                InboundPublish::new("x", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1665,9 +1546,7 @@ mod tests {
             .deliver_inbound(
                 "homeassistant",
                 "home/kitchen/state",
-                InboundPayload::new("22.5", None),
-                1,
-                false,
+                InboundPublish::new("22.5", None, 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1704,22 +1583,21 @@ mod tests {
         );
     }
 
-    // --- the raw ingress shape ---
+    // --- typing and storing the payload ---
 
-    /// An `mqtt:` channel entry declared `non_text`, with `untyped_content_type`.
-    fn raw_mqtt_channel_entry(address: &str, untyped_content_type: Option<&str>) -> ChannelEntry {
+    /// An `mqtt:` channel entry with `untyped_content_type`.
+    fn typed_mqtt_channel_entry(address: &str, untyped_content_type: Option<&str>) -> ChannelEntry {
         let mut entry = mqtt_channel_entry(address, None);
-        entry.resolved_channel.non_text = true;
         entry.resolved_channel.untyped_content_type = untyped_content_type.map(str::to_owned);
         entry
     }
 
-    /// One router over one raw channel `mqtt:broker:cam/#`.
-    fn raw_router(untyped_content_type: Option<&str>) -> (MqttEventRouterImpl, brenn_db::Db) {
+    /// One router over one channel `mqtt:broker:cam/#`.
+    fn typed_router(untyped_content_type: Option<&str>) -> (MqttEventRouterImpl, brenn_db::Db) {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
         state.messenger = Some(messenger_with_channels(
             db.clone(),
-            vec![raw_mqtt_channel_entry(
+            vec![typed_mqtt_channel_entry(
                 "mqtt:broker:cam/#",
                 untyped_content_type,
             )],
@@ -1761,22 +1639,20 @@ mod tests {
             .deliver_inbound(
                 "broker",
                 "cam/front",
-                InboundPayload::new(bytes.to_vec(), content_type.map(str::to_owned)),
-                1,
-                false,
+                InboundPublish::new(bytes.to_vec(), content_type.map(str::to_owned), 1, false),
                 InboundRouting::ByTopic,
             )
             .await;
     }
 
-    /// The one stored row on the raw fixture channel, checking its transport
-    /// is the delivery's.
-    async fn the_raw_row(db: &brenn_db::Db) -> (Vec<u8>, Option<String>) {
+    /// The one stored row on the fixture channel, checking its transport is
+    /// the delivery's.
+    async fn the_row(db: &brenn_db::Db) -> (Vec<u8>, Option<String>) {
         let mut rows = stored_rows(db, "mqtt:broker:cam/#").await;
         assert_eq!(rows.len(), 1, "exactly one stored message");
         let (body, content_type, transport) = rows.remove(0);
         let transport: TransportMeta =
-            serde_json::from_str(&transport.expect("a raw row carries transport")).unwrap();
+            serde_json::from_str(&transport.expect("a row carries transport")).unwrap();
         let TransportMeta::Mqtt(transport) = transport else {
             panic!("expected mqtt transport, got {transport:?}");
         };
@@ -1786,27 +1662,28 @@ mod tests {
             "the actual topic, not the filter"
         );
         assert_eq!(transport.qos, 1);
+        assert!(!transport.retained, "a live message is not retained");
         (body, content_type)
     }
 
     const NOT_UTF8: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0];
 
     #[tokio::test]
-    async fn raw_publisher_non_text_type_is_stored_byte_exact() {
-        let (router, db) = raw_router(None);
+    async fn publisher_non_text_type_is_stored_byte_exact() {
+        let (router, db) = typed_router(None);
         deliver(&router, NOT_UTF8, Some("image/jpeg")).await;
         assert_eq!(
-            the_raw_row(&db).await,
+            the_row(&db).await,
             (NOT_UTF8.to_vec(), Some("image/jpeg".to_owned()))
         );
     }
 
     #[tokio::test]
-    async fn raw_publisher_text_type_over_utf8_is_a_typed_text_body() {
-        let (router, db) = raw_router(None);
+    async fn publisher_text_type_over_utf8_is_a_typed_text_body() {
+        let (router, db) = typed_router(None);
         deliver(&router, br#"{"t":22.5}"#, Some("application/json")).await;
         assert_eq!(
-            the_raw_row(&db).await,
+            the_row(&db).await,
             (
                 br#"{"t":22.5}"#.to_vec(),
                 Some("application/json".to_owned())
@@ -1815,15 +1692,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_untyped_utf8_with_no_declaration_is_untyped_text() {
-        let (router, db) = raw_router(None);
+    async fn untyped_utf8_with_no_declaration_is_untyped_text() {
+        let (router, db) = typed_router(None);
         deliver(&router, b"22.5", None).await;
-        assert_eq!(the_raw_row(&db).await, (b"22.5".to_vec(), None));
+        assert_eq!(the_row(&db).await, (b"22.5".to_vec(), None));
     }
 
     #[tokio::test]
-    async fn raw_untyped_payload_takes_a_declared_non_text_type_utf8_or_not() {
-        let (router, db) = raw_router(Some("application/octet-stream"));
+    async fn untyped_payload_takes_a_declared_non_text_type_utf8_or_not() {
+        let (router, db) = typed_router(Some("application/octet-stream"));
         deliver(&router, NOT_UTF8, None).await;
         deliver(&router, b"22.5", None).await;
         let rows = stored_rows(&db, "mqtt:broker:cam/#").await;
@@ -1839,23 +1716,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_untyped_utf8_takes_a_declared_text_type() {
-        let (router, db) = raw_router(Some("text/plain"));
+    async fn untyped_utf8_takes_a_declared_text_type() {
+        let (router, db) = typed_router(Some("text/plain"));
         deliver(&router, b"22.5", None).await;
         assert_eq!(
-            the_raw_row(&db).await,
+            the_row(&db).await,
             (b"22.5".to_vec(), Some("text/plain".to_owned()))
         );
     }
 
     #[tokio::test]
-    async fn raw_publisher_type_wins_over_the_declared_one() {
-        let (router, db) = raw_router(Some("application/octet-stream"));
+    async fn publisher_type_wins_over_the_declared_one() {
+        let (router, db) = typed_router(Some("application/octet-stream"));
         deliver(&router, NOT_UTF8, Some("image/png")).await;
         assert_eq!(
-            the_raw_row(&db).await,
+            the_row(&db).await,
             (NOT_UTF8.to_vec(), Some("image/png".to_owned()))
         );
+    }
+
+    /// The PUBLISH's RETAIN flag, Response Topic, Correlation Data and user
+    /// properties, a repeated name included, ride on the stored transport.
+    #[tokio::test]
+    async fn the_publish_properties_ride_on_the_transport() {
+        let (router, db) = typed_router(None);
+        router
+            .deliver_inbound(
+                "broker",
+                "cam/front",
+                InboundPublish {
+                    bytes: bytes::Bytes::from_static(b"on"),
+                    content_type: None,
+                    qos: 0,
+                    retained: true,
+                    response_topic: Some("cam/front/reply".to_string()),
+                    correlation_data: Some(bytes::Bytes::from_static(&[0x00, 0x01, 0xff])),
+                    user_properties: vec![
+                        ("k".to_string(), "a".to_string()),
+                        ("k".to_string(), "b".to_string()),
+                    ],
+                },
+                InboundRouting::ByTopic,
+            )
+            .await;
+        let rows = stored_rows(&db, "mqtt:broker:cam/#").await;
+        assert_eq!(rows.len(), 1);
+        let transport: TransportMeta =
+            serde_json::from_str(rows[0].2.as_deref().expect("a transport")).unwrap();
+        let TransportMeta::Mqtt(transport) = transport else {
+            panic!("expected mqtt transport, got {transport:?}");
+        };
+        assert_eq!(transport.qos, 0);
+        assert!(transport.retained);
+        assert_eq!(transport.response_topic.as_deref(), Some("cam/front/reply"));
+        assert_eq!(transport.correlation_data_base64.as_deref(), Some("AAH/"));
+        assert_eq!(
+            transport.user_properties,
+            vec![
+                ("k".to_string(), "a".to_string()),
+                ("k".to_string(), "b".to_string()),
+            ]
+        );
+    }
+
+    /// A PUBLISH whose publisher-supplied properties total more than the
+    /// bound is dropped whole with a `warn`; one at the bound is stored.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn publish_properties_over_the_bound_drop_the_message() {
+        let (router, db) = typed_router(None);
+        let with_value = |len: usize| {
+            let mut publish = InboundPublish::new(b"on".to_vec(), None, 1, false);
+            publish.response_topic = Some("r".to_string());
+            publish.correlation_data = Some(bytes::Bytes::from_static(b"c"));
+            publish.user_properties = vec![("k".to_string(), "v".repeat(len))];
+            publish
+        };
+        // Everything but the value's bytes.
+        let framing =
+            r#"{"response_topic":"r","correlation_data_base64":"Yw==","user_properties":[["k",""]]}"#
+                .len();
+        for len in [
+            MAX_MQTT_SIDECAR_PROPERTY_BYTES - framing + 1,
+            MAX_MQTT_SIDECAR_PROPERTY_BYTES - framing,
+        ] {
+            router
+                .deliver_inbound(
+                    "broker",
+                    "cam/front",
+                    with_value(len),
+                    InboundRouting::ByTopic,
+                )
+                .await;
+        }
+        let rows = stored_rows(&db, "mqtt:broker:cam/#").await;
+        assert_eq!(rows.len(), 1, "only the message at the bound is stored");
+        assert!(logs_contain("exceed the bound"));
+        assert!(logs_contain(&format!(
+            "property_bytes={}",
+            MAX_MQTT_SIDECAR_PROPERTY_BYTES + 1
+        )));
+    }
+
+    /// User properties with empty names and values still take their JSON
+    /// framing in the stored transport, so enough of them exceed the bound.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn many_empty_user_properties_exceed_the_bound() {
+        let (router, db) = typed_router(None);
+        let mut publish = InboundPublish::new(b"on".to_vec(), None, 1, false);
+        // `["",""],` is eight bytes each.
+        publish.user_properties =
+            vec![(String::new(), String::new()); MAX_MQTT_SIDECAR_PROPERTY_BYTES / 8 + 1];
+        router
+            .deliver_inbound("broker", "cam/front", publish, InboundRouting::ByTopic)
+            .await;
+        assert!(
+            stored_rows(&db, "mqtt:broker:cam/#").await.is_empty(),
+            "a message whose empty user properties exceed the bound is dropped"
+        );
+        assert!(logs_contain("exceed the bound"));
     }
 
     /// Each refused input stores nothing and logs the reason.
@@ -1864,7 +1844,7 @@ mod tests {
         bytes: &[u8],
         content_type: Option<&str>,
     ) {
-        let (router, db) = raw_router(untyped_content_type);
+        let (router, db) = typed_router(untyped_content_type);
         deliver(&router, bytes, content_type).await;
         assert!(
             stored_rows(&db, "mqtt:broker:cam/#").await.is_empty(),
@@ -1874,7 +1854,7 @@ mod tests {
 
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn raw_malformed_publisher_type_is_dropped_whatever_the_channel_declares() {
+    async fn malformed_publisher_type_is_dropped_whatever_the_channel_declares() {
         assert_dropped(None, b"x", Some("not a type")).await;
         assert_dropped(Some("application/octet-stream"), b"x", Some("")).await;
         let long = format!("application/{}", "x".repeat(300));
@@ -1889,111 +1869,159 @@ mod tests {
 
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn raw_publisher_text_type_over_non_utf8_is_dropped() {
+    async fn publisher_text_type_over_non_utf8_is_dropped() {
         assert_dropped(None, NOT_UTF8, Some("text/plain")).await;
         assert!(logs_contain("is a text type and is not UTF-8"));
         assert!(logs_contain("the publisher's Content-Type"));
     }
 
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn raw_untyped_non_utf8_with_no_declaration_is_dropped_naming_the_remedy() {
-        assert_dropped(None, NOT_UTF8, None).await;
-        assert!(logs_contain("state untyped_content_type"));
-        assert!(logs_contain("cam/front"));
+    async fn untyped_non_utf8_with_no_declaration_is_octet_stream() {
+        let (router, db) = typed_router(None);
+        deliver(&router, NOT_UTF8, None).await;
+        assert_eq!(
+            the_row(&db).await,
+            (
+                NOT_UTF8.to_vec(),
+                Some("application/octet-stream".to_owned())
+            )
+        );
     }
 
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn raw_untyped_non_utf8_under_a_declared_text_type_is_dropped() {
+    async fn untyped_non_utf8_under_a_declared_text_type_is_dropped() {
         assert_dropped(Some("text/plain"), NOT_UTF8, None).await;
         assert!(logs_contain("the channel's untyped_content_type"));
     }
 
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn raw_payload_over_the_body_cap_is_dropped() {
+    async fn payload_at_the_body_cap_is_stored() {
         let cap = MessagingGlobalConfig::default().max_body_bytes;
-        assert_dropped(Some("application/octet-stream"), &vec![0u8; cap + 1], None).await;
-        assert!(logs_contain("messaging.max_body_bytes"));
-    }
-
-    #[tokio::test]
-    async fn raw_payload_at_the_body_cap_is_stored() {
-        let cap = MessagingGlobalConfig::default().max_body_bytes;
-        let (router, db) = raw_router(Some("application/octet-stream"));
+        let (router, db) = typed_router(Some("application/octet-stream"));
         deliver(&router, &vec![7u8; cap], None).await;
-        assert_eq!(the_raw_row(&db).await.0.len(), cap);
+        assert_eq!(the_row(&db).await.0.len(), cap);
     }
 
-    /// One inbound message matching a raw and a wrapped channel is stored once in
-    /// each shape, and the wrapped JSON is pinned byte for byte.
-    #[tokio::test]
-    async fn one_message_on_a_raw_and_a_wrapped_channel_is_stored_in_each_shape() {
+    /// A router over channels whose messenger has a blob store of
+    /// `limits`; each entry is `(address, untyped_content_type)`.
+    async fn router_with_blobs(
+        channels: &[(&str, Option<&str>)],
+        limits: brenn_messaging_store::blob::BlobLimits,
+    ) -> (
+        MqttEventRouterImpl,
+        Arc<brenn_messaging::Messenger>,
+        brenn_messaging::testutils::TempBlobDir,
+    ) {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
-        state.messenger = Some(messenger_with_channels(
-            db.clone(),
-            vec![
-                raw_mqtt_channel_entry("mqtt:broker:cam/#", None),
-                mqtt_channel_entry("mqtt:broker:cam/+", None),
-            ],
+        let messenger = messenger_with_channels(
+            db,
+            channels
+                .iter()
+                .map(|(address, untyped)| typed_mqtt_channel_entry(address, *untyped))
+                .collect(),
             None,
-        ));
+        );
+        let (messenger, dir) =
+            brenn_messaging::testutils::install_blob_store_with(messenger, limits).await;
+        state.messenger = Some(Arc::clone(&messenger));
         let router = MqttEventRouterImpl::new();
-        router.set_state(
-            state,
-            vec![
-                route("broker", "cam/#", Urgency::Normal),
-                route("broker", "cam/+", Urgency::Normal),
-            ],
-        );
-        deliver(&router, NOT_UTF8, Some("image/jpeg")).await;
-
-        assert_eq!(
-            the_raw_row(&db).await,
-            (NOT_UTF8.to_vec(), Some("image/jpeg".to_owned()))
-        );
-        let wrapped = stored_rows(&db, "mqtt:broker:cam/+").await;
-        assert_eq!(wrapped.len(), 1);
-        let (body, content_type, transport) = &wrapped[0];
-        assert_eq!((content_type, transport), (&None, &None));
-        let body = std::str::from_utf8(body).unwrap();
-        let received_at = received_at_of(body);
-        assert_eq!(
-            body,
-            format!(
-                r#"{{"client_slug":"broker","topic":"cam/front","payload":{{"binary_placeholder":true,"content_type":"image/jpeg"}},"received_at":"{received_at}","qos":1}}"#
-            )
-        );
+        let routes = channels
+            .iter()
+            .map(|(address, _)| {
+                let filter = address.strip_prefix("mqtt:broker:").unwrap();
+                route("broker", filter, Urgency::Normal)
+            })
+            .collect();
+        router.set_state(state, routes);
+        (router, messenger, dir)
     }
 
-    /// The `received_at` string of a stored wrapper.
-    fn received_at_of(body: &str) -> String {
-        let value: serde_json::Value = serde_json::from_str(body).unwrap();
-        value["received_at"].as_str().unwrap().to_owned()
+    /// The blob ids the rows of `address` name, oldest first.
+    async fn payload_blob_ids(
+        messenger: &brenn_messaging::Messenger,
+        address: &str,
+    ) -> Vec<brenn_envelope::BlobId> {
+        let conn = messenger.db().lock().await;
+        brenn_messaging_store::db::load_channel_retained_tail(
+            &conn,
+            mqtt_channel_uuid_from_address(address),
+            Depth::Unbounded,
+        )
+        .into_iter()
+        .map(|(_, envelope)| {
+            assert_eq!(envelope.body, brenn_lib::messaging::MessageBody::text(""));
+            let (name, reference) = envelope.attachments.iter().next().expect("one attachment");
+            assert_eq!(name.as_str(), brenn_messaging::PAYLOAD_ATTACHMENT);
+            reference.id.clone()
+        })
+        .collect()
     }
 
-    /// The wrapped JSON for a text payload, pinned against a literal.
+    /// A payload over the body cap rides as the `payload` attachment, its bytes
+    /// held in the blob store.
     #[tokio::test]
-    async fn wrapped_text_payload_json_is_pinned() {
-        let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
-        state.messenger = Some(messenger_with_channels(
-            db.clone(),
-            vec![mqtt_channel_entry("mqtt:broker:cam/+", None)],
-            None,
-        ));
-        let router = MqttEventRouterImpl::new();
-        router.set_state(state, vec![route("broker", "cam/+", Urgency::Normal)]);
-        deliver(&router, b"22.5", None).await;
-        let rows = stored_rows(&db, "mqtt:broker:cam/+").await;
-        let body = std::str::from_utf8(&rows[0].0).unwrap();
-        let received_at = received_at_of(body);
-        assert_eq!(
-            body,
-            format!(
-                r#"{{"client_slug":"broker","topic":"cam/front","payload":{{"text":"22.5"}},"received_at":"{received_at}","qos":1}}"#
-            )
+    async fn payload_over_the_body_cap_rides_as_a_blob() {
+        let cap = MessagingGlobalConfig::default().max_body_bytes;
+        let (router, messenger, _dir) = router_with_blobs(
+            &[("mqtt:broker:cam/#", None)],
+            brenn_messaging::testutils::TEST_BLOB_LIMITS,
+        )
+        .await;
+        let bytes: Vec<u8> = (0..cap + 10).map(|i| (i % 256) as u8).collect();
+        deliver(&router, &bytes, Some("image/jpeg")).await;
+        let ids = payload_blob_ids(&messenger, "mqtt:broker:cam/#").await;
+        assert_eq!(ids.len(), 1);
+        let hold = messenger.retain_blob(&ids[0]).await.unwrap();
+        assert_eq!(hold.reference().content_type, "image/jpeg");
+        assert_eq!(hold.read(0, bytes.len()).unwrap(), bytes);
+    }
+
+    /// One over-cap message routed to two channels of one typing writes one
+    /// blob both rows name; under two typings, two blobs.
+    #[tokio::test]
+    async fn one_blob_per_typing_across_channels() {
+        let cap = MessagingGlobalConfig::default().max_body_bytes;
+        let channels = [
+            ("mqtt:broker:cam/#", None),
+            ("mqtt:broker:cam/+", None),
+            ("mqtt:broker:+/front", Some("image/png")),
+        ];
+        let (router, messenger, _dir) =
+            router_with_blobs(&channels, brenn_messaging::testutils::TEST_BLOB_LIMITS).await;
+        deliver(&router, &vec![1u8; cap + 1], None).await;
+        let a = payload_blob_ids(&messenger, "mqtt:broker:cam/#").await;
+        let b = payload_blob_ids(&messenger, "mqtt:broker:cam/+").await;
+        let c = payload_blob_ids(&messenger, "mqtt:broker:+/front").await;
+        assert_eq!((a.len(), b.len(), c.len()), (1, 1, 1));
+        assert_eq!(a[0], b[0], "one typing, one blob");
+        assert_ne!(a[0], c[0], "another typing, another blob");
+        assert_eq!(messenger.blob_store().unwrap().usage().sealed, 2);
+    }
+
+    /// A blob the store refuses drops the message for the channel with a
+    /// `warn`, storing nothing and leaving nothing charged.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_refused_payload_blob_is_dropped_with_a_warning() {
+        let cap = MessagingGlobalConfig::default().max_body_bytes;
+        let (router, messenger, _dir) = router_with_blobs(
+            &[("mqtt:broker:cam/#", None)],
+            brenn_messaging_store::blob::BlobLimits {
+                max_blob_bytes: 1 << 20,
+                budget_bytes: 1024,
+            },
+        )
+        .await;
+        deliver(&router, &vec![1u8; cap + 1], None).await;
+        assert!(
+            payload_blob_ids(&messenger, "mqtt:broker:cam/#")
+                .await
+                .is_empty()
         );
+        assert_eq!(messenger.blob_store().unwrap().usage().charged_bytes, 0);
+        assert!(logs_contain("the blob store refused an inbound payload"));
+        assert!(logs_contain("budget"));
     }
 
     // --- Session faults ---
@@ -2052,20 +2080,20 @@ mod tests {
 
     // --- a replayed retained message against the channel's newest row ---
 
-    const WRAPPED: &str = "mqtt:broker:cam/#";
-    const RAW: &str = "mqtt:broker:cam/+";
+    const WIDE: &str = "mqtt:broker:cam/#";
+    const NARROW: &str = "mqtt:broker:cam/+";
 
-    /// One router over a wrapped channel on `cam/#` and a raw one on `cam/+`,
-    /// both on client `broker` and both with `retain_depth`.
+    /// One router over a channel on `cam/#` and one on `cam/+`, both on client
+    /// `broker` and both with `retain_depth`.
     fn replay_router(retain_depth: Depth) -> (MqttEventRouterImpl, brenn_db::Db) {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
-        let mut wrapped = mqtt_channel_entry(WRAPPED, None);
-        wrapped.resolved_channel.retain_depth = retain_depth;
-        let mut raw = raw_mqtt_channel_entry(RAW, None);
-        raw.resolved_channel.retain_depth = retain_depth;
+        let mut wide = mqtt_channel_entry(WIDE, None);
+        wide.resolved_channel.retain_depth = retain_depth;
+        let mut narrow = mqtt_channel_entry(NARROW, None);
+        narrow.resolved_channel.retain_depth = retain_depth;
         state.messenger = Some(messenger_with_channels(
             db.clone(),
-            vec![wrapped, raw],
+            vec![wide, narrow],
             None,
         ));
         let router = MqttEventRouterImpl::new();
@@ -2092,24 +2120,22 @@ mod tests {
             .deliver_inbound(
                 "broker",
                 topic,
-                InboundPayload::new(bytes.to_vec(), content_type.map(str::to_owned)),
-                1,
-                retained,
+                InboundPublish::new(bytes.to_vec(), content_type.map(str::to_owned), 1, retained),
                 InboundRouting::ByTopic,
             )
             .await;
     }
 
-    /// The number of rows on the wrapped and on the raw channel.
+    /// The number of rows on the `cam/#` and on the `cam/+` channel.
     async fn row_counts(db: &brenn_db::Db) -> (usize, usize) {
         (
-            stored_rows(db, WRAPPED).await.len(),
-            stored_rows(db, RAW).await.len(),
+            stored_rows(db, WIDE).await.len(),
+            stored_rows(db, NARROW).await.len(),
         )
     }
 
-    /// A replay equal to its channel's newest row for the topic stores nothing,
-    /// on either shape; one that differs is stored on both.
+    /// A replay equal to its channel's newest row for the topic stores nothing
+    /// on either channel; one that differs is stored on both.
     #[tokio::test]
     async fn a_replay_repeating_the_newest_row_for_its_topic_stores_nothing() {
         let (router, db) = replay_router(Depth::Bounded(100));
@@ -2179,64 +2205,59 @@ mod tests {
         assert_eq!(row_counts(&db).await, (2, 2));
     }
 
-    /// A non-text payload is a placeholder on the wrapped channel and always
-    /// stored there; on the raw channel its bytes are compared.
+    /// A repeated non-text payload is compared by its bytes and stores nothing.
     #[tokio::test]
-    async fn a_non_text_replay_is_always_stored_on_a_wrapped_channel() {
+    async fn a_non_text_replay_repeating_the_newest_row_stores_nothing() {
         let (router, db) = replay_router(Depth::Bounded(100));
         let octets = Some("application/octet-stream");
         on_topic(&router, "cam/front", NOT_UTF8, octets, false).await;
         on_topic(&router, "cam/front", NOT_UTF8, octets, true).await;
-        assert_eq!(row_counts(&db).await, (2, 1));
+        assert_eq!(row_counts(&db).await, (1, 1));
     }
 
-    /// On the raw channel the same bytes under another content type are a
-    /// different value.
+    /// The same bytes under another content type are a different value.
     #[tokio::test]
-    async fn a_raw_replay_equal_in_bytes_and_not_in_content_type_is_stored() {
+    async fn a_replay_equal_in_bytes_and_not_in_content_type_is_stored() {
         let (router, db) = replay_router(Depth::Bounded(100));
         on_topic(&router, "cam/front", b"on", Some("text/plain"), false).await;
         on_topic(&router, "cam/front", b"on", None, true).await;
-        assert_eq!(
-            row_counts(&db).await,
-            (1, 2),
-            "the wrapped channel compares the text alone"
-        );
+        assert_eq!(row_counts(&db).await, (2, 2));
         on_topic(&router, "cam/front", b"on", None, true).await;
-        assert_eq!(row_counts(&db).await, (1, 2));
+        assert_eq!(row_counts(&db).await, (2, 2));
     }
 
-    /// A newest row of the other shape — a channel whose shape was changed
-    /// holds both — is not equal.
+    /// A row carrying no transport is never a topic's newest row, whatever its
+    /// body says: the replay is appended beside it, and the next is compared
+    /// with that.
     #[tokio::test]
-    async fn a_newest_row_of_the_other_shape_is_not_equal() {
+    async fn a_row_without_transport_is_not_equal() {
         use brenn_messaging_store::blob::HeldAttachments;
         use brenn_messaging_store::db::{MessageRow, insert_message_in_tx, utc_to_ns};
 
         let (router, db) = replay_router(Depth::Bounded(100));
         let received_at = chrono::Utc::now();
-        let wrapper = serde_json::to_string(&MqttEnvelope {
-            client_slug: "broker".to_string(),
-            topic: "cam/front".to_string(),
-            payload: MqttPayloadBody::Text {
-                text: "on".to_string(),
-            },
-            received_at,
-            qos: 1,
-        })
-        .unwrap();
-        let raw_meta = TransportMeta::Mqtt(MqttTransport {
+        let wrapper =
+            r#"{"client_slug":"broker","topic":"cam/front","payload":{"text":"on"},"qos":1}"#;
+        let meta = TransportMeta::Mqtt(MqttTransport {
             client_slug: "broker".to_string(),
             topic: "cam/front".to_string(),
             qos: 1,
             received_at,
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
         });
         {
             let conn = db.lock().await;
             let tx = conn.unchecked_transaction().unwrap();
             for (address, body, transport) in [
-                (RAW, MessageBody::text(wrapper.clone()), None),
-                (WRAPPED, MessageBody::text("on"), Some(&raw_meta)),
+                (WIDE, brenn_lib::messaging::MessageBody::text(wrapper), None),
+                (
+                    NARROW,
+                    brenn_lib::messaging::MessageBody::text("on"),
+                    Some(&meta),
+                ),
             ] {
                 insert_message_in_tx(
                     &tx,
@@ -2264,12 +2285,12 @@ mod tests {
         assert_eq!(row_counts(&db).await, (1, 1));
 
         on_topic(&router, "cam/front", b"on", None, true).await;
-        assert_eq!(row_counts(&db).await, (2, 2));
+        assert_eq!(row_counts(&db).await, (2, 1));
         on_topic(&router, "cam/front", b"on", None, true).await;
         assert_eq!(
             row_counts(&db).await,
-            (2, 2),
-            "now each holds its own shape"
+            (2, 1),
+            "the appended row is now the newest for the topic"
         );
     }
 
@@ -2282,9 +2303,7 @@ mod tests {
             .deliver_inbound(
                 "broker",
                 "cam/front",
-                InboundPayload::new("on", None),
-                1,
-                false,
+                InboundPublish::new("on", None, 1, false),
                 InboundRouting::BySubscription(vec!["cam/#".to_string()]),
             )
             .await;

@@ -12,7 +12,7 @@ use http::HeaderMap;
 use brenn_lib::wasm_package::Verified;
 use brenn_lib::webhook::config::ResolvedWebhookEndpoint;
 
-use crate::signature::VerifiedBody;
+use bytes::Bytes;
 
 // ---------------------------------------------------------------------------
 // WebhookEventRouter trait
@@ -32,10 +32,9 @@ pub trait WebhookEventRouter: Send + Sync + 'static {
     ///
     /// All HTTP transport metadata is passed through so the implementation
     /// can record headers, key_id, client IP and received-at timestamp beside
-    /// the body. `body` is in the shape it was verified for; the
-    /// implementation publishes it only onto a channel of that shape.
-    /// Returns `Err(String)` if delivery fails so the HTTP handler can return
-    /// 500 to the caller instead of silently returning 204.
+    /// the body. `body` is the request body as received and authenticated.
+    /// Returns `Err` if delivery fails so the HTTP handler answers the
+    /// status the failure names instead of silently returning 204.
     async fn deliver_inbound(
         &self,
         endpoint: &Arc<ResolvedWebhookEndpoint>,
@@ -43,8 +42,30 @@ pub trait WebhookEventRouter: Send + Sync + 'static {
         headers: HeaderMap,
         client_ip: IpAddr,
         received_at: SystemTime,
-        body: VerifiedBody,
-    ) -> Result<(), String>;
+        body: Bytes,
+    ) -> Result<(), DeliveryFailure>;
+}
+
+/// Why a verified request was not delivered, by the status the HTTP handler
+/// answers. Nothing was stored either way. The router logs the failure; the
+/// handler only answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryFailure {
+    /// 500: a startup race, a reload's commit, or a refusal no retry cures.
+    Internal(String),
+    /// 503: the blob store's budget is spent; a retry may be admitted once
+    /// stored messages age out.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for DeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliveryFailure::Internal(reason) | DeliveryFailure::Unavailable(reason) => {
+                f.write_str(reason)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,8 +340,8 @@ mod tests {
             _headers: HeaderMap,
             _client_ip: IpAddr,
             _received_at: SystemTime,
-            _body: VerifiedBody,
-        ) -> Result<(), String> {
+            _body: Bytes,
+        ) -> Result<(), DeliveryFailure> {
             Ok(())
         }
     }

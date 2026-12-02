@@ -83,10 +83,11 @@ pub use ingress::{
 };
 pub use live::{GapReason, PrepaidDestination, PrepaidEntry, Replay};
 pub use publish::{
-    AttachBatchPublish, AttachSendDraw, AttachSendVerdict, IngressAppend, IngressMessage,
-    MissingChannelPosture, MqttAdmitted, MqttRefusal, PublishOrigin, PublishPayload,
-    PublishRequest, PublishResult, PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish,
-    WasmPublish, is_well_formed_address,
+    AttachBatchPublish, AttachSendDraw, AttachSendVerdict, BlobRefusal, IngressAppend,
+    IngressOutcome, IngressPayload, IngressRefusal, MissingChannelPosture, MqttAdmitted,
+    MqttRefusal, PAYLOAD_ATTACHMENT, PublishOrigin, PublishPayload, PublishRequest, PublishResult,
+    PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish, WasmPublish,
+    is_well_formed_address,
 };
 pub use query::{MessageQuery, QueryError};
 pub use retained_part::{AdmittedPart, NamedPart, PartRefusal, ToolChannelAttachments};
@@ -5118,44 +5119,6 @@ mod tests {
     fn resolve_source_panics_when_public_url_missing() {
         let config = make_server_config(None);
         let _ = resolve_source(&config);
-    }
-
-    /// `WebhookEnvelope` round-trips through JSON preserving all fields including
-    /// duplicate/ordered headers, key_id, client_ip, received_at, body, endpoint_slug.
-    #[test]
-    fn webhook_envelope_serialize_deserialize_round_trip() {
-        use chrono::TimeZone;
-        let ts = chrono::Utc.with_ymd_and_hms(2026, 6, 6, 12, 0, 0).unwrap();
-        let original = WebhookEnvelope {
-            headers: vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("x-hub-signature-256".to_string(), "[redacted]".to_string()),
-                ("x-hub-signature-256".to_string(), "[redacted]".to_string()), // duplicate
-                ("x-forwarded-for".to_string(), "1.2.3.4".to_string()),
-            ],
-            key_id: "key-abc".to_string(),
-            client_ip: "10.0.0.1".to_string(),
-            received_at: ts,
-            body: r#"{"event":"push"}"#.to_string(),
-            endpoint_slug: "my-endpoint".to_string(),
-        };
-
-        let json = serde_json::to_string(&original).expect("serialize must succeed");
-        let decoded: WebhookEnvelope =
-            serde_json::from_str(&json).expect("deserialize must succeed");
-
-        // All fields preserved including header ordering and duplicates.
-        assert_eq!(decoded.headers.len(), 4, "header count preserved");
-        assert_eq!(decoded.headers[0].0, "content-type");
-        assert_eq!(decoded.headers[1].0, "x-hub-signature-256");
-        assert_eq!(decoded.headers[1].1, "[redacted]");
-        assert_eq!(decoded.headers[2].0, "x-hub-signature-256"); // duplicate preserved
-        assert_eq!(decoded.headers[3].0, "x-forwarded-for");
-        assert_eq!(decoded.key_id, "key-abc");
-        assert_eq!(decoded.client_ip, "10.0.0.1");
-        assert_eq!(decoded.received_at, ts);
-        assert_eq!(decoded.body, r#"{"event":"push"}"#);
-        assert_eq!(decoded.endpoint_slug, "my-endpoint");
     }
 
     /// AC4 defense-in-depth: duplicate publisher identity panics naming both apps.

@@ -664,9 +664,7 @@ impl crate::service::MqttEventRouter for NoRoutes {
         &self,
         _client_slug: &str,
         _topic: &str,
-        _payload: crate::payload::InboundPayload,
-        _qos: u8,
-        _retained: bool,
+        _publish: crate::payload::InboundPublish,
         _routing: crate::service::InboundRouting,
     ) {
         panic!("the in-process broker sends no inbound publish");

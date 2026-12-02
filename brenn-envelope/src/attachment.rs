@@ -62,6 +62,11 @@ pub struct BlobRef {
     pub content_type: String,
 }
 
+/// The name of the one attachment an `mqtt:` or `webhook:` message, or an
+/// outbound MQTT publish, carries its transport payload as when the payload is
+/// too large for a body; the body is then empty text.
+pub const PAYLOAD_ATTACHMENT: &str = "payload";
+
 /// The name a message gives one of its attachments.
 ///
 /// 1 to [`MAX_ATTACHMENT_NAME_LEN`] bytes; the first is ASCII alphanumeric,

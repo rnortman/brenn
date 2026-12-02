@@ -1075,38 +1075,6 @@ impl ActiveBridge {
         .await
     }
 
-    /// Same wiring as [`test_new_for_mqtt_subscribe`] but with an `mqtt:home:`
-    /// prefix tuning stating `non_text`, so every channel a subscribe mints for
-    /// the `home` client takes the raw ingress shape.
-    pub(crate) async fn test_new_for_mqtt_subscribe_raw() -> Arc<Self> {
-        let global = brenn_lib::messaging::MessagingGlobalConfig::default();
-        let tuning = brenn_lib::messaging::config::build_system_channel_tuning(
-            &[brenn_lib::messaging::config::ChannelConfigRaw {
-                send_rate: None,
-                uuid: None,
-                address: None,
-                address_prefix: Some("mqtt:home:".to_string()),
-                description: None,
-                push_depth: Some(brenn_lib::messaging::config::Depth::Bounded(1)),
-                retain_depth: Some(brenn_lib::messaging::config::Depth::Bounded(100)),
-                standing_retain_depth: Some(brenn_lib::messaging::config::Depth::Bounded(100)),
-                noise: None,
-                sink: None,
-                wake_min: None,
-                non_text: true,
-                untyped_content_type: None,
-            }],
-            &global,
-        );
-        Self::test_new_for_mqtt_subscribe_with_singleton(
-            true,
-            mqtt_subscribe_test_policy(),
-            brenn_lib::messaging::config::Depth::Unbounded,
-            tuning,
-        )
-        .await
-    }
-
     /// Shared body for the `mqtt:` subscribe-activation fixtures. When
     /// `singleton` is `true` the app is a singleton single-user app (push-enabled
     /// subscribes pass the resolver invariants); when `false` it is a non-singleton

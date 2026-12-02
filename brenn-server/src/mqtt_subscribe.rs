@@ -603,7 +603,7 @@ mod tests {
     use brenn_lib::messaging::SubscriberEntryKind;
     use brenn_lib::messaging::config::Depth;
     use brenn_messaging_store::db::load_dynamic_subscriptions;
-    use brenn_mqtt::payload::InboundPayload;
+    use brenn_mqtt::payload::InboundPublish;
     use brenn_mqtt::service::{InboundRouting, MqttEventRouter};
 
     use crate::active_bridge::ActiveBridge;
@@ -775,9 +775,7 @@ mod tests {
             .deliver_inbound(
                 "home",
                 "sensors/kitchen/temp",
-                InboundPayload::new("22.5", None),
-                0,
-                false,
+                InboundPublish::new("22.5", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -812,17 +810,9 @@ mod tests {
             .expect("the subscriber may read its channel");
         envelopes
             .iter()
-            .map(|envelope| {
-                let text = envelope
-                    .body
-                    .as_text()
-                    .expect("an ingress envelope is text");
-                let wrapper: serde_json::Value =
-                    serde_json::from_str(text).expect("the ingress envelope is JSON");
-                wrapper["topic"]
-                    .as_str()
-                    .expect("the envelope names its topic")
-                    .to_string()
+            .map(|envelope| match &envelope.transport {
+                Some(brenn_lib::messaging::TransportMeta::Mqtt(meta)) => meta.topic.clone(),
+                other => panic!("an mqtt: ingress envelope carries mqtt transport, got {other:?}"),
             })
             .collect()
     }
@@ -862,9 +852,7 @@ mod tests {
                     .deliver_inbound(
                         "home",
                         &topic,
-                        InboundPayload::new("v", None),
-                        1,
-                        false,
+                        InboundPublish::new("v", None, 1, false),
                         InboundRouting::BySubscription(vec![filter.to_string()]),
                     )
                     .await;
@@ -921,9 +909,7 @@ mod tests {
             .deliver_inbound(
                 "home",
                 "sensors/kitchen/temp",
-                InboundPayload::new("22.5", None),
-                0,
-                false,
+                InboundPublish::new("22.5", None, 0, false),
                 InboundRouting::ByTopic,
             )
             .await;
@@ -1591,9 +1577,7 @@ mod tests {
             .deliver_inbound(
                 client,
                 topic,
-                InboundPayload::new("v", None),
-                0,
-                false,
+                InboundPublish::new("v", None, 0, false),
                 routing,
             )
             .await;

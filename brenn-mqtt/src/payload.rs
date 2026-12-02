@@ -3,8 +3,8 @@
 //! Outbound: converts `MqttSend`'s `body` or `body_base64` argument, with its
 //! `content_type`, into raw bytes + optional Content Type.
 //!
-//! Inbound: `InboundPayload` carries the broker's bytes and Content Type;
-//! `classify_inbound` reads them for the default ingress shape.
+//! Inbound: `InboundPublish` carries the broker's bytes, Content Type and the
+//! PUBLISH's other facts; the bus classifies the bytes.
 
 use base64ct::{Base64, Encoding as _};
 use bytes::Bytes;
@@ -12,52 +12,53 @@ use serde_json::Value;
 
 use brenn_lib::mqtt::error::MqttError;
 
-/// An inbound MQTT publish payload as the broker delivered it.
+/// An inbound MQTT PUBLISH as the broker delivered it: the payload and the
+/// facts of the packet a subscriber reads beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InboundPayload {
+pub struct InboundPublish {
     /// The payload bytes, shared with the broker packet rather than copied. A
     /// bus body built from them is a copy of its own.
     pub bytes: Bytes,
     /// MQTT 5 Content Type property, if present.
     pub content_type: Option<String>,
+    /// The QoS at which the broker delivered this PUBLISH.
+    pub qos: u8,
+    /// The PUBLISH's RETAIN flag as received.
+    pub retained: bool,
+    /// MQTT 5 Response Topic property, if present.
+    pub response_topic: Option<String>,
+    /// MQTT 5 Correlation Data property, if present.
+    pub correlation_data: Option<Bytes>,
+    /// MQTT 5 User Properties, in packet order; a name may repeat.
+    pub user_properties: Vec<(String, String)>,
 }
 
-impl InboundPayload {
-    pub fn new(bytes: impl Into<Bytes>, content_type: Option<String>) -> Self {
+impl InboundPublish {
+    /// A PUBLISH carrying no Response Topic, Correlation Data or user
+    /// properties.
+    pub fn new(
+        bytes: impl Into<Bytes>,
+        content_type: Option<String>,
+        qos: u8,
+        retained: bool,
+    ) -> Self {
         Self {
             bytes: bytes.into(),
             content_type,
+            qos,
+            retained,
+            response_topic: None,
+            correlation_data: None,
+            user_properties: Vec::new(),
         }
     }
-}
 
-/// The default ingress shape's reading of an inbound payload; see
-/// [`classify_inbound`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InboundClass<'a> {
-    /// Valid UTF-8 with no binary-indicating Content Type.
-    Text(&'a str),
-    /// Not UTF-8, or text with a Content Type not starting with `text/`.
-    Binary,
-}
-
-/// Classify an inbound payload for the default (`MqttEnvelope`) ingress shape.
-///
-/// Decision rule (deterministic):
-/// - If bytes are valid UTF-8 **and** (no `content_type` present **or**
-///   `content_type.starts_with("text/")`) → [`InboundClass::Text`].
-/// - Otherwise → [`InboundClass::Binary`].
-///
-/// The raw ingress shape does not use this rule; the bus's own content-type
-/// rule types its body.
-// TODO(mqtt-ingress-text-rule): this rule is narrower than the bus's
-// `is_text_content_type` (no `application/json`, case-sensitive).
-pub fn classify_inbound<'a>(bytes: &'a [u8], content_type: Option<&str>) -> InboundClass<'a> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) if content_type.is_none_or(|ct| ct.starts_with("text/")) => {
-            InboundClass::Text(text)
-        }
-        _ => InboundClass::Binary,
+    /// The Correlation Data as standard padded base64, the form bytes take
+    /// inside JSON.
+    pub fn correlation_data_base64(&self) -> Option<String> {
+        self.correlation_data
+            .as_ref()
+            .map(|d| Base64::encode_string(d))
     }
 }
 
@@ -146,58 +147,6 @@ pub fn decode_outbound(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    // --- classify_inbound ---
-
-    #[test]
-    fn valid_utf8_no_content_type_is_text() {
-        let result = classify_inbound(b"hello world", None);
-        assert_eq!(result, InboundClass::Text("hello world"));
-    }
-
-    #[test]
-    fn valid_utf8_text_content_type_is_text() {
-        let result = classify_inbound(b"hello", Some("text/plain"));
-        assert_eq!(result, InboundClass::Text("hello"));
-    }
-
-    #[test]
-    fn valid_utf8_text_html_content_type_is_text() {
-        let result = classify_inbound(b"<h1>hi</h1>", Some("text/html; charset=utf-8"));
-        assert_eq!(result, InboundClass::Text("<h1>hi</h1>"));
-    }
-
-    #[test]
-    fn valid_utf8_application_json_content_type_is_binary() {
-        // content_type doesn't start with "text/" → Binary path.
-        let result = classify_inbound(b"{}", Some("application/json"));
-        assert_eq!(result, InboundClass::Binary);
-    }
-
-    #[test]
-    fn invalid_utf8_no_content_type_is_binary() {
-        let result = classify_inbound(&[0xFF, 0xFE], None);
-        assert_eq!(result, InboundClass::Binary);
-    }
-
-    #[test]
-    fn invalid_utf8_text_content_type_still_binary() {
-        // UTF-8 check fails; conjunctive rule → Binary.
-        let result = classify_inbound(&[0xFF, 0xFE], Some("text/plain"));
-        assert_eq!(result, InboundClass::Binary);
-    }
-
-    #[test]
-    fn empty_bytes_no_content_type_is_text() {
-        let result = classify_inbound(b"", None);
-        assert_eq!(result, InboundClass::Text(""));
-    }
-
-    #[test]
-    fn binary_content_type_is_binary() {
-        let result = classify_inbound(b"\x00\x01\x02", Some("application/octet-stream"));
-        assert_eq!(result, InboundClass::Binary);
-    }
 
     // --- decode_outbound ---
 

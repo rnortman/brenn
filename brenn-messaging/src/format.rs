@@ -4,9 +4,9 @@
 //! - immediate single-message delivery (active bridge)
 //! - multi-message wake drain
 //!
-//! The browser-facing HTML formatter lives in the binary crate
-//! (`brenn/src/tools/messaging.rs`) because it depends on
-//! `brenn::markdown::render_markdown`.
+//! The browser-facing HTML formatter lives in `brenn-render`
+//! (`brenn-render/src/tools/messaging.rs`) because it depends on its markdown
+//! rendering.
 
 use serde::Serialize;
 use serde::ser::SerializeStruct;
@@ -395,6 +395,10 @@ mod tests {
                 topic: "cam/front".into(),
                 qos: 0,
                 received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                retained: false,
+                response_topic: None,
+                correlation_data_base64: None,
+                user_properties: Vec::new(),
             })),
             ..fixed(body)
         };
@@ -405,7 +409,7 @@ mod tests {
                 r#""body":{"binary":true,"content_type":"image/jpeg","size":3},"#,
                 r#""urgency":"normal","envelope_type":"mqtt","#,
                 r#""transport":{"mqtt":{"client_slug":"broker","topic":"cam/front","qos":0,"#,
-                r#""received_at":"2023-11-14T22:13:20Z"}}}"#
+                r#""received_at":"2023-11-14T22:13:20Z","retained":false}}}"#
             )),
             "{text}"
         );

@@ -104,9 +104,10 @@ non-text bodies (§2.1.2). The default is text-only. A declared channel states
 it in its block (`non_text = true`); an auto channel takes it from the ports
 bound to it (§2.6); a surface's page-local channel takes it from the surface
 bindings on its address, and is `non_text` when any of them says so (§2.6);
-a system-minted channel is text-only unless it is a `webhook:` or `mqtt:`
-ingress channel whose tuning block states `non_text = true`, which selects
-the raw ingress shape (§2.7.1). It is a static
+a system-minted channel is `non_text` when it is a `webhook:` or `mqtt:`
+ingress channel or an egress channel, and text-only otherwise, with no tuning
+word either way (a tuning block stating `non_text` is refused; §2.7.1). It is
+a static
 fact about the channel, read from configuration at every boot and never
 persisted, and it does not look at subscribers: a non-text publish to a
 text-only channel is refused at the publishing door, and a reader that can
@@ -191,11 +192,9 @@ decodes, re-encodes or guesses.
   parameters, ASCII, at most 255 bytes). It is stored and returned verbatim
   with the body, and it does not count toward the size cap.
 - **The size cap** (`max_body_bytes`) counts raw bytes, for text and non-text
-  bodies alike. On a raw ingress channel (§2.7.1) the transport's payload is
-  the body and obeys the cap: an MQTT payload over it is dropped for that
-  channel and logged, and a raw webhook endpoint's `transport_ceiling_bytes`
-  may not exceed it. On a wrapped ingress channel the wrapper is the body and
-  the transport's own limit bounds it, as before.
+  bodies alike. On an ingress channel (§2.7.1) a payload over the cap is not
+  a body: it rides as the message's `payload` attachment, a blob bounded by
+  `max_blob_bytes` and by the transport's own ceiling.
 - **Search** (`search` on a query, FTS on a durable channel, substring match on
   a ring) covers text bodies only. A non-text body never matches a search and
   is returned by a query without one like any other message.
@@ -206,18 +205,18 @@ decodes, re-encodes or guesses.
 
 Who is shown the content type today:
 
-| Reader | Typed text body | Non-text body | `transport` (raw ingress) |
+| Reader | Typed text body | Non-text body | `transport` (ingress) |
 |---|---|---|---|
 | Query API (`Messenger::query`), host code | text and type | bytes and type | `MessageEnvelope.transport` |
 | A conversation (pushed batches, `MessageChannelGet`, `BrennPendingList`, `BrennMessageEdit`) | `"body": "…"`, then `"content_type": "…"` | `"body": {"binary": true, "content_type": "…", "size": N}` — a placeholder, never the bytes | after `envelope_type` |
 | The eviction archive | `"body"`, then `"content_type"` | `"body_base64"` (standard padded base64), then `"content_type"` | after `envelope_type` |
 | 0.2.0 components (`bus.envelope`, `bus.deferred-entry`) | text and type, on the backend and on a page, whether the row arrived over the page's wire or stayed on the page | bytes and type on the backend; on a page, at rest on any channel declared `non_text`, page-local or wire-bound (shown on the node rig; `e2e/tests/bytes.spec.ts` runs the publish, the read-back and the delivery in Chromium, and an SDK-built kind's binary state on a page-local `io` port), and in a sync call or reply | in the header, on the backend; no page binds an ingress channel |
-| 0.1.0 components (`envelope-json`, `deferred-entry.payload`) | bare text, **no type** | never bound: refused at boot and at reload, on the backend and on a page | only on a channel narrowed back to text-only that still retains raw text messages (§2.7.1) |
+| 0.1.0 components (`envelope-json`, `deferred-entry.payload`) | bare text, **no type** | never bound: refused at boot and at reload, on the backend and on a page | never: an ingress channel is `non_text`, so no 0.1.0 component binds one |
 | Attach v4 sessions (`Deliver`, `DeferredView`), served to remotes only | bare text, **no type** | never bound: a remote's subscribe is answered `Unavailable`; left out of a deferred view | never: no session binds an ingress channel |
 | Attach v5 and v6 sessions (`Deliver`, `DeferredView`): a remote's, and every surface page's (v6) | text and type | bytes and type | never: no session binds an ingress channel |
 
 The last column is the one envelope key a message a transport adaptor
-published in the raw ingress shape (§2.7.1) carries beyond the others: an
+published on its ingress channel (§2.7.1) carries beyond the others: an
 object with one member named for the transport, `{"mqtt": {…}}` or
 `{"webhook": {…}}`. Every other message has no `transport` key.
 
@@ -266,10 +265,9 @@ is stored. A 0.2.0 component hosted on a surface page, on the same terms, on
 page-local and wire-bound channels alike: the page's wire is attach v6 and
 carries every body with its type, and the page refuses a non-text body for a
 text-only channel to the component before anything is sent. A transport
-adaptor — an MQTT client or a webhook endpoint — onto its ingress channel when
-that channel takes the raw shape (§2.7.1): the payload with the publisher's or
-endpoint's content type, judged by the rule above, and dropped (MQTT) or
-refused (webhook) when it fails it. A conversation, through `BrennSend` and
+adaptor — an MQTT client or a webhook endpoint — onto its ingress channel
+(§2.7.1): the payload with the publisher's or endpoint's content type, judged
+by the rule above, and dropped (MQTT) or refused (webhook) when it fails it. A conversation, through `BrennSend` and
 `BrennMessageEdit`'s `content_type`, publishes a typed *text* body only: a type
 that is not text by the rule above is refused, and a conversation publishes
 bytes as an attachment (§2.1.2a). What still cannot publish a typed body:
@@ -354,7 +352,9 @@ or trap publishes nothing and deletes everything it made. A conversation
 does too, by name, below. Host code's
 `Messenger::publish_from_system_with_attachments` is a further publishing
 entry; the tool substrate publishes a call's request and result through it
-(below). The host tool `api-request` creates one on a caller's behalf: asked
+(below). A transport adaptor does, for an inbound payload over
+`max_body_bytes`: the payload becomes the message's one attachment,
+`payload` (§2.7.1). The host tool `api-request` creates one on a caller's behalf: asked
 with `response_attachment`, it streams a 2xx answer's body into a new blob
 and answers it as an attachment of the result, and only for a caller that can
 open it — a conversation, or a component granted `blobs`
@@ -917,7 +917,7 @@ evicted message, one per line. The fields are the envelope's, in its order —
 `message_id`, `source`, `channel`, `sender`, `publish_ts`, the body entries,
 whichever of `reply_to`, `delivery_deadline`, `deliver_after` and `impetus` are
 present, then `urgency`, `envelope_type`, and `transport` on a message that
-arrived in the raw ingress shape (§2.7.1). The body entries are `body` (a JSON string) for a
+arrived on an ingress channel (§2.7.1). The body entries are `body` (a JSON string) for a
 text body, or `body_base64` for a non-text one, followed by `content_type` when
 the body has one. An untyped text body's line is exactly the line written
 before bodies became bytes.
@@ -1521,47 +1521,78 @@ message can still arrive, out of session state an earlier configuration
 subscribed at 2 left at the broker; it is delivered at least once, not exactly
 once. A publish keeps its own QoS, 0 to 2.
 
-### 2.7.1 The two ingress shapes
+### 2.7.1 The ingress shape
 
-A `webhook:` or `mqtt:` channel takes what its transport receives in one of two
-shapes. Which one is a fact of the channel, read from configuration: a tuning
-block — exact or prefix — stating `non_text = true` makes the channel *raw*;
-without it the channel is *wrapped*. No subscriber and no message selects the
-shape, and the adaptor reads it from the channel entry it publishes on.
-
-```
-channel at prefix "mqtt:broker:cam/" { push_depth = 1; retain_depth = 16; standing_retain_depth = 16; non_text = true; untyped_content_type = "application/octet-stream"; }
-channel at "webhook:scanner"        { push_depth = 1; retain_depth = 100; standing_retain_depth = 100; non_text = true; }
-```
-
-**Wrapped**, the default, is the shape every ingress channel had before the
-opt-in existed, unchanged. The body is the transport's wrapper JSON —
-`MqttEnvelope` or `WebhookEnvelope` — as untyped text, and the message has no
-`transport` key. An MQTT payload that is not text is a placeholder inside the
-wrapper and its bytes reach no channel; a webhook body must be UTF-8 or the
-request is refused before authentication.
-
-**Raw.** The body is the payload itself, byte-exact, with a content type, and
+A `webhook:` or `mqtt:` channel takes what its transport receives in one
+shape. The body is the payload itself, byte-exact, with a content type, and
 the message carries the transport's metadata in the envelope's `transport` key
-(§2.1.2):
+(§2.1.2). Every ingress channel is `non_text` (§2.1), with no tuning word: a
+tuning block stating `non_text` is refused at config-check, boot and reload.
 
-- MQTT: `{"mqtt": {"client_slug", "topic", "qos", "received_at"}}` — the
-  client, the topic the message was actually published on, the delivery QoS
-  and the host's receive time; the wrapper's fields less the payload.
+**The sidecar.** `transport` holds one member named for the transport:
+
+- MQTT: `{"mqtt": {"client_slug", "topic", "qos", "received_at", "retained",
+  "response_topic", "correlation_data_base64", "user_properties"}}` — the
+  client, the topic the message was actually published on, the delivery QoS,
+  the host's receive time, and the PUBLISH's RETAIN flag as received, always
+  present. Brenn subscribes with Retain As Published off, so `retained` is set
+  on a retained message the broker sent because of a SUBSCRIBE and clear on
+  every message it forwarded live. The last three are the publisher's MQTT 5
+  Response Topic, Correlation Data (standard padded base64) and User
+  Properties (`[name, value]` pairs in packet order; a name may repeat), each
+  omitted when the PUBLISH has none. The JSON the three take in the stored
+  `transport` — framing and escapes included, so an empty user property
+  still costs its `["",""]` — is bounded at 8 KiB: a message over it is
+  dropped whole, with one `warn` naming client, topic and the total, on every
+  channel it would have reached.
+  Payload Format Indicator, Message Expiry Interval and Topic Alias are not
+  read.
 - Webhook: `{"webhook": {"headers", "key_id", "client_ip", "received_at",
-  "endpoint_slug"}}` — the wrapper's fields less the body: the request headers
-  with credential-bearing values replaced by `"[redacted]"` and non-UTF-8
-  values left out, the key that authenticated the request, the client address,
-  the receive time and the endpoint.
+  "endpoint_slug"}}` — the request headers with credential-bearing values
+  replaced by `"[redacted]"` and non-UTF-8 values left out, the key that
+  authenticated the request, the client address, the receive time and the
+  endpoint.
 
-A conversation reads a raw message as any other: a text body verbatim with its
-type, a non-text body as the placeholder, and the `transport` object beside
-it. A 0.2.0 component reads the bytes as the body and the metadata from the
-header; `brenn-guest`'s `mqtt_transport()` and `webhook_transport()` read it,
-and its `mqtt_body()` and `webhook_body()` read the wrapper, each refusing the
-other shape by name. A 0.1.0 component cannot bind a raw channel: boot and
-reload refuse it, as on any `non_text` channel (§2.1). The size cap applies to
-a raw body (§2.1.2).
+**Typing.** The bus classifies every inbound payload by one rule, whichever
+transport carried it. The content type is the MQTT publisher's Content-Type,
+else the channel's `untyped_content_type` (MQTT, below), else none; for a
+webhook it is the endpoint's `content_type`.
+
+| Content type | Bytes | Outcome |
+|---|---|---|
+| malformed, empty or over 255 bytes | any | refused |
+| a text type (§2.1.2's rule) | not UTF-8 | refused |
+| none | UTF-8 | an untyped text body |
+| none | not UTF-8 | typed `application/octet-stream`, then as below |
+| any accepted | at most `max_body_bytes` | a body of that type: text or non-text by §2.1.2's rule |
+| any accepted | over `max_body_bytes` | a blob payload: an empty untyped text body and one attachment, `payload`, of that type, or `application/octet-stream` when none |
+
+**A blob payload.** A payload too large for a body rides as the message's one
+attachment named `payload` (§2.1.2a), the convention an outbound
+`MqttSend`'s blob payload already follows. A reader tells an empty payload
+from a blob-carried one by that attachment's presence. One inbound MQTT
+message routed to several channels of one typing writes one blob, which every
+channel's row names. The blob's bounds are `messaging.max_blob_bytes` and the
+transport's own ceiling — an MQTT client's `inbound_payload_cap_bytes`, a
+webhook endpoint's `transport_ceiling_bytes` — per message, and the channel's
+retain depth times that ceiling per channel. The only bound on the total is
+the blob store's budget (`blob_budget_bytes`), shared with every other blob
+writer in the process; when it is exhausted, an inbound blob payload is
+dropped (MQTT) or answered 503 (webhook), and nothing is stored. A webhook
+blob is written only after the request is authenticated.
+
+**Readers.** A conversation reads an ingress message as any other: a text body
+verbatim with its type, a non-text body as the placeholder (its bytes through
+`brenn-tool save <id> --body`), a blob payload as `"body": ""` with
+`"attachments": {"payload": {"size", "content_type"}}` (its bytes through
+`brenn-tool save <id> --attachment payload`, or forwarded by reference in
+`BrennSend`'s `attachments`), and the `transport` object beside it. A 0.2.0
+component reads the bytes as the body and the metadata from the header;
+`brenn-guest`'s `mqtt_transport()` and `webhook_transport()` read the
+metadata, and `blobs::payload` returns the payload's bytes from the body or,
+with the `blobs` grant, from the `payload` attachment. A 0.1.0 component
+cannot bind an ingress channel: boot and reload refuse it, as on any
+`non_text` channel (§2.1).
 
 **Which channels an inbound MQTT message reaches.** Each `mqtt:` filter a
 client holds is asserted at the broker as its own subscription, with an MQTT 5
@@ -1621,15 +1652,20 @@ channel whose filter does not match it.
   (Brenn subscribes with Retain As Published off, so the broker marks a
   message RETAIN only when it sends it because of a SUBSCRIBE) adds no row when
   the channel's newest row for its topic holds the same value; a live message
-  is always added. On a raw channel the same value is the same body bytes and
-  content type; on a wrapped channel it is the same payload text. QoS and
-  receive time are not compared. The comparison gains nothing in three places,
-  where the replay is added as before: a non-text payload on a wrapped channel,
-  whose wrapper holds a placeholder and no bytes
-  (`TODO(mqtt-retained-replay-repeated-on-resubscribe)`); a topic whose newest
-  row is more than the channel's `retain_depth`, or 1024, rows back; and a
-  filter with more retained topics than its channel's depth, whose replay
-  turns the window over. For every topic the channel's newest row is the same
+  is always added. The same value is a newest row whose `transport` carries
+  the same Response Topic, Correlation Data and User Properties (the broker
+  keeps them with the retained message) and, for a body payload, no
+  attachments and the same body bytes and content type; for a blob payload,
+  an empty text body and one `payload` attachment of the same size and
+  content type whose bytes equal the incoming bytes (compared off the
+  database lock; a repeat writes no blob, and a read of the stored blob that
+  fails is logged at `error` and the replay added). The topic is read from
+  the row's `transport`, never from its body. `retained`, QoS and receive
+  time are not compared. The comparison gains nothing in two places, where
+  the replay is added as before: a topic whose newest row is more than the
+  channel's `retain_depth`, or 1024, rows back; and a filter with more
+  retained topics than its channel's depth, whose replay turns the window
+  over. For every topic the channel's newest row is the same
   with the comparison as without it. Two things a channel read as state can
   still miss. A retained value cleared while Brenn was away is not seen: MQTT
   replays values, not their absence, and nothing marks the end of a replay. And
@@ -1657,86 +1693,77 @@ channel whose filter does not match it.
   or part of it. A subscription with `push_depth` above 0 is told as messages
   arrive.
 
-**MQTT on a raw channel.** The body's content type is the publisher's MQTT 5
+**MQTT typing.** The body's content type is the publisher's MQTT 5
 Content-Type property when the broker delivered one. A payload with none takes
-the channel's `untyped_content_type`, when the tuning block states it; without
-it, the payload is untyped text. `untyped_content_type` is legal only on an
-`mqtt:` tuning block that also states `non_text = true`, its value a media type
-the bus accepts; it never looks at the payload's bytes, it is the same for every
-message on the channel, and the message does not record whether the publisher
-or the channel stated its type. A publisher on MQTT 3.1.1, which has no
-Content-Type, or one that sets none, needs it to deliver binary: without it a
-payload that is not UTF-8 cannot be untyped text and is dropped. A channel
+the channel's `untyped_content_type`, when the channel's `mqtt:` tuning block
+states it; its value is a media type the bus accepts. Without it the payload
+is untyped: untyped text when its bytes are UTF-8, `application/octet-stream`
+when they are not. `untyped_content_type` never looks at the payload's bytes,
+it is the same for every message on the channel, and the message does not
+record whether the publisher or the channel stated its type. A channel
 declaring a non-text type makes every untyped payload non-text, even one whose
 bytes are UTF-8; text publishers on such a filter set a Content-Type, or the
-filter is split across two channels.
+filter is split across two channels. A change to the word is a tuning change.
+A dynamic `mqtt:` channel minted by a running session takes the tuning the
+process booted with from its first message; a retune reaches it at the next
+restart.
 
-Each payload is judged per channel. A bad one is dropped for that channel —
-one `warn` naming client, topic, channel, size and reason, nothing stored, no
-substitute type — and is still published on any other channel the message is
-routed to:
+Each payload is judged per channel. A refused one is dropped for that channel
+— one `warn` naming client, topic, channel, size and reason, nothing stored,
+no substitute type — and is still published on any other channel the message
+is routed to. A blob payload the store refuses is dropped the same way, with a
+`warn` (over `max_blob_bytes`, or the budget exhausted) or an `error` (an I/O
+failure). An empty payload is an empty body of whatever kind its typing
+gives.
 
-| Input | Outcome |
-|---|---|
-| Content-Type malformed, empty or over 255 bytes, whatever the channel declares | dropped |
-| Text Content-Type (§2.1.2's rule), payload not UTF-8 | dropped |
-| Text Content-Type, payload UTF-8 | typed text body |
-| Any other well-formed Content-Type | non-text body, byte-exact |
-| No Content-Type, channel declares none, payload UTF-8 | untyped text body |
-| No Content-Type, channel declares none, payload not UTF-8 | dropped; the log line names `untyped_content_type` |
-| No Content-Type, channel declares a non-text type | non-text body of that type, UTF-8 or not |
-| No Content-Type, channel declares a text type | text body of that type if UTF-8, else dropped |
-| Payload over `max_body_bytes` | dropped |
-
-The bus's text rule, not the wrapped shape's classification, decides text on a
-raw channel: a UTF-8 payload sent as `application/json` is a typed text body
-there, and still a placeholder on a wrapped channel. An empty payload is an
-empty body of whatever kind its typing gives.
-
-**Webhook on a raw channel.** The body is typed with the endpoint's content
-type, normalized as endpoint resolution normalizes it — no parameters from the
+**Webhook typing.** The body is typed with the endpoint's content type,
+normalized as endpoint resolution normalizes it — no parameters from the
 sender's header, which stays in `headers`. The pre-authentication UTF-8 refusal
 (400 `{"error":"schema"}`) applies when that type is a text type by §2.1.2's
 rule, and not otherwise; the default endpoint type, `application/json`, is a
 text type, so an endpoint that takes arbitrary bytes declares a non-text type
-such as `application/octet-stream`. Authentication and the replay check run
-over the bytes as received. A raw endpoint states a `transport_ceiling_bytes`
-of at most `messaging.max_body_bytes` — the default ceiling, 1 MiB, is over the
-default cap — and its content type must be a media type the bus accepts;
-config-check, boot and reload refuse an endpoint that breaks either, so the
-existing 413 is the refusal a sender meets for a body over the cap. During a
-reload's commit an endpoint of the old document can briefly serve requests
-against the new document's channel; a request whose shape, size or type then
+such as `application/octet-stream`. A body on an endpoint of a non-text type —
+`application/x-www-form-urlencoded`, `application/xml`, `text/plain;
+charset=iso-8859-1` — is a non-text body whatever its bytes. Authentication and
+the replay check run over the bytes as received. Every endpoint states a
+`transport_ceiling_bytes` of at most `messaging.max_blob_bytes` and a content
+type that is a media type the bus accepts and whose parameters do not change
+its text verdict; config-check, boot and reload refuse an endpoint that breaks
+any of them. A body over `max_body_bytes` and within the ceiling is carried
+as a blob payload (above). A blob the store refuses is answered 503 when the
+budget is exhausted and 500 otherwise, with a log line, and nothing is
+stored. During a reload's commit an endpoint of the old document can briefly
+serve requests against the new document's channel; a request whose type then
 does not fit the channel is answered 500 with a `warn` and nothing is stored.
 On an endpoint without replay protection the sender's retry meets the new
 endpoint. On a replay-protected endpoint the replay check has already recorded
-the delivery when the 500 is answered, so the retry is refused 409 as a
+the delivery when a 500 or 503 is answered, so the retry is refused 409 as a
 duplicate and raises a replay security event: the message is lost, as with any
-500 answered after the replay check. A default endpoint's responses are
-unchanged on every path.
+error answered after the replay check.
 
-**Changing a channel's shape.** Widening a channel to raw is a tuning change
-like any other: a reload applies it when every subscriber on the channel is
-moving, and otherwise needs a restart. Narrowing a raw channel back to wrapped
-is refused by a reload with `NEEDS_RESTART`, since the transport keeps
-publishing through a reload. At the restart, a channel that is text-only and
-still holds a non-text message, visible or parked, refuses the start, as a
-declared channel does (§2.1); for a system-minted address the remedy is to keep
-`non_text = true` in the tuning block or to delete the channel's stored
-messages. `untyped_content_type` changes the same way: a change to the word is a
-tuning change, and removing it together with `non_text` is a narrowing. A
-dynamic `mqtt:` channel minted by a running session takes the tuning the
-process booted with, `non_text` and `untyped_content_type` included, from its
-first message; a retune reaches it at the next restart.
+**Rows stored before the one shape.** An earlier version of Brenn stored an
+ingress message either as the transport's wrapper JSON in the body, with no
+`transport`, or, on a channel tuned for it, in this shape without the
+`retained` member. Every boot settles such rows before anything reads them,
+in one transaction, and a second pass finds nothing:
 
-A shape change rewrites nothing already stored. After widening, the window
-holds wrapper messages without `transport` and raw messages with it until the
-old ones age out; a reader tells them apart by the key, and the SDK accessors
-name the other shape when asked for the wrong one. After a narrowing that the
-restart admits — only text bodies retained — a 0.1.0 component may bind the
-channel and receives raw text messages whose `envelope-json` carries
-`transport` and whose body is not a wrapper. Deleting the channel's stored
-messages starts it clean in either direction.
+- a `webhook` row with no `transport` is rewritten in place: its body becomes
+  the wrapper's body text (untyped), and its `transport` the wrapper's other
+  members. Its `retained_seq` is unchanged;
+- an `mqtt` row with no `transport`, or whose `mqtt` transport has no
+  `retained` member, cannot be stated in this shape without asserting what it
+  never recorded, and is evicted. So that retention stays dense, the pass
+  evicts, per channel, every retained row at or below the highest such row:
+  on the first boot after the upgrade, the channel's whole window; after a
+  rollback to an earlier version and a second upgrade, also the rows of this
+  shape beneath the earlier version's newest row. Rows above it are kept. The
+  rows' pending pushes go with them, their blobs lose a reference, and
+  neither `last_retained_seq` nor any subscriber's position moves: a
+  subscriber's next advance reports as dropped the evicted rows it had not
+  been served. One `warn` per channel names the address and the counts. The
+  evicted rows are not archived, whatever the channel's sink. A topic the
+  broker retains returns at the first connection, as a replay with
+  `retained: true`.
 
 ### 2.7.2 Publishing to MQTT: `MqttSend`
 
@@ -1802,9 +1829,10 @@ argument errors; a topic the ACL does not cover is refused with the security
 signal a denied target raises. The topic is stored with the message in its
 `MqttPublish` transport metadata, not as the envelope's `reply_to`, which
 names a bus channel. No Correlation Data is sent, so a sender matches a
-response to its request by the response's payload; an inbound PUBLISH's
-Response Topic and Correlation Data are not read (`TODO.md`'s
-`mqtt-correlation-data-and-inbound-response-topic`). The Response Topic counts
+response to its request by the response's payload (`TODO.md`'s
+`mqtt-correlation-data-and-inbound-response-topic`); an inbound PUBLISH's
+Response Topic and Correlation Data reach the subscriber on its `mqtt`
+transport metadata. The Response Topic counts
 toward the packet size the broker's maximum is checked against.
 
 **A scheduled publish.** `deliver_after`, optional, is an RFC 3339 time in

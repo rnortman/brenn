@@ -662,3 +662,145 @@ async fn measure() {
         ITERATIONS as f64 / elapsed.as_secs_f64()
     );
 }
+
+// ── Ingress payloads ────────────────────────────────────────────────────
+
+/// FNV-1a 64 of `bytes`, as the fixture's `payload` reports it.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// What the fixture's `payload` reports for `bytes`.
+fn payload_word(bytes: &[u8]) -> String {
+    format!("payload:{}:{:016x}", bytes.len(), fnv1a64(bytes))
+}
+
+/// A durable channel read by `reader`, made the ingress channel at `address`
+/// of `scheme`.
+fn ingress_channel(address: &str, scheme: ChannelScheme, reader: &str) -> ChannelEntry {
+    let mut entry = channel("unused-ingress", Kept::Durable(Depth::Unbounded), &[reader]);
+    entry.address = address.to_string();
+    entry.transport_type = scheme;
+    entry.resolved_channel.non_text = true;
+    match scheme {
+        ChannelScheme::Mqtt => {
+            entry.uuid = brenn_lib::messaging::mqtt_channel_uuid_from_address(address);
+        }
+        ChannelScheme::Webhook => {
+            let slug = address
+                .strip_prefix(WEBHOOK_ADDRESS_PREFIX)
+                .expect("a webhook address");
+            entry.uuid = webhook_channel_uuid_from_slug(slug);
+            entry.mount = Some(format!("/webhooks/{slug}"));
+        }
+        other => panic!("not an ingress scheme: {other:?}"),
+    }
+    entry
+}
+
+/// Publish `bytes` typed `content_type` on the ingress channel `entry` as its
+/// transport's adaptor does.
+async fn ingress(
+    messenger: &Messenger,
+    entry: &ChannelEntry,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) {
+    use brenn_lib::messaging::{MqttTransport, TransportMeta, WebhookTransport};
+    let transport = match entry.transport_type {
+        ChannelScheme::Mqtt => TransportMeta::Mqtt(MqttTransport {
+            client_slug: "broker".to_string(),
+            topic: "cam/front".to_string(),
+            qos: 1,
+            received_at: Utc::now(),
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
+        }),
+        ChannelScheme::Webhook => TransportMeta::Webhook(WebhookTransport {
+            headers: Vec::new(),
+            key_id: "phone".to_string(),
+            client_ip: "192.0.2.1".to_string(),
+            received_at: Utc::now(),
+            endpoint_slug: "bl-hook".to_string(),
+        }),
+        other => panic!("not an ingress scheme: {other:?}"),
+    };
+    let payload = messenger
+        .ingress_payload(content_type, bytes.to_vec())
+        .unwrap_or_else(|refused| panic!("the payload is accepted: {refused:?}"));
+    let outcome = messenger
+        .publish_transport_ingress(
+            Arc::new(entry.clone()),
+            &entry.address,
+            "adaptor",
+            &payload,
+            transport,
+            brenn_lib::messaging::Urgency::Normal,
+            brenn_messaging::IngressAppend::Always,
+        )
+        .await;
+    assert_eq!(outcome, brenn_messaging::IngressOutcome::Appended);
+}
+
+/// An MQTT and a webhook payload over the body cap reach a component granted
+/// `blobs` as an empty body beside the `payload` attachment, and
+/// `blobs::payload` reads back every byte of it; on a payload within the cap
+/// it returns the body's bytes.
+#[tokio::test]
+async fn an_ingress_payload_over_the_body_cap_is_read_back_from_its_attachment() {
+    let slug = "bl-ingress";
+    let script = channel("bl-ingress-in", Kept::Durable(Depth::Unbounded), &[slug]);
+    let mqtt = ingress_channel("mqtt:broker:cam/front", ChannelScheme::Mqtt, slug);
+    let webhook = ingress_channel("webhook:bl-hook", ChannelScheme::Webhook, slug);
+    let report = report_channel("brenn:bl-ingress-report");
+    let rig = rig(&[
+        script.clone(),
+        mqtt.clone(),
+        webhook.clone(),
+        report.clone(),
+    ])
+    .await;
+    let fixture = rig.fixture(
+        slug,
+        &script,
+        &report,
+        &[("fm", &mqtt), ("fw", &webhook)],
+        &[],
+    );
+
+    let cap = MessagingGlobalConfig::default().max_body_bytes;
+    let frame: Vec<u8> = (0..cap + 1).map(|i| (i % 251) as u8).collect();
+    let small: &[u8] = &[0xff, 0xd8, 0x00, 0x7f];
+    let push = format!("{{\"padding\":\"{}\"}}", "x".repeat(cap));
+    ingress(&rig.messenger, &mqtt, None, &frame).await;
+    ingress(&rig.messenger, &mqtt, Some("image/jpeg"), small).await;
+    ingress(
+        &rig.messenger,
+        &webhook,
+        Some("application/json"),
+        push.as_bytes(),
+    )
+    .await;
+
+    let results = rig
+        .run(
+            &fixture,
+            "list fm:0\npayload fm:0\nlist fm:1\npayload fm:1\nlist fw:0\npayload fw:0",
+        )
+        .await;
+    assert_eq!(
+        results,
+        [
+            format!("payload/{}/application/octet-stream", frame.len()),
+            payload_word(&frame),
+            String::new(),
+            payload_word(small),
+            format!("payload/{}/application/json", push.len()),
+            payload_word(push.as_bytes()),
+        ]
+    );
+}

@@ -10,11 +10,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Extension, OriginalUri, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use brenn_lib::messaging::WEBHOOK_ADDRESS_PREFIX;
 use brenn_obs::alerting::AlertDispatcher;
 use brenn_obs::security::{SecurityEventType, log_and_alert_security_event};
 use brenn_wasm::{CheckInput, Header, ReplayError};
-use brenn_webhook::signature::{IngressShape, VerifiedRequest, WebhookRejection, verify_request};
+use brenn_webhook::service::DeliveryFailure;
+use brenn_webhook::signature::{VerifiedRequest, WebhookRejection, verify_request};
 use futures::StreamExt;
 
 use crate::client_ip::ClientIp;
@@ -88,11 +88,6 @@ pub async fn receive(
     }
     let body = Bytes::from(buffered);
 
-    // Read once the body is whole, so the time between this read and the
-    // router's lookup of the same channel does not include an upload whose
-    // length the sender controls.
-    let shape = ingress_shape(&state, &endpoint_slug);
-
     // Shared by verify_request (skew check) and the replay component (replay
     // skew check and nonce ordering key): the two timestamps must be the same
     // instant.
@@ -126,7 +121,7 @@ pub async fn receive(
     }
 
     let content_type = headers.get(axum::http::header::CONTENT_TYPE);
-    let result = verify_request(&endpoint, shape, content_type, &headers, body, received_at);
+    let result = verify_request(&endpoint, content_type, &headers, body, received_at);
 
     match result {
         Err(rejection) => {
@@ -186,7 +181,7 @@ pub async fn receive(
                             value: v.to_str().unwrap().to_string(),
                         })
                         .collect(),
-                    body: body.as_bytes().to_vec(),
+                    body: body.to_vec(),
                     received_at: received_at_ms,
                     key_id: key_id.clone(),
                     endpoint_slug: endpoint_slug.clone(),
@@ -275,8 +270,6 @@ pub async fn receive(
                 .router()
                 .unwrap_or_else(|| panic!("WebhookService router not set at request time; startup sequencing invariant violated"));
 
-            let owner = &endpoint.owner;
-
             // The endpoint itself, not its slug: the entity this request
             // arrived under is the one it must be delivered under, and a reload
             // may have retired or replaced the table entry while the body was
@@ -286,43 +279,24 @@ pub async fn receive(
                 .await
             {
                 Ok(()) => StatusCode::NO_CONTENT.into_response(),
-                Err(e) => {
-                    tracing::error!(
-                        endpoint = %endpoint_slug,
-                        owner = %owner,
-                        error = %e,
-                        "deliver_inbound failed; returning 500 to webhook sender"
-                    );
-                    // Return a JSON body consistent with all other rejection paths so
-                    // the CLI's stderr diagnostic includes detail rather than a bare status.
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [("content-type", "application/json")],
-                        r#"{"error":"internal"}"#,
-                    )
-                        .into_response()
-                }
+                // A JSON body consistent with all other rejection paths, so the
+                // CLI's stderr diagnostic includes detail rather than a bare status.
+                // `DeliveryFailure` is logged by the router, so it is not
+                // logged again here.
+                Err(DeliveryFailure::Unavailable(_)) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("content-type", "application/json")],
+                    r#"{"error":"unavailable"}"#,
+                )
+                    .into_response(),
+                Err(DeliveryFailure::Internal(_)) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [("content-type", "application/json")],
+                    r#"{"error":"internal"}"#,
+                )
+                    .into_response(),
             }
         }
-    }
-}
-
-/// The shape the endpoint's channel publishes in, read from the channel's
-/// directory entry. The endpoint and the entry need not be of one plan while a
-/// reload commits; the router checks the pair it publishes under. With no
-/// entry the request is verified wrapped and the router answers the retired
-/// channel.
-fn ingress_shape(state: &AppState, endpoint_slug: &str) -> IngressShape {
-    let address = format!("{WEBHOOK_ADDRESS_PREFIX}{endpoint_slug}");
-    let raw = state
-        .messenger
-        .as_ref()
-        .and_then(|messenger| messenger.directory().resolve(&address))
-        .is_some_and(|channel| channel.resolved_channel.non_text);
-    if raw {
-        IngressShape::Raw
-    } else {
-        IngressShape::Wrapped
     }
 }
 
@@ -493,7 +467,6 @@ mod tests {
     use brenn_webhook::service::{
         EndpointRuntime, ReplayGuard, WebhookEventRouter, WebhookService,
     };
-    use brenn_webhook::signature::VerifiedBody;
     use tower::ServiceExt;
 
     use super::*;
@@ -510,7 +483,7 @@ mod tests {
         key_id: String,
         headers: Vec<(String, String)>,
         client_ip: IpAddr,
-        body: VerifiedBody,
+        body: Bytes,
         urgency: Urgency,
     }
 
@@ -540,8 +513,8 @@ mod tests {
             headers: HeaderMap,
             client_ip: IpAddr,
             _received_at: std::time::SystemTime,
-            body: VerifiedBody,
-        ) -> Result<(), String> {
+            body: Bytes,
+        ) -> Result<(), brenn_webhook::service::DeliveryFailure> {
             let endpoint_slug = endpoint.slug.as_str();
             let owner = &endpoint.owner;
             let urgency = endpoint.urgency;
@@ -747,10 +720,7 @@ mod tests {
         assert_eq!(d.endpoint_slug, TEST_SLUG);
         assert_eq!(d.owning_app_slug, TEST_APP_SLUG);
         assert_eq!(d.key_id, TEST_KEY_ID);
-        assert_eq!(
-            d.body,
-            VerifiedBody::Wrapped(std::str::from_utf8(body).unwrap().to_string())
-        );
+        assert_eq!(d.body, Bytes::copy_from_slice(body));
         assert_eq!(d.urgency, Urgency::Normal);
         // Headers and client_ip are now threaded through.
         assert!(
@@ -1096,9 +1066,11 @@ mod tests {
             _headers: HeaderMap,
             _client_ip: IpAddr,
             _received_at: std::time::SystemTime,
-            _body: VerifiedBody,
-        ) -> Result<(), String> {
-            Err("injected delivery failure".to_string())
+            _body: Bytes,
+        ) -> Result<(), brenn_webhook::service::DeliveryFailure> {
+            Err(brenn_webhook::service::DeliveryFailure::Internal(
+                "injected delivery failure".to_string(),
+            ))
         }
     }
 
@@ -1422,12 +1394,12 @@ mod tests {
     ///   1. HTTP status 204.
     ///   2. Owed to the subscribing conversation on the webhook channel.
     ///   3. Rendered text starts with `[Webhook message]` (not `[Event]`).
-    ///   4. `WebhookEnvelope` JSON is present with credential header masked.
+    ///   4. The body is the request body and the `webhook` transport carries
+    ///      the metadata, with the credential header masked.
     #[tokio::test]
-    async fn e2e_real_post_real_router_drains_as_webhook_envelope() {
+    async fn e2e_real_post_real_router_drains_as_the_payload_with_its_transport() {
         use crate::webhook_router::WebhookEventRouterImpl;
-        use brenn_lib::messaging::ParticipantId;
-        use brenn_lib::messaging::WebhookEnvelope;
+        use brenn_lib::messaging::{ParticipantId, TransportMeta};
         use brenn_messaging::format::{WEBHOOK_SINGLE_HEADING, format_messaging_event_single};
 
         // Use TEST_APP_SLUG ("pa-alice") — phonebuddy_endpoint() hardcodes it as owning_app_slug.
@@ -1462,7 +1434,7 @@ mod tests {
                     noise: NoiseLevel::Silent,
                     sink: Sink::Drop,
                     wake_min: brenn_lib::messaging::WakeMin::Normal,
-                    non_text: false,
+                    non_text: true,
                     untyped_content_type: None,
                 },
                 subscribers: vec![SubscriberEntry {
@@ -1597,38 +1569,30 @@ mod tests {
             &rendered[..rendered.len().min(80)]
         );
 
-        // Assert the envelope body is valid WebhookEnvelope JSON with credential
-        // header masked and endpoint_slug correct.
-        let wh: WebhookEnvelope = serde_json::from_str(envelope.body.as_text().unwrap())
-            .expect("envelope.body must be valid WebhookEnvelope JSON");
+        // The body is the request body, typed with the endpoint's content type.
+        assert_eq!(
+            envelope.body,
+            brenn_lib::messaging::MessageBody::from_parts(Some("application/json"), body).unwrap(),
+            "the body must be the request body as received"
+        );
+
+        // The metadata is the envelope's `transport`, with the credential header
+        // masked and the endpoint slug and key id threaded through.
+        let Some(TransportMeta::Webhook(wh)) = &envelope.transport else {
+            panic!("expected webhook transport, got {:?}", envelope.transport);
+        };
         assert_eq!(wh.endpoint_slug, TEST_SLUG);
+        assert_eq!(wh.key_id, TEST_KEY_ID, "key_id must match the verified key");
 
-        // Assert key_id threading from VerifiedRequest into WebhookEnvelope.
-        assert_eq!(
-            wh.key_id, TEST_KEY_ID,
-            "WebhookEnvelope.key_id must match the verified key"
-        );
+        // MockConnectInfo is 127.0.0.1:9999; the IP is extracted without port.
+        assert_eq!(wh.client_ip, "127.0.0.1");
 
-        // Assert raw body captured verbatim into WebhookEnvelope.body.
-        assert_eq!(
-            wh.body,
-            std::str::from_utf8(body).unwrap(),
-            "WebhookEnvelope.body must be the raw request body"
-        );
-
-        // Assert client_ip captured (one of the previously-dropped fields this slice fixes).
-        // MockConnectInfo is 127.0.0.1:9999; the IP is extracted without port (IpAddr::to_string).
-        assert_eq!(
-            wh.client_ip, "127.0.0.1",
-            "WebhookEnvelope.client_ip must be the MockConnectInfo IP (port stripped)"
-        );
-
-        // Assert received_at is a plausible recent timestamp (non-zero, within last 60s).
+        // received_at is a plausible recent timestamp (within the last 60s).
         let now = chrono::Utc::now();
         let age = now - wh.received_at;
         assert!(
             age >= chrono::Duration::zero() && age < chrono::Duration::seconds(60),
-            "WebhookEnvelope.received_at must be a recent timestamp, got {:?}",
+            "received_at must be a recent timestamp, got {:?}",
             wh.received_at
         );
 
@@ -1637,10 +1601,10 @@ mod tests {
             .headers
             .iter()
             .find(|(n, _)| n == "x-phonebuddy-signature")
-            .expect("x-phonebuddy-signature must be present in WebhookEnvelope.headers");
+            .expect("x-phonebuddy-signature must be present in the transport's headers");
         assert_eq!(
             sig_entry.1, "[redacted]",
-            "credential header value must be masked in WebhookEnvelope"
+            "credential header value must be masked"
         );
 
         // "x-phonebuddy-key-id" is the identifier header — must survive verbatim.
@@ -1648,7 +1612,7 @@ mod tests {
             .headers
             .iter()
             .find(|(n, _)| n == "x-phonebuddy-key-id")
-            .expect("x-phonebuddy-key-id must be present in WebhookEnvelope.headers");
+            .expect("x-phonebuddy-key-id must be present in the transport's headers");
         assert_eq!(
             kid_entry.1, TEST_KEY_ID,
             "identifier header must not be masked"
@@ -1656,50 +1620,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Raw shape: the endpoint's channel is `non_text`
+    // The endpoint's content type decides the pre-authentication UTF-8 check
     // -----------------------------------------------------------------------
 
-    /// Give `state` a messenger whose directory holds `webhook:<TEST_SLUG>` as a
-    /// `non_text` channel, so the handler verifies requests for the raw shape.
-    fn with_raw_channel(state: &mut crate::state::AppState) {
-        use brenn_lib::messaging::{
-            ChannelEntry, ChannelScheme, MessagingDirectory, MessagingGlobalConfig, NoiseLevel,
-            ResolvedChannel, WakeMin, webhook_channel_uuid_from_slug,
-        };
-        use brenn_messaging::config::{Depth, Sink};
-        let entry = ChannelEntry {
-            uuid: webhook_channel_uuid_from_slug(TEST_SLUG),
-            address: format!("{WEBHOOK_ADDRESS_PREFIX}{TEST_SLUG}"),
-            description: None,
-            resolved_channel: ResolvedChannel {
-                send_rate: Default::default(),
-                push_depth: Depth::Unbounded,
-                retain_depth: Depth::Unbounded,
-                standing_retain_depth: Depth::Unbounded,
-                noise: NoiseLevel::Silent,
-                sink: Sink::Drop,
-                wake_min: WakeMin::Normal,
-                non_text: true,
-                untyped_content_type: None,
-            },
-            subscribers: vec![],
-            transport_type: ChannelScheme::Webhook,
-            mount: Some(TEST_MOUNT.to_string()),
-        };
-        state.messenger = Some(brenn_messaging::Messenger::new(
-            crate::test_support::init_db_memory(),
-            Arc::new(MessagingDirectory::with_entries(vec![entry])),
-            Arc::from("webhook-test"),
-            Arc::new(indexmap::IndexMap::new()),
-            Arc::new(brenn_messaging::query::NoopWakeRouter)
-                as Arc<dyn brenn_messaging::WakeRouter>,
-            MessagingGlobalConfig::default(),
-        ));
-    }
-
-    /// A router over the phonebuddy endpoint declaring `content_type`, whose
-    /// channel is raw.
-    fn raw_test_router(content_type: &str, capture: Arc<CapturingRouter>) -> Router {
+    /// A router over the phonebuddy endpoint declaring `content_type`.
+    fn typed_test_router(content_type: &str, capture: Arc<CapturingRouter>) -> Router {
         let mut endpoint = phonebuddy_endpoint();
         Arc::get_mut(&mut endpoint)
             .expect("sole reference")
@@ -1711,16 +1636,15 @@ mod tests {
             crate::state::AppState::for_test(crate::test_support::init_db_memory(), None);
         state.alert_dispatcher = alert_dispatcher;
         state.webhook = svc;
-        with_raw_channel(&mut state);
         wire(state, false)
     }
 
-    /// A raw endpoint with a non-text type: a signed body that is not UTF-8 is
+    /// An endpoint with a non-text type: a signed body that is not UTF-8 is
     /// accepted and handed over as the bytes received.
     #[tokio::test]
-    async fn raw_non_text_endpoint_accepts_a_signed_non_utf8_body() {
+    async fn non_text_endpoint_accepts_a_signed_non_utf8_body() {
         let capture = CapturingRouter::new();
-        let router = raw_test_router("application/octet-stream", Arc::clone(&capture));
+        let router = typed_test_router("application/octet-stream", Arc::clone(&capture));
         let body = vec![0xff, 0x00, 0xfe, 0xfd];
         let sig = sign_v1hex(&body);
         let resp = post_to_endpoint(
@@ -1734,14 +1658,14 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let deliveries = capture.drain();
         assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].body, VerifiedBody::Raw(body.into()));
+        assert_eq!(deliveries[0].body, Bytes::from(body));
     }
 
-    /// A bad signature over the same bytes is 401 on a raw endpoint.
+    /// A bad signature over the same bytes is 401 on a non-text endpoint.
     #[tokio::test]
-    async fn raw_non_text_endpoint_refuses_a_bad_signature() {
+    async fn non_text_endpoint_refuses_a_bad_signature() {
         let capture = CapturingRouter::new();
-        let router = raw_test_router("application/octet-stream", Arc::clone(&capture));
+        let router = typed_test_router("application/octet-stream", Arc::clone(&capture));
         let body = vec![0xff, 0x00, 0xfe, 0xfd];
         let bad_sig = format!("v1={}", brenn_lib::util::hmac_sha256_hex(b"bad", &body));
         let resp = post_to_endpoint(
@@ -1758,13 +1682,13 @@ mod tests {
         assert!(capture.drain().is_empty());
     }
 
-    /// A raw endpoint with a text type refuses a body that is not UTF-8 exactly
-    /// as a wrapped one does: 400, the schema body, the schema-violation event.
+    /// An endpoint with a text type refuses a body that is not UTF-8: 400, the
+    /// schema body, the schema-violation event.
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn raw_text_endpoint_refuses_a_non_utf8_body_with_400() {
+    async fn text_endpoint_refuses_a_non_utf8_body_with_400() {
         let capture = CapturingRouter::new();
-        let router = raw_test_router("application/json", Arc::clone(&capture));
+        let router = typed_test_router("application/json", Arc::clone(&capture));
         let body = vec![0xff, 0xfe, 0xfd];
         let sig = sign_v1hex(&body);
         let resp = post_to_endpoint(
@@ -1943,55 +1867,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NO_CONTENT, "expected 204");
             let deliveries = capture.drain();
             assert_eq!(deliveries.len(), 1, "expected one delivery");
-            assert_eq!(
-                deliveries[0].body,
-                VerifiedBody::Wrapped(std::str::from_utf8(&body).unwrap().to_string())
-            );
-        }
-
-        /// On a raw endpoint the replay component is handed the body as
-        /// received: it is accepted once, delivered raw, and a replay of its
-        /// nonce refused.
-        #[tokio::test]
-        async fn replay_on_a_raw_endpoint_checks_the_received_bytes() {
-            let db = NamedTempFile::new().unwrap();
-            let component = Arc::new(ReplayComponent::load(
-                "phonebuddy",
-                &replay_artifact(),
-                db.path(),
-                brenn_wasm::store::DEFAULT_MAX_PAGE_COUNT,
-                std::collections::HashMap::new(),
-            ));
-            component.open_store();
-            let capture = CapturingRouter::new();
-            let svc = replay_protected_service(phonebuddy_endpoint(), db.path(), component);
-            svc.set_router(Arc::clone(&capture) as Arc<dyn WebhookEventRouter>);
-            let (alert_dispatcher, _handle) = AlertDispatcher::noop();
-            let mut state =
-                crate::state::AppState::for_test(crate::test_support::init_db_memory(), None);
-            state.alert_dispatcher = alert_dispatcher;
-            state.webhook = svc;
-            with_raw_channel(&mut state);
-            let router = wire(state, false);
-
-            let t = now_ms();
-            let body = envelope("client1", &ms_to_sent_at(t), &nonce(1));
-            let first = post_envelope(router.clone(), body.clone(), None).await;
-            assert_eq!(first.status(), StatusCode::NO_CONTENT);
-            let deliveries = capture.drain();
-            assert_eq!(deliveries.len(), 1);
-            assert_eq!(deliveries[0].body, VerifiedBody::Raw(body.into()));
-
-            // The same nonce, later: the component read the nonce out of the
-            // first body's bytes.
-            let replayed = envelope("client1", &ms_to_sent_at(t + 1), &nonce(1));
-            let second = post_envelope(router, replayed, None).await;
-            assert_eq!(second.status(), StatusCode::CONFLICT);
-            let resp_bytes = axum::body::to_bytes(second.into_body(), 1024)
-                .await
-                .unwrap();
-            assert_eq!(resp_bytes.as_ref(), br#"{"error":"replay-duplicate"}"#);
-            assert!(capture.drain().is_empty());
+            assert_eq!(deliveries[0].body, Bytes::from(body));
         }
 
         /// A request that finds its endpoint's replay store with no component
@@ -3027,10 +2903,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NO_CONTENT, "expected 204");
             let deliveries = capture.drain();
             assert_eq!(deliveries.len(), 1, "expected one delivery");
-            assert_eq!(
-                deliveries[0].body,
-                VerifiedBody::Wrapped("hello from cron".to_string())
-            );
+            assert_eq!(deliveries[0].body, Bytes::from_static(b"hello from cron"));
         }
 
         // ── Verbatim replay → 409 (acceptance 2a) ────────────────────────────

@@ -14,8 +14,7 @@ use std::sync::Arc;
 use brenn_activation::Activation;
 use brenn_envelope::testutils::fixture_envelope;
 use brenn_envelope::{
-    MessageBody, MessageEnvelope, MqttEnvelope, MqttPayloadBody, MqttTransport, TransportMeta,
-    WebhookEnvelope, WebhookTransport,
+    MessageBody, MessageEnvelope, MqttTransport, TransportMeta, WebhookTransport,
 };
 use brenn_wasm::{
     ComponentGrant, HostActivation, OutputPortSpec, ProcessorComponent, ProcessorLoadSpec,
@@ -311,7 +310,7 @@ fn the_sdk_reads_each_kind_of_body_as_it_is() {
 }
 
 /// One `mqtt:` or `webhook:` feed message on `channel` with `body`, carrying
-/// `transport` (the raw shape) or none (the wrapped shape).
+/// `transport` or none.
 fn ingress(
     channel: &str,
     id: &str,
@@ -324,7 +323,7 @@ fn ingress(
 }
 
 #[test]
-fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other() {
+fn the_sdk_reads_each_ingress_transport_through_its_accessor_and_refuses_the_other() {
     let component = load(true);
     let at = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("an instant");
     let mqtt = MqttTransport {
@@ -332,29 +331,16 @@ fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other(
         topic: "cam/front".to_string(),
         qos: 1,
         received_at: at,
+        retained: false,
+        response_topic: None,
+        correlation_data_base64: None,
+        user_properties: Vec::new(),
     };
     let webhook = WebhookTransport {
         headers: vec![("x-sig".to_string(), "[redacted]".to_string())],
         key_id: "k1".to_string(),
         client_ip: "192.0.2.1".to_string(),
         received_at: at,
-        endpoint_slug: "scanner".to_string(),
-    };
-    let wrapped_mqtt = MqttEnvelope {
-        client_slug: "broker".to_string(),
-        topic: "cam/front".to_string(),
-        payload: MqttPayloadBody::Text {
-            text: "21.5".to_string(),
-        },
-        received_at: at,
-        qos: 1,
-    };
-    let wrapped_webhook = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k1".to_string(),
-        client_ip: "192.0.2.1".to_string(),
-        received_at: at,
-        body: "{}".to_string(),
         endpoint_slug: "scanner".to_string(),
     };
     let feed = vec![
@@ -367,7 +353,7 @@ fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other(
         ingress(
             "mqtt:broker:cam/front",
             "21",
-            MessageBody::text(serde_json::to_string(&wrapped_mqtt).expect("serializes")),
+            MessageBody::text("21.5"),
             None,
         ),
         ingress(
@@ -376,12 +362,7 @@ fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other(
             common::body(Some("application/octet-stream"), &[0x00, 0xff]),
             Some(TransportMeta::Webhook(webhook.clone())),
         ),
-        ingress(
-            "webhook:scanner",
-            "23",
-            MessageBody::text(serde_json::to_string(&wrapped_webhook).expect("serializes")),
-            None,
-        ),
+        ingress("webhook:scanner", "23", MessageBody::text("{}"), None),
     ];
     let mut activation = activation("", None);
     activation.ports.push(common::window("feed", feed, 0));
@@ -398,8 +379,6 @@ fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other(
                 "header_transport": e["header"]["transport"],
                 "mqtt_transport": e["mqtt_transport"],
                 "webhook_transport": e["webhook_transport"],
-                "mqtt_body": e["mqtt_body"],
-                "webhook_body": e["webhook_body"],
             })
         })
         .collect();
@@ -412,36 +391,24 @@ fn the_sdk_reads_each_ingress_shape_through_its_accessors_and_refuses_the_other(
                 "header_transport": { "mqtt": mqtt },
                 "mqtt_transport": { "ok": mqtt },
                 "webhook_transport": failed,
-                "mqtt_body": failed,
-                "webhook_body": failed,
             }),
             json!({
-                "hex": common::hex(
-                    serde_json::to_string(&wrapped_mqtt).expect("serializes").as_bytes()
-                ),
+                "hex": common::hex(b"21.5"),
                 "header_transport": null,
                 "mqtt_transport": failed,
                 "webhook_transport": failed,
-                "mqtt_body": { "ok": wrapped_mqtt },
-                "webhook_body": failed,
             }),
             json!({
                 "hex": "00ff",
                 "header_transport": { "webhook": webhook },
                 "mqtt_transport": failed,
                 "webhook_transport": { "ok": webhook },
-                "mqtt_body": failed,
-                "webhook_body": failed,
             }),
             json!({
-                "hex": common::hex(
-                    serde_json::to_string(&wrapped_webhook).expect("serializes").as_bytes()
-                ),
+                "hex": common::hex(b"{}"),
                 "header_transport": null,
                 "mqtt_transport": failed,
                 "webhook_transport": failed,
-                "mqtt_body": failed,
-                "webhook_body": { "ok": wrapped_webhook },
             }),
         ]
     );

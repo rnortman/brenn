@@ -313,7 +313,8 @@ async fn always_trap_consumer_quarantines_batch_and_alerts() {
 
 // ── Webhook: consumer invoked with envelope_type=webhook ─────────────────
 
-/// Insert a `WebhookEnvelope` body (envelope_type=Webhook) and drain.
+/// Insert a webhook message (envelope_type=Webhook, the request body with its
+/// `webhook` transport) and drain.
 /// The demo component validates the `channel` field — it must be non-empty.
 /// The row must be delivered.
 ///
@@ -340,7 +341,7 @@ async fn webhook_message_invokes_consumer_with_webhook_envelope_type() {
             noise: NoiseLevel::Silent,
             sink: Sink::Drop,
             wake_min: WakeMin::Normal,
-            non_text: false,
+            non_text: true,
             untyped_content_type: None,
         },
         subscribers: vec![SubscriberEntry {
@@ -373,23 +374,24 @@ async fn webhook_message_invokes_consumer_with_webhook_envelope_type() {
     let wasm_sub = ParticipantId::for_wasm(slug);
     super::attach_input_ports(&messenger, slug, &wasm_sub, &[(&entry, Depth::Unbounded)]).await;
 
-    // The body stored in messaging_messages for a webhook channel is the WebhookEnvelope
-    // JSON (that's what `publish_transport_ingress` stores). The MessageEnvelope read
-    // back has `body = <WebhookEnvelope JSON>` and `envelope_type = Webhook`.
-    // The guest (demo component) parses the outer MessageEnvelope and checks
-    // that `channel` is non-empty — it does not parse the inner WebhookEnvelope.
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "payload".into(),
-        endpoint_slug: channel_slug.into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-
-    let _ =
-        testutils::insert_bus_message(&messenger, &entry, &wh_body, ChannelScheme::Webhook).await;
+    // The row `publish_transport_ingress` stores for a webhook request: the
+    // request body as the body and the metadata as `transport`. The guest (demo
+    // component) checks that `channel` is non-empty and publishes the body.
+    let transport =
+        brenn_lib::messaging::TransportMeta::Webhook(brenn_lib::messaging::WebhookTransport {
+            headers: vec![],
+            key_id: "k".into(),
+            client_ip: "127.0.0.1".into(),
+            received_at: Utc::now(),
+            endpoint_slug: channel_slug.into(),
+        });
+    let _ = testutils::insert_ingress_message(
+        &messenger,
+        &entry,
+        &brenn_lib::messaging::MessageBody::text("payload"),
+        &transport,
+    )
+    .await;
 
     // Before drain: one pending row.
     let rows_before = brenn_messaging::testutils::owed_everywhere(&messenger, &wasm_sub).await;

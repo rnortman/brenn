@@ -46,9 +46,12 @@ pub mod written_ranges;
 
 pub use attachment::{
     AttachmentListError, AttachmentName, AttachmentNameError, Attachments, BlobId, BlobRef,
-    MAX_ATTACHMENTS_PER_MESSAGE, check_attachment_list,
+    MAX_ATTACHMENTS_PER_MESSAGE, PAYLOAD_ATTACHMENT, check_attachment_list,
 };
-pub use body::{BodyError, GuestBody, MessageBody, check_content_type, is_text_content_type};
+pub use body::{
+    BodyError, GuestBody, MessageBody, OCTET_STREAM, check_content_type, check_parts,
+    is_text_content_type,
+};
 pub use shape::{
     EnvelopeHeader, EnvelopeShape, HeaderShape, ShapedEnvelope, TextShape, serialize_text_shape,
     write_attachment_metadata, write_attachment_refs,
@@ -351,133 +354,79 @@ pub fn is_local_channel(address: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// WebhookEnvelope
+// Ingress transport metadata
 // ---------------------------------------------------------------------------
 
-/// Transport-typed envelope for webhook ingress messages: the default
-/// (wrapped) ingress shape.
-///
-/// Stored as the `body` JSON of a `messaging_messages` row with
-/// `envelope_type = 'webhook'`. The `body` field carries the raw request
-/// body as opaque bytes-as-UTF-8-string; the bus never parses it. A channel
-/// tuned `non_text` takes the raw shape instead: the request body is the
-/// message body and [`WebhookTransport`] the metadata.
-///
-/// Credential-bearing header values are masked to `"[redacted]"` at
-/// envelope construction time (after signature verification) so the
-/// LLM-visible JSON never carries live secrets.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WebhookEnvelope {
-    /// HTTP request headers as ordered key-value pairs (header names lowercased).
-    /// Credential-bearing header values are replaced with `"[redacted]"`.
-    pub headers: Vec<(String, String)>,
-    /// Identifier from the `VerifiedRequest` — not secret; kept verbatim.
-    pub key_id: String,
-    /// Client IP address rendered to string.
-    pub client_ip: String,
-    /// Timestamp when the request was received at the HTTP handler.
-    pub received_at: DateTime<Utc>,
-    /// Raw request body, opaque UTF-8 string; the bus never parses this.
-    pub body: String,
-    /// The originating webhook endpoint slug (`webhook:<slug>` identity).
-    pub endpoint_slug: String,
-}
-
-// ---------------------------------------------------------------------------
-// MqttEnvelope
-// ---------------------------------------------------------------------------
-
-/// Inner `payload` body for an inbound MQTT message stored in an
-/// [`MqttEnvelope`].
-///
-/// `#[serde(untagged)]` because the wire format carries no `type`/`kind`
-/// discriminant — the body serializes as the inner struct's fields directly
-/// (matching the existing MQTT payload shape): a `Text { text }` form or a
-/// `Binary { binary_placeholder, content_type }` placeholder form.
-///
-/// Binary payloads are represented as a placeholder only:
-/// `{ binary_placeholder: true, content_type }`. The wrapper does **not**
-/// carry the raw bytes. A channel tuned `non_text` takes the raw shape, whose
-/// body is the payload bytes and whose metadata is [`MqttTransport`].
-///
-/// `content_type` in the `Binary` variant has no
-/// `#[serde(skip_serializing_if)]`: the key is always emitted (as `null` when
-/// absent), matching the borrowed view's wire shape. Fields are declared
-/// alphabetically (`binary_placeholder`, `content_type`) so untagged
-/// serialization is byte-compatible with the `serde_json::Map` (sorted-key)
-/// output of the borrowed view.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
-pub enum MqttPayloadBody {
-    Text {
-        text: String,
-    },
-    Binary {
-        // alphabetical: binary_placeholder, content_type
-        binary_placeholder: bool,
-        content_type: Option<String>,
-    },
-}
-
-impl MqttPayloadBody {
-    /// The payload's text, or `None` for a binary payload.
-    ///
-    /// In the wrapped shape a binary payload is a placeholder: its bytes were
-    /// not kept, so there is nothing to read. A channel tuned `non_text` takes
-    /// the raw shape instead, where the payload itself is the message body.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Text { text } => Some(text),
-            Self::Binary { .. } => None,
-        }
-    }
-}
-
-/// Transport-typed envelope for MQTT ingress messages: the default (wrapped)
-/// ingress shape. A channel tuned `non_text` takes the raw shape instead: the
-/// payload is the message body and [`MqttTransport`] the metadata.
-///
-/// Stored as the `body` JSON of a `messaging_messages` row with
-/// `envelope_type = 'mqtt'`. This is the owned host↔guest contract; the
-/// binary-crate router constructs it from the inbound `InboundPayload`.
-///
-/// The struct is additive JSON: adding fields later leaves older stored rows
-/// valid (they simply lack the field). Deferred fields (MQTT retain flag,
-/// MQTT v5 user properties) are TODO candidates, not in v1.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MqttEnvelope {
-    /// The declared client this arrived on — provenance and the ACL boundary.
-    /// The `<client>` segment of the channel address `mqtt:<client>:<topic>`.
-    pub client_slug: String,
-    /// The **actual** published topic, not the subscribed filter.
-    pub topic: String,
-    /// Text vs. binary-placeholder payload. The wrapper never carries raw bytes.
-    pub payload: MqttPayloadBody,
-    /// Host receive timestamp.
-    pub received_at: DateTime<Utc>,
-    /// Delivery QoS of the inbound PUBLISH (the QoS at which the broker
-    /// actually delivered this message — may differ from the QoS the bridge
-    /// requested at subscribe time).
-    pub qos: u8,
-}
-
-/// The MQTT metadata of a message whose body is the broker payload itself:
-/// the fields of [`MqttEnvelope`] less `payload`, with the same meanings.
+/// The MQTT metadata of an inbound message, whose body is the broker payload
+/// itself (or whose one `payload` attachment is, when the payload is too large
+/// for a body).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MqttTransport {
     /// The declared client this arrived on.
     pub client_slug: String,
     /// The **actual** published topic, not the subscribed filter.
     pub topic: String,
-    /// Delivery QoS of the inbound PUBLISH.
+    /// Delivery QoS of the inbound PUBLISH (the QoS at which the broker
+    /// delivered it, which may differ from the QoS Brenn subscribed with).
     pub qos: u8,
     /// Host receive timestamp.
     pub received_at: DateTime<Utc>,
+    /// The PUBLISH's RETAIN flag as received. Brenn subscribes with Retain As
+    /// Published off, so it is set on a retained message the broker sent
+    /// because of a SUBSCRIBE and clear on every message it forwarded live.
+    pub retained: bool,
+    /// MQTT 5 Response Topic, as the publisher sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_topic: Option<String>,
+    /// MQTT 5 Correlation Data, standard padded base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_data_base64: Option<String>,
+    /// MQTT 5 User Properties, in packet order; a name may repeat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_properties: Vec<(String, String)>,
 }
 
-/// The webhook metadata of a message whose body is the request body itself:
-/// the fields of [`WebhookEnvelope`] less `body`, with the same meanings.
-/// Credential-bearing header values are `"[redacted]"`, as there.
+/// The members of an [`MqttTransport`] the publisher supplied beside the
+/// payload, serialized exactly as they are stored on the transport.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MqttPublisherProperties<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_topic: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correlation_data_base64: &'a Option<String>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    user_properties: &'a [(String, String)],
+}
+
+impl MqttPublisherProperties<'_> {
+    /// The bytes these members take in the stored transport and in every
+    /// rendering of it: their JSON, framing and escapes included.
+    pub fn stored_bytes(&self) -> usize {
+        serde_json::to_vec(self)
+            .expect("serializing strings and string pairs cannot fail")
+            .len()
+    }
+}
+
+impl MqttTransport {
+    /// The Response Topic, Correlation Data and user properties: what the
+    /// publisher supplied beside the payload. A retained message the broker
+    /// replays carries them as stored with it, so two messages of equal
+    /// payload hold the same value only when these are equal too.
+    pub fn publisher_properties(&self) -> MqttPublisherProperties<'_> {
+        MqttPublisherProperties {
+            response_topic: &self.response_topic,
+            correlation_data_base64: &self.correlation_data_base64,
+            user_properties: &self.user_properties,
+        }
+    }
+}
+
+/// The webhook metadata of an inbound message, whose body is the request body
+/// itself (or whose one `payload` attachment is, when the body is too large for
+/// a message body). Credential-bearing header values are masked to
+/// `"[redacted]"` after signature verification, so no consumer sees a live
+/// secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WebhookTransport {
     /// HTTP request headers as ordered key-value pairs (names lowercased).
@@ -847,8 +796,7 @@ pub struct MessageEnvelope {
     /// The metadata of the transport the message came in on, or of the
     /// transport it is bound for, on a message whose body is the payload
     /// itself: one a transport adaptor published, or one admitted for an MQTT
-    /// broker. `None` on every other message, including the wrapper-shaped
-    /// ingress messages, whose metadata is inside the body. Serialized under
+    /// broker. `None` on every other message. Serialized under
     /// the header key `transport`, after `envelope_type`, and omitted when
     /// absent.
     pub transport: Option<TransportMeta>,
@@ -899,19 +847,6 @@ mod tests {
 
     // ── Epoch-millisecond times ───────────────────────────────────────────
 
-    #[test]
-    fn mqtt_payload_body_text_reads_text_and_not_the_placeholder() {
-        let text = MqttPayloadBody::Text {
-            text: "21.5".to_string(),
-        };
-        assert_eq!(text.text(), Some("21.5"));
-        let binary = MqttPayloadBody::Binary {
-            binary_placeholder: true,
-            content_type: Some("image/jpeg".to_string()),
-        };
-        assert_eq!(binary.text(), None);
-    }
-
     /// Both variants' wire form, pinned literally: the header key's value is
     /// an external contract read by out-of-tree components.
     #[test]
@@ -922,6 +857,23 @@ mod tests {
             topic: "cam/front".to_string(),
             qos: 1,
             received_at: at,
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
+        });
+        let mqtt_full = TransportMeta::Mqtt(MqttTransport {
+            client_slug: "broker".to_string(),
+            topic: "cam/front".to_string(),
+            qos: 0,
+            received_at: at,
+            retained: true,
+            response_topic: Some("cam/front/reply".to_string()),
+            correlation_data_base64: Some("AAE=".to_string()),
+            user_properties: vec![
+                ("k".to_string(), "a".to_string()),
+                ("k".to_string(), "b".to_string()),
+            ],
         });
         let webhook = TransportMeta::Webhook(WebhookTransport {
             headers: vec![
@@ -939,7 +891,17 @@ mod tests {
                 &mqtt,
                 concat!(
                     r#"{"mqtt":{"client_slug":"broker","topic":"cam/front","qos":1,"#,
-                    r#""received_at":"2023-11-14T22:13:20Z"}}"#
+                    r#""received_at":"2023-11-14T22:13:20Z","retained":false}}"#
+                ),
+                ChannelScheme::Mqtt,
+            ),
+            (
+                &mqtt_full,
+                concat!(
+                    r#"{"mqtt":{"client_slug":"broker","topic":"cam/front","qos":0,"#,
+                    r#""received_at":"2023-11-14T22:13:20Z","retained":true,"#,
+                    r#""response_topic":"cam/front/reply","correlation_data_base64":"AAE=","#,
+                    r#""user_properties":[["k","a"],["k","b"]]}}"#
                 ),
                 ChannelScheme::Mqtt,
             ),
@@ -956,6 +918,81 @@ mod tests {
             assert_eq!(serde_json::to_string(meta).unwrap(), wire);
             assert_eq!(&serde_json::from_str::<TransportMeta>(wire).unwrap(), meta);
             assert_eq!(meta.scheme(), scheme);
+        }
+    }
+
+    /// `retained` is a recorded fact with no default: an `mqtt` transport
+    /// without it does not decode.
+    #[test]
+    fn an_mqtt_transport_without_retained_does_not_decode() {
+        let wire = concat!(
+            r#"{"mqtt":{"client_slug":"broker","topic":"cam/front","qos":1,"#,
+            r#""received_at":"2023-11-14T22:13:20Z"}}"#
+        );
+        let err = serde_json::from_str::<TransportMeta>(wire).unwrap_err();
+        assert!(err.to_string().contains("retained"), "{err}");
+    }
+
+    fn mqtt_transport_with(
+        response_topic: Option<&str>,
+        correlation_data_base64: Option<&str>,
+        user_properties: &[(&str, &str)],
+    ) -> MqttTransport {
+        MqttTransport {
+            client_slug: "broker".to_string(),
+            topic: "cam/front".to_string(),
+            qos: 1,
+            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+            retained: false,
+            response_topic: response_topic.map(str::to_string),
+            correlation_data_base64: correlation_data_base64.map(str::to_string),
+            user_properties: user_properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    /// The publisher's properties are measured as the JSON they are stored
+    /// as: an empty user property still costs its framing, and an escaped
+    /// character its escape.
+    #[test]
+    fn publisher_properties_measure_their_stored_json() {
+        let none = mqtt_transport_with(None, None, &[]);
+        assert_eq!(none.publisher_properties().stored_bytes(), "{}".len());
+        let full = mqtt_transport_with(Some("r"), Some("Yw=="), &[("k", "v")]);
+        let json = r#"{"response_topic":"r","correlation_data_base64":"Yw==","user_properties":[["k","v"]]}"#;
+        assert_eq!(full.publisher_properties().stored_bytes(), json.len());
+        let empty_pairs = mqtt_transport_with(None, None, &[("", ""), ("", "")]);
+        assert_eq!(
+            empty_pairs.publisher_properties().stored_bytes(),
+            r#"{"user_properties":[["",""],["",""]]}"#.len()
+        );
+        let escaped = mqtt_transport_with(Some("\u{1}"), None, &[]);
+        assert_eq!(
+            escaped.publisher_properties().stored_bytes(),
+            r#"{"response_topic":"\u0001"}"#.len()
+        );
+    }
+
+    /// Two transports hold the same publisher properties only when all three
+    /// members are equal, user property order included; the members a
+    /// replay legitimately changes are not among them.
+    #[test]
+    fn publisher_properties_compare_the_three_members() {
+        let base = mqtt_transport_with(Some("r"), Some("Yw=="), &[("a", "1"), ("b", "2")]);
+        let mut replay = base.clone();
+        replay.retained = true;
+        replay.qos = 0;
+        replay.received_at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        assert_eq!(base.publisher_properties(), replay.publisher_properties());
+        for other in [
+            mqtt_transport_with(Some("s"), Some("Yw=="), &[("a", "1"), ("b", "2")]),
+            mqtt_transport_with(Some("r"), None, &[("a", "1"), ("b", "2")]),
+            mqtt_transport_with(Some("r"), Some("Yw=="), &[("b", "2"), ("a", "1")]),
+            mqtt_transport_with(Some("r"), Some("Yw=="), &[("a", "1")]),
+        ] {
+            assert_ne!(base.publisher_properties(), other.publisher_properties());
         }
     }
 
@@ -1019,34 +1056,6 @@ mod tests {
         );
         let err = serde_json::from_str::<TransportMeta>(wire).unwrap_err();
         assert!(err.to_string().contains("expires"), "{err}");
-    }
-
-    /// The wrapped webhook shape, headers included: order kept, a repeated name
-    /// kept twice, a masked value as the literal `"[redacted]"`.
-    #[test]
-    fn webhook_envelope_wire_form_with_headers_is_pinned() {
-        let envelope = WebhookEnvelope {
-            headers: vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("x-sig".to_string(), "[redacted]".to_string()),
-                ("x-tag".to_string(), "a".to_string()),
-                ("x-tag".to_string(), "b".to_string()),
-            ],
-            key_id: "k1".to_string(),
-            client_ip: "192.0.2.7".to_string(),
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            body: r#"{"kind":"ping"}"#.to_string(),
-            endpoint_slug: "scanner".to_string(),
-        };
-        let wire = concat!(
-            r#"{"headers":[["content-type","application/json"],["x-sig","[redacted]"],"#,
-            r#"["x-tag","a"],["x-tag","b"]],"key_id":"k1","client_ip":"192.0.2.7","#,
-            r#""received_at":"2023-11-14T22:13:20Z","body":"{\"kind\":\"ping\"}","#,
-            r#""endpoint_slug":"scanner"}"#
-        );
-        assert_eq!(serde_json::to_string(&envelope).unwrap(), wire);
-        let back: WebhookEnvelope = serde_json::from_str(wire).unwrap();
-        assert_eq!(serde_json::to_string(&back).unwrap(), wire);
     }
 
     #[test]
@@ -1448,106 +1457,6 @@ mod tests {
         // And the absent key decodes back to None without a `default` attribute.
         let env2: MessageEnvelope = serde_json::from_value(v).unwrap();
         assert_eq!(env2.impetus, None);
-    }
-
-    // ── WebhookEnvelope serde ─────────────────────────────────────────────
-
-    #[test]
-    fn webhook_envelope_serde_roundtrip() {
-        let env = WebhookEnvelope {
-            headers: vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("authorization".to_string(), "[redacted]".to_string()),
-            ],
-            key_id: "key-abc".to_string(),
-            client_ip: "1.2.3.4".to_string(),
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            body: r#"{"foo":"bar"}"#.to_string(),
-            endpoint_slug: "my-hook".to_string(),
-        };
-        let s = serde_json::to_string(&env).unwrap();
-        let env2: WebhookEnvelope = serde_json::from_str(&s).unwrap();
-        assert_eq!(env.key_id, env2.key_id);
-        assert_eq!(env.client_ip, env2.client_ip);
-        assert_eq!(env.body, env2.body);
-        assert_eq!(env.endpoint_slug, env2.endpoint_slug);
-        assert_eq!(env.headers, env2.headers);
-    }
-
-    // ── MqttEnvelope serde ────────────────────────────────────────────────
-
-    #[test]
-    fn mqtt_envelope_text_serde_roundtrip() {
-        let env = MqttEnvelope {
-            client_slug: "homeassistant".to_string(),
-            topic: "home/kitchen/state".to_string(),
-            payload: MqttPayloadBody::Text {
-                text: "22.5".to_string(),
-            },
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            qos: 1,
-        };
-        let s = serde_json::to_string(&env).unwrap();
-        let env2: MqttEnvelope = serde_json::from_str(&s).unwrap();
-        assert_eq!(env, env2);
-    }
-
-    #[test]
-    fn mqtt_envelope_binary_placeholder_serde_roundtrip() {
-        let env = MqttEnvelope {
-            client_slug: "homeassistant".to_string(),
-            topic: "home/camera/frame".to_string(),
-            payload: MqttPayloadBody::Binary {
-                binary_placeholder: true,
-                content_type: Some("image/jpeg".to_string()),
-            },
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            qos: 0,
-        };
-        let s = serde_json::to_string(&env).unwrap();
-        let env2: MqttEnvelope = serde_json::from_str(&s).unwrap();
-        assert_eq!(env, env2);
-
-        // Binary placeholder with absent content_type round-trips too, and the
-        // key is emitted as `null` (not omitted) — matches the borrowed view's
-        // wire shape.
-        let env_nct = MqttEnvelope {
-            payload: MqttPayloadBody::Binary {
-                binary_placeholder: true,
-                content_type: None,
-            },
-            ..env.clone()
-        };
-        let s_nct = serde_json::to_string(&env_nct).unwrap();
-        assert!(
-            s_nct.contains(r#""content_type":null"#),
-            "content_type must serialize as null, not omitted: {s_nct}"
-        );
-        let env_nct2: MqttEnvelope = serde_json::from_str(&s_nct).unwrap();
-        assert_eq!(env_nct, env_nct2);
-    }
-
-    /// Golden-JSON fixture pinning the on-wire shape (parallel to the webhook
-    /// envelope's wire contract). Untagged payload serializes its inner fields
-    /// directly with no wrapper.
-    #[test]
-    fn mqtt_envelope_golden_wire_shape() {
-        let env = MqttEnvelope {
-            client_slug: "homeassistant".to_string(),
-            topic: "home/kitchen/state".to_string(),
-            payload: MqttPayloadBody::Text {
-                text: "22.5".to_string(),
-            },
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            qos: 1,
-        };
-        let v = serde_json::to_value(&env).unwrap();
-        assert_eq!(v["client_slug"], json!("homeassistant"));
-        assert_eq!(v["topic"], json!("home/kitchen/state"));
-        // Untagged Text variant: `payload` is `{ "text": ... }`, no discriminant.
-        assert_eq!(v["payload"], json!({ "text": "22.5" }));
-        assert_eq!(v["received_at"], json!("2023-11-14T22:13:20Z"));
-        assert_eq!(v["qos"], json!(1));
     }
 
     #[test]

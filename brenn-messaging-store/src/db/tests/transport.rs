@@ -22,6 +22,10 @@ fn mqtt_meta() -> TransportMeta {
         topic: "cam/front".to_string(),
         qos: 1,
         received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+        retained: false,
+        response_topic: None,
+        correlation_data_base64: None,
+        user_properties: Vec::new(),
     })
 }
 
@@ -309,34 +313,37 @@ fn mqtt_meta_on(topic: &str) -> TransportMeta {
         topic: topic.to_string(),
         qos: 1,
         received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+        retained: false,
+        response_topic: None,
+        correlation_data_base64: None,
+        user_properties: Vec::new(),
     })
 }
 
-fn wrapper_on(topic: &str, text: &str) -> MessageBody {
-    MessageBody::text(
-        serde_json::to_string(&brenn_lib::messaging::MqttEnvelope {
-            client_slug: "broker".to_string(),
-            topic: topic.to_string(),
-            payload: brenn_lib::messaging::MqttPayloadBody::Text {
-                text: text.to_string(),
-            },
-            received_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-            qos: 1,
-        })
-        .unwrap(),
+/// One row on `ch` carrying `body` with `mqtt` transport metadata for `topic`.
+fn insert_on(conn: &Connection, ch: Uuid, topic: &str, body: &MessageBody) -> Uuid {
+    insert(
+        conn,
+        ch,
+        ChannelScheme::Mqtt,
+        body,
+        None,
+        Some(&mqtt_meta_on(topic)),
     )
+    .uuid
 }
 
 fn newest_for(conn: &Connection, ch: Uuid, depth: Depth, topic: &str) -> Option<Uuid> {
     newest_retained_for_mqtt_topic(conn, ch, depth, topic).map(|e| e.message_id)
 }
 
-/// A raw row is found by the topic in its transport metadata, a wrapped row by
-/// the topic in its body; the newest of several for one topic is returned, and
-/// rows for other topics, a text row that is not JSON, and JSON without a
-/// topic match nothing.
+/// A row is found by the topic in its transport metadata, text body or
+/// non-text; the newest of several for one topic is returned. Rows for other
+/// topics, rows with no transport, and a text row whose body is JSON naming the
+/// topic while its transport names another match nothing: the lookup reads no
+/// body.
 #[test]
-fn the_newest_row_for_a_topic_is_found_in_either_shape() {
+fn the_newest_row_for_a_topic_is_found_by_its_transport() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     let ch = channel(&conn, "mqtt:broker:cam/#", ChannelScheme::Mqtt);
@@ -355,21 +362,29 @@ fn the_newest_row_for_a_topic_is_found_in_either_shape() {
     assert_eq!(found.body, binary(NOT_UTF8));
     assert_eq!(found.transport, Some(raw_meta));
 
-    let wrapped = insert(&conn, ch, mqtt, &wrapper_on("cam/front", "on"), None, None);
-    assert_eq!(
-        newest_for(&conn, ch, unbounded, "cam/front"),
-        Some(wrapped.uuid)
-    );
+    let text = insert_on(&conn, ch, "cam/front", &MessageBody::text("on"));
+    assert_eq!(newest_for(&conn, ch, unbounded, "cam/front"), Some(text));
 
-    insert(&conn, ch, mqtt, &wrapper_on("cam/back", "x"), None, None);
-    let other_meta = mqtt_meta_on("cam/side");
-    insert(&conn, ch, mqtt, &binary(NOT_UTF8), None, Some(&other_meta));
-    insert(&conn, ch, mqtt, &MessageBody::text("cam/front"), None, None);
-    insert(&conn, ch, mqtt, &MessageBody::text("{\"a\":1}"), None, None);
+    insert_on(&conn, ch, "cam/back", &MessageBody::text("x"));
+    insert_on(&conn, ch, "cam/side", &binary(NOT_UTF8));
+    insert_on(
+        &conn,
+        ch,
+        "cam/side",
+        &MessageBody::text("{\"topic\":\"cam/front\"}"),
+    );
+    insert(
+        &conn,
+        ch,
+        mqtt,
+        &MessageBody::text("{\"topic\":\"cam/front\"}"),
+        None,
+        None,
+    );
     assert_eq!(
         newest_for(&conn, ch, unbounded, "cam/front"),
-        Some(wrapped.uuid),
-        "newer rows for other topics or for none do not hide it"
+        Some(text),
+        "newer rows for other topics or for none do not hide it, whatever their body"
     );
     assert_eq!(newest_for(&conn, ch, unbounded, "cam/nowhere"), None);
 }
@@ -381,14 +396,7 @@ fn the_newest_row_for_a_topic_is_read_on_its_channel_only() {
     let conn = db.blocking_lock();
     let ch = channel(&conn, "mqtt:broker:cam/#", ChannelScheme::Mqtt);
     let other = channel(&conn, "mqtt:broker:cam/+", ChannelScheme::Mqtt);
-    insert(
-        &conn,
-        other,
-        ChannelScheme::Mqtt,
-        &wrapper_on("cam/front", "on"),
-        None,
-        None,
-    );
+    insert_on(&conn, other, "cam/front", &MessageBody::text("on"));
     assert_eq!(newest_for(&conn, ch, Depth::Unbounded, "cam/front"), None);
 }
 
@@ -399,13 +407,12 @@ fn a_row_past_the_depth_is_not_found() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     let ch = channel(&conn, "mqtt:broker:cam/#", ChannelScheme::Mqtt);
-    let mqtt = ChannelScheme::Mqtt;
-    let front = insert(&conn, ch, mqtt, &wrapper_on("cam/front", "on"), None, None);
-    insert(&conn, ch, mqtt, &wrapper_on("cam/back", "x"), None, None);
+    let front = insert_on(&conn, ch, "cam/front", &MessageBody::text("on"));
+    insert_on(&conn, ch, "cam/back", &MessageBody::text("x"));
 
     assert_eq!(
         newest_for(&conn, ch, Depth::Bounded(2), "cam/front"),
-        Some(front.uuid)
+        Some(front)
     );
     assert_eq!(newest_for(&conn, ch, Depth::Bounded(1), "cam/front"), None);
 }
@@ -417,11 +424,10 @@ fn a_row_past_the_scan_bound_is_not_found() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     let ch = channel(&conn, "mqtt:broker:cam/#", ChannelScheme::Mqtt);
-    let mqtt = ChannelScheme::Mqtt;
-    let front = insert(&conn, ch, mqtt, &wrapper_on("cam/front", "on"), None, None);
-    let filler = wrapper_on("cam/back", "x");
+    let front = insert_on(&conn, ch, "cam/front", &MessageBody::text("on"));
+    let filler = MessageBody::text("x");
     for _ in 1..RETAINED_REPLAY_SCAN_ROWS {
-        insert(&conn, ch, mqtt, &filler, None, None);
+        insert_on(&conn, ch, "cam/back", &filler);
     }
     for depth in [
         Depth::Unbounded,
@@ -429,12 +435,12 @@ fn a_row_past_the_scan_bound_is_not_found() {
     ] {
         assert_eq!(
             newest_for(&conn, ch, depth, "cam/front"),
-            Some(front.uuid),
+            Some(front),
             "the bound's last row"
         );
     }
 
-    insert(&conn, ch, mqtt, &filler, None, None);
+    insert_on(&conn, ch, "cam/back", &filler);
     for depth in [
         Depth::Unbounded,
         Depth::Bounded(RETAINED_REPLAY_SCAN_ROWS + 5),

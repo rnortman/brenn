@@ -753,8 +753,8 @@ mod tests {
             _headers: axum::http::HeaderMap,
             _client_ip: std::net::IpAddr,
             _received_at: std::time::SystemTime,
-            _body: brenn_webhook::signature::VerifiedBody,
-        ) -> Result<(), String> {
+            _body: bytes::Bytes,
+        ) -> Result<(), brenn_webhook::service::DeliveryFailure> {
             Ok(())
         }
     }

@@ -91,6 +91,8 @@ pub use sender_check::assert_senders_structured;
 mod schema;
 pub use schema::run_messaging_migrations;
 
+mod pre_upgrade_ingress;
+
 mod store_identity;
 pub use store_identity::{
     StoreIdentity, bump_incarnation, ensure_store_identity, read_store_identity,

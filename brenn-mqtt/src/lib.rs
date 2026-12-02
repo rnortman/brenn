@@ -14,7 +14,7 @@
 //!
 //! # Module layout
 //!
-//! - `payload`    — `InboundPayload` / `OutboundPayload`; `classify_inbound` / `decode_outbound`.
+//! - `payload`    — `InboundPublish` / `OutboundPayload`; `decode_outbound`.
 //! - `state`      — `MqttClientHandle`, `SupervisorState`, `IngressSubscription`.
 //! - `service`    — `MqttService`, `MqttEventRouter` trait.
 //! - `reader`     — the per-client egress reader (`start_egress_reader`) and the
@@ -38,9 +38,7 @@ pub mod test_support;
 pub use connection::{
     ArrivingFilters, UnspawnedSession, register_and_spawn, register_client, union_subscriptions,
 };
-pub use payload::{
-    InboundClass, InboundPayload, OutboundArg, OutboundPayload, classify_inbound, decode_outbound,
-};
+pub use payload::{InboundPublish, OutboundArg, OutboundPayload, decode_outbound};
 pub use reader::{
     Advanced, EgressBus, EgressItem, EgressKey, EgressMessage, EgressMeta, EgressReport,
     UnknownCause, start_egress_reader,

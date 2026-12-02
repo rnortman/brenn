@@ -967,9 +967,9 @@ pub fn text_only_channels_holding_non_text<'a>(
         .map(|entry| {
             let remedy = match messaging::config::SystemChannelFamily::of(&entry.address) {
                 // The system mints the address, so it can be neither declared
-                // nor renamed; its tuning block is what states `non_text`.
+                // nor renamed, and its family fixes whether it is text-only.
                 Some(_) => {
-                    "state `non_text = true` in the channel's tuning block, or delete the \
+                    "a system-minted channel of this family is always text-only — delete the \
                      channel's stored messages"
                 }
                 None => "declare it `non_text = true`, or give it a new address",

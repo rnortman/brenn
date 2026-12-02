@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use brenn_lib::messaging::ChannelScheme;
 use brenn_lib::messaging::config::ResolvedWasmConsumer;
 use brenn_lib::wasm_package::Verified;
 use brenn_messaging::Messenger;
@@ -114,14 +115,13 @@ pub(crate) fn lower_consumer_load_parts(
     );
     // `brenn-wasm` never sees a brenn-lib type; this closure bridges the two.
     let policy = consumer.policy.clone();
-    let output_acl: brenn_wasm::OutputAclFn = std::sync::Arc::new(move |addr: &str| {
-        match brenn_lib::messaging::ChannelScheme::split(addr) {
+    let output_acl: brenn_wasm::OutputAclFn =
+        std::sync::Arc::new(move |addr: &str| match ChannelScheme::split(addr) {
             Some((scheme, name)) => {
                 brenn_lib::messaging::gates::publish_acl_allows(&policy, scheme, name)
             }
             None => false,
-        }
-    });
+        });
 
     ConsumerLoadParts {
         output_ports,
@@ -201,7 +201,8 @@ pub(crate) fn assert_store_parent_exists(slug: &str, store_path: &std::path::Pat
 }
 
 /// Refuse a component whose contract carries only text when any port it binds,
-/// input or output, is on a channel declared `non_text`.
+/// input or output, is on a channel that may carry non-text bodies: one
+/// declared `non_text`, or an `mqtt:` or `webhook:` channel, which always may.
 ///
 /// Output ports count as well as inputs: a component reads its own parked
 /// messages back through its deferred view, so a 0.1.0 build bound to an output
@@ -234,11 +235,18 @@ pub(crate) fn assert_contract_carries_bound_channels(
     if let Some((direction, port, channel, _)) =
         inputs.chain(outputs).find(|(_, _, _, non_text)| *non_text)
     {
+        let why = if matches!(
+            ChannelScheme::of(channel),
+            Some(ChannelScheme::Mqtt | ChannelScheme::Webhook)
+        ) {
+            "a channel that carries its transport's payload, text or not, as the body"
+        } else {
+            "a channel declared `non_text`"
+        };
         panic!(
-            "consumer {:?}: its {direction} port {port:?} is bound to {channel}, a channel \
-             declared `non_text`, and the component is built against {}, which carries only \
-             text — bind the port to a text-only channel, or load a build of the component \
-             against {}",
+            "consumer {:?}: its {direction} port {port:?} is bound to {channel}, {why}, and the \
+             component is built against {}, which carries only text — bind the port to a \
+             text-only channel, or load a build of the component against {}",
             consumer.slug,
             brenn_wasm::ProcessorContract::V0_1,
             brenn_wasm::ProcessorContract::V0_2,
@@ -1267,6 +1275,19 @@ mod tests {
             &bound_consumer(false, true),
             brenn_wasm::ProcessorContract::V0_1,
         );
+    }
+
+    /// An ingress input carries non-text bodies whatever the endpoint's type,
+    /// so a string-contract component loses it, with the ingress reason.
+    #[test]
+    #[should_panic(
+        expected = "its input port \"frames\" is bound to webhook:scanner, a channel that \
+                               carries its transport's payload, text or not, as the body"
+    )]
+    fn a_string_contract_component_reading_a_webhook_channel_panics() {
+        let mut consumer = bound_consumer(true, false);
+        consumer.inputs[0].sub.channel_address = "webhook:scanner".to_string();
+        assert_contract_carries_bound_channels(&consumer, brenn_wasm::ProcessorContract::V0_1);
     }
 
     #[test]

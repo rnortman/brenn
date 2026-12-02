@@ -10,11 +10,10 @@
 //! 1. Build the transport metadata from the threaded HTTP metadata, masking
 //!    credential-bearing header values using `SignatureScheme::credential_header_names`.
 //! 2. Resolve the `webhook:<slug>` channel from the `MessagingDirectory`.
-//! 3. Check the verified body against that entry — its shape, and for the raw
-//!    shape the body cap and the endpoint's content type — and build either the
-//!    `WebhookEnvelope` (wrapped) or the typed body with `TransportMeta` (raw).
-//! 4. Call `Messenger::publish_transport_ingress` — durably enqueues + dispatches
-//!    to channel subscribers via the standard bus publish path.
+//! 3. Classify the verified body under the endpoint's content type: a message
+//!    body, or a blob when it is over the body cap.
+//! 4. Call `Messenger::publish_transport_ingress` — durably enqueues +
+//!    dispatches to channel subscribers via the standard bus publish path.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -22,14 +21,13 @@ use std::time::SystemTime;
 
 use axum::http::HeaderMap;
 use brenn_lib::messaging::{
-    ChannelEntry, MessageBody, SubscriberEntryKind, TransportMeta, WEBHOOK_ADDRESS_PREFIX,
-    WebhookEnvelope, WebhookTransport,
+    SubscriberEntryKind, TransportMeta, WEBHOOK_ADDRESS_PREFIX, WebhookTransport,
 };
 use brenn_lib::webhook::config::{ResolvedWebhookEndpoint, WebhookOwner};
 use brenn_lib::webhook::scheme::SignatureScheme;
-use brenn_messaging::IngressMessage;
-use brenn_webhook::service::WebhookEventRouter;
-use brenn_webhook::signature::VerifiedBody;
+use brenn_messaging::{BlobRefusal, IngressAppend, IngressOutcome};
+use brenn_webhook::service::{DeliveryFailure, WebhookEventRouter};
+use bytes::Bytes;
 use tokio::sync::OnceCell;
 
 use crate::state::AppState;
@@ -67,7 +65,7 @@ impl WebhookEventRouterImpl {
     }
 }
 
-/// Build the transport metadata both ingress shapes carry, applying
+/// Build the transport metadata a webhook message carries, applying
 /// scheme-driven credential-header masking.
 ///
 /// All headers from the `HeaderMap` are captured as ordered `(name, value)`
@@ -147,86 +145,30 @@ fn build_webhook_transport(
     }
 }
 
-/// The wrapped shape: the transport metadata with the body inside it.
-fn wrap(transport: WebhookTransport, body: String) -> WebhookEnvelope {
-    let WebhookTransport {
-        headers,
-        key_id,
-        client_ip,
-        received_at,
-        endpoint_slug,
-    } = transport;
-    WebhookEnvelope {
-        headers,
-        key_id,
-        client_ip,
-        received_at,
-        body,
-        endpoint_slug,
-    }
-}
-
-/// Check the verified body against the channel entry it is about to be
-/// published on, and build what is published.
-///
-/// The endpoint the request was verified under and the entry resolved now may
-/// be of different plans while a reload commits: the endpoint table is swapped
-/// after the channel entries. Each disagreement is an `Err` naming the two
-/// values, which the handler answers 500; nothing is stored.
-fn ingress_message(
-    endpoint: &ResolvedWebhookEndpoint,
-    channel: &ChannelEntry,
-    body: VerifiedBody,
-    transport: WebhookTransport,
-    max_body_bytes: usize,
-) -> Result<IngressMessage, String> {
-    let endpoint_slug = endpoint.slug.as_str();
-    let channel_address = channel.address.as_str();
-    let channel_raw = channel.resolved_channel.non_text;
-    match body {
-        VerifiedBody::Wrapped(text) => {
-            if channel_raw {
-                return Err(format!(
-                    "webhook_router: endpoint '{endpoint_slug}' verified the request for the \
-                     wrapped shape but channel '{channel_address}' is now `non_text` (raw); \
-                     returning 500 to caller"
-                ));
-            }
-            let envelope_json = serde_json::to_string(&wrap(transport, text))
-                .expect("WebhookEnvelope serialization is infallible");
-            Ok(IngressMessage::Wrapped(envelope_json))
+/// The failure a refused payload blob is answered with: 503 for a spent
+/// budget, which a later retry may pass, and 500 otherwise. Logged here.
+fn blob_refusal_failure(
+    endpoint_slug: &str,
+    channel_address: &str,
+    size: usize,
+    refusal: &BlobRefusal,
+) -> DeliveryFailure {
+    let msg = format!(
+        "webhook_router: the blob store refused endpoint '{endpoint_slug}''s {size}-byte body \
+         for channel '{channel_address}' ({refusal}); nothing stored"
+    );
+    match refusal {
+        BlobRefusal::BudgetExhausted { .. } => {
+            tracing::warn!(endpoint = endpoint_slug, "{msg}");
+            DeliveryFailure::Unavailable(msg)
         }
-        VerifiedBody::Raw(bytes) => {
-            if !channel_raw {
-                return Err(format!(
-                    "webhook_router: endpoint '{endpoint_slug}' verified the request for the \
-                     raw shape but channel '{channel_address}' is now text-only (wrapped); \
-                     returning 500 to caller"
-                ));
-            }
-            if bytes.len() > max_body_bytes {
-                return Err(format!(
-                    "webhook_router: endpoint '{endpoint_slug}' admitted a {}-byte body under \
-                     transport_ceiling_bytes = {}, over messaging.max_body_bytes = \
-                     {max_body_bytes} for raw channel '{channel_address}'; returning 500 to \
-                     caller",
-                    bytes.len(),
-                    endpoint.transport_ceiling_bytes,
-                ));
-            }
-            let body =
-                MessageBody::from_parts(Some(&endpoint.content_type), &bytes).map_err(|error| {
-                    format!(
-                        "webhook_router: endpoint '{endpoint_slug}' content_type {:?} cannot \
-                         type this body for raw channel '{channel_address}' ({error}); \
-                         returning 500 to caller",
-                        endpoint.content_type,
-                    )
-                })?;
-            Ok(IngressMessage::Raw {
-                body,
-                transport: TransportMeta::Webhook(transport),
-            })
+        BlobRefusal::TooLarge { .. } => {
+            tracing::warn!(endpoint = endpoint_slug, "{msg}");
+            DeliveryFailure::Internal(msg)
+        }
+        BlobRefusal::Io { .. } => {
+            tracing::error!(endpoint = endpoint_slug, "{msg}");
+            DeliveryFailure::Internal(msg)
         }
     }
 }
@@ -240,13 +182,13 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
         headers: HeaderMap,
         client_ip: IpAddr,
         received_at: SystemTime,
-        body: VerifiedBody,
-    ) -> Result<(), String> {
+        body: Bytes,
+    ) -> Result<(), DeliveryFailure> {
         let endpoint_slug = endpoint.slug.as_str();
         let owner = &endpoint.owner;
         // Returns Err for the startup race, an unknown owning app, a channel retired
         // mid-request, a WASM owner missing from the channel's subscribers, and an
-        // endpoint and channel that disagree during a reload's commit; the HTTP layer
+        // endpoint whose content type a reload's commit has made unacceptable; the HTTP layer
         // answers each with 5xx so the sender does not take the drop for success.
         //
         // Use `get()` rather than `expect()` to distinguish a startup race from
@@ -260,7 +202,9 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
                     "webhook_router: AppState not yet initialized. \
                      This is a startup race; if it persists after the process is up, it is a bug."
                 );
-                return Err("AppState not yet initialized".to_string());
+                return Err(DeliveryFailure::Internal(
+                    "AppState not yet initialized".to_string(),
+                ));
             }
         };
         let state = &router_state.app_state;
@@ -277,7 +221,7 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
                  '{endpoint_slug}' — config-invariant violation; returning 500 to caller"
             );
             tracing::error!(endpoint = endpoint_slug, owner = %owner, "{msg}");
-            return Err(msg);
+            return Err(DeliveryFailure::Internal(msg));
         }
 
         // Build the transport metadata with credential-header masking. The
@@ -318,7 +262,7 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
                  to caller"
             );
             tracing::warn!(endpoint = endpoint_slug, owner = %owner, "{msg}");
-            return Err(msg);
+            return Err(DeliveryFailure::Internal(msg));
         };
 
         // Guard (WASM owners): the resolved channel must carry a matching
@@ -337,20 +281,26 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
                      violation; returning 500 to caller"
                 );
                 tracing::error!(endpoint = endpoint_slug, owner = %owner, "{msg}");
-                return Err(msg);
+                return Err(DeliveryFailure::Internal(msg));
             }
         }
 
-        let message = ingress_message(
-            endpoint,
-            &channel,
-            body,
-            transport,
-            messenger.max_body_bytes(),
-        )
-        .inspect_err(|msg| {
-            tracing::warn!(endpoint = endpoint_slug, channel = %channel_address, "{msg}");
-        })?;
+        // The endpoint was verified under the document it arrived with; a
+        // reload's commit may since have installed rules its content type no
+        // longer passes. Nothing is stored; the sender retries into the new
+        // endpoint.
+        let payload = messenger
+            .ingress_payload(Some(&endpoint.content_type), body)
+            .map_err(|refusal| {
+                let msg = format!(
+                    "webhook_router: endpoint '{endpoint_slug}' content_type {:?} cannot type \
+                     this body for channel '{channel_address}' ({refusal}); returning 500 to \
+                     caller",
+                    endpoint.content_type,
+                );
+                tracing::warn!(endpoint = endpoint_slug, channel = %channel_address, "{msg}");
+                DeliveryFailure::Internal(msg)
+            })?;
 
         // source == "webhook:<slug>", sender == key_id (envelope identifier).
         let source = channel_address.clone();
@@ -359,18 +309,28 @@ impl WebhookEventRouter for WebhookEventRouterImpl {
         // Publish via the real bus publish path. This durably enqueues the message +
         // pending-push rows and dispatches to all channel subscribers.
         // `204` is returned by the HTTP handler only after this returns (durable enqueue
-        // has completed). Never 204 if enqueue failed — the handler maps Err→500.
-        messenger
+        // has completed). Never 204 if enqueue failed — the handler maps Err to 5xx.
+        let outcome = messenger
             .publish_transport_ingress(
                 channel,
                 &source,
                 sender,
-                message,
+                &payload,
+                TransportMeta::Webhook(transport),
                 endpoint.urgency,
-                brenn_messaging::IngressAppend::Always,
+                IngressAppend::Always,
             )
             .await;
-        Ok(())
+        match outcome {
+            IngressOutcome::Appended => Ok(()),
+            IngressOutcome::Repeat => unreachable!("an unconditional append is never a repeat"),
+            IngressOutcome::BlobRefused(refusal) => Err(blob_refusal_failure(
+                endpoint_slug,
+                &channel_address,
+                payload.len(),
+                &refusal,
+            )),
+        }
     }
 }
 
@@ -465,15 +425,13 @@ mod tests {
         db: brenn_db::Db,
         endpoint_slug: &str,
     ) -> Arc<brenn_messaging::Messenger> {
-        messenger_with_shaped_webhook_channel(db, endpoint_slug, false, 65_536)
+        messenger_with_capped_webhook_channel(db, endpoint_slug, 65_536)
     }
 
-    /// [`messenger_with_webhook_channel`] with the channel's `non_text` and the
-    /// bus's body cap stated.
-    fn messenger_with_shaped_webhook_channel(
+    /// [`messenger_with_webhook_channel`] with the bus's body cap stated.
+    fn messenger_with_capped_webhook_channel(
         db: brenn_db::Db,
         endpoint_slug: &str,
-        non_text: bool,
         max_body_bytes: usize,
     ) -> Arc<brenn_messaging::Messenger> {
         let channel_uuid = webhook_channel_uuid_from_slug(endpoint_slug);
@@ -490,7 +448,7 @@ mod tests {
                 noise: NoiseLevel::Silent,
                 sink: Sink::Drop,
                 wake_min: WakeMin::Normal,
-                non_text,
+                non_text: true,
                 untyped_content_type: None,
             },
             subscribers: vec![],
@@ -539,7 +497,7 @@ mod tests {
                 noise: NoiseLevel::Silent,
                 sink: Sink::Drop,
                 wake_min: WakeMin::Normal,
-                non_text: false,
+                non_text: true,
                 untyped_content_type: None,
             },
             subscribers: vec![SubscriberEntry {
@@ -662,7 +620,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("hello".to_string()),
+                Bytes::from_static(b"hello"),
             )
             .await
             .expect("delivery should succeed");
@@ -717,7 +675,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("hello".to_string()),
+                Bytes::from_static(b"hello"),
             )
             .await
             .expect("delivery itself succeeds; the subscriber is denied, not the ingress");
@@ -766,7 +724,7 @@ mod tests {
                     test_headers(),
                     test_ip(),
                     SystemTime::now(),
-                    VerifiedBody::Wrapped(body.to_string()),
+                    Bytes::from(body),
                 )
                 .await
                 .expect("delivery itself succeeds while the subscriber is denied");
@@ -823,7 +781,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("x".to_string()),
+                Bytes::from_static(b"x"),
             )
             .await;
 
@@ -856,7 +814,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("hello".to_string()),
+                Bytes::from_static(b"hello"),
             )
             .await
             .expect("delivery should succeed for a present wasm owner");
@@ -892,24 +850,24 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("hello".to_string()),
+                Bytes::from_static(b"hello"),
             )
             .await;
 
         let err = result
             .expect_err("a wasm owner absent from the channel subscribers must return Err (500)");
         assert!(
-            err.contains("is not a subscriber on channel"),
+            err.to_string().contains("is not a subscriber on channel"),
             "the Err must be the wasm-owner-guard rejection, not an unrelated \
              delivery failure; got: {err}"
         );
     }
 
-    /// Delivery stores a `WebhookEnvelope` JSON body with `envelope_type='webhook'`
-    /// and a non-NULL `channel_uuid` for the `webhook:<slug>` channel. Verifies
-    /// that headers, key_id, client_ip, body, and endpoint_slug round-trip correctly.
+    /// Delivery stores the request body, typed with the endpoint's content
+    /// type, with `envelope_type='webhook'`, a non-NULL `channel_uuid` for the
+    /// `webhook:<slug>` channel, and the request's metadata in `transport`.
     #[tokio::test]
-    async fn deliver_inbound_stores_webhook_envelope_json() {
+    async fn deliver_inbound_stores_the_body_with_its_transport() {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
         state.messenger = Some(messenger_with_webhook_channel(db.clone(), "ep-test"));
         state.webhook = test_webhook_svc("ep-test", "myapp");
@@ -927,23 +885,21 @@ mod tests {
                 headers,
                 "192.168.1.1".parse().unwrap(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("raw-body-content".to_string()),
+                Bytes::from_static(b"raw-body-content"),
             )
             .await
             .expect("delivery should succeed");
 
-        // Fetch the inserted message from the unified store.
-        let (envelope_type, body, channel_uuid_is_not_null): (String, String, bool) = {
+        let (envelope_type, channel_uuid_is_not_null): (String, bool) = {
             let conn = db.lock().await;
             conn.query_row(
-                "SELECT envelope_type, body, channel_uuid IS NOT NULL \
+                "SELECT envelope_type, channel_uuid IS NOT NULL \
                  FROM messaging_messages ORDER BY id DESC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
+                |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
             )
             .expect("message must have been inserted")
         };
-
         assert_eq!(
             envelope_type, "webhook",
             "must be stored as envelope_type='webhook'"
@@ -953,21 +909,22 @@ mod tests {
             "webhook message must have a non-NULL channel_uuid"
         );
 
-        let envelope: brenn_lib::messaging::WebhookEnvelope =
-            serde_json::from_str(&body).expect("body must be a valid WebhookEnvelope JSON");
-
-        assert_eq!(envelope.endpoint_slug, "ep-test");
-        assert_eq!(envelope.key_id, "primary");
-        assert_eq!(envelope.client_ip, "192.168.1.1");
-        assert_eq!(envelope.body, "raw-body-content");
-        let header_names: Vec<&str> = envelope.headers.iter().map(|(n, _)| n.as_str()).collect();
+        let rows = stored_rows(&db, "ep-test").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, b"raw-body-content");
+        assert_eq!(rows[0].1.as_deref(), Some("application/json"));
+        let transport = stored_transport(&db, "ep-test").await;
+        assert_eq!(transport.endpoint_slug, "ep-test");
+        assert_eq!(transport.key_id, "primary");
+        assert_eq!(transport.client_ip, "192.168.1.1");
+        let header_names: Vec<&str> = transport.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert!(
             header_names.contains(&"content-type"),
-            "content-type header must be in envelope"
+            "content-type header must be in the transport"
         );
         assert!(
             header_names.contains(&"x-custom-header"),
-            "x-custom-header must be in envelope"
+            "x-custom-header must be in the transport"
         );
     }
 
@@ -994,7 +951,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("hello".to_string()),
+                Bytes::from_static(b"hello"),
             )
             .await
             .expect("delivery should succeed");
@@ -1014,9 +971,9 @@ mod tests {
     }
 
     /// Credential-header redaction: the scheme-named credential header value
-    /// is masked to "[redacted]" in the stored envelope; other headers survive verbatim.
+    /// is masked to "[redacted]" in the stored transport; other headers survive verbatim.
     #[tokio::test]
-    async fn credential_header_value_is_masked_in_envelope() {
+    async fn credential_header_value_is_masked_in_transport() {
         // Build a state with an HmacRawBody endpoint that has x-sig as credential header
         // and x-key-id as identifier header.
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
@@ -1059,23 +1016,12 @@ mod tests {
                 headers,
                 "127.0.0.1".parse().unwrap(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("{}".to_string()),
+                Bytes::from_static(b"{}"),
             )
             .await
             .expect("delivery should succeed");
 
-        let body: String = {
-            let conn = db.lock().await;
-            conn.query_row(
-                "SELECT body FROM messaging_messages WHERE envelope_type='webhook' ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .expect("webhook message must have been inserted")
-        };
-
-        let envelope: brenn_lib::messaging::WebhookEnvelope =
-            serde_json::from_str(&body).expect("must be valid WebhookEnvelope JSON");
+        let envelope = stored_transport(&db, "ep-test").await;
 
         // x-sig is the credential header — its value must be masked.
         let sig_entry = envelope
@@ -1126,7 +1072,7 @@ mod tests {
                 noise: NoiseLevel::Silent,
                 sink: Sink::Drop,
                 wake_min: WakeMin::Normal,
-                non_text: false,
+                non_text: true,
                 untyped_content_type: None,
             },
             subscribers: vec![SubscriberEntry {
@@ -1188,7 +1134,7 @@ mod tests {
                 test_headers(),
                 test_ip(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("body".to_string()),
+                Bytes::from_static(b"body"),
             )
             .await
             .expect("delivery must succeed even with send_budget=0");
@@ -1210,7 +1156,7 @@ mod tests {
     /// header survives verbatim. Distinct from the HmacRawBody test above —
     /// `BearerToken::credential_header_names()` has its own implementation.
     #[tokio::test]
-    async fn bearer_token_credential_header_masked_in_envelope() {
+    async fn bearer_token_credential_header_masked_in_transport() {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
         state.messenger = Some(messenger_with_webhook_channel(db.clone(), "ep-bearer"));
 
@@ -1249,24 +1195,12 @@ mod tests {
                 headers,
                 "127.0.0.1".parse().unwrap(),
                 SystemTime::now(),
-                VerifiedBody::Wrapped("{}".to_string()),
+                Bytes::from_static(b"{}"),
             )
             .await
             .expect("delivery should succeed");
 
-        let body: String = {
-            let conn = db.lock().await;
-            conn.query_row(
-                "SELECT body FROM messaging_messages \
-                 WHERE envelope_type='webhook' ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .expect("webhook message must have been inserted")
-        };
-
-        let envelope: brenn_lib::messaging::WebhookEnvelope =
-            serde_json::from_str(&body).expect("must be valid WebhookEnvelope JSON");
+        let envelope = stored_transport(&db, "ep-bearer").await;
 
         // `authorization` is the credential header — its value must be masked.
         let auth_entry = envelope
@@ -1289,8 +1223,20 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Raw shape
+    // Stored rows
     // -----------------------------------------------------------------------
+
+    /// The webhook transport of the newest row on `endpoint_slug`'s channel.
+    async fn stored_transport(db: &brenn_db::Db, endpoint_slug: &str) -> WebhookTransport {
+        let rows = stored_rows(db, endpoint_slug).await;
+        let (_, _, transport) = rows.last().expect("a webhook message was inserted");
+        let transport: TransportMeta =
+            serde_json::from_str(transport.as_deref().expect("transport is stored")).unwrap();
+        let TransportMeta::Webhook(meta) = transport else {
+            panic!("expected webhook transport, got {transport:?}");
+        };
+        meta
+    }
 
     /// One stored row on a webhook channel: body bytes, content type, transport.
     type StoredRow = (Vec<u8>, Option<String>, Option<String>);
@@ -1319,7 +1265,7 @@ mod tests {
 
     /// An endpoint `ep-raw` owned by `myapp`, with the given content type and
     /// transport ceiling, signing with the credential header `x-sig`.
-    fn raw_endpoint(content_type: &str, ceiling: usize) -> Arc<ResolvedWebhookEndpoint> {
+    fn typed_endpoint(content_type: &str, ceiling: usize) -> Arc<ResolvedWebhookEndpoint> {
         let mut endpoint = test_endpoint("ep-raw", WebhookOwner::App(Arc::from("myapp")));
         let ep = Arc::get_mut(&mut endpoint).expect("sole reference");
         ep.content_type = content_type.to_string();
@@ -1327,13 +1273,12 @@ mod tests {
         endpoint
     }
 
-    /// A router over one `webhook:ep-raw` channel of the given shape and body cap.
-    fn raw_router(non_text: bool, max_body_bytes: usize) -> (WebhookEventRouterImpl, brenn_db::Db) {
+    /// A router over one `webhook:ep-raw` channel under the given body cap.
+    fn capped_router(max_body_bytes: usize) -> (WebhookEventRouterImpl, brenn_db::Db) {
         let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
-        state.messenger = Some(messenger_with_shaped_webhook_channel(
+        state.messenger = Some(messenger_with_capped_webhook_channel(
             db.clone(),
             "ep-raw",
-            non_text,
             max_body_bytes,
         ));
         state.webhook = test_webhook_svc("ep-raw", "myapp");
@@ -1345,8 +1290,8 @@ mod tests {
     async fn deliver(
         router: &WebhookEventRouterImpl,
         endpoint: &Arc<ResolvedWebhookEndpoint>,
-        body: VerifiedBody,
-    ) -> Result<(), String> {
+        body: Bytes,
+    ) -> Result<(), DeliveryFailure> {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/octet-stream".parse().unwrap());
         headers.insert("x-sig", "v1=secret-bearing".parse().unwrap());
@@ -1363,16 +1308,16 @@ mod tests {
             .await
     }
 
-    /// A raw body on a raw channel is the stored body, byte-exact, typed with
-    /// the endpoint's content type, with the masked metadata in `transport`.
+    /// A non-text body is the stored body, byte-exact, typed with the
+    /// endpoint's content type, with the masked metadata in `transport`.
     #[tokio::test]
-    async fn a_raw_body_is_stored_byte_exact_with_the_endpoint_type_and_transport() {
-        let (router, db) = raw_router(true, 65_536);
-        let endpoint = raw_endpoint("application/octet-stream", 1024);
+    async fn a_non_text_body_is_stored_byte_exact_with_the_endpoint_type_and_transport() {
+        let (router, db) = capped_router(65_536);
+        let endpoint = typed_endpoint("application/octet-stream", 1024);
         let bytes = vec![0xff, 0x00, 0xfe, 0x80];
-        deliver(&router, &endpoint, VerifiedBody::Raw(bytes.clone().into()))
+        deliver(&router, &endpoint, Bytes::from(bytes.clone()))
             .await
-            .expect("a raw body within the cap is published");
+            .expect("a body within the cap is published");
 
         let rows = stored_rows(&db, "ep-raw").await;
         assert_eq!(rows.len(), 1);
@@ -1402,87 +1347,116 @@ mod tests {
         );
     }
 
-    /// The wrapped shape on a text-only channel still stores the envelope with
-    /// no `transport`.
-    #[tokio::test]
-    async fn a_wrapped_body_stores_no_transport() {
-        let (router, db) = raw_router(false, 65_536);
-        let endpoint = raw_endpoint("application/json", 1024);
-        deliver(&router, &endpoint, VerifiedBody::Wrapped("{}".to_string()))
-            .await
-            .expect("wrapped delivery succeeds");
-        let rows = stored_rows(&db, "ep-raw").await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, None, "the wrapper is untyped text");
-        assert_eq!(rows[0].2, None, "the wrapper carries no transport column");
+    /// A router over one `webhook:ep-raw` channel of body cap 8 whose
+    /// messenger has a blob store of `limits`.
+    async fn router_with_blobs(
+        limits: brenn_messaging_store::blob::BlobLimits,
+    ) -> (
+        WebhookEventRouterImpl,
+        Arc<brenn_messaging::Messenger>,
+        brenn_messaging::testutils::TempBlobDir,
+    ) {
+        let (mut state, db, _) = test_state_with_user_and_app("myapp", vec!["alice".to_string()]);
+        let messenger = messenger_with_capped_webhook_channel(db, "ep-raw", 8);
+        let (messenger, dir) =
+            brenn_messaging::testutils::install_blob_store_with(messenger, limits).await;
+        state.messenger = Some(Arc::clone(&messenger));
+        state.webhook = test_webhook_svc("ep-raw", "myapp");
+        let router = WebhookEventRouterImpl::new();
+        router.set_state(state);
+        (router, messenger, dir)
     }
 
-    /// A request verified for one shape against a channel of the other is
-    /// refused and stores nothing, in both directions.
+    /// A body over the bus's cap is stored as an empty text body with the
+    /// `payload` attachment, typed with the endpoint's content type.
     #[tokio::test]
-    async fn a_shape_mismatch_is_refused_and_stores_nothing() {
-        let (router, db) = raw_router(true, 65_536);
-        let endpoint = raw_endpoint("application/json", 1024);
-        let err = deliver(&router, &endpoint, VerifiedBody::Wrapped("{}".to_string()))
+    async fn a_body_over_the_cap_rides_as_a_blob() {
+        let (router, messenger, _dir) =
+            router_with_blobs(brenn_messaging::testutils::TEST_BLOB_LIMITS).await;
+        let endpoint = typed_endpoint("application/octet-stream", 1024 * 1024);
+        let bytes: Vec<u8> = (0..100u8).collect();
+        deliver(&router, &endpoint, Bytes::from(bytes.clone()))
             .await
-            .expect_err("wrapped onto a raw channel is refused");
-        assert!(err.contains("wrapped shape"), "{err}");
-        assert!(stored_rows(&db, "ep-raw").await.is_empty());
-
-        let (router, db) = raw_router(false, 65_536);
-        let err = deliver(&router, &endpoint, VerifiedBody::Raw("{}".into()))
-            .await
-            .expect_err("raw onto a text-only channel is refused");
-        assert!(err.contains("raw shape"), "{err}");
-        assert!(stored_rows(&db, "ep-raw").await.is_empty());
+            .expect("a body over the cap is published as a blob");
+        let conn = messenger.db().lock().await;
+        let envelopes = brenn_messaging_store::db::load_channel_retained_tail(
+            &conn,
+            webhook_channel_uuid_from_slug("ep-raw"),
+            Depth::Unbounded,
+        );
+        drop(conn);
+        assert_eq!(envelopes.len(), 1);
+        let envelope = &envelopes[0].1;
+        assert_eq!(envelope.body, brenn_lib::messaging::MessageBody::text(""));
+        let (name, reference) = envelope.attachments.iter().next().expect("one attachment");
+        assert_eq!(name.as_str(), brenn_messaging::PAYLOAD_ATTACHMENT);
+        assert_eq!(reference.content_type, "application/octet-stream");
+        let hold = messenger.retain_blob(&reference.id).await.unwrap();
+        assert_eq!(hold.read(0, bytes.len()).unwrap(), bytes);
     }
 
-    /// An endpoint of another plan whose ceiling admits a body over the bus's
-    /// cap: refused, nothing stored, no panic.
+    /// A blob refused for a spent budget answers 503; one over the blob cap
+    /// answers 500. Nothing is stored either way.
     #[tokio::test]
-    async fn a_raw_body_over_the_cap_under_a_wider_ceiling_is_refused() {
-        let (router, db) = raw_router(true, 8);
-        let endpoint = raw_endpoint("application/octet-stream", 1024 * 1024);
-        let err = deliver(&router, &endpoint, VerifiedBody::Raw(vec![0u8; 9].into()))
+    async fn a_refused_payload_blob_is_unavailable_or_internal() {
+        let (router, messenger, _dir) =
+            router_with_blobs(brenn_messaging_store::blob::BlobLimits {
+                max_blob_bytes: 1 << 20,
+                budget_bytes: 16,
+            })
+            .await;
+        let endpoint = typed_endpoint("application/octet-stream", 1024 * 1024);
+        let err = deliver(&router, &endpoint, Bytes::from(vec![0u8; 64]))
             .await
-            .expect_err("a body over the cap is refused");
-        assert!(err.contains("max_body_bytes = 8"), "{err}");
-        assert!(err.contains("transport_ceiling_bytes = 1048576"), "{err}");
-        assert!(stored_rows(&db, "ep-raw").await.is_empty());
+            .expect_err("a spent budget refuses the body");
+        assert!(matches!(err, DeliveryFailure::Unavailable(_)), "{err:?}");
+        assert_eq!(messenger.blob_store().unwrap().usage().charged_bytes, 0);
+
+        let (router, messenger, _dir) =
+            router_with_blobs(brenn_messaging_store::blob::BlobLimits {
+                max_blob_bytes: 32,
+                budget_bytes: 1 << 20,
+            })
+            .await;
+        let err = deliver(&router, &endpoint, Bytes::from(vec![0u8; 64]))
+            .await
+            .expect_err("a body over the blob cap is refused");
+        assert!(matches!(err, DeliveryFailure::Internal(_)), "{err:?}");
+        assert!(stored_rows(messenger.db(), "ep-raw").await.is_empty());
     }
 
     /// An endpoint of another plan whose content type the bus refuses, and a
     /// text type over bytes that are not UTF-8: each refused, nothing stored.
     #[tokio::test]
-    async fn a_raw_body_the_bus_cannot_type_is_refused() {
-        let (router, db) = raw_router(true, 65_536);
+    async fn a_body_the_bus_cannot_type_is_refused() {
+        let (router, db) = capped_router(65_536);
         let err = deliver(
             &router,
-            &raw_endpoint("not a media type", 1024),
-            VerifiedBody::Raw(vec![1, 2, 3].into()),
+            &typed_endpoint("not a media type", 1024),
+            Bytes::from(vec![1, 2, 3]),
         )
         .await
         .expect_err("a malformed endpoint type is refused");
-        assert!(err.contains("\"not a media type\""), "{err}");
+        assert!(err.to_string().contains("\"not a media type\""), "{err}");
 
         let err = deliver(
             &router,
-            &raw_endpoint("application/json", 1024),
-            VerifiedBody::Raw(vec![0xff, 0xfe].into()),
+            &typed_endpoint("application/json", 1024),
+            Bytes::from(vec![0xff, 0xfe]),
         )
         .await
         .expect_err("non-UTF-8 under a text type is refused");
-        assert!(err.contains("\"application/json\""), "{err}");
+        assert!(err.to_string().contains("\"application/json\""), "{err}");
         assert!(stored_rows(&db, "ep-raw").await.is_empty());
     }
 
     /// Under the same mismatched endpoint, a body the pair admits is stored,
     /// typed with the endpoint's type.
     #[tokio::test]
-    async fn a_raw_body_within_the_cap_under_a_mismatched_endpoint_is_stored() {
-        let (router, db) = raw_router(true, 8);
-        let endpoint = raw_endpoint("text/plain", 1024 * 1024);
-        deliver(&router, &endpoint, VerifiedBody::Raw("abcdefgh".into()))
+    async fn a_body_within_the_cap_under_a_mismatched_endpoint_is_stored() {
+        let (router, db) = capped_router(8);
+        let endpoint = typed_endpoint("text/plain", 1024 * 1024);
+        deliver(&router, &endpoint, Bytes::from_static(b"abcdefgh"))
             .await
             .expect("a body at the cap is published");
         let rows = stored_rows(&db, "ep-raw").await;

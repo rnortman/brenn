@@ -105,7 +105,7 @@ pub type UnloadedSignatureScheme = SignatureScheme<std::path::PathBuf>;
 impl<S> SignatureScheme<S> {
     /// Return the header name(s) whose values are credential secrets for this
     /// scheme. These are the headers whose values must be masked when building
-    /// the `WebhookEnvelope`.
+    /// a webhook message's transport metadata.
     ///
     /// Specifically:
     /// - HMAC variants: the signature header (`header` / `sig_header`) carries

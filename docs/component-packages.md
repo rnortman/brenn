@@ -575,13 +575,13 @@ What a 0.2.0 author relies on:
   version; the keys it has keep their meaning, and a guest ignores a key it
   does not know. A new interface may give a message parts that travel as
   header keys. The first added key is `transport`: present only on a message
-  a transport adaptor published in the raw ingress shape
+  a transport adaptor published on its ingress channel
   (`docs/message-bus.md` §2.7.1), an object with one member named for the
-  transport — `{"mqtt": {"client_slug", "topic", "qos", "received_at"}}` or
-  `{"webhook": {"headers", "key_id", "client_ip", "received_at",
-  "endpoint_slug"}}`. Its presence is how a reader tells a raw ingress message,
-  whose body is the payload, from a wrapped one, whose body is the wrapper
-  JSON. The second is `deferred_until`, after `deliver_after`: on a message
+  transport — `{"mqtt": {"client_slug", "topic", "qos", "received_at",
+  "retained", …}}` or `{"webhook": {"headers", "key_id", "client_ip",
+  "received_at", "endpoint_slug"}}`. Such a message's body is the
+  transport's payload, or, for a payload over the body cap, an empty text
+  body beside one attachment named `payload` that holds it. The second is `deferred_until`, after `deliver_after`: on a message
   that was parked and has been released, the release time it was parked for
   (RFC 3339), absent on every other message. The third is `parameters`, after
   `transport`: an object of the values a `publish-parameterized` gave, name to
@@ -780,8 +780,7 @@ Another cut of this kind in force now: **`MessageEnvelope.body` is a
   `body.as_text() == Some("…")`.
 - `brenn_guest::MessageEnvelopeExt` gained `text_body(&self) -> Result<&str,
   Error>`, which answers `Error::MalformedEnvelope` for a body that is not
-  text. `json_body` and `webhook_body` keep their signatures and read through
-  it.
+  text. `json_body` keeps its signature and reads through it.
 - `MessageEnvelope` no longer implements `Serialize`. A kind that built
   `envelope-json` text, in a test for instance, calls `to_envelope_json`.
   `Deserialize` reads the text shape and refuses a `content_type` or
@@ -814,9 +813,9 @@ component that only publishes and reads text changes little else.
 | `RetainedState::load(&mut self, &Activation)` | `load(&mut self, &mut Activation)`, taking the state window out of the activation |
 | `build_activation` (public) | gone; the export shim builds the activation |
 | `Error` | gains `TextOnlyChannel(String)` and `InvalidBody(String)` |
-| — | `MessageEnvelopeExt::mqtt_body() -> Result<MqttEnvelope, Error>`, the wrapped MQTT shape, beside `webhook_body` |
-| — | `MessageEnvelopeExt::mqtt_transport() -> Result<&MqttTransport, Error>`, `webhook_transport() -> Result<&WebhookTransport, Error>`: a raw ingress message's `transport` |
-| — | `MqttPayloadBody::text() -> Option<&str>`: the wrapper's text payload, `None` for the binary placeholder |
+| `MessageEnvelopeExt::webhook_body() -> Result<WebhookEnvelope, Error>`, the wrapper JSON | gone with the wrapper: `webhook_transport()` for the metadata, the body for the payload |
+| — | `MessageEnvelopeExt::mqtt_transport() -> Result<&MqttTransport, Error>`, `webhook_transport() -> Result<&WebhookTransport, Error>`: an ingress message's `transport` |
+| — | `blobs::payload(&Message) -> Result<Cow<'_, [u8]>, Error>`: an ingress message's payload, from the body or the `payload` attachment |
 
 - **Bodies.** `Body` is a body as it crossed the boundary: `content_type()`,
   `as_bytes()`, `into_bytes()`, `is_text()`, `as_text()` (`MalformedEnvelope`
@@ -845,14 +844,20 @@ component that only publishes and reads text changes little else.
   its own `CallError::TextOnlyPeer` (a non-text request to a peer built on
   0.1.0, which does not run) and `CallError::InvalidBody`. A kind that matches
   `Error` or `CallError` exhaustively adds the arms.
-- **Ingress shapes.** `brenn-guest` re-exports `MqttEnvelope`,
-  `MqttPayloadBody`, `TransportMeta`, `MqttTransport` and `WebhookTransport`
-  beside `WebhookEnvelope`. Each of the four ingress accessors checks the
-  message's scheme first, then its shape: `mqtt_body` and `webhook_body`
-  answer `Error::ProcessingFailed` for a message carrying `transport`, naming the
-  transport accessor, and `mqtt_transport` and `webhook_transport` answer it
-  for one without, naming the wrapper accessor. A raw message's body is read
-  as any body is, through `Message::body()`.
+- **One ingress shape.** An `mqtt:` or `webhook:` message's body is the
+  transport's payload and its metadata is the header's `transport`; the
+  wrapper types `WebhookEnvelope`, `MqttEnvelope` and `MqttPayloadBody`, and
+  the accessors `webhook_body` and `mqtt_body` that read them, are gone from
+  `brenn-envelope` and `brenn-guest` with no replacement shape. A component
+  built against an SDK that still has them, and that calls either, fails on
+  every ingress message. `brenn-guest` re-exports `TransportMeta`,
+  `MqttTransport` and `WebhookTransport`; `mqtt_transport` and
+  `webhook_transport` check the message's scheme and answer
+  `Error::ProcessingFailed` for a message without `transport`. A payload is
+  read as any body is, through `Message::body()`, when it fits the body cap;
+  `blobs::payload` reads it whether or not it does, opening the `payload`
+  attachment when the message carries one, and needs the `blobs` grant. A
+  0.1.0 component binds no ingress channel.
 - **Binary state.** `RetainedState<T, C>` takes a `StateCodec<T>`: a
   `CONTENT_TYPE` (`None` is untyped text), `encode(&T) -> Result<Vec<u8>,
   Error>` and `decode(&[u8]) -> Result<T, Error>`. `Json` is the default and

@@ -157,9 +157,13 @@ pub fn format_message_html_single(env: &MessageEnvelope) -> String {
 /// The one-line summary of a message's transport metadata, unescaped.
 fn transport_line(transport: &TransportMeta) -> String {
     match transport {
-        TransportMeta::Mqtt(mqtt) => {
-            format!("mqtt {} {} qos {}", mqtt.client_slug, mqtt.topic, mqtt.qos)
-        }
+        TransportMeta::Mqtt(mqtt) => format!(
+            "mqtt {} {} qos {}{}",
+            mqtt.client_slug,
+            mqtt.topic,
+            mqtt.qos,
+            if mqtt.retained { " retained" } else { "" }
+        ),
         TransportMeta::Webhook(webhook) => format!(
             "webhook {} key {} from {}",
             webhook.endpoint_slug, webhook.key_id, webhook.client_ip
@@ -408,12 +412,39 @@ mod tests {
                 topic: "cam/<b>front</b>".into(),
                 qos: 1,
                 received_at: Utc::now(),
+                retained: false,
+                response_topic: None,
+                correlation_data_base64: None,
+                user_properties: Vec::new(),
             })),
             ..fake_envelope("hi")
         });
         assert!(
             html.contains(
                 r#"<div class="brenn-msg-body"><div class="brenn-msg-transport">mqtt broker cam/&lt;b&gt;front&lt;/b&gt; qos 1</div><p>hi</p>"#
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_retained_mqtt_message_says_so_on_its_transport_line() {
+        let html = format_message_html_single(&MessageEnvelope {
+            transport: Some(TransportMeta::Mqtt(brenn_lib::messaging::MqttTransport {
+                client_slug: "broker".into(),
+                topic: "cam/front".into(),
+                qos: 0,
+                received_at: Utc::now(),
+                retained: true,
+                response_topic: None,
+                correlation_data_base64: None,
+                user_properties: Vec::new(),
+            })),
+            ..fake_envelope("hi")
+        });
+        assert!(
+            html.contains(
+                r#"<div class="brenn-msg-transport">mqtt broker cam/front qos 0 retained</div>"#
             ),
             "{html}"
         );

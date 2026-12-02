@@ -42,12 +42,12 @@ use uuid::Uuid;
 
 use brenn_envelope::ChannelScheme;
 use brenn_envelope::addressing::{
-    MATCHER_BOUNDARIES, NON_TEXT_FAMILY_REFUSAL, TOOL_REQUESTS_NAMESPACE, TUNING_BOUNDARIES,
-    UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL, ends_at_matcher_boundary, ends_at_tuning_boundary,
-    in_a_tool_namespace, in_app_tool_results_namespace, in_the_device_location_family,
-    in_the_egress_namespace, in_the_mqtt_connection_family, is_auto_channel_name,
-    is_device_location_prefix, is_egress_segment_name, is_mqtt_connection_prefix,
-    mqtt_connection_client, mqtt_egress_client, nondurable_channel_uuid,
+    INGRESS_NON_TEXT_REFUSAL, MATCHER_BOUNDARIES, NON_TEXT_FAMILY_REFUSAL, TOOL_REQUESTS_NAMESPACE,
+    TUNING_BOUNDARIES, UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL, ends_at_matcher_boundary,
+    ends_at_tuning_boundary, in_a_tool_namespace, in_app_tool_results_namespace,
+    in_the_device_location_family, in_the_egress_namespace, in_the_mqtt_connection_family,
+    is_auto_channel_name, is_device_location_prefix, is_egress_segment_name,
+    is_mqtt_connection_prefix, mqtt_connection_client, mqtt_egress_client, nondurable_channel_uuid,
 };
 use brenn_envelope::channel_model::{
     ChannelBlockRole, ChannelDepthKey, TUNING_DURABILITY_IGNORED, depth_required, sink_admitted,
@@ -63,7 +63,7 @@ use crate::derived::{
     DRemoteSubEntry, DWebhook, DerivedConfig,
 };
 use crate::diag::{Diagnostic, check_unique, or_list, two_site};
-use crate::model::{Attr, ChannelAttrs, Word};
+use crate::model::{Attr, Word};
 use crate::resolved::scheme::{config_identified, spellable_quoted_list, split_spellable};
 use crate::resolved::{
     ChanId, ClassRef, HandlePath, LinkId, MatcherKind, PortDir, RAcl, RAgent, RBinding, RChanRef,
@@ -476,7 +476,7 @@ fn check_channel_model(config: &ResolvedConfig, errors: &mut Vec<Diagnostic>) {
                 format!(
                     "`{address}` is a declared channel, so it states no \
                      untyped_content_type: its bodies are typed by their publishers — the \
-                     word belongs on a raw `mqtt:` tuning"
+                     word belongs on an `mqtt:` tuning"
                 ),
                 attr.value.span().clone(),
             ));
@@ -533,32 +533,28 @@ fn check_channel_model(config: &ResolvedConfig, errors: &mut Vec<Diagnostic>) {
             ));
         }
         let scheme = split_spellable(tuning.address.value()).map(|(scheme, _)| scheme);
-        let ingress = matches!(scheme, Some(ChannelScheme::Mqtt | ChannelScheme::Webhook));
-        if let Some(attr) = &tuning.attrs.non_text
-            && !ingress
-        {
+        if let Some(attr) = &tuning.attrs.non_text {
+            let reason = if matches!(scheme, Some(ChannelScheme::Mqtt | ChannelScheme::Webhook)) {
+                INGRESS_NON_TEXT_REFUSAL
+            } else {
+                NON_TEXT_FAMILY_REFUSAL
+            };
             errors.push(Diagnostic::at(
-                format!(
-                    "the block tuning `{label}` states no non_text: only an `mqtt:` or \
-                     `webhook:` tuning takes it, where it selects the raw ingress shape — \
-                     the payload is the body; {NON_TEXT_FAMILY_REFUSAL}"
-                ),
+                format!("the block tuning `{label}` states no non_text: {reason}"),
                 attr.value.span().clone(),
             ));
         }
         if let Some(attr) = &tuning.attrs.untyped_content_type {
-            check_untyped_content_type(&label, scheme, &tuning.attrs, attr, errors);
+            check_untyped_content_type(&label, scheme, attr, errors);
         }
     }
 }
 
 /// The refusals of `untyped_content_type` on a tuning: outside the `mqtt:`
-/// family, without `non_text = true` beside it, or naming no media type the
-/// bus accepts.
+/// family, or naming no media type the bus accepts.
 fn check_untyped_content_type(
     label: &str,
     scheme: Option<ChannelScheme>,
-    attrs: &ChannelAttrs<RVal>,
     attr: &Attr<RVal>,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -568,21 +564,6 @@ fn check_untyped_content_type(
             format!(
                 "the block tuning `{label}` states no untyped_content_type: only an `mqtt:` \
                  tuning takes it — {UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL}"
-            ),
-            span,
-        ));
-        return;
-    }
-    let raw = attrs
-        .non_text
-        .as_ref()
-        .is_some_and(|non_text| matches!(non_text.value.value(), RValue::Bool(true)));
-    if !raw {
-        errors.push(Diagnostic::at(
-            format!(
-                "the block tuning `{label}` states untyped_content_type without \
-                 `non_text = true`: a wrapped `mqtt:` channel's body is the wrapper, so the \
-                 word would type nothing"
             ),
             span,
         ));

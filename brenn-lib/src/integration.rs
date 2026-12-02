@@ -623,6 +623,7 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
                 + concat!(
                     "For `pwa_push:` addresses use PwaPushChannelGet instead. ",
                     "A message may carry `content_type` beside its `body`; a body that is not text is shown as a `{\"binary\": true, \"content_type\": ..., \"size\": ...}` placeholder, never as its bytes. ",
+                    "On an `mqtt:` or `webhook:` channel the body is the transport's payload, its metadata is in `transport`, and a payload too large for a body is the attachment `payload`. ",
                 )
                 + files,
             input_schema: serde_json::json!({
@@ -647,7 +648,9 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
             description: concat!(
                 "Create a dynamic (runtime) subscription to a messaging channel, across ",
                 "transports: `brenn:` (internal), `mqtt:` (broker ingress), and `webhook:` ",
-                "(HTTP ingress). Example addresses: `\"brenn:my-channel\"`, ",
+                "(HTTP ingress). On an `mqtt:` or `webhook:` channel the body is the ",
+                "transport's payload, its metadata is in `transport`, and a payload too large ",
+                "for a body is the attachment `payload`. Example addresses: `\"brenn:my-channel\"`, ",
                 "`\"mqtt:home:sensors/temperature\"` (mqtt topic filters may use `+`/`#` ",
                 "wildcards). Use MessageChannelList to discover existing channels, or ",
                 "MessageSubscriptionList to see what you are already subscribed to.\n\n",

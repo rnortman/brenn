@@ -124,6 +124,7 @@ struct Pipeline {
     _remote_dir: tempfile::TempDir,
     _clone_dir: tempfile::TempDir,
     _consumer_store: tempfile::NamedTempFile,
+    _blobs: brenn_messaging::testutils::TempBlobDir,
 }
 
 /// A `webhook:<slug>` channel entry (stable slug-derived uuid, matching the
@@ -142,7 +143,7 @@ fn webhook_channel(endpoint_slug: &str) -> ChannelEntry {
             noise: NoiseLevel::Silent,
             sink: Sink::Drop,
             wake_min: WakeMin::Normal,
-            non_text: false,
+            non_text: true,
             untyped_content_type: None,
         },
         subscribers: vec![SubscriberEntry {
@@ -259,6 +260,9 @@ async fn build_pipeline() -> Pipeline {
     .with_subscriber_registrations(brenn_messaging::testutils::system_registrations(
         system_policies,
     ));
+    let blobs = brenn_messaging::testutils::TempBlobDir::new();
+    let messenger =
+        brenn_messaging::testutils::install_blob_store_at(messenger, blobs.path()).await;
 
     // --- Tool registry over a fixture clone one commit behind its remote. ---
     let (remote_dir, clone_dir) = scratch_remote_and_clone_behind_by_one();
@@ -306,10 +310,18 @@ async fn build_pipeline() -> Pipeline {
         declared_out_ports: parser_outputs.keys().cloned().collect(),
         output_ports: parser_outputs,
         input_amplification_mt: parser_amp,
-        grants: [ComponentGrant::Ports, ComponentGrant::Log]
-            .into_iter()
-            .collect(),
+        grants: [
+            ComponentGrant::Ports,
+            ComponentGrant::Log,
+            ComponentGrant::Blobs,
+        ]
+        .into_iter()
+        .collect(),
         alerter: noop_proc_alerter(),
+        blob_host: Some(
+            brenn_wasm_dispatch::blob_host_over(&messenger)
+                .expect("the messenger has a blob store"),
+        ),
         ..ProcessorLoadSpec::minimal(Path::new(PARSER_WASM), PARSER_SLUG)
     }));
     let parser_cfg = WasmConsumerConfig {
@@ -479,6 +491,7 @@ async fn build_pipeline() -> Pipeline {
         _remote_dir: remote_dir,
         _clone_dir: clone_dir,
         _consumer_store: consumer_store,
+        _blobs: blobs,
     }
 }
 

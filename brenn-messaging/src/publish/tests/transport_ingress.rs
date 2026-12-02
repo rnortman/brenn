@@ -1,7 +1,8 @@
-//! `publish_transport_ingress` tests: the ingress publish path inserts a
-//! pending push row and signals the dispatcher without inline deliver / eager
-//! wake, stores each ingress shape as its row, and panics fail-fast on every
-//! host-bug input.
+//! Transport ingress tests: `ingress_payload` classifies a payload into a body
+//! or a blob; `publish_transport_ingress` stores it with its transport
+//! metadata, writes a blob payload once and holds it on every row, skips a
+//! retained replay that repeats the newest value for its topic, and panics
+//! fail-fast on every host-bug input.
 //!
 //! Production items are reached via `use super::super::*;` (directly from
 //! `publish/mod.rs`); the cross-family shared fixtures (`CountingRouter`,
@@ -16,21 +17,24 @@ use crate::config::{
 };
 use crate::db::init_db_memory;
 use crate::db::upsert_channels;
+use crate::testutils::{TempBlobDir, install_blob_store, install_blob_store_with};
 use crate::{
     ChannelEntry, ChannelScheme, MQTT_ADDRESS_PREFIX, MessagingDirectory, MessagingGlobalConfig,
     SubscriberEntry, SubscriberEntryKind, Urgency, WEBHOOK_ADDRESS_PREFIX, WakeMin, WakeRouter,
     mqtt_channel_uuid_from_address, webhook_channel_uuid_from_slug,
 };
+use brenn_messaging_store::blob::BlobLimits;
 use indexmap::IndexMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+use super::super::ingress::Kind;
 
 /// `cover = true` stamps the covering delivery policy (`Webhook` grant + exact
 /// matcher) so the Point-A gate admits the subscriber; `cover = false` leaves the
 /// app with no covering policy so the gate denies it (test-2 deny variant).
 async fn build_webhook_messenger(
     cover: bool,
-    non_text: bool,
 ) -> (
     Arc<Messenger>,
     Arc<ChannelEntry>,
@@ -66,7 +70,7 @@ async fn build_webhook_messenger(
             noise: NoiseLevel::Silent,
             sink: Sink::Drop,
             wake_min: WakeMin::Normal,
-            non_text,
+            non_text: true,
             untyped_content_type: None,
         },
         subscribers: vec![SubscriberEntry {
@@ -135,7 +139,6 @@ async fn build_webhook_messenger(
 /// covering matcher); `cover = false` denies via the Point-A gate (test-2).
 async fn build_mqtt_messenger(
     cover: bool,
-    non_text: bool,
 ) -> (
     Arc<Messenger>,
     Arc<ChannelEntry>,
@@ -170,7 +173,7 @@ async fn build_mqtt_messenger(
             noise: NoiseLevel::Silent,
             sink: Sink::Drop,
             wake_min: WakeMin::Normal,
-            non_text,
+            non_text: true,
             untyped_content_type: None,
         },
         subscribers: vec![SubscriberEntry {
@@ -233,57 +236,28 @@ async fn build_mqtt_messenger(
     (messenger, entry, db, router)
 }
 
-/// A structurally valid `MqttEnvelope` body JSON (wire shape pinned by
-/// `brenn-envelope`'s `mqtt_envelope_golden_wire_shape`).
-const VALID_MQTT_BODY: &str = r#"{"client_slug":"homeassistant","topic":"home/kitchen/state","payload":{"text":"22.5"},"received_at":"2023-11-14T22:13:20Z","qos":1}"#;
-
-/// `publish_transport_ingress` panics when the body is not valid
-/// `WebhookEnvelope` JSON — host-bug fail-fast.
-#[tokio::test]
-#[should_panic(expected = "malformed WebhookEnvelope")]
-async fn publish_transport_ingress_panics_on_malformed_envelope() {
-    let (messenger, channel, _, _) = build_webhook_messenger(true, false).await;
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "webhook:wh-test",
-            "key1",
-            IngressMessage::Wrapped("not-valid-json-at-all".to_owned()),
-            Urgency::Low,
-            crate::IngressAppend::Always,
-        )
-        .await;
-}
+const MQTT_ADDRESS: &str = "mqtt:homeassistant:home/+/state";
 
 /// A conditional append is for an `mqtt:` channel only; on a webhook channel
 /// it is a host bug.
 #[tokio::test]
 #[should_panic(expected = "which is not an mqtt: channel")]
 async fn a_conditional_append_on_a_webhook_channel_panics() {
-    let (messenger, channel, _, _) = build_webhook_messenger(true, false).await;
-    let body = serde_json::to_string(&crate::WebhookEnvelope {
-        endpoint_slug: "wh-test".to_owned(),
-        headers: vec![],
-        body: "{}".to_owned(),
-        key_id: "key1".to_owned(),
-        client_ip: "192.0.2.7".to_owned(),
-        received_at: chrono::Utc::now(),
-    })
-    .unwrap();
+    let (messenger, channel, _, _) = build_webhook_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"{}").unwrap();
     messenger
         .publish_transport_ingress(
             channel,
             "webhook:wh-test",
             "key1",
-            IngressMessage::Wrapped(body),
+            &payload,
+            webhook_transport(),
             Urgency::Low,
             crate::IngressAppend::UnlessRepeatsNewestForTopic,
         )
         .await;
 }
 
-/// `publish_transport_ingress` inserts the push row and signals the dispatcher
-/// (R1). No inline deliver or eager-wake occurs on the publish call stack.
 /// Retained (positioned) message rows on this fixture's single channel.
 async fn retained_message_count(messenger: &Arc<Messenger>) -> i64 {
     let conn = messenger.db().lock().await;
@@ -295,21 +269,24 @@ async fn retained_message_count(messenger: &Arc<Messenger>) -> i64 {
     .expect("count retained messages")
 }
 
+/// The ingress publish inserts the row and signals the dispatcher. No
+/// inline deliver or eager-wake occurs on the publish call stack.
 #[tokio::test]
 async fn publish_transport_ingress_commits_without_inline_dispatch() {
-    let valid_body = r#"{"headers":[],"key_id":"k","client_ip":"1.2.3.4","received_at":"2024-01-01T00:00:00Z","body":"hi","endpoint_slug":"wh-test"}"#;
-
-    let (messenger, channel, _db, router) = build_webhook_messenger(true, false).await;
-    messenger
+    let (messenger, channel, _db, router) = build_webhook_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"hi").unwrap();
+    let outcome = messenger
         .publish_transport_ingress(
             channel.clone(),
             "webhook:wh-test",
             "k",
-            IngressMessage::Wrapped(valid_body.to_owned()),
+            &payload,
+            webhook_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
         .await;
+    assert_eq!(outcome, IngressOutcome::Appended);
 
     // The message is in retention, where every subscriber's position can reach it.
     assert_eq!(
@@ -317,7 +294,7 @@ async fn publish_transport_ingress_commits_without_inline_dispatch() {
         1,
         "the message must be committed into retention"
     );
-    // No inline router calls — all dispatch is off-stack (R1).
+    // No inline router calls — all dispatch is off-stack.
     assert_eq!(
         router.eager_wakes.load(Ordering::SeqCst),
         0,
@@ -330,44 +307,25 @@ async fn publish_transport_ingress_commits_without_inline_dispatch() {
     );
 }
 
-/// `publish_transport_ingress` panics when an `Mqtt` channel body is not valid
-/// `MqttEnvelope` JSON — host-bug fail-fast.
+/// An ingress publish on an `Mqtt` channel stores the row with
+/// `envelope_type='mqtt'` and a non-NULL `channel_uuid`, bypasses the
+/// send-budget (app has `send_budget: 0`), and does no inline dispatch.
 #[tokio::test]
-#[should_panic(expected = "malformed MqttEnvelope")]
-async fn publish_transport_ingress_panics_on_malformed_mqtt_envelope() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, false).await;
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "mqtt:homeassistant:home/+/state",
-            "homeassistant",
-            IngressMessage::Wrapped("not-valid-json-at-all".to_owned()),
-            Urgency::Low,
-            crate::IngressAppend::Always,
-        )
-        .await;
-}
-
-/// `publish_transport_ingress` on an `Mqtt` channel stores the row with
-/// `envelope_type='mqtt'` and a non-NULL `channel_uuid`, enqueues a per-subscriber
-/// pending push, bypasses the send-budget (app has `send_budget: 0`), and does no
-/// inline dispatch (R1).
-#[tokio::test]
-async fn publish_transport_ingress_mqtt_stores_typed_row_and_pending_push() {
-    let (messenger, channel, db, router) = build_mqtt_messenger(true, false).await;
+async fn publish_transport_ingress_mqtt_stores_typed_row() {
+    let (messenger, channel, db, router) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
     messenger
         .publish_transport_ingress(
             channel.clone(),
-            "mqtt:homeassistant:home/+/state",
+            MQTT_ADDRESS,
             "homeassistant",
-            IngressMessage::Wrapped(VALID_MQTT_BODY.to_owned()),
+            &payload,
+            mqtt_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
         .await;
 
-    // The stored message row is typed `mqtt` and carries the channel UUID
-    // (non-NULL) — not a legacy `ingress` row.
     {
         let conn = db.lock().await;
         let (envelope_type, channel_uuid_len): (String, i64) = conn
@@ -383,29 +341,12 @@ async fn publish_transport_ingress_mqtt_stores_typed_row_and_pending_push() {
             "channel_uuid must be non-NULL (16-byte UUID)"
         );
     }
-
-    // Committed into retention despite send_budget == 0 (host-originated ingress
-    // bypasses the budget).
-    assert_eq!(
-        retained_message_count(&messenger).await,
-        1,
-        "the message must be committed into retention"
-    );
-
-    // No inline router calls — all dispatch is off-stack (R1).
-    assert_eq!(
-        router.eager_wakes.load(Ordering::SeqCst),
-        0,
-        "publish_transport_ingress must not call spawn_eager_wake inline"
-    );
-    assert_eq!(
-        router.deliveries.lock().await.len(),
-        0,
-        "publish_transport_ingress must not call deliver inline"
-    );
+    assert_eq!(retained_message_count(&messenger).await, 1);
+    assert_eq!(router.eager_wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(router.deliveries.lock().await.len(), 0);
 }
 
-/// `received_at` shared by the raw-shape fixtures.
+/// `received_at` shared by the fixtures.
 fn fixture_received_at() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp")
 }
@@ -416,6 +357,10 @@ fn mqtt_transport() -> crate::TransportMeta {
         topic: "home/kitchen/state".to_owned(),
         qos: 1,
         received_at: fixture_received_at(),
+        retained: false,
+        response_topic: None,
+        correlation_data_base64: None,
+        user_properties: Vec::new(),
     })
 }
 
@@ -427,11 +372,6 @@ fn webhook_transport() -> crate::TransportMeta {
         received_at: fixture_received_at(),
         endpoint_slug: "wh-test".to_owned(),
     })
-}
-
-fn octet_stream(bytes: &[u8]) -> crate::MessageBody {
-    crate::MessageBody::from_parts(Some("application/octet-stream"), bytes)
-        .expect("a well-formed non-text body")
 }
 
 /// The stored row's body bytes, content type and transport column.
@@ -453,21 +393,34 @@ async fn stored_row(db: &brenn_db::Db) -> (Vec<u8>, Option<String>, Option<Strin
     .expect("one stored message")
 }
 
-/// `Raw` on an `mqtt:` channel declared `non_text` stores the body byte-exact
-/// with its content type and the transport metadata.
+/// The channel's retained envelopes, oldest first.
+async fn stored_envelopes(
+    messenger: &Arc<Messenger>,
+    channel: &ChannelEntry,
+) -> Vec<crate::MessageEnvelope> {
+    let conn = messenger.db().lock().await;
+    crate::db::load_channel_retained_tail(&conn, channel.uuid, Depth::Unbounded)
+        .into_iter()
+        .map(|(_, envelope)| envelope)
+        .collect()
+}
+
+/// A non-text payload on an `mqtt:` channel is stored byte-exact with its
+/// content type and the transport metadata.
 #[tokio::test]
-async fn raw_on_a_non_text_mqtt_channel_stores_body_type_and_transport() {
-    let (messenger, channel, db, _) = build_mqtt_messenger(true, true).await;
+async fn a_binary_mqtt_payload_is_stored_with_its_type_and_transport() {
+    let (messenger, channel, db, _) = build_mqtt_messenger(true).await;
     let bytes = [0u8, 0xFF, 0x10, 0x80];
+    let payload = messenger
+        .ingress_payload(Some("application/octet-stream"), bytes)
+        .unwrap();
     messenger
         .publish_transport_ingress(
             channel,
-            "mqtt:homeassistant:home/+/state",
+            MQTT_ADDRESS,
             "homeassistant",
-            IngressMessage::Raw {
-                body: octet_stream(&bytes),
-                transport: mqtt_transport(),
-            },
+            &payload,
+            mqtt_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
@@ -481,20 +434,21 @@ async fn raw_on_a_non_text_mqtt_channel_stores_body_type_and_transport() {
     assert_eq!(retained_message_count(&messenger).await, 1);
 }
 
-/// `Raw` on a `webhook:` channel declared `non_text` stores the same way.
+/// A webhook payload is stored the same way.
 #[tokio::test]
-async fn raw_on_a_non_text_webhook_channel_stores_body_type_and_transport() {
-    let (messenger, channel, db, _) = build_webhook_messenger(true, true).await;
+async fn a_binary_webhook_payload_is_stored_with_its_type_and_transport() {
+    let (messenger, channel, db, _) = build_webhook_messenger(true).await;
     let bytes = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let payload = messenger
+        .ingress_payload(Some("application/octet-stream"), bytes)
+        .unwrap();
     messenger
         .publish_transport_ingress(
             channel,
             "webhook:wh-test",
             "k",
-            IngressMessage::Raw {
-                body: octet_stream(&bytes),
-                transport: webhook_transport(),
-            },
+            &payload,
+            webhook_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
@@ -507,73 +461,20 @@ async fn raw_on_a_non_text_webhook_channel_stores_body_type_and_transport() {
     assert_eq!(transport, webhook_transport());
 }
 
-/// `Wrapped` stores the wrapper as untyped text, `transport` NULL.
-#[tokio::test]
-async fn wrapped_stores_untyped_text_with_no_transport() {
-    let (messenger, channel, db, _) = build_mqtt_messenger(true, false).await;
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "mqtt:homeassistant:home/+/state",
-            "homeassistant",
-            IngressMessage::Wrapped(VALID_MQTT_BODY.to_owned()),
-            Urgency::Normal,
-            crate::IngressAppend::Always,
-        )
-        .await;
-    let (body, content_type, transport) = stored_row(&db).await;
-    assert_eq!(body, VALID_MQTT_BODY.as_bytes());
-    assert_eq!(content_type, None);
-    assert_eq!(transport, None);
-}
-
 #[tokio::test]
 #[should_panic(expected = "only Webhook and Mqtt are valid")]
 async fn ingress_on_a_brenn_channel_panics() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, false).await;
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
     let mut entry = (*channel).clone();
     entry.transport_type = ChannelScheme::Brenn;
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
     messenger
         .publish_transport_ingress(
             Arc::new(entry),
             "brenn:x",
             "homeassistant",
-            IngressMessage::Wrapped(VALID_MQTT_BODY.to_owned()),
-            Urgency::Normal,
-            crate::IngressAppend::Always,
-        )
-        .await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "published the wrapped shape")]
-async fn wrapped_on_a_non_text_channel_panics() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, true).await;
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "mqtt:homeassistant:home/+/state",
-            "homeassistant",
-            IngressMessage::Wrapped(VALID_MQTT_BODY.to_owned()),
-            Urgency::Normal,
-            crate::IngressAppend::Always,
-        )
-        .await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "published the raw shape")]
-async fn raw_on_a_text_only_channel_panics() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, false).await;
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "mqtt:homeassistant:home/+/state",
-            "homeassistant",
-            IngressMessage::Raw {
-                body: crate::MessageBody::text("22.5"),
-                transport: mqtt_transport(),
-            },
+            &payload,
+            mqtt_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
@@ -582,37 +483,16 @@ async fn raw_on_a_text_only_channel_panics() {
 
 #[tokio::test]
 #[should_panic(expected = "transport metadata on channel")]
-async fn raw_with_another_schemes_transport_panics() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, true).await;
+async fn ingress_with_another_schemes_transport_panics() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"x").unwrap();
     messenger
         .publish_transport_ingress(
             channel,
-            "mqtt:homeassistant:home/+/state",
+            MQTT_ADDRESS,
             "homeassistant",
-            IngressMessage::Raw {
-                body: octet_stream(b"x"),
-                transport: webhook_transport(),
-            },
-            Urgency::Normal,
-            crate::IngressAppend::Always,
-        )
-        .await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "over the")]
-async fn raw_over_the_body_cap_panics() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, true).await;
-    let oversized = vec![0u8; messenger.max_body_bytes() + 1];
-    messenger
-        .publish_transport_ingress(
-            channel,
-            "mqtt:homeassistant:home/+/state",
-            "homeassistant",
-            IngressMessage::Raw {
-                body: octet_stream(&oversized),
-                transport: mqtt_transport(),
-            },
+            &payload,
+            webhook_transport(),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
@@ -625,70 +505,544 @@ async fn raw_over_the_body_cap_panics() {
 #[tokio::test]
 #[should_panic(expected = "outbound MQTT metadata on ingress channel")]
 async fn publish_transport_ingress_panics_on_outbound_mqtt_metadata() {
-    let (messenger, channel, _, _) = build_mqtt_messenger(true, true).await;
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"on").unwrap();
     messenger
         .publish_transport_ingress(
             channel,
-            "mqtt:homeassistant:home/+/state",
+            MQTT_ADDRESS,
             "homeassistant",
-            IngressMessage::Raw {
-                body: octet_stream(b"on"),
-                transport: crate::TransportMeta::MqttPublish(crate::MqttPublishTransport {
-                    client_slug: "homeassistant".to_owned(),
-                    topic: "home/kitchen/set".to_owned(),
-                    qos: 1,
-                    retain: false,
-                    content_type: None,
-                    expires: crate::MqttExpiry::At(fixture_received_at()),
-                    status_to: None,
-                    response_topic: None,
-                }),
-            },
+            &payload,
+            crate::TransportMeta::MqttPublish(crate::MqttPublishTransport {
+                client_slug: "homeassistant".to_owned(),
+                topic: "home/kitchen/set".to_owned(),
+                qos: 1,
+                retain: false,
+                content_type: None,
+                expires: crate::MqttExpiry::At(fixture_received_at()),
+                status_to: None,
+                response_topic: None,
+            }),
             Urgency::Normal,
             crate::IngressAppend::Always,
         )
         .await;
 }
 
-/// A stored row the topic lookup found that does not read as the current
-/// `MqttEnvelope` — one written before a change to the envelope — is not a
-/// repeat, so the retained message is appended; one that reads is compared.
-#[test]
-fn an_unreadable_stored_wrapped_row_is_not_a_repeat() {
-    let wrapper: crate::MqttEnvelope = serde_json::from_str(VALID_MQTT_BODY).unwrap();
-    let body = crate::MessageBody::from(VALID_MQTT_BODY);
-    let stored = |stored_body: &str| crate::MessageEnvelope {
-        message_id: uuid::Uuid::new_v4(),
-        source: "mqtt:homeassistant:home/+/state".into(),
-        channel: "mqtt:homeassistant:home/+/state".into(),
-        sender: "homeassistant".into(),
-        publish_ts: chrono::Utc::now(),
-        body: stored_body.into(),
-        reply_to: None,
-        delivery_deadline: None,
-        deliver_after: None,
-        deferred_until: None,
-        impetus: None,
-        urgency: Urgency::Low,
-        envelope_type: ChannelScheme::Mqtt,
-        transport: None,
-        attachments: Default::default(),
-        parameters: Default::default(),
+// --- Classification ---
+
+/// The body a payload was classified as; panics on a blob payload.
+fn body_of(payload: &IngressPayload) -> &crate::MessageBody {
+    match &payload.kind {
+        Kind::Body(body) => body,
+        Kind::Blob { .. } => panic!("expected a body payload, got {payload:?}"),
+    }
+}
+
+/// The content type of a blob payload; panics on a body payload.
+fn blob_type_of(payload: &IngressPayload) -> &str {
+    match &payload.kind {
+        Kind::Blob { content_type, .. } => content_type,
+        Kind::Body(_) => panic!("expected a blob payload, got {payload:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_content_type_the_bus_does_not_accept_is_refused() {
+    let (messenger, _, _, _) = build_mqtt_messenger(true).await;
+    for ct in ["octet-stream", ""] {
+        assert!(
+            matches!(
+                messenger.ingress_payload(Some(ct), b"x"),
+                Err(IngressRefusal::InvalidContentType { .. })
+            ),
+            "{ct:?} must be refused"
+        );
+    }
+    let long = format!("application/{}", "x".repeat(250));
+    assert!(matches!(
+        messenger.ingress_payload(Some(&long), b"x"),
+        Err(IngressRefusal::InvalidContentType { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_text_type_over_bytes_that_are_not_utf8_is_refused() {
+    let (messenger, _, _, _) = build_mqtt_messenger(true).await;
+    assert_eq!(
+        messenger
+            .ingress_payload(Some("text/plain"), [0xFF, 0xFE])
+            .unwrap_err(),
+        IngressRefusal::NotUtf8 {
+            content_type: "text/plain".to_owned()
+        }
+    );
+}
+
+#[tokio::test]
+async fn untyped_bytes_that_are_not_utf8_are_typed_octet_stream() {
+    let (messenger, _, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, [0xFF, 0x00]).unwrap();
+    let body = body_of(&payload);
+    assert_eq!(body.content_type(), Some("application/octet-stream"));
+    assert_eq!(body.as_bytes(), &[0xFF, 0x00]);
+}
+
+#[tokio::test]
+async fn untyped_utf8_is_untyped_text_and_a_typed_payload_keeps_its_type() {
+    let (messenger, _, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
+    assert_eq!(*body_of(&payload), crate::MessageBody::text("22.5"));
+    let payload = messenger
+        .ingress_payload(Some("image/png"), [0x89, b'P'])
+        .unwrap();
+    assert_eq!(body_of(&payload).content_type(), Some("image/png"));
+}
+
+/// The body cap is the boundary: at it a body, one byte over it a blob of the
+/// stated type, or `application/octet-stream` when none is stated.
+#[tokio::test]
+async fn a_payload_over_the_body_cap_is_a_blob() {
+    let (messenger, _, _, _) = build_mqtt_messenger(true).await;
+    let cap = messenger.max_body_bytes();
+    let at_cap = messenger.ingress_payload(None, vec![b'a'; cap]).unwrap();
+    assert_eq!(body_of(&at_cap).len(), cap);
+    let over = messenger
+        .ingress_payload(Some("text/plain"), vec![b'a'; cap + 1])
+        .unwrap();
+    assert_eq!(blob_type_of(&over), "text/plain");
+    assert_eq!(over.len(), cap + 1);
+    let untyped = messenger
+        .ingress_payload(None, vec![b'a'; cap + 1])
+        .unwrap();
+    assert_eq!(blob_type_of(&untyped), "application/octet-stream");
+}
+
+// --- Blob carriage ---
+
+/// An `mqtt:` messenger with a blob store of `limits`.
+async fn mqtt_messenger_with_blobs(
+    limits: Option<BlobLimits>,
+) -> (Arc<Messenger>, Arc<ChannelEntry>, TempBlobDir) {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let (messenger, dir) = match limits {
+        Some(limits) => install_blob_store_with(messenger, limits).await,
+        None => install_blob_store(messenger).await,
     };
-    let channel = "mqtt:homeassistant:home/+/state";
-    assert!(repeats_newest(
-        channel,
-        &body,
-        None,
-        Some(&wrapper),
-        &stored(VALID_MQTT_BODY),
-    ));
-    let drifted = r#"{"client_slug":"homeassistant","topic":"home/kitchen/state","value":"22.5"}"#;
-    assert!(!repeats_newest(
-        channel,
-        &body,
-        None,
-        Some(&wrapper),
-        &stored(drifted),
-    ));
+    (messenger, channel, dir)
+}
+
+async fn publish_mqtt(
+    messenger: &Arc<Messenger>,
+    channel: &Arc<ChannelEntry>,
+    payload: &IngressPayload,
+    append: crate::IngressAppend,
+) -> IngressOutcome {
+    messenger
+        .publish_transport_ingress(
+            Arc::clone(channel),
+            MQTT_ADDRESS,
+            "homeassistant",
+            payload,
+            mqtt_transport(),
+            Urgency::Normal,
+            append,
+        )
+        .await
+}
+
+/// The bytes of the blob a stored envelope names as `payload`.
+async fn payload_blob_bytes(
+    messenger: &Arc<Messenger>,
+    envelope: &crate::MessageEnvelope,
+) -> Vec<u8> {
+    let name = brenn_envelope::AttachmentName::new(crate::PAYLOAD_ATTACHMENT).unwrap();
+    let reference = envelope
+        .attachments
+        .get(&name)
+        .expect("the row names a payload attachment");
+    let hold = messenger.retain_blob(&reference.id).await.unwrap();
+    hold.read(0, reference.size as usize).unwrap()
+}
+
+/// A payload over the body cap is stored as an empty text body with the one
+/// attachment `payload`, whose bytes read back equal, typed as published.
+#[tokio::test]
+async fn an_over_cap_payload_rides_as_the_payload_attachment() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(None).await;
+    let bytes: Vec<u8> = (0..messenger.max_body_bytes() + 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let payload = messenger
+        .ingress_payload(Some("application/octet-stream"), bytes.clone())
+        .unwrap();
+    assert_eq!(
+        publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await,
+        IngressOutcome::Appended
+    );
+    let envelopes = stored_envelopes(&messenger, &channel).await;
+    assert_eq!(envelopes.len(), 1);
+    let envelope = &envelopes[0];
+    assert_eq!(envelope.body, crate::MessageBody::text(""));
+    assert_eq!(envelope.transport, Some(mqtt_transport()));
+    assert_eq!(envelope.attachments.len(), 1);
+    let (_, reference) = envelope.attachments.iter().next().unwrap();
+    assert_eq!(reference.size, bytes.len() as u64);
+    assert_eq!(reference.content_type, "application/octet-stream");
+    assert_eq!(payload_blob_bytes(&messenger, envelope).await, bytes);
+}
+
+/// One payload published twice writes one blob, named by both rows.
+#[tokio::test]
+async fn one_payload_on_two_publishes_writes_one_blob() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(None).await;
+    let bytes = vec![7u8; messenger.max_body_bytes() + 1];
+    let payload = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await,
+            IngressOutcome::Appended
+        );
+    }
+    let envelopes = stored_envelopes(&messenger, &channel).await;
+    let ids: Vec<_> = envelopes
+        .iter()
+        .map(|e| e.attachments.iter().next().unwrap().1.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "both rows name the one blob");
+    assert_eq!(messenger.blob_store().unwrap().usage().sealed, 1);
+}
+
+/// A blob payload on a spent budget is refused: nothing stored, nothing
+/// charged.
+#[tokio::test]
+async fn a_blob_payload_on_a_spent_budget_is_refused() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(Some(BlobLimits {
+        max_blob_bytes: 1 << 20,
+        budget_bytes: 1024,
+    }))
+    .await;
+    let payload = messenger
+        .ingress_payload(None, vec![1u8; messenger.max_body_bytes() + 1])
+        .unwrap();
+    let outcome = publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+    assert!(
+        matches!(
+            outcome,
+            IngressOutcome::BlobRefused(crate::BlobRefusal::BudgetExhausted { .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(retained_message_count(&messenger).await, 0);
+    assert_eq!(messenger.blob_store().unwrap().usage().charged_bytes, 0);
+}
+
+/// A blob payload over the store's blob cap is refused `TooLarge`.
+#[tokio::test]
+async fn a_blob_payload_over_the_blob_cap_is_refused() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(Some(BlobLimits {
+        max_blob_bytes: 70_000,
+        budget_bytes: 1 << 20,
+    }))
+    .await;
+    let payload = messenger.ingress_payload(None, vec![1u8; 70_001]).unwrap();
+    let outcome = publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+    assert!(
+        matches!(
+            outcome,
+            IngressOutcome::BlobRefused(crate::BlobRefusal::TooLarge { .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(retained_message_count(&messenger).await, 0);
+}
+
+#[tokio::test]
+#[should_panic(expected = "no blob store")]
+async fn a_blob_payload_without_a_blob_store_panics() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger
+        .ingress_payload(None, vec![1u8; messenger.max_body_bytes() + 1])
+        .unwrap();
+    publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+}
+
+// --- Retained replay ---
+
+/// A replay whose body repeats the newest row for its topic adds no row, text
+/// or not.
+#[tokio::test]
+async fn a_repeated_body_payload_adds_no_row() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    for (ct, bytes) in [
+        (None, &b"22.5"[..]),
+        (Some("image/png"), &[0x89u8, 0x00][..]),
+    ] {
+        let first = messenger.ingress_payload(ct, bytes).unwrap();
+        assert_eq!(
+            publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await,
+            IngressOutcome::Appended
+        );
+        let replay = messenger.ingress_payload(ct, bytes).unwrap();
+        assert_eq!(
+            publish_mqtt(
+                &messenger,
+                &channel,
+                &replay,
+                crate::IngressAppend::UnlessRepeatsNewestForTopic
+            )
+            .await,
+            IngressOutcome::Repeat
+        );
+    }
+    assert_eq!(retained_message_count(&messenger).await, 2);
+}
+
+/// A retained replay arriving on a channel whose pre-upgrade rows the boot
+/// pass evicted has no row to repeat: it is appended, carrying `retained`.
+#[tokio::test]
+async fn a_retained_replay_after_the_eviction_is_appended_as_retained() {
+    let (messenger, channel, db, _) = build_mqtt_messenger(true).await;
+    {
+        let conn = db.lock().await;
+        let pre_upgrade = format!(
+            r#"{{"mqtt":{{"client_slug":"homeassistant","topic":"home/kitchen/state","qos":1,"received_at":"{}"}}}}"#,
+            fixture_received_at().to_rfc3339()
+        );
+        conn.execute(
+            "INSERT INTO messaging_messages
+                 (uuid, channel_uuid, source, sender, body, urgency, publish_ts_ns, created_at,
+                  envelope_type, retained_seq, transport)
+             VALUES (X'01', ?1, 's', 'homeassistant', '22.5', 'normal', 0, 'now', 'mqtt', 1, ?2)",
+            rusqlite::params![channel.uuid.as_bytes().to_vec(), pre_upgrade],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messaging_channels SET last_retained_seq = 1 WHERE uuid = ?1",
+            rusqlite::params![channel.uuid.as_bytes().to_vec()],
+        )
+        .unwrap();
+        brenn_messaging_store::db::run_messaging_migrations(&conn);
+    }
+    assert_eq!(
+        retained_message_count(&messenger).await,
+        0,
+        "the boot pass evicted it"
+    );
+
+    let crate::TransportMeta::Mqtt(mut retained) = mqtt_transport() else {
+        unreachable!("the fixture's transport is mqtt")
+    };
+    retained.retained = true;
+    let replay = messenger.ingress_payload(None, b"22.5").unwrap();
+    assert_eq!(
+        messenger
+            .publish_transport_ingress(
+                Arc::clone(&channel),
+                MQTT_ADDRESS,
+                "homeassistant",
+                &replay,
+                crate::TransportMeta::Mqtt(retained.clone()),
+                Urgency::Normal,
+                crate::IngressAppend::UnlessRepeatsNewestForTopic,
+            )
+            .await,
+        IngressOutcome::Appended
+    );
+    let stored = stored_envelopes(&messenger, &channel).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].transport,
+        Some(crate::TransportMeta::Mqtt(retained))
+    );
+}
+
+/// A replay that differs from the newest row for its topic is appended.
+#[tokio::test]
+async fn a_changed_body_payload_is_appended() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let first = messenger.ingress_payload(None, b"22.5").unwrap();
+    publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await;
+    let replay = messenger.ingress_payload(None, b"23.0").unwrap();
+    assert_eq!(
+        publish_mqtt(
+            &messenger,
+            &channel,
+            &replay,
+            crate::IngressAppend::UnlessRepeatsNewestForTopic
+        )
+        .await,
+        IngressOutcome::Appended
+    );
+}
+
+/// A replay whose blob payload repeats the newest row adds no row and writes
+/// no blob; one of equal size and different bytes is appended.
+#[tokio::test]
+async fn a_repeated_blob_payload_adds_no_row_and_writes_no_blob() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(None).await;
+    let len = messenger.max_body_bytes() * 2 + 3;
+    let bytes: Vec<u8> = (0..len).map(|i| (i % 13) as u8).collect();
+    let first = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await;
+    drop(first);
+
+    let replay = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    assert_eq!(
+        publish_mqtt(
+            &messenger,
+            &channel,
+            &replay,
+            crate::IngressAppend::UnlessRepeatsNewestForTopic
+        )
+        .await,
+        IngressOutcome::Repeat
+    );
+    assert_eq!(messenger.blob_store().unwrap().usage().sealed, 1);
+
+    let mut changed = bytes.clone();
+    changed[len - 1] ^= 0xFF;
+    let replay = messenger.ingress_payload(None, changed.clone()).unwrap();
+    assert_eq!(
+        publish_mqtt(
+            &messenger,
+            &channel,
+            &replay,
+            crate::IngressAppend::UnlessRepeatsNewestForTopic
+        )
+        .await,
+        IngressOutcome::Appended
+    );
+    assert_eq!(retained_message_count(&messenger).await, 2);
+    let envelopes = stored_envelopes(&messenger, &channel).await;
+    assert_eq!(payload_blob_bytes(&messenger, &envelopes[1]).await, changed);
+}
+
+/// Publishes `payload` as a retained replay carrying `transport`.
+async fn replay_mqtt(
+    messenger: &Arc<Messenger>,
+    channel: &Arc<ChannelEntry>,
+    payload: &IngressPayload,
+    transport: crate::MqttTransport,
+) -> IngressOutcome {
+    messenger
+        .publish_transport_ingress(
+            Arc::clone(channel),
+            MQTT_ADDRESS,
+            "homeassistant",
+            payload,
+            crate::TransportMeta::Mqtt(transport),
+            Urgency::Normal,
+            crate::IngressAppend::UnlessRepeatsNewestForTopic,
+        )
+        .await
+}
+
+/// The fixture's MQTT transport as a retained replay delivers it: `retained`
+/// set, at another QoS and receive time.
+fn replayed_transport() -> crate::MqttTransport {
+    let crate::TransportMeta::Mqtt(mut transport) = mqtt_transport() else {
+        unreachable!("the fixture's transport is mqtt")
+    };
+    transport.retained = true;
+    transport.qos = 0;
+    transport.received_at = fixture_received_at() + chrono::Duration::seconds(60);
+    transport
+}
+
+/// Each publisher property a replay changes, on an equal payload.
+fn changed_publisher_properties() -> Vec<crate::MqttTransport> {
+    let mut response_topic = replayed_transport();
+    response_topic.response_topic = Some("home/kitchen/reply".to_owned());
+    let mut correlation = replayed_transport();
+    correlation.correlation_data_base64 = Some("AAH/".to_owned());
+    let mut user_properties = replayed_transport();
+    user_properties.user_properties = vec![("k".to_owned(), "v".to_owned())];
+    vec![response_topic, correlation, user_properties]
+}
+
+/// A replay of an equal body payload repeats the newest row though its
+/// `retained`, QoS and receive time differ; one whose Response Topic,
+/// Correlation Data or user properties differ is appended, so the newest row
+/// states the properties the broker now holds.
+#[tokio::test]
+async fn a_body_replay_with_changed_publisher_properties_is_appended() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let first = messenger.ingress_payload(None, b"22.5").unwrap();
+    publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await;
+    assert_eq!(
+        replay_mqtt(&messenger, &channel, &first, replayed_transport()).await,
+        IngressOutcome::Repeat
+    );
+    for (index, changed) in changed_publisher_properties().into_iter().enumerate() {
+        assert_eq!(
+            replay_mqtt(&messenger, &channel, &first, changed.clone()).await,
+            IngressOutcome::Appended,
+            "{changed:?}"
+        );
+        assert_eq!(retained_message_count(&messenger).await, index as i64 + 2);
+        let stored = stored_envelopes(&messenger, &channel).await;
+        assert_eq!(
+            stored.last().unwrap().transport,
+            Some(crate::TransportMeta::Mqtt(changed))
+        );
+    }
+}
+
+/// The same holds for a blob payload: equal bytes with changed publisher
+/// properties are appended.
+#[tokio::test]
+async fn a_blob_replay_with_changed_publisher_properties_is_appended() {
+    let (messenger, channel, _dir) = mqtt_messenger_with_blobs(None).await;
+    let bytes: Vec<u8> = (0..messenger.max_body_bytes() + 7)
+        .map(|i| (i % 11) as u8)
+        .collect();
+    let first = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await;
+    let replay = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    assert_eq!(
+        replay_mqtt(&messenger, &channel, &replay, replayed_transport()).await,
+        IngressOutcome::Repeat
+    );
+    for (index, changed) in changed_publisher_properties().into_iter().enumerate() {
+        let replay = messenger.ingress_payload(None, bytes.clone()).unwrap();
+        assert_eq!(
+            replay_mqtt(&messenger, &channel, &replay, changed.clone()).await,
+            IngressOutcome::Appended,
+            "{changed:?}"
+        );
+        assert_eq!(retained_message_count(&messenger).await, index as i64 + 2);
+    }
+}
+
+/// A read of the newest row's blob that the store fails is not a repeat: the
+/// replay is appended and the failure logged at `error`.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_failed_read_of_the_compared_blob_appends_the_replay() {
+    let (messenger, channel, dir) = mqtt_messenger_with_blobs(None).await;
+    let bytes: Vec<u8> = (0..messenger.max_body_bytes() + 5)
+        .map(|i| (i % 7) as u8)
+        .collect();
+    let first = messenger.ingress_payload(None, bytes.clone()).unwrap();
+    publish_mqtt(&messenger, &channel, &first, crate::IngressAppend::Always).await;
+    drop(first);
+    let stored = stored_envelopes(&messenger, &channel).await;
+    let name = brenn_envelope::AttachmentName::new(crate::PAYLOAD_ATTACHMENT).unwrap();
+    let id = stored[0].attachments.get(&name).unwrap().id.clone();
+    // A directory in the blob's place opens, and every read of it fails.
+    let path = dir.path().join(id.as_str());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let replay = messenger.ingress_payload(None, bytes).unwrap();
+    assert_eq!(
+        replay_mqtt(&messenger, &channel, &replay, replayed_transport()).await,
+        IngressOutcome::Appended
+    );
+    assert_eq!(retained_message_count(&messenger).await, 2);
+    assert!(logs_contain("appending the replay"));
+    assert!(logs_contain(id.as_str()));
+    std::fs::remove_dir(&path).unwrap();
 }

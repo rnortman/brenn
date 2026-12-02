@@ -249,7 +249,7 @@ impl Rig {
             .unwrap_or_else(|_| panic!("{what}: no delivery within 10s"))
             .expect("the router's channel closed");
         assert_eq!(delivery.topic, inbound_topic(&self.topic), "{what}");
-        delivery.payload.bytes.to_vec()
+        delivery.publish.bytes.to_vec()
     }
 
     /// Assert the router receives no delivery within a second.
@@ -1164,7 +1164,7 @@ async fn incoming_among_the_lost_events_row(name: &str, qos: u8) -> usize {
     while let Ok(Some(extra)) =
         tokio::time::timeout(Duration::from_secs(1), rig.spawned.rx.recv()).await
     {
-        assert_eq!(extra.payload.bytes.as_ref(), b"m1", "another copy");
+        assert_eq!(extra.publish.bytes.as_ref(), b"m1", "another copy");
         copies += 1;
     }
     rig.spawned.handle.stop();

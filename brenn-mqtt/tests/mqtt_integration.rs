@@ -14,7 +14,7 @@ use brenn_envelope::MqttExpiry;
 use brenn_lib::mqtt::config::TlsVersionMin;
 use brenn_lib::mqtt::subscription_identifier;
 use brenn_mqtt::broker_gate;
-use brenn_mqtt::payload::InboundPayload;
+use brenn_mqtt::payload::InboundPublish;
 use brenn_mqtt::reader::{EgressReport, Sent, UnknownCause, start_egress_reader};
 use brenn_mqtt::service::{InboundRouting, MqttEventRouter, SessionFault};
 use brenn_mqtt::service::{IngressSubscribeOutcome, IngressUnsubscribeOutcome};
@@ -405,9 +405,9 @@ async fn self_publish_echoes_back_on_same_session() {
     assert_eq!(msg.topic, echo_topic);
     assert_eq!(msg.client, client_slug);
     assert!(
-        msg.payload == InboundPayload::new("echoed", None),
+        msg.payload_is("echoed"),
         "echo payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     // Exactly one delivery — no duplicate echo.
@@ -421,6 +421,79 @@ async fn self_publish_echoes_back_on_same_session() {
 // ---------------------------------------------------------------------------
 // Ingress live subscribe / unsubscribe (dynamic mqtt: subscribe path)
 // ---------------------------------------------------------------------------
+
+/// The supervisor hands the router the PUBLISH's RETAIN flag, Response
+/// Topic, Correlation Data and user properties: set on the retained copy the
+/// broker sends for the SUBSCRIBE, clear on a live forward that carries none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_publish_properties_reach_the_router() {
+    broker_gate!();
+
+    let harness = BrokerHarness::start();
+    let ca = certs::ca_pem_bytes();
+    let topic = "brenn/itest/inprops/t";
+
+    let (pubc, mut ack_rx) = direct_publisher_acked(harness.port, ca.clone()).await;
+    let properties = rumqttc::mqttbytes::v5::PublishProperties {
+        response_topic: Some("brenn/itest/inprops/reply".to_string()),
+        correlation_data: Some(vec![0x00, 0x01, 0xff].into()),
+        user_properties: vec![
+            ("site".to_string(), "north".to_string()),
+            ("site".to_string(), "south".to_string()),
+        ],
+        ..Default::default()
+    };
+    pubc.publish_with_properties(
+        topic.to_string(),
+        QoS::AtLeastOnce,
+        true,
+        b"kept".to_vec(),
+        properties,
+    )
+    .await
+    .expect("retained publish failed");
+    await_puback(&mut ack_rx, "retained with properties").await;
+
+    let SpawnedClient {
+        client_slug,
+        handle,
+        mut rx,
+        ..
+    } = spawn_client("inprops", &harness, ca.clone(), vec![topic.to_string()]).await;
+
+    let msg = recv_delivery(&mut rx, "the retained copy").await;
+    assert_eq!(msg.client, client_slug);
+    assert!(msg.payload_is("kept"), "{msg:?}");
+    assert!(msg.publish.retained, "{msg:?}");
+    assert_eq!(
+        msg.publish.response_topic.as_deref(),
+        Some("brenn/itest/inprops/reply")
+    );
+    assert_eq!(
+        msg.publish.correlation_data.as_deref(),
+        Some(&[0x00, 0x01, 0xff][..])
+    );
+    assert_eq!(
+        msg.publish.user_properties,
+        vec![
+            ("site".to_string(), "north".to_string()),
+            ("site".to_string(), "south".to_string()),
+        ]
+    );
+
+    pubc.publish(topic.to_string(), QoS::AtLeastOnce, false, b"live".to_vec())
+        .await
+        .expect("live publish failed");
+    await_puback(&mut ack_rx, "live").await;
+    let msg = recv_delivery(&mut rx, "the live forward").await;
+    assert!(msg.payload_is("live"), "{msg:?}");
+    assert!(!msg.publish.retained, "{msg:?}");
+    assert_eq!(msg.publish.response_topic, None);
+    assert_eq!(msg.publish.correlation_data, None);
+    assert!(msg.publish.user_properties.is_empty());
+
+    handle.stop();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_subscribe_filter_live_delivers() {
@@ -463,9 +536,9 @@ async fn ingress_subscribe_filter_live_delivers() {
     let msg = recv_delivery(&mut rx, "static retained").await;
     assert_eq!(msg.topic, static_topic);
     assert!(
-        msg.payload == InboundPayload::new("static-retained", None),
+        msg.payload_is("static-retained"),
         "static retained payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     // 4. Dynamic live subscribe, confirmed via the retained barrier.
@@ -488,9 +561,9 @@ async fn ingress_subscribe_filter_live_delivers() {
     assert_eq!(msg.topic, dyn_topic);
     assert_eq!(msg.qos, 1, "granted QoS must be >= 1 (behavioral)");
     assert!(
-        msg.payload == InboundPayload::new("live-1", None),
+        msg.payload_is("live-1"),
         "live payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     // 6. Idempotent live re-subscribe: still SubscribedLive, and OnEverySubscribe
@@ -502,9 +575,9 @@ async fn ingress_subscribe_filter_live_delivers() {
     let msg = recv_delivery(&mut rx, "re-subscribe retained barrier").await;
     assert_eq!(msg.topic, dyn_topic);
     assert!(
-        msg.payload.bytes.starts_with(b"__barrier__"),
+        msg.publish.bytes.starts_with(b"__barrier__"),
         "re-subscribe should redeliver the retained barrier, got {:?}",
-        msg.payload
+        msg.publish
     );
 
     // 7. Exactly two subscriptions (static + dyn), and the dyn filter's QoS is 1.
@@ -593,9 +666,9 @@ async fn ingress_unsubscribe_filter_live_stops_delivery() {
         "a was unsubscribed; the first delivery must be the control on b"
     );
     assert!(
-        msg.payload == InboundPayload::new("control", None),
+        msg.payload_is("control"),
         "control payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     // A short follow-up window yields nothing — a's message never arrives.
@@ -672,7 +745,7 @@ async fn overlapping_filters_attribute_each_copy_to_its_subscription() {
     for what in ["first copy", "second copy"] {
         let msg = recv_delivery(&mut rx, what).await;
         assert_eq!(msg.topic, narrow, "{what}: {msg:?}");
-        assert!(msg.payload == InboundPayload::new("first", None), "{msg:?}");
+        assert!(msg.payload_is("first"), "{msg:?}");
         routings.push(msg.routing);
     }
     assert!(
@@ -704,14 +777,11 @@ async fn overlapping_filters_attribute_each_copy_to_its_subscription() {
         await_puback(&mut ack_rx, body).await;
     }
     let msg = recv_delivery(&mut rx, "second").await;
-    assert!(
-        msg.payload == InboundPayload::new("second", None),
-        "{msg:?}"
-    );
+    assert!(msg.payload_is("second"), "{msg:?}");
     assert_eq!(msg.routing, by(wide));
     let barrier = recv_delivery(&mut rx, "barrier-2").await;
     assert!(
-        barrier.payload == InboundPayload::new("barrier-2", None),
+        barrier.payload_is("barrier-2"),
         "nothing between the second message and its barrier: {barrier:?}",
     );
 }
@@ -798,7 +868,7 @@ async fn a_successor_at_a_new_qos_resubscribes_in_place() {
     await_puback(&mut ack_rx, "moved").await;
 
     let msg = recv_delivery(&mut rx, "moved").await;
-    assert!(msg.payload == InboundPayload::new("moved", None), "{msg:?}");
+    assert!(msg.payload_is("moved"), "{msg:?}");
     assert_eq!(msg.qos, 1, "delivered at the new QoS: {msg:?}");
     assert_eq!(
         msg.routing,
@@ -1066,9 +1136,9 @@ async fn reconnect_reasserts_filters() {
     let msg = recv_delivery(&mut rx, "pre-drop sentinel").await;
     assert_eq!(msg.topic, sentinel_topic);
     assert!(
-        msg.payload == InboundPayload::new("sentinel", None),
+        msg.payload_is("sentinel"),
         "pre-drop sentinel payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     // Sever: the event loop errors and the supervisor reconnects.
@@ -1090,9 +1160,9 @@ async fn reconnect_reasserts_filters() {
     let msg = recv_delivery(&mut rx, "post-reconnect sentinel").await;
     assert_eq!(msg.topic, sentinel_topic);
     assert!(
-        msg.payload == InboundPayload::new("sentinel", None),
+        msg.payload_is("sentinel"),
         "post-reconnect sentinel payload mismatch: {:?}",
-        msg.payload
+        msg.publish
     );
 
     handle.stop();
@@ -1176,12 +1246,10 @@ impl MqttEventRouter for PanicOnceRouter {
         &self,
         _client_slug: &str,
         _topic: &str,
-        payload: InboundPayload,
-        _qos: u8,
-        _retained: bool,
+        publish: InboundPublish,
         _routing: InboundRouting,
     ) {
-        if payload.bytes.as_ref() == b"panic"
+        if publish.bytes.as_ref() == b"panic"
             && !self
                 .panicked
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1190,7 +1258,7 @@ impl MqttEventRouter for PanicOnceRouter {
         }
         // The receiver outlives every delivery the test awaits; a retained
         // redelivery during teardown may find it gone.
-        self.tx.send(payload.bytes.to_vec()).ok();
+        self.tx.send(publish.bytes.to_vec()).ok();
     }
 
     async fn session_fault(&self, client_slug: &str, fault: brenn_mqtt::SessionFault) {
@@ -2207,7 +2275,7 @@ async fn an_inbound_publish_during_the_wait_is_routed() {
     let echoed = recv_delivery(&mut rx, "the publish forwarded during the stop").await;
     assert_eq!(echoed.client, client_slug);
     assert_eq!(echoed.topic, topic);
-    assert_eq!(echoed.payload, InboundPayload::new(b"echo".to_vec(), None));
+    assert!(echoed.payload_is(b"echo"), "{echoed:?}");
 }
 
 /// A retire waits for the answer to what is in flight like a stop does,

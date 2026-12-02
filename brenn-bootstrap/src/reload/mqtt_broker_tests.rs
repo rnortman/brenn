@@ -34,12 +34,50 @@ use rumqttc::mqttbytes::QoS;
 
 use super::driver::TriggerSource;
 use super::driver::tests::{
-    BootFixture, Booted, READER, Tree, bodies_on, boot_with, conversation_of, cursor_of, document,
+    BootFixture, Booted, READER, Tree, boot_with, conversation_of, cursor_of, document,
     document_push_subscribing_acl, document_subscribing_acl, document_with_agent,
     dynamic_reader_agent, dynamic_rows, egress_entry_noise, insert_dynamic_row, install_package,
     live_entry_of_reader, runtime_subscribe, seat_user, staged_module, staged_module_opt,
 };
 use brenn_messaging::config_reload::Outcome;
+
+/// Each row on the `mqtt:` channel `address`, oldest first, as the JSON object
+/// `{"body": <body text>, "transport": <its transport metadata>}`.
+async fn bodies_on(messenger: &brenn_messaging::Messenger, address: &str) -> Vec<String> {
+    let uuid = messenger
+        .directory()
+        .resolve(address)
+        .expect("the channel is declared")
+        .uuid;
+    let conn = messenger.db().lock().await;
+    conn.prepare(
+        "SELECT body, transport FROM messaging_messages WHERE channel_uuid = ?1 ORDER BY id",
+    )
+    .expect("the messages table is readable")
+    .query_map(rusqlite::params![uuid.as_bytes().to_vec()], |row| {
+        let body: String = row.get(0)?;
+        let transport: String = row.get(1)?;
+        let transport: serde_json::Value =
+            serde_json::from_str(&transport).expect("the transport column is JSON");
+        Ok(serde_json::json!({ "body": body, "transport": transport }).to_string())
+    })
+    .expect("the message rows read")
+    .map(|row| row.expect("a message row"))
+    .collect()
+}
+
+/// Poll until the `mqtt:` channel `address` holds `wanted` rows, driving the
+/// dispatcher; answers them as [`bodies_on`] does.
+async fn bodies_until(booted: &mut Booted, address: &str, wanted: usize) -> Vec<String> {
+    let messenger = std::sync::Arc::clone(&booted.messenger);
+    super::driver::tests::poll_until(
+        &format!("messages on {address}"),
+        wanted,
+        booted.dispatcher.as_mut(),
+        async || bodies_on(&messenger, address).await,
+    )
+    .await
+}
 
 /// The topic prefix the broker's ACL admits.
 const TOPIC_PREFIX: &str = "brenn/itest/reload";
@@ -442,18 +480,17 @@ async fn a_binding_added_by_reload_receives_from_the_broker() {
     await_puback(&mut acks, "the arriving topic's publish").await;
     note_if_filter_lost(&service, CLIENT, &arrived).await;
 
-    // The body is the ingress envelope the router builds, so the assertion is
-    // on its parts rather than on the payload text alone: a message that
-    // reached this channel from any other topic would pass a bare
+    // The assertion is on the row's transport as well as its body: a message
+    // that reached this channel from any other topic would pass a bare
     // payload comparison.
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["client_slug"], CLIENT);
-    assert_eq!(envelope["topic"], arrived.as_str());
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["transport"]["mqtt"]["client_slug"], CLIENT);
+    assert_eq!(envelope["transport"]["mqtt"]["topic"], arrived.as_str());
     assert_eq!(
-        envelope["payload"]["text"], "after",
+        envelope["body"], "after",
         "the message the broker took reached the channel the reload minted: {bodies:?}",
     );
 
@@ -570,7 +607,7 @@ async fn a_binding_removed_by_reload_stops_receiving_from_the_broker() {
         .expect("the broker took the publish");
     await_puback(&mut acks, "the publish on the topic still bound").await;
     note_if_filter_lost(&service, CLIENT, &dropped).await;
-    let before = booted.bodies_until(&dropped_address, 1).await;
+    let before = bodies_until(&mut booted, &dropped_address, 1).await;
     assert_eq!(before.len(), 1, "{before:?}");
     harness
         .wait_for_log(
@@ -638,7 +675,7 @@ async fn a_binding_removed_by_reload_stops_receiving_from_the_broker() {
         .expect("the broker took the publish");
     await_puback(&mut acks, "the publish on the surviving topic").await;
 
-    let bodies = booted.bodies_until(&kept_address, 1).await;
+    let bodies = bodies_until(&mut booted, &kept_address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert!(
         booted
@@ -840,13 +877,13 @@ async fn the_first_binding_on_an_idle_broker_receives_from_the_broker() {
     await_puback(&mut acks, "the first topic's publish").await;
     note_if_filter_lost(&service, CLIENT, &topic).await;
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["client_slug"], CLIENT);
-    assert_eq!(envelope["topic"], topic.as_str());
-    assert_eq!(envelope["payload"]["text"], "first");
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["transport"]["mqtt"]["client_slug"], CLIENT);
+    assert_eq!(envelope["transport"]["mqtt"]["topic"], topic.as_str());
+    assert_eq!(envelope["body"], "first");
 
     assert!(
         poll_cursor_advanced(&booted, &address).await,
@@ -994,13 +1031,13 @@ async fn an_agent_binding_added_by_reload_receives_from_the_broker() {
     await_puback(&mut acks, "the agent topic's publish").await;
     note_if_filter_lost(&service, CLIENT, &topic).await;
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["client_slug"], CLIENT);
-    assert_eq!(envelope["topic"], topic.as_str());
-    assert_eq!(envelope["payload"]["text"], "agent");
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["transport"]["mqtt"]["client_slug"], CLIENT);
+    assert_eq!(envelope["transport"]["mqtt"]["topic"], topic.as_str());
+    assert_eq!(envelope["body"], "agent");
 
     booted.stop_mqtt();
 }
@@ -1105,12 +1142,12 @@ async fn a_revived_dynamic_binding_receives_from_the_broker() {
     await_puback(&mut acks, "the revived topic's publish").await;
     note_if_filter_lost(&service, CLIENT, &topic).await;
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["topic"], topic.as_str());
-    assert_eq!(envelope["payload"]["text"], "revived");
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["transport"]["mqtt"]["topic"], topic.as_str());
+    assert_eq!(envelope["body"], "revived");
 
     booted.stop_mqtt();
 }
@@ -1437,13 +1474,13 @@ async fn a_client_added_by_reload_connects_and_its_first_binding_receives() {
     await_puback(&mut acks, "the arriving topic's publish").await;
     note_if_filter_lost(&service, CLIENT, &arrived).await;
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["client_slug"], CLIENT);
-    assert_eq!(envelope["topic"], arrived.as_str());
-    assert_eq!(envelope["payload"]["text"], "first", "{bodies:?}");
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["transport"]["mqtt"]["client_slug"], CLIENT);
+    assert_eq!(envelope["transport"]["mqtt"]["topic"], arrived.as_str());
+    assert_eq!(envelope["body"], "first", "{bodies:?}");
 
     booted.stop_mqtt();
 }
@@ -1647,11 +1684,11 @@ async fn a_client_whose_credentials_changed_reconnects_and_keeps_receiving() {
     await_puback(&mut acks, "the publish after the credential change").await;
     note_if_filter_lost(&service, CLIENT, &topic).await;
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     let envelope: serde_json::Value =
-        serde_json::from_str(&bodies[0]).expect("the ingress envelope is JSON");
-    assert_eq!(envelope["payload"]["text"], "after", "{bodies:?}");
+        serde_json::from_str(&bodies[0]).expect("the ingress row is JSON");
+    assert_eq!(envelope["body"], "after", "{bodies:?}");
 
     booted.stop_mqtt();
 }
@@ -1724,14 +1761,14 @@ async fn a_client_whose_new_credentials_are_wrong_reaches_failed_after_an_applie
 
 // ── which channels an inbound message reaches ──────────────────────────────
 
-/// The `topic` field of each ingress envelope in `bodies`, in order.
+/// The `topic` of each ingress row in `bodies`, in order.
 fn topics_of(bodies: &[String]) -> Vec<String> {
     bodies
         .iter()
         .map(|body| {
             let envelope: serde_json::Value =
-                serde_json::from_str(body).expect("the ingress envelope is JSON");
-            envelope["topic"]
+                serde_json::from_str(body).expect("the ingress row is JSON");
+            envelope["transport"]["mqtt"]["topic"]
                 .as_str()
                 .expect("the envelope names its topic")
                 .to_string()
@@ -1816,7 +1853,7 @@ async fn overlapping_filters_put_one_row_in_each_channel() {
     await_puback(&mut acks, "the barrier's publish").await;
     note_if_filter_lost(&service, CLIENT, &wide).await;
 
-    let wide_bodies = booted.bodies_until(&wide_address, 2).await;
+    let wide_bodies = bodies_until(&mut booted, &wide_address, 2).await;
     assert_eq!(
         topics_of(&wide_bodies),
         vec![narrow.clone(), barrier.clone()],
@@ -2211,7 +2248,7 @@ async fn a_reloads_qos_move_sends_no_unsubscribe() {
         "the reload's qos move sent an UNSUBSCRIBE for {topic}: {window}",
     );
 
-    let bodies = booted.bodies_until(&address, 1).await;
+    let bodies = bodies_until(&mut booted, &address, 1).await;
     assert_eq!(
         topics_of(&bodies),
         vec![topic.clone()],
@@ -2226,11 +2263,10 @@ async fn a_reloads_qos_move_sends_no_unsubscribe() {
     booted.stop_mqtt();
 }
 
-/// The QoS the broker delivered an ingress envelope's message at.
+/// The QoS the broker delivered an ingress row's message at.
 fn qos_of(body: &str) -> u64 {
-    let envelope: serde_json::Value =
-        serde_json::from_str(body).expect("the ingress envelope is JSON");
-    envelope["qos"]
+    let envelope: serde_json::Value = serde_json::from_str(body).expect("the ingress row is JSON");
+    envelope["transport"]["mqtt"]["qos"]
         .as_u64()
         .expect("the envelope names its delivered qos")
 }
@@ -2379,15 +2415,15 @@ async fn a_reloads_qos_move_resubscribes_a_dynamic_only_filter() {
 
 // ── a kept session's retained replay and withdrawals, at the broker ────────
 
-/// The payload text of each ingress envelope in `bodies` on `topic`, in order.
+/// The payload text of each ingress row in `bodies` on `topic`, in order.
 fn texts_on(bodies: &[String], topic: &str) -> Vec<String> {
     bodies
         .iter()
         .filter_map(|body| {
             let envelope: serde_json::Value =
-                serde_json::from_str(body).expect("the ingress envelope is JSON");
-            (envelope["topic"] == topic).then(|| {
-                envelope["payload"]["text"]
+                serde_json::from_str(body).expect("the ingress row is JSON");
+            (envelope["transport"]["mqtt"]["topic"] == topic).then(|| {
+                envelope["body"]
                     .as_str()
                     .expect("the envelope carries a text payload")
                     .to_string()

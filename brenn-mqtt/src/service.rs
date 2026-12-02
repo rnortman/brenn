@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::RwLock;
 
 use crate::connection::unsendable_filter;
-use crate::payload::InboundPayload;
+use crate::payload::InboundPublish;
 use crate::state::{ConnectorHealthLabel, MqttClientHandle, SubAckOutcome, SupervisorState};
 use brenn_lib::messaging::Urgency;
 use brenn_lib::mqtt::config::MqttClientConfig;
@@ -81,18 +81,16 @@ pub trait MqttEventRouter: Send + Sync + 'static {
     /// message once into the channel of each named filter on this client whose
     /// filter covers `topic`, and into no other channel. With
     /// [`InboundRouting::ByTopic`] it publishes into every channel on this
-    /// client whose filter covers `topic`. `qos` is the QoS at which the broker
-    /// actually delivered this PUBLISH. `retained` is the PUBLISH's RETAIN flag
-    /// as received; Brenn subscribes with Retain As Published 0, so it is set
-    /// on a retained message the broker sends because of a SUBSCRIBE and clear
-    /// on every message it forwards.
+    /// client whose filter covers `topic`. `publish.qos` is the QoS at which
+    /// the broker actually delivered this PUBLISH. `publish.retained` is the
+    /// PUBLISH's RETAIN flag as received; Brenn subscribes with Retain As
+    /// Published 0, so it is set on a retained message the broker sends because
+    /// of a SUBSCRIBE and clear on every message it forwards.
     async fn deliver_inbound(
         &self,
         client_slug: &str,
         topic: &str,
-        payload: InboundPayload,
-        qos: u8,
-        retained: bool,
+        publish: InboundPublish,
         routing: InboundRouting,
     );
 

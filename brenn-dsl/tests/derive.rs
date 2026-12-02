@@ -1357,15 +1357,20 @@ fn tuning_with(address: &str, attrs: &str) -> String {
 }
 
 #[test]
-fn an_ingress_tuning_states_non_text() {
-    support::derived(&tuning_with(
-        "prefix \"mqtt:broker:alice/\"",
-        "    non_text = true;\n",
-    ));
-    support::derived(&tuning_with(
-        "\"webhook:scanner\"",
-        "    non_text = true;\n",
-    ));
+fn an_ingress_tuning_states_no_non_text() {
+    for (address, label) in [
+        ("prefix \"mqtt:broker:alice/\"", "prefix mqtt:broker:alice/"),
+        ("\"webhook:scanner\"", "webhook:scanner"),
+    ] {
+        assert_eq!(
+            derive_refusal(&tuning_with(address, "    non_text = true;\n")),
+            format!(
+                "the block tuning `{label}` states no non_text: an `mqtt:` or `webhook:` \
+                 channel always carries its transport's payload as the body, text or not, so \
+                 the word selects nothing; remove it"
+            ),
+        );
+    }
 }
 
 #[test]
@@ -1375,20 +1380,18 @@ fn a_tool_tuning_states_no_non_text() {
             "prefix \"brenn:tools/\"",
             "    non_text = true;\n"
         )),
-        "the block tuning `prefix brenn:tools/` states no non_text: only an `mqtt:` or \
-         `webhook:` tuning takes it, where it selects the raw ingress shape — the payload is \
-         the body; the tool and device-location families are written and read by host code \
-         that parses text, and the egress family is always non_text"
+        "the block tuning `prefix brenn:tools/` states no non_text: the tool and \
+         device-location families are written and read by host code that parses text, and \
+         the egress family is always non_text"
     );
     assert_eq!(
         derive_refusal(&tuning_with(
             "prefix \"brenn:device-location.\"",
             "    non_text = true;\n"
         )),
-        "the block tuning `prefix brenn:device-location.` states no non_text: only an `mqtt:` \
-         or `webhook:` tuning takes it, where it selects the raw ingress shape — the payload \
-         is the body; the tool and device-location families are written and read by host \
-         code that parses text, and the egress family is always non_text"
+        "the block tuning `prefix brenn:device-location.` states no non_text: the tool and \
+         device-location families are written and read by host code that parses text, and \
+         the egress family is always non_text"
     );
     assert!(
         derive_refusal(&tuning_with(
@@ -1400,54 +1403,34 @@ fn a_tool_tuning_states_no_non_text() {
 }
 
 #[test]
-fn a_raw_mqtt_tuning_states_untyped_content_type() {
+fn an_mqtt_tuning_states_untyped_content_type_alone() {
     support::derived(&tuning_with(
         "prefix \"mqtt:broker:alice/\"",
-        "    non_text = true;\n    untyped_content_type = \"application/octet-stream\";\n",
+        "    untyped_content_type = \"application/octet-stream\";\n",
     ));
     support::derived(&tuning_with(
         "\"mqtt:broker:alice/door\"",
-        "    non_text = true;\n    untyped_content_type = \"text/plain; charset=utf-8\";\n",
+        "    untyped_content_type = \"text/plain; charset=utf-8\";\n",
     ));
 }
 
 #[test]
 fn untyped_content_type_outside_the_mqtt_family_is_refused() {
-    for (address, label, attrs) in [
-        (
-            "\"webhook:scanner\"",
-            "webhook:scanner",
-            "    non_text = true;\n    untyped_content_type = \"image/png\";\n",
-        ),
-        (
-            "prefix \"brenn:tools/\"",
-            "prefix brenn:tools/",
-            "    untyped_content_type = \"image/png\";\n",
-        ),
+    for (address, label) in [
+        ("\"webhook:scanner\"", "webhook:scanner"),
+        ("prefix \"brenn:tools/\"", "prefix brenn:tools/"),
     ] {
         assert_eq!(
-            derive_refusal(&tuning_with(address, attrs)),
+            derive_refusal(&tuning_with(
+                address,
+                "    untyped_content_type = \"image/png\";\n"
+            )),
             format!(
                 "the block tuning `{label}` states no untyped_content_type: only an `mqtt:` \
                  tuning takes it — a `webhook:` channel's body is typed by its endpoint, the \
                  tool and device-location families are text-only, and an egress channel's \
                  bodies are typed by their publishers"
             ),
-        );
-    }
-}
-
-#[test]
-fn untyped_content_type_on_a_wrapped_mqtt_tuning_is_refused() {
-    for attrs in [
-        "    untyped_content_type = \"image/png\";\n",
-        "    non_text = false;\n    untyped_content_type = \"image/png\";\n",
-    ] {
-        assert_eq!(
-            derive_refusal(&tuning_with("prefix \"mqtt:broker:alice/\"", attrs)),
-            "the block tuning `prefix mqtt:broker:alice/` states untyped_content_type without \
-             `non_text = true`: a wrapped `mqtt:` channel's body is the wrapper, so the word \
-             would type nothing"
         );
     }
 }
@@ -1462,7 +1445,7 @@ fn a_malformed_untyped_content_type_is_refused() {
     ] {
         let refusal = derive_refusal(&tuning_with(
             "prefix \"mqtt:broker:alice/\"",
-            &format!("    non_text = true;\n    untyped_content_type = \"{content_type}\";\n"),
+            &format!("    untyped_content_type = \"{content_type}\";\n"),
         ));
         assert_eq!(
             refusal,
@@ -1483,7 +1466,7 @@ fn a_declaration_states_no_untyped_content_type() {
     assert_eq!(
         derive_refusal(source),
         "`local:alice.m` is a declared channel, so it states no untyped_content_type: its \
-         bodies are typed by their publishers — the word belongs on a raw `mqtt:` tuning"
+         bodies are typed by their publishers — the word belongs on an `mqtt:` tuning"
     );
 }
 

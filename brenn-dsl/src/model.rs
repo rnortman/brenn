@@ -1155,14 +1155,11 @@ vocabulary! {
         /// single document contract.
         opt doctype: V,
         /// Whether the channel may carry non-text bodies; absent is text-only.
-        /// Legal on a declaration, and on a tuning of the `mqtt:` or `webhook:`
-        /// family, where it selects the raw ingress shape; refused on any
-        /// other tuning — those families are written and read by host code
-        /// that parses text.
+        /// Legal on a declaration only; refused on every tuning — an ingress
+        /// channel always may, and the other system-minted families are fixed.
         opt non_text: V,
         /// The content type of a payload the broker delivers with none: a
-        /// media type. Legal only on an `mqtt:` tuning that states
-        /// `non_text = true`.
+        /// media type. Legal only on an `mqtt:` tuning.
         opt untyped_content_type: V,
     }
 

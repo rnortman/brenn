@@ -5463,21 +5463,22 @@ fn text_only_channels_holding_non_text_names_exactly_those() {
     assert!(text_only_channels_holding_non_text(&[], [&plain]).is_empty());
 }
 
-/// A system-minted channel's refusal names its tuning block as the remedy,
-/// since an operator can neither declare nor rename the address.
+/// A system-minted channel's refusal names deleting its stored messages as
+/// the remedy, since an operator can neither declare nor rename the address
+/// and its family fixes whether it is text-only.
 #[test]
-fn a_system_channel_holding_non_text_is_told_to_state_non_text_in_its_tuning() {
+fn a_system_channel_holding_non_text_is_told_to_delete_its_messages() {
     use brenn_lib::messaging::test_support::test_channel_entry;
 
-    let mut ingress = test_channel_entry("door", vec![]);
-    ingress.address = "mqtt:broker:cam/door".to_string();
-    let refusals = text_only_channels_holding_non_text(&[ingress.uuid], [&ingress]);
+    let mut tools = test_channel_entry("tools", vec![]);
+    tools.address = "brenn:tools/git-repo-pull".to_string();
+    let refusals = text_only_channels_holding_non_text(&[tools.uuid], [&tools]);
     assert_eq!(
         refusals,
         vec![
-            "config: channel \"mqtt:broker:cam/door\" is declared text-only, but its store \
-             holds messages whose bodies are not text; state `non_text = true` in the \
-             channel's tuning block, or delete the channel's stored messages"
+            "config: channel \"brenn:tools/git-repo-pull\" is declared text-only, but its store \
+             holds messages whose bodies are not text; a system-minted channel of this family \
+             is always text-only — delete the channel's stored messages"
                 .to_string(),
         ],
     );
@@ -5565,22 +5566,24 @@ async fn rebuilt_mqtt_channel_holding_non_text(
     boot_messaging_with(&config, db, &apps, alert_dispatcher, "brenn://test").await
 }
 
-/// A rebuilt channel whose tuning makes it text-only while its store holds a
-/// non-text row refuses the start, as a planned channel does.
+/// A rebuilt `mqtt:` channel with no tuning block is `non_text`, so its
+/// store's non-text row does not stop the start.
 #[tokio::test]
-#[should_panic(
-    expected = "refusing to start:\nconfig: channel \"mqtt:homeassistant:cam/runtime/frame\" is \
-                declared text-only, but its store holds messages whose bodies are not text; \
-                state `non_text = true` in the channel's tuning block"
-)]
-async fn a_rebuilt_text_only_channel_holding_non_text_refuses_the_start() {
-    rebuilt_mqtt_channel_holding_non_text(None).await;
+async fn a_rebuilt_ingress_channel_holding_non_text_starts_untuned() {
+    let result = rebuilt_mqtt_channel_holding_non_text(None).await;
+    let messenger = result.messenger.expect("messaging comes up");
+    let channel = messenger
+        .directory()
+        .resolve(REBUILT_MQTT_ADDRESS)
+        .expect("the runtime-created channel is rebuilt");
+    assert!(channel.resolved_channel.non_text);
+    assert_eq!(channel.resolved_channel.untyped_content_type, None);
 }
 
-/// Under a raw prefix block the same channel is rebuilt `non_text`, carrying
-/// the block's declared content type, and the start proceeds.
+/// Under a prefix block the same channel is rebuilt carrying the block's
+/// declared content type.
 #[tokio::test]
-async fn a_rebuilt_channel_under_a_raw_prefix_block_carries_its_tuning() {
+async fn a_rebuilt_channel_under_a_prefix_block_carries_its_tuning() {
     use brenn_lib::messaging::config::ChannelConfigRaw;
 
     let tuning = ChannelConfigRaw {
@@ -5589,7 +5592,6 @@ async fn a_rebuilt_channel_under_a_raw_prefix_block_carries_its_tuning() {
         push_depth: Some(Depth::Bounded(1)),
         retain_depth: Some(Depth::Bounded(4)),
         standing_retain_depth: Some(Depth::Bounded(4)),
-        non_text: true,
         untyped_content_type: Some("application/octet-stream".to_string()),
         ..ChannelConfigRaw::minimal("unused")
     };

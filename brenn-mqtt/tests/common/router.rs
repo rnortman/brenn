@@ -1,23 +1,31 @@
 use std::sync::{Arc, Mutex};
 
-use brenn_mqtt::InboundPayload;
+use brenn_mqtt::InboundPublish;
 use brenn_mqtt::service::{InboundRouting, MqttEventRouter, SessionFault};
 use tokio::sync::{mpsc, watch};
 
 /// A delivered MQTT message as seen by the test.
 ///
 /// Mirrors the bridge-model `MqttEventRouter::deliver_inbound` signature
-/// (`client_slug`, `topic`, `payload`, `qos`, `routing`). `qos` is the delivery
-/// QoS of the inbound PUBLISH — the ingress live-subscribe tests assert it to
-/// pin the broker-granted QoS behaviorally. `routing` is the subscriptions the
-/// supervisor resolved the copy's Subscription Identifiers to.
+/// (`client_slug`, `topic`, `publish`, `routing`). `qos` is the delivery QoS of
+/// the inbound PUBLISH, copied out of `publish` — the ingress live-subscribe
+/// tests assert it to pin the broker-granted QoS behaviorally. `routing` is the
+/// subscriptions the supervisor resolved the copy's Subscription Identifiers
+/// to.
 #[derive(Debug, Clone)]
 pub struct DeliveredMessage {
     pub client: String,
     pub topic: String,
-    pub payload: InboundPayload,
+    pub publish: InboundPublish,
     pub qos: u8,
     pub routing: InboundRouting,
+}
+
+impl DeliveredMessage {
+    /// Whether the delivered payload is `bytes` with no Content Type.
+    pub fn payload_is(&self, bytes: impl AsRef<[u8]>) -> bool {
+        self.publish.bytes.as_ref() == bytes.as_ref() && self.publish.content_type.is_none()
+    }
 }
 
 /// Every session fault a router was told of, with the client it named, in
@@ -142,9 +150,7 @@ impl MqttEventRouter for CapturingRouter {
         &self,
         client_slug: &str,
         topic: &str,
-        payload: InboundPayload,
-        qos: u8,
-        _retained: bool,
+        publish: InboundPublish,
         routing: InboundRouting,
     ) {
         self.hold.pass(topic).await;
@@ -156,8 +162,8 @@ impl MqttEventRouter for CapturingRouter {
         let _ = self.tx.send(DeliveredMessage {
             client: client_slug.to_string(),
             topic: topic.to_string(),
-            payload,
-            qos,
+            qos: publish.qos,
+            publish,
             routing,
         });
     }

@@ -23,7 +23,7 @@ use rumqttc::{
 };
 use rustls_pki_types::pem::PemObject as _;
 
-use crate::payload::InboundPayload;
+use crate::payload::InboundPublish;
 use crate::service::{InboundRouting, MqttEventRouter, MqttService, SessionFault, qos_of};
 use crate::state::{
     DEFAULT_RECEIVE_MAXIMUM, FILTER_REQUESTS_POISONED, IngressSubscription, IngressSubscriptionSet,
@@ -1978,10 +1978,6 @@ async fn handle_event(
         // only, each after checking that its filter covers the topic. A copy
         // whose identifiers name no subscription this client holds is dropped
         // here. A copy with no identifier is routed by topic.
-        // `p.retain` reaches the router, which reads it to tell a replay from a
-        // forwarded message.
-        // TODO(mqtt-inbound-retain-flag-not-on-envelope): the router does not
-        // carry it to the subscriber.
         Event::Incoming(Incoming::Publish(p)) => {
             let topic_str = String::from_utf8_lossy(&p.topic).into_owned();
 
@@ -2018,17 +2014,19 @@ async fn handle_event(
                 return;
             };
 
-            let inbound_payload = InboundPayload::new(p.payload, content_type);
+            let properties = p.properties.as_ref();
+            let publish = InboundPublish {
+                bytes: p.payload,
+                content_type,
+                qos: delivery_qos,
+                retained: p.retain,
+                response_topic: properties.and_then(|pp| pp.response_topic.clone()),
+                correlation_data: properties.and_then(|pp| pp.correlation_data.clone()),
+                user_properties: properties.map_or_else(Vec::new, |pp| pp.user_properties.clone()),
+            };
 
             router
-                .deliver_inbound(
-                    client_slug,
-                    &topic_str,
-                    inbound_payload,
-                    delivery_qos,
-                    p.retain,
-                    routing,
-                )
+                .deliver_inbound(client_slug, &topic_str, publish, routing)
                 .await;
         }
 
@@ -2450,9 +2448,7 @@ mod tests {
             &self,
             _client_slug: &str,
             _topic: &str,
-            _payload: crate::payload::InboundPayload,
-            _qos: u8,
-            _retained: bool,
+            _publish: crate::payload::InboundPublish,
             _routing: InboundRouting,
         ) {
         }
@@ -2480,9 +2476,7 @@ mod tests {
             &self,
             client_slug: &str,
             topic: &str,
-            _payload: crate::payload::InboundPayload,
-            _qos: u8,
-            _retained: bool,
+            _publish: crate::payload::InboundPublish,
             _routing: InboundRouting,
         ) {
             panic!("no test on this router delivers; got {topic:?} on {client_slug}");
@@ -2565,13 +2559,11 @@ mod tests {
             &self,
             _client_slug: &str,
             topic: &str,
-            _payload: crate::payload::InboundPayload,
-            qos: u8,
-            retained: bool,
+            publish: crate::payload::InboundPublish,
             routing: InboundRouting,
         ) {
-            self.qos.lock().unwrap().push(qos);
-            self.retained.lock().unwrap().push(retained);
+            self.qos.lock().unwrap().push(publish.qos);
+            self.retained.lock().unwrap().push(publish.retained);
             self.calls
                 .lock()
                 .unwrap()
@@ -4823,9 +4815,7 @@ Lu2jWbIqZrx0\n\
             &self,
             client_slug: &str,
             topic: &str,
-            _payload: crate::payload::InboundPayload,
-            _qos: u8,
-            _retained: bool,
+            _publish: crate::payload::InboundPublish,
             _routing: InboundRouting,
         ) {
             panic!("an unready router was handed {topic:?} on {client_slug}");

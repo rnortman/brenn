@@ -15,19 +15,12 @@ use chrono::{DateTime, Utc};
 
 use crate::gates::{publish_acl_allows, well_formed_name};
 use brenn_envelope::grants::AppCapability;
-use brenn_envelope::{
-    AttachmentName, Attachments, MessageBody, MqttExpiry, check_content_type, delivery,
-};
+use brenn_envelope::{Attachments, MessageBody, MqttExpiry, check_content_type, delivery};
 use brenn_lib::access::AppPolicy;
 use brenn_lib::mqtt::{MqttClientDirectory, MqttLifetime, MqttPublishOptions, parse_topic_name};
-use brenn_messaging_store::blob::{BlobError, BlobStore, HeldAttachments};
 
 use super::PublishResult;
 use crate::{ChannelEntry, ChannelScheme, Messenger, MqttPublishTransport, mqtt_egress_address};
-
-/// The name of the one attachment an MQTT payload rides as when it is not the
-/// body.
-const PAYLOAD_ATTACHMENT: &str = "payload";
 
 /// Why the MQTT admission refused a publish on its options or payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,50 +353,4 @@ fn admit_reply_to(
         return Err(ReplyToRefusal::AclDenied);
     }
     Ok(parsed.topic)
-}
-
-/// Write `bytes` to a new blob in `store`, typed `content_type` or
-/// `application/octet-stream`, on the blocking pool and return it as the one
-/// attachment `payload`.
-pub(super) async fn write_payload_blob(
-    store: Arc<BlobStore>,
-    bytes: Vec<u8>,
-    content_type: Option<String>,
-) -> Result<HeldAttachments, PublishResult> {
-    let content_type = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
-    let hold = tokio::task::spawn_blocking(move || write_blob(&store, &content_type, &bytes))
-        .await
-        .expect("the MQTT payload blob write panicked")
-        .map_err(|reason| PublishResult::MqttRefused(MqttRefusal::BlobRefused { reason }))?;
-    let name = AttachmentName::new(PAYLOAD_ATTACHMENT)
-        .expect("`payload` is a well-formed attachment name");
-    Ok(HeldAttachments::new([(name, hold)]).expect("one attachment is within every bound"))
-}
-
-/// Create, write and seal one blob holding `bytes`. A refusal the store
-/// states for budget or size, and an I/O error (logged at `warn`), are
-/// returned as their text.
-///
-/// # Panics
-///
-/// On a content type the store refuses (the admission checked it first) and
-/// on any other refusal one whole write cannot meet.
-fn write_blob(
-    store: &Arc<BlobStore>,
-    content_type: &str,
-    bytes: &[u8],
-) -> Result<brenn_messaging_store::blob::BlobHold, String> {
-    let refused = |e: BlobError| match e {
-        BlobError::TooLarge { .. } | BlobError::BudgetExhausted { .. } => e.to_string(),
-        BlobError::Io(ref io) => {
-            tracing::warn!(error = %io, "blob store write failed for an MQTT payload");
-            e.to_string()
-        }
-        other => panic!("writing an MQTT payload blob: {other}"),
-    };
-    let mut writer = store.create(content_type).map_err(refused)?;
-    writer.write(0, bytes).map_err(refused)?;
-    Ok(writer
-        .seal()
-        .unwrap_or_else(|_| panic!("a blob written whole in one write seals")))
 }

@@ -496,6 +496,43 @@ pub async fn insert_bus_body_from(
     .uuid
 }
 
+/// Insert one transport ingress message on `channel` — `body` with `transport`
+/// beside it, as a transport adaptor stores it — at the current wall-clock time
+/// and return its uuid. The envelope type is the transport's scheme.
+pub async fn insert_ingress_message(
+    messenger: &Messenger,
+    channel: &ChannelEntry,
+    body: &brenn_lib::messaging::MessageBody,
+    transport: &brenn_lib::messaging::TransportMeta,
+) -> Uuid {
+    let conn = messenger.db().lock().await;
+    let tx = conn
+        .unchecked_transaction()
+        .expect("insert_ingress_message: begin tx");
+    let inserted = db::insert_message_in_tx(
+        &tx,
+        channel.uuid,
+        &db::MessageRow {
+            message_id: None,
+            source: &channel.address,
+            sender: "test-sender",
+            body,
+            urgency: Urgency::Normal,
+            envelope_type: transport.scheme(),
+            reply_to_uuid: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            impetus: None,
+            transport: Some(transport),
+            attachments: &brenn_messaging_store::blob::HeldAttachments::none(),
+            parameters: &Default::default(),
+            publish_ts_ns: db::utc_to_ns(chrono::Utc::now()),
+        },
+    );
+    tx.commit().expect("insert_ingress_message: commit");
+    inserted.uuid
+}
+
 /// Insert one bus message on `channel` at the current wall-clock time and return
 /// its uuid.
 ///

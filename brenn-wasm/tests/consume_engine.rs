@@ -290,27 +290,17 @@ fn handle_lowers_a_sync_call_activation() {
 
 // ── Webhook publish path ──────────────────────────────────────────────────────
 
-fn webhook_envelope(inner_body: &str) -> String {
-    // body field is a JSON string containing the WebhookEnvelope JSON.
-    // The outer envelope is envelope_type="webhook" with body = JSON(WebhookEnvelope).
-    let inner_json = serde_json::json!({
-        "headers": [],
-        "key_id": "test-key",
-        "client_ip": "127.0.0.1",
-        "received_at": "2026-01-01T00:00:00Z",
-        "body": inner_body,
-        "endpoint_slug": "test-endpoint"
-    })
-    .to_string();
-    // Escape the inner JSON for embedding in the outer envelope body string.
-    let escaped = serde_json::to_string(&inner_json).unwrap();
+/// A `webhook:` envelope as the webhook adaptor stores it: the request body as
+/// the body and the request's metadata in `transport`.
+fn webhook_envelope(request_body: &str) -> String {
+    let body = serde_json::to_string(request_body).unwrap();
     format!(
-        r#"{{"message_id":"00000000-0000-0000-0000-000000000002","source":"test","channel":"webhook:test","sender":"test-sender","publish_ts":"2026-01-01T00:00:00Z","body":{escaped},"urgency":"normal","envelope_type":"webhook"}}"#
+        r#"{{"message_id":"00000000-0000-0000-0000-000000000002","source":"test","channel":"webhook:test","sender":"test-sender","publish_ts":"2026-01-01T00:00:00Z","body":{body},"urgency":"normal","envelope_type":"webhook","transport":{{"webhook":{{"headers":[],"key_id":"test-key","client_ip":"127.0.0.1","received_at":"2026-01-01T00:00:00Z","endpoint_slug":"test-endpoint"}}}}}}"#
     )
 }
 
 #[test]
-fn handle_webhook_envelope_publishes_inner_body() {
+fn handle_webhook_envelope_publishes_its_body() {
     let comp = load_demo_with_out();
     let activation = single_port_activation("in", vec![webhook_envelope("hello-from-webhook")], 0);
     match comp.handle(common::host_activation(activation)) {

@@ -28,7 +28,9 @@ use super::dynamic::depth_from_sql;
 /// DB predates the urgency redesign (pre-2026-06); no migration path exists for
 /// such DBs, so the guard aborts with an actionable message rather than letting a
 /// raw SQLite error kill the dispatcher later. [`normalize_released_messages`]
-/// then converges the one data shape an earlier release path could leave behind.
+/// then converges the one data shape an earlier release path could leave behind,
+/// and `settle_pre_upgrade_ingress_rows` the `mqtt` and `webhook` rows stored
+/// before ingress had one shape.
 pub fn run_messaging_migrations(conn: &Connection) {
     conn.execute_batch(
         "
@@ -335,6 +337,11 @@ pub fn run_messaging_migrations(conn: &Connection) {
     drop_subscriptions_mirror(conn);
 
     delete_bus_pending_pushes(conn);
+
+    // After the cursor seed, which positions subscribers by the rows as they
+    // stood, and after every retained row has its sequence: the pass deletes a
+    // prefix of retention by sequence and leaves every position where it is.
+    super::pre_upgrade_ingress::settle_pre_upgrade_ingress_rows(conn);
 }
 
 /// The full-text index's content: the rows whose body is a TEXT value. A BLOB
@@ -1062,7 +1069,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE, channel_uuid BLOB,
                 source TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL,
                 urgency TEXT NOT NULL, deliver_after TEXT, publish_ts_ns INTEGER NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL, envelope_type TEXT NOT NULL DEFAULT 'brenn'
              );",
         )
         .expect("seed pre-migration schema");

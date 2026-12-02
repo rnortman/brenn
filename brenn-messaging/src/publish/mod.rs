@@ -35,11 +35,15 @@ use brenn_messaging_store::blob::HeldAttachments;
 use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_event};
 
 mod delivery_status;
+mod ingress;
 mod mqtt;
+mod payload_blob;
 pub use delivery_status::{DeliveryStatusPublish, DeliveryStatusRefusal};
+pub use ingress::{IngressAppend, IngressOutcome, IngressPayload, IngressRefusal};
 pub use mqtt::{
     MqttAdmitted, MqttRefusal, ReplyToRefusal, StatusToRefusal, mqtt_payload_len, mqtt_transport,
 };
+pub use payload_blob::{BlobRefusal, PAYLOAD_ATTACHMENT};
 
 /// Per-channel memoized resolution for a batch flush: the channel entry and its
 /// live attacher-feed targets.
@@ -1449,11 +1453,21 @@ impl Messenger {
         //     budget drawn in step 5 is refunded.
         let attachments = match oversize {
             Some((bytes, content_type, store)) => {
-                match mqtt::write_payload_blob(store, bytes, content_type).await {
-                    Ok(held) => held,
+                let content_type =
+                    content_type.unwrap_or_else(|| brenn_envelope::OCTET_STREAM.to_owned());
+                match payload_blob::write_payload_blob(store, Arc::new(bytes), content_type).await {
+                    Ok(hold) => payload_blob::payload_attachments(hold),
                     Err(refused) => {
+                        if let payload_blob::BlobRefusal::Io { reason } = &refused {
+                            tracing::warn!(
+                                error = %reason,
+                                "blob store write failed for an MQTT payload"
+                            );
+                        }
                         self.refund_draw(origin, conversation_send_budget).await;
-                        return refused;
+                        return PublishResult::MqttRefused(MqttRefusal::BlobRefused {
+                            reason: refused.to_string(),
+                        });
                     }
                 }
             }
@@ -1831,291 +1845,6 @@ impl Messenger {
 
         // 2. Signal the background dispatcher. All dispatch is off-stack (R1).
         self.dispatch_kick();
-    }
-}
-
-/// What a transport adaptor publishes onto its ingress channel; the variant
-/// is the channel's ingress shape.
-#[derive(Debug, Clone)]
-pub enum IngressMessage {
-    /// The transport's wrapper JSON (`WebhookEnvelope` or `MqttEnvelope`),
-    /// stored as untyped text with no transport metadata. Only a text-only
-    /// ingress channel takes it.
-    Wrapped(String),
-    /// The payload itself as the body, with the transport's metadata in the
-    /// envelope's `transport` field. Only an ingress channel declared
-    /// `non_text` takes it.
-    Raw {
-        body: super::MessageBody,
-        transport: super::TransportMeta,
-    },
-}
-
-/// Whether a transport ingress publish always appends its row, or skips it when
-/// it would repeat the channel's newest row for its MQTT topic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngressAppend {
-    /// Append the row.
-    Always,
-    /// Append the row unless, among the channel's newest
-    /// `min(retain_depth, RETAINED_REPLAY_SCAN_ROWS)` retained rows, the newest
-    /// whose MQTT topic is this message's holds the same value. On a raw
-    /// channel the same value is the same body bytes and content type on a row
-    /// of the raw shape; on a wrapped channel it is the same payload text on a
-    /// row of the wrapped shape, so a binary placeholder is never the same
-    /// value. Only an `mqtt:` channel takes it.
-    UnlessRepeatsNewestForTopic,
-}
-
-impl Messenger {
-    /// Host-originated transport ingress publish.
-    ///
-    /// Unlike `publish`, this entry point is for host-side transport adaptors
-    /// (webhook, mqtt) that have already performed admission (signature
-    /// verification, replay protection) and judged the outside input. It
-    /// bypasses all CC-facing gates (sender lookup, send-budget decrement) and
-    /// stamps the channel's own `transport_type` on the stored message row.
-    ///
-    /// The adaptor reads the shape from, sizes the body against
-    /// [`max_body_bytes`](Self::max_body_bytes), and publishes on the one
-    /// `channel` entry it hands here, so every refusal below is a host bug.
-    ///
-    /// With [`IngressAppend::UnlessRepeatsNewestForTopic`] the channel's newest
-    /// row for the message's topic is read inside the insert's transaction, and
-    /// a message that repeats it is not written. Returns whether the row was
-    /// written.
-    ///
-    /// Returns once the durable DB insert of the message + pending-push rows
-    /// commits. Panics on any DB error (fail-fast; axum's per-task panic handler
-    /// converts this to a 500 for the HTTP caller — satisfying the "never 2xx if
-    /// durable enqueue failed" contract without an explicit `Err` path).
-    ///
-    /// `source` and `sender` are stamped verbatim on the message row (e.g.
-    /// `source = "webhook:<slug>"`, `sender = key_id`).
-    ///
-    /// # Panics
-    ///
-    /// - the channel's scheme is neither `Webhook` nor `Mqtt`;
-    /// - `Wrapped` on a channel declared `non_text`, or `Raw` on a text-only
-    ///   channel;
-    /// - `Wrapped` whose text does not parse as the scheme's wrapper struct;
-    /// - `Raw` whose `transport` is of another scheme than the channel's;
-    /// - `Raw` whose body is longer than the body cap;
-    /// - [`IngressAppend::UnlessRepeatsNewestForTopic`] on a channel that is
-    ///   not `mqtt:`.
-    pub async fn publish_transport_ingress(
-        &self,
-        channel: Arc<super::ChannelEntry>,
-        source: &str,
-        sender: &str,
-        message: IngressMessage,
-        urgency: Urgency,
-        append: IngressAppend,
-    ) -> bool {
-        let publish_ts_ns = db::utc_to_ns(Utc::now());
-        let scheme = channel.transport_type;
-        if !matches!(scheme, ChannelScheme::Webhook | ChannelScheme::Mqtt) {
-            panic!(
-                "publish_transport_ingress: called with unexpected transport type {:?} for \
-                 channel '{}' — only Webhook and Mqtt are valid for this entry point",
-                scheme, channel.address
-            );
-        }
-        let non_text = channel.resolved_channel.non_text;
-        let (body, transport, wrapper) = match message {
-            IngressMessage::Wrapped(text) => {
-                assert!(
-                    !non_text,
-                    "publish_transport_ingress: host published the wrapped shape on channel \
-                     '{}', which is declared non_text and takes the raw shape — the adaptor \
-                     read a different channel entry from the one it publishes on",
-                    channel.address
-                );
-                // Accept-side validation: the host built a structurally valid
-                // wrapper, or this is a host-internal bug.
-                if scheme == ChannelScheme::Webhook {
-                    serde_json::from_str::<super::WebhookEnvelope>(&text).unwrap_or_else(|e| {
-                        panic!(
-                            "publish_transport_ingress: host built a malformed WebhookEnvelope \
-                             for channel '{}' — this is a host-internal bug, not an attacker \
-                             input: {e}",
-                            channel.address
-                        )
-                    });
-                    (super::MessageBody::text(text), None, None)
-                } else {
-                    let envelope = serde_json::from_str::<super::MqttEnvelope>(&text)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "publish_transport_ingress: host built a malformed MqttEnvelope \
-                                 for channel '{}' — this is a host-internal bug, not an \
-                                 attacker input: {e}",
-                                channel.address
-                            )
-                        });
-                    (super::MessageBody::text(text), None, Some(envelope))
-                }
-            }
-            IngressMessage::Raw { body, transport } => {
-                assert!(
-                    non_text,
-                    "publish_transport_ingress: host published the raw shape on channel '{}', \
-                     which is text-only and takes the wrapped shape — the adaptor read a \
-                     different channel entry from the one it publishes on",
-                    channel.address
-                );
-                assert_eq!(
-                    transport.scheme(),
-                    scheme,
-                    "publish_transport_ingress: host published {:?} transport metadata on \
-                     channel '{}'",
-                    transport.scheme(),
-                    channel.address
-                );
-                assert!(
-                    !matches!(transport, super::TransportMeta::MqttPublish(_)),
-                    "publish_transport_ingress: host published outbound MQTT metadata on \
-                     ingress channel '{}' — outbound metadata belongs only on an MQTT egress \
-                     channel",
-                    channel.address
-                );
-                // TODO(ingress-oversize-payload-as-blob): a raw payload over the
-                // body cap is refused by its adaptor and never carried as an
-                // attachment.
-                let cap = self.max_body_bytes();
-                assert!(
-                    body.len() <= cap,
-                    "publish_transport_ingress: host published a raw body ({}) over the \
-                     {cap}-byte body cap on channel '{}' — the adaptor must refuse it first",
-                    body.summary(),
-                    channel.address
-                );
-                (body, Some(transport), None)
-            }
-        };
-
-        // DB work: insert the message row under one lock. No budget decrement
-        // and no sender gate. No deliver_after / delivery_deadline for transport
-        // ingress — both are None (always immediate).
-        let topic = match append {
-            IngressAppend::Always => None,
-            IngressAppend::UnlessRepeatsNewestForTopic => {
-                assert_eq!(
-                    scheme,
-                    ChannelScheme::Mqtt,
-                    "publish_transport_ingress: a conditional append on channel '{}', which is \
-                     not an mqtt: channel",
-                    channel.address
-                );
-                Some(match (&transport, &wrapper) {
-                    (Some(super::TransportMeta::Mqtt(meta)), None) => meta.topic.clone(),
-                    (None, Some(envelope)) => envelope.topic.clone(),
-                    _ => unreachable!("an mqtt: ingress message is raw with metadata or wrapped"),
-                })
-            }
-        };
-
-        {
-            let conn = self.db.lock().await;
-            let tx = conn
-                .unchecked_transaction()
-                .expect("messaging: begin transport ingress tx");
-            if let Some(topic) = &topic
-                && let Some(newest) = db::newest_retained_for_mqtt_topic(
-                    &tx,
-                    channel.uuid,
-                    channel.resolved_channel.retain_depth,
-                    topic,
-                )
-                && repeats_newest(
-                    &channel.address,
-                    &body,
-                    transport.as_ref(),
-                    wrapper.as_ref(),
-                    &newest,
-                )
-            {
-                tx.commit().expect("messaging: commit transport ingress tx");
-                return false;
-            }
-            self.insert_message(
-                &tx,
-                &channel,
-                &MessageRow {
-                    message_id: None,
-                    source,
-                    sender,
-                    body: &body,
-                    urgency,
-                    envelope_type: scheme,
-                    reply_to_uuid: None,
-                    delivery_deadline: None,
-                    deliver_after: None, // transport ingress is always immediate
-                    impetus: None,
-                    transport: transport.as_ref(),
-                    attachments: &HeldAttachments::none(),
-                    parameters: &PublishParameters::new(),
-                    publish_ts_ns,
-                },
-            );
-            tx.commit().expect("messaging: commit transport ingress tx");
-        }
-
-        // Signal the background dispatcher. All dispatch is off-stack (R1).
-        self.dispatch_kick();
-        true
-    }
-}
-
-/// Whether an `mqtt:` ingress message holds the value of `newest`, the
-/// channel's newest stored row for its topic: on the raw shape the same body
-/// (bytes and content type) on a raw row, on the wrapped shape the same payload
-/// text on a wrapped row. Any other pairing is a different value.
-///
-/// A transport-less row the topic lookup found on `channel` that does not read
-/// as an [`super::MqttEnvelope`] — one written before a change to the envelope
-/// — is a different value, logged at `error`. The message is then appended and
-/// becomes the newest row for its topic, so the line comes once per topic.
-fn repeats_newest(
-    channel: &str,
-    body: &super::MessageBody,
-    transport: Option<&super::TransportMeta>,
-    wrapper: Option<&super::MqttEnvelope>,
-    newest: &super::MessageEnvelope,
-) -> bool {
-    match (transport, wrapper) {
-        (Some(_), None) => {
-            matches!(newest.transport, Some(super::TransportMeta::Mqtt(_))) && newest.body == *body
-        }
-        (None, Some(wrapper)) => {
-            let Some(text) = wrapper.payload.text() else {
-                return false;
-            };
-            if newest.transport.is_some() {
-                return false;
-            }
-            let stored = match newest.body.as_text() {
-                Some(stored) => {
-                    serde_json::from_str::<super::MqttEnvelope>(stored).map_err(|e| e.to_string())
-                }
-                None => Err(format!("a {} body, not text", newest.body.summary())),
-            };
-            match stored {
-                Ok(stored) => stored.payload.text() == Some(text),
-                Err(error) => {
-                    tracing::error!(
-                        channel,
-                        topic = %wrapper.topic,
-                        message_id = %newest.message_id,
-                        error = %error,
-                        "the newest stored row for an MQTT topic does not read as an MQTT \
-                         envelope; the retained message is appended without comparing",
-                    );
-                    false
-                }
-            }
-        }
-        _ => unreachable!("an mqtt: ingress message is raw with metadata or wrapped"),
     }
 }
 

@@ -946,15 +946,30 @@ A bus message body is bytes with an optional content type, and is *text* or
 - **No path decodes, base64-encodes or lossily converts a body's bytes into a
   conversation's context or into markup.** `from_utf8_lossy` and its kin are
   not used on a body anywhere.
-- **At the transport edge the same rule holds in both ingress shapes**
-  (`docs/message-bus.md` §2.7.1). On a wrapped channel, the default, a broker
-  payload that is not text arrives as metadata inside the wrapper
-  (`MqttPayloadBody::Binary`) and its bytes reach no channel. On a channel
-  whose tuning block states `non_text = true` the payload's bytes are the
+- **At the transport edge the same rule holds** (`docs/message-bus.md`
+  §2.7.1). A broker payload's or a webhook body's bytes are the message's
   body; a conversation is shown a non-text one as the placeholder above, with
-  the message's `transport` metadata beside it. In both shapes the topic and
-  the webhook request headers (credential values redacted) are sender-chosen
-  text that reaches a conversation's context, as they did inside the wrapper.
+  the message's `transport` metadata beside it. A payload over
+  `max_body_bytes` is the message's `payload` attachment, shown to a
+  conversation by name, size and content type only. The topic, the webhook
+  request headers (credential values redacted), and an MQTT publisher's
+  Response Topic, Correlation Data (as base64) and User Properties are
+  sender-chosen text that reaches a conversation's context and every
+  component's header; the JSON the three MQTT properties take there, framing
+  included, is bounded at 8 KiB per message, and a message over it is
+  dropped.
+- **Ingress writes blobs on a sender's behalf.** A payload over
+  `max_body_bytes` is written to the blob store: for a webhook only after the
+  request is authenticated and within the endpoint's
+  `transport_ceiling_bytes`, for MQTT within the client's
+  `inbound_payload_cap_bytes`, from anyone the broker lets publish to a
+  subscribed topic. Per channel the blobs held are bounded by its retain
+  depth times that ceiling; the total is bounded only by the process-wide
+  blob budget, which every blob writer shares. A sender outside Brenn can
+  therefore exhaust it, refusing every blob writer until rows age out; an
+  operator narrows the exposure with `inbound_payload_cap_bytes` per client
+  (at or under `max_body_bytes`, no MQTT blob is possible) and the retain
+  depth per channel.
 
 The first producer of such bodies on the bus is a WASM component built against
 the byte-carrying contract `brenn:processor@0.2.0` (§8), publishing onto a
@@ -1466,12 +1481,10 @@ the code to:
   whose ceiling is above it must serve, and a per-endpoint ceiling that some
   outer layer silently overrode would be a limit nobody could reason about.
 - **A body that is not UTF-8 is refused before authentication** — 400
-  `{"error":"schema"}` and a `SchemaViolation` event — on every default
-  endpoint, and on an endpoint whose channel takes the raw ingress shape only
-  when the endpoint's content type is a text type. A raw endpoint with a
-  non-text type accepts any bytes, and authentication runs over them as
-  received; its `transport_ceiling_bytes` may not exceed the bus's
-  `max_body_bytes`.
+  `{"error":"schema"}` and a `SchemaViolation` event — on an endpoint whose
+  content type is a text type. An endpoint with a non-text type accepts any
+  bytes, and authentication runs over them as received; its
+  `transport_ceiling_bytes` may not exceed the bus's `max_blob_bytes`.
 
 The endpoint table is swapped by a reload rather than rebuilt, so a request
 holds the endpoint it resolved at arrival for its whole life: the scheme it was

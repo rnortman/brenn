@@ -6,14 +6,14 @@
 //     if not.
 //   - If the body is exactly the sentinel `"__trap__"`, traps unconditionally
 //     so the always-trap acceptance criterion is exercisable.
-//   - If `envelope_type == Webhook`: parses `body` as a WebhookEnvelope,
-//     then publishes the inner `body` on port "out". If the inner body is the
+//   - If `envelope_type == Webhook`: reads the body, the request body, as text
+//     and publishes it on port "out". If the body is the
 //     sentinel `"__defer__"`, schedules a deferred self-publish on "out" one
 //     minute out (via the host-stamped activation `now`) instead of an immediate
-//     publish. If the inner body is the sentinel `"__viewcount__"`, reads the
+//     publish. If the body is the sentinel `"__viewcount__"`, reads the
 //     deferred view for output port "out" and publishes a summary of it
 //     (`view=<n> first=<payload> at=<deliver_after>`) immediately — exercising
-//     the output-port deferred view. If the inner body is `"__cancel__"`, cancels
+//     the output-port deferred view. If the body is `"__cancel__"`, cancels
 //     the first parked message on "out" by its view index (defer-cancel). If it is
 //     `"__reschedule__"`, edits the first parked message's release one hour further
 //     out (defer-edit). A publish error returns Err(ProcessingFailed) with the
@@ -49,15 +49,15 @@ impl Processor for ProcessorDemo {
                 }
 
                 if env.envelope_type == brenn_guest::ChannelScheme::Webhook {
-                    let webhook = env.webhook_body()?;
+                    let body = env.text_body()?;
                     // Backend activations always carry a host-stamped `now`;
                     // its absence traps.
-                    if webhook.body == "__defer__" {
+                    if body == "__defer__" {
                         let now = activation
                             .now()
                             .expect("backend activation carries a host-stamped now");
                         publish_deferred(OUT, "deferred-payload", now + 60_000)?;
-                    } else if webhook.body == "__viewcount__" {
+                    } else if body == "__viewcount__" {
                         let view = activation.deferred_for(OUT).ok_or_else(|| {
                             Error::failed("output port 'out' has no deferred window")
                         })?;
@@ -71,14 +71,14 @@ impl Processor for ProcessorDemo {
                             None => format!("view={}", view.entries().len()),
                         };
                         publish(OUT, &summary)?;
-                    } else if webhook.body == "__cancel__" {
+                    } else if body == "__cancel__" {
                         let view = activation.deferred_for(OUT).ok_or_else(|| {
                             Error::failed("output port 'out' has no deferred window")
                         })?;
                         if let Some(first) = view.entries().first() {
                             defer_cancel(OUT, first.index())?;
                         }
-                    } else if webhook.body == "__reschedule__" {
+                    } else if body == "__reschedule__" {
                         let now = activation
                             .now()
                             .expect("backend activation carries a host-stamped now");
@@ -89,7 +89,7 @@ impl Processor for ProcessorDemo {
                             defer_edit(OUT, first.index(), None, Some(now + 3_600_000))?;
                         }
                     } else {
-                        publish(OUT, &webhook.body)?;
+                        publish(OUT, body)?;
                     }
                 }
             }

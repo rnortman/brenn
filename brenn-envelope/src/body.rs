@@ -12,8 +12,9 @@ use std::sync::Arc;
 /// Longest content type [`MessageBody::from_parts`] accepts, in bytes.
 pub const MAX_CONTENT_TYPE_LEN: usize = 255;
 
-/// The type of a body [`MessageBody::carrying`] could not type as stated.
-const OCTET_STREAM: &str = "application/octet-stream";
+/// The type of a body [`MessageBody::carrying`] could not type as stated, and
+/// of a transport payload that states no type.
+pub const OCTET_STREAM: &str = "application/octet-stream";
 
 /// A message body: UTF-8 text, or bytes with a content type.
 ///
@@ -83,29 +84,16 @@ impl MessageBody {
     /// Refuses a malformed content type, and a text body (untyped, or typed
     /// with a text type) whose bytes are not valid UTF-8.
     pub fn from_parts(content_type: Option<&str>, bytes: &[u8]) -> Result<Self, BodyError> {
-        let Some(ct) = content_type else {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| BodyError::NotUtf8 { content_type: None })?;
-            return Ok(Self::text(text));
-        };
-        let media = parse_media_type(ct).map_err(|reason| BodyError::InvalidContentType {
-            content_type: ct.to_owned(),
-            reason,
-        })?;
-        if media.is_text() {
-            let text = std::str::from_utf8(bytes).map_err(|_| BodyError::NotUtf8 {
-                content_type: Some(ct.to_owned()),
-            })?;
-            Ok(MessageBody(Repr::Text {
+        Ok(match classify(content_type, bytes)? {
+            Parts::Text(text) => MessageBody(Repr::Text {
                 text: text.into(),
-                content_type: Some(ct.into()),
-            }))
-        } else {
-            Ok(MessageBody(Repr::Binary {
+                content_type: content_type.map(Into::into),
+            }),
+            Parts::Binary(content_type) => MessageBody(Repr::Binary {
                 bytes: bytes.into(),
-                content_type: ct.into(),
-            }))
-        }
+                content_type: content_type.into(),
+            }),
+        })
     }
 
     /// A body carrying `bytes` exactly, whatever they are: typed by
@@ -347,6 +335,45 @@ fn unquote(value: &str) -> &str {
         Some(inner) if !inner.contains('\\') => inner,
         _ => value,
     }
+}
+
+/// What [`MessageBody::from_parts`] builds from a content type and bytes.
+enum Parts<'c, 'b> {
+    /// UTF-8 text, untyped or of a text type.
+    Text(&'b str),
+    /// Bytes of a content type that is not a text type.
+    Binary(&'c str),
+}
+
+/// The body rule: a content type must be well-formed, and the bytes of an
+/// untyped or text-typed body must be UTF-8. Copies nothing.
+fn classify<'c, 'b>(
+    content_type: Option<&'c str>,
+    bytes: &'b [u8],
+) -> Result<Parts<'c, 'b>, BodyError> {
+    let text_type = match content_type {
+        None => true,
+        Some(ct) => parse_media_type(ct)
+            .map_err(|reason| BodyError::InvalidContentType {
+                content_type: ct.to_owned(),
+                reason,
+            })?
+            .is_text(),
+    };
+    match content_type {
+        Some(ct) if !text_type => Ok(Parts::Binary(ct)),
+        _ => std::str::from_utf8(bytes)
+            .map(Parts::Text)
+            .map_err(|_| BodyError::NotUtf8 {
+                content_type: content_type.map(str::to_owned),
+            }),
+    }
+}
+
+/// Whether [`MessageBody::from_parts`] accepts `content_type` and `bytes`, and
+/// the [`BodyError`] it refuses them with if not, without copying the bytes.
+pub fn check_parts(content_type: Option<&str>, bytes: &[u8]) -> Result<(), BodyError> {
+    classify(content_type, bytes).map(|_| ())
 }
 
 /// Refuse a content type [`MessageBody::from_parts`] would refuse, by the same

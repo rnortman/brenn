@@ -728,6 +728,10 @@ mod tests {
             topic: "cam/front".to_string(),
             qos: 1,
             received_at: DateTime::<Utc>::from_timestamp(1_700_000_001, 0).unwrap(),
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
         })
     }
 
@@ -766,7 +770,7 @@ mod tests {
                 r#""channel":"mqtt:broker:cam/front","sender":"alice","#,
                 r#""publish_ts":"2023-11-14T22:13:20Z","urgency":"normal","#,
                 r#""envelope_type":"mqtt","transport":{"mqtt":{"client_slug":"broker","#,
-                r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z"}}}"#
+                r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z","retained":false}}}"#
             )
         );
     }
@@ -857,7 +861,7 @@ mod tests {
                     r#""channel":"mqtt:broker:cam/front","sender":"alice","#,
                     r#""publish_ts":"2023-11-14T22:13:20Z","urgency":"normal","#,
                     r#""envelope_type":"mqtt","transport":{{"mqtt":{{"client_slug":"broker","#,
-                    r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z"}}}},"#,
+                    r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z","retained":false}}}},"#,
                     r#""attachments":{{"notes.txt":{{"id":"{b}","size":7,"content_type":"text/plain"}},"#,
                     r#""photo":{{"id":"{a}","size":102400,"content_type":"image/jpeg"}}}}}}"#
                 ),
@@ -913,7 +917,7 @@ mod tests {
                     r#""publish_ts":"2023-11-14T22:13:20Z","#,
                     r#""deferred_until":"2023-11-14T22:14:10Z","urgency":"normal","#,
                     r#""envelope_type":"mqtt","transport":{{"mqtt":{{"client_slug":"broker","#,
-                    r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z"}}}},"#,
+                    r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z","retained":false}}}},"#,
                     r#""parameters":{{"device":"pump-1","site":"north"}},"#,
                     r#""attachments":{{"notes.txt":{{"id":"{b}","size":7,"content_type":"text/plain"}},"#,
                     r#""photo":{{"id":"{a}","size":102400,"content_type":"image/jpeg"}}}}}}"#

@@ -22,6 +22,9 @@
 //   size <n> / type <n>            -> the handle's size / content type
 //   read <n> <offset> <len>        -> hex:<bytes> | <read-error>
 //   read-all <n>                   -> all:<len>:<fnv1a64 hex> | <read-error>
+//   payload <msg>                  -> payload:<len>:<fnv1a64 hex> | the error:
+//                                     `blobs::payload`, an ingress message's
+//                                     body or its `payload` attachment
 //   drop <n>                       -> ok
 //   create <content-type>          -> writer:<n> | <create-error>
 //   write <w> <offset> <hex>       -> ok | <write-error>
@@ -292,6 +295,13 @@ impl Script {
                 match self.blob(n)?.read_all() {
                     Ok(bytes) => format!("all:{}:{:016x}", bytes.len(), fnv1a64(&bytes)),
                     Err(e) => read_word(&e),
+                }
+            }
+            "payload" => {
+                let m = message(activation, this, word(words.next(), "message")?)?;
+                match blobs::payload(m) {
+                    Ok(bytes) => format!("payload:{}:{:016x}", bytes.len(), fnv1a64(&bytes)),
+                    Err(e) => format!("{e:?}"),
                 }
             }
             "drop" => {

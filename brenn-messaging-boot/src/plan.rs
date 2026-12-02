@@ -185,28 +185,29 @@ fn fold_own_inbox(
     all_entries.push(entry);
 }
 
-/// Refuse a webhook endpoint whose channel is `non_text` when its requests
-/// could not become bus bodies: the endpoint's content type, which types every
-/// raw body, must be a media type the bus accepts, and its transport ceiling
-/// must be within the bus's body cap, so the 413 is the refusal a sender meets.
-/// A declared parameter that would make the type non-text is refused, since
-/// the parameterless type is the one a body is judged by.
+/// Refuse a webhook endpoint whose requests could not be published: the
+/// endpoint's content type, which types every body, must be a media type the
+/// bus accepts, and its transport ceiling must be within the blob cap, since a
+/// body over the bus's body cap rides as a blob, so the 413 is the refusal a
+/// sender meets for size. A declared parameter that would make the type
+/// non-text is refused, since the parameterless type is the one a body is
+/// judged by.
 ///
-/// These hold between an endpoint and a channel of one document only; the
-/// router re-checks the pair a request is actually published under.
+/// These hold between an endpoint and the rules of one document only; the
+/// router re-checks the content type a request is actually published under.
 ///
 /// # Panics
 ///
 /// On any violation, naming the endpoint and the values that disagree.
-fn assert_raw_webhook_endpoint(raw: &WebhookEndpointConfigRaw, max_body_bytes: usize) {
+fn assert_webhook_endpoint(raw: &WebhookEndpointConfigRaw, max_blob_bytes: u64) {
     let slug = &raw.slug;
     let content_type = brenn_lib::webhook::normalized_content_type(raw);
     if let Err(e) = brenn_lib::messaging::check_content_type(&content_type) {
         panic!(
-            "[[webhook_endpoint]] {slug:?}: content_type {:?} cannot type a raw body ({e}); \
-             its channel \"webhook:{slug}\" states `non_text = true`, so every request body \
-             is published typed with the endpoint's content type — declare a well-formed \
-             media type such as \"application/octet-stream\"",
+            "[[webhook_endpoint]] {slug:?}: content_type {:?} cannot type a request body ({e}); \
+             every request body is published on \"webhook:{slug}\" typed with the endpoint's \
+             content type — declare a well-formed media type such as \
+             \"application/octet-stream\"",
             raw.content_type,
         );
     }
@@ -218,19 +219,18 @@ fn assert_raw_webhook_endpoint(raw: &WebhookEndpointConfigRaw, max_body_bytes: u
     assert!(
         declared_text == normalized_text,
         "[[webhook_endpoint]] {slug:?}: content_type {:?} is not a text type by its parameters, \
-         but its channel \"webhook:{slug}\" states `non_text = true` and a raw body is judged and \
-         typed by the endpoint's content type without parameters, {content_type:?}, which is a \
-         text type — drop the parameters and declare a non-text type such as \
-         \"application/octet-stream\" for a body that is not UTF-8",
+         but a request body is judged and typed by the endpoint's content type without \
+         parameters, {content_type:?}, which is a text type — drop the parameters and declare \
+         a non-text type such as \"application/octet-stream\" for a body that is not UTF-8",
         raw.content_type,
     );
     assert!(
-        raw.transport_ceiling_bytes <= max_body_bytes,
+        raw.transport_ceiling_bytes as u64 <= max_blob_bytes,
         "[[webhook_endpoint]] {slug:?}: transport_ceiling_bytes = {} exceeds \
-         messaging.max_body_bytes = {max_body_bytes}; its channel \"webhook:{slug}\" states \
-         `non_text = true`, so the request body is the bus body — lower the endpoint's \
-         transport_ceiling_bytes to at most messaging.max_body_bytes, or raise \
-         messaging.max_body_bytes",
+         messaging.max_blob_bytes = {max_blob_bytes}; a request body over \
+         messaging.max_body_bytes rides as a blob — lower the endpoint's \
+         transport_ceiling_bytes to at most messaging.max_blob_bytes, or raise \
+         messaging.max_blob_bytes",
         raw.transport_ceiling_bytes,
     );
 }
@@ -297,9 +297,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
                 &system_channel_tuning,
                 global_defaults,
             );
-            if resolved_channel.non_text {
-                assert_raw_webhook_endpoint(raw, global_defaults.max_body_bytes);
-            }
+            assert_webhook_endpoint(raw, global_defaults.max_blob_bytes);
             ChannelEntry {
                 uuid: webhook_channel_uuid_from_slug(&raw.slug),
                 address,

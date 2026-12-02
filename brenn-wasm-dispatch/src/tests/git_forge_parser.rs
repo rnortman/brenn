@@ -5,13 +5,24 @@
 //! `github`) bound to webhook channels and one output port (`push-events`); it
 //! republishes a normalized push event or drops (info/warn log) per the design.
 //!
-//! Input messages carry a serialized `WebhookEnvelope` as their body — exactly
-//! the shape `deliver_inbound` publishes onto `webhook:<slug>`.
+//! Input messages carry the forge's request body as their body and the webhook
+//! metadata as their `transport` — the shape `deliver_inbound` publishes onto
+//! `webhook:<slug>`; a body over the bus's body cap is the `payload`
+//! attachment, which the parser reads through its `blobs` grant.
 
 use super::*;
 
 use brenn_lib::messaging::config::{NoiseLevel, ResolvedChannel, Sink};
+use brenn_lib::messaging::{MessageBody, TransportMeta, WebhookTransport};
+use brenn_messaging::testutils::TempBlobDir;
 use uuid::Uuid;
+
+/// What a parser setup keeps alive for the test: the component's store file
+/// and the blob store's directory.
+struct Kept {
+    _store_db: tempfile::NamedTempFile,
+    _blobs: TempBlobDir,
+}
 
 const GIT_FORGE_PARSER_WASM: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -20,10 +31,10 @@ const GIT_FORGE_PARSER_WASM: &str = concat!(
 
 /// Build a parser setup: two webhook input channels (ports `forgejo` and
 /// `github`) and one `brenn:` output channel (port `push-events`) with a reader
-/// subscriber. Grants Ports + Log.
+/// subscriber, over a messenger with a blob store. Grants Ports + Log + Blobs.
 ///
 /// Returns `(messenger, forgejo_in, github_in, out_entry, out_sub, wasm_sub,
-///           cfg, alert_handle, store_db)`.
+///           cfg, alert_handle, kept)`.
 #[allow(clippy::type_complexity)]
 async fn build_parser_setup(
     slug: &str,
@@ -36,7 +47,7 @@ async fn build_parser_setup(
     ParticipantId,
     WasmConsumerConfig,
     tokio::task::JoinHandle<()>,
-    tempfile::NamedTempFile,
+    Kept,
 ) {
     let db = init_db_memory_lib_slice();
     let wasm_sub = ParticipantId::for_wasm(slug);
@@ -58,7 +69,7 @@ async fn build_parser_setup(
             noise: NoiseLevel::Silent,
             sink: Sink::Drop,
             wake_min: WakeMin::Normal,
-            non_text: false,
+            non_text: true,
             untyped_content_type: None,
         },
         subscribers: vec![SubscriberEntry {
@@ -124,6 +135,9 @@ async fn build_parser_setup(
     .with_subscriber_registrations(brenn_messaging::testutils::wasm_registrations(
         wasm_policies_from_entries(&all_entries),
     ));
+    let blobs = TempBlobDir::new();
+    let messenger =
+        brenn_messaging::testutils::install_blob_store_at(messenger, blobs.path()).await;
     super::attach_input_ports(
         &messenger,
         slug,
@@ -158,10 +172,15 @@ async fn build_parser_setup(
         declared_out_ports: output_ports.keys().cloned().collect(),
         output_ports,
         input_amplification_mt: amp,
-        grants: [ComponentGrant::Ports, ComponentGrant::Log]
-            .into_iter()
-            .collect(),
+        grants: [
+            ComponentGrant::Ports,
+            ComponentGrant::Log,
+            ComponentGrant::Blobs,
+        ]
+        .into_iter()
+        .collect(),
         alerter: noop_proc_alerter(),
+        blob_host: Some(crate::blob_host_over(&messenger).expect("the messenger has a blob store")),
         ..ProcessorLoadSpec::minimal(std::path::Path::new(GIT_FORGE_PARSER_WASM), slug)
     }));
     let notify = Arc::new(Notify::new());
@@ -183,7 +202,7 @@ async fn build_parser_setup(
                     wake_min: WakeMin::Normal,
                 },
                 amplification_mt: 1000,
-                non_text: false,
+                non_text: true,
             },
             WasmInputPort {
                 port: "github".to_string(),
@@ -196,7 +215,7 @@ async fn build_parser_setup(
                     wake_min: WakeMin::Normal,
                 },
                 amplification_mt: 1000,
-                non_text: false,
+                non_text: true,
             },
         ],
         outputs: vec![],
@@ -214,14 +233,17 @@ async fn build_parser_setup(
         wasm_sub,
         cfg,
         alert_handle,
-        store_db,
+        Kept {
+            _store_db: store_db,
+            _blobs: blobs,
+        },
     )
 }
 
-/// Build a `WebhookEnvelope` JSON body with the given headers, forge payload
-/// body, and endpoint slug — the message body the parser reads.
-fn webhook_body(headers: &[(&str, &str)], forge_body: &str, endpoint: &str) -> String {
-    let env = WebhookEnvelope {
+/// The webhook metadata of a forge request with the given headers, received
+/// on `endpoint`.
+fn webhook_meta(headers: &[(&str, &str)], endpoint: &str) -> TransportMeta {
+    TransportMeta::Webhook(WebhookTransport {
         headers: headers
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -229,10 +251,23 @@ fn webhook_body(headers: &[(&str, &str)], forge_body: &str, endpoint: &str) -> S
         key_id: "test-key".to_string(),
         client_ip: "203.0.113.7".to_string(),
         received_at: Utc::now(),
-        body: forge_body.to_string(),
         endpoint_slug: endpoint.to_string(),
-    };
-    serde_json::to_string(&env).expect("serialize webhook envelope")
+    })
+}
+
+/// Store one forge request on `channel` as the webhook adaptor does: its body
+/// as the message body, typed `application/json`, with its metadata beside it.
+async fn insert_forge_request(
+    messenger: &brenn_messaging::Messenger,
+    channel: &ChannelEntry,
+    headers: &[(&str, &str)],
+    forge_body: &str,
+    endpoint: &str,
+) {
+    let body = MessageBody::from_parts(Some("application/json"), forge_body.as_bytes())
+        .expect("a UTF-8 JSON body");
+    testutils::insert_ingress_message(messenger, channel, &body, &webhook_meta(headers, endpoint))
+        .await;
 }
 
 fn forgejo_payload(ssh: Option<&str>, clone: Option<&str>) -> String {
@@ -256,8 +291,14 @@ async fn forgejo_push_emits_event_both_remotes_ssh_first() {
         Some("ssh://git@forge/rn/brenn.git"),
         Some("https://forge/rn/brenn.git"),
     );
-    let body = webhook_body(&[("x-forgejo-event", "push")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-forgejo-event", "push")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -291,8 +332,14 @@ async fn github_push_sets_forge_github() {
         build_parser_setup(slug).await;
 
     let payload = forgejo_payload(Some("git@github.com:rn/brenn.git"), None);
-    let body = webhook_body(&[("x-github-event", "push")], &payload, "git-github");
-    testutils::insert_bus_message(&messenger, &github_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &github_in,
+        &[("x-github-event", "push")],
+        &payload,
+        "git-github",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -319,8 +366,14 @@ async fn forgejo_port_falls_back_to_gitea_event_header() {
 
     // Only the legacy X-Gitea-Event header is present.
     let payload = forgejo_payload(Some("ssh://git@forge/rn/pfin.git"), None);
-    let body = webhook_body(&[("x-gitea-event", "push")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-gitea-event", "push")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -340,8 +393,14 @@ async fn non_push_event_dropped_no_publish() {
         build_parser_setup(slug).await;
 
     let payload = forgejo_payload(Some("ssh://git@forge/rn/brenn.git"), None);
-    let body = webhook_body(&[("x-forgejo-event", "issues")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-forgejo-event", "issues")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -366,8 +425,14 @@ async fn missing_event_header_dropped_no_publish() {
         build_parser_setup(slug).await;
 
     let payload = forgejo_payload(Some("ssh://git@forge/rn/brenn.git"), None);
-    let body = webhook_body(&[("x-some-other", "value")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-some-other", "value")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -407,12 +472,14 @@ async fn malformed_payload_json_dropped_no_publish() {
         build_parser_setup(slug).await;
 
     // Valid envelope + push header, but the forge body is not JSON.
-    let body = webhook_body(
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
         &[("x-forgejo-event", "push")],
         "not json at all",
         "git-forgejo",
-    );
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -443,8 +510,14 @@ async fn ssh_only_and_clone_only_payloads() {
 
     // clone-only.
     let payload = forgejo_payload(None, Some("https://forge/rn/graf.git"));
-    let body = webhook_body(&[("x-forgejo-event", "push")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-forgejo-event", "push")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -470,8 +543,14 @@ async fn duplicate_ssh_clone_deduped() {
 
     let same = "ssh://git@forge/rn/brenn.git";
     let payload = forgejo_payload(Some(same), Some(same));
-    let body = webhook_body(&[("x-forgejo-event", "push")], &payload, "git-forgejo");
-    testutils::insert_bus_message(&messenger, &forgejo_in, &body, ChannelScheme::Webhook).await;
+    insert_forge_request(
+        &messenger,
+        &forgejo_in,
+        &[("x-forgejo-event", "push")],
+        &payload,
+        "git-forgejo",
+    )
+    .await;
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
@@ -484,12 +563,12 @@ async fn duplicate_ssh_clone_deduped() {
 }
 
 #[tokio::test]
-async fn malformed_envelope_quarantines() {
+async fn a_message_without_webhook_metadata_quarantines() {
     let slug = "gfp-bad-envelope";
     let (messenger, forgejo_in, _github_in, _out_entry, out_sub, wasm_sub, cfg, alert_handle, _db) =
         build_parser_setup(slug).await;
 
-    // Body is not a valid WebhookEnvelope at all → receive-error (quarantine).
+    // A webhook message with no transport metadata → receive-error (quarantine).
     testutils::insert_bus_message(
         &messenger,
         &forgejo_in,
@@ -523,4 +602,63 @@ async fn malformed_envelope_quarantines() {
     assert_eq!(failures, 1, "malformed envelope must quarantine");
     drop(cfg);
     let _ = alert_handle.await;
+}
+
+/// A push body over the bus's body cap arrives as the `payload` attachment,
+/// and the parser reads it through its `blobs` grant.
+#[tokio::test]
+async fn a_push_body_over_the_body_cap_is_read_from_its_attachment() {
+    let slug = "gfp-over-cap";
+    let (messenger, forgejo_in, _github_in, out_entry, out_sub, wasm_sub, cfg, _ah, _db) =
+        build_parser_setup(slug).await;
+
+    let cap = MessagingGlobalConfig::default().max_body_bytes;
+    let padding = "x".repeat(cap);
+    let payload = serde_json::json!({
+        "repository": { "ssh_url": "ssh://git@forge/rn/big.git" },
+        "commits": [{ "message": padding }],
+    })
+    .to_string();
+    assert!(payload.len() > cap);
+    let ingress = messenger
+        .ingress_payload(Some("application/json"), payload.clone().into_bytes())
+        .expect("a JSON body is accepted");
+    let outcome = messenger
+        .publish_transport_ingress(
+            Arc::clone(&forgejo_in),
+            &forgejo_in.address,
+            "test-key",
+            &ingress,
+            webhook_meta(&[("x-forgejo-event", "push")], "git-forgejo"),
+            brenn_lib::messaging::Urgency::Normal,
+            brenn_messaging::IngressAppend::Always,
+        )
+        .await;
+    assert_eq!(outcome, brenn_messaging::IngressOutcome::Appended);
+    let stored = brenn_messaging::testutils::owed_everywhere(&messenger, &wasm_sub).await;
+    assert_eq!(stored.len(), 1);
+    assert!(
+        stored[0]
+            .1
+            .attachments
+            .iter()
+            .any(|(name, _)| name.as_str() == brenn_messaging::PAYLOAD_ATTACHMENT),
+        "the body rides as the payload attachment"
+    );
+
+    drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
+
+    assert_eq!(
+        brenn_messaging::testutils::owed_everywhere(&messenger, &out_sub)
+            .await
+            .len(),
+        1,
+        "exactly one push event published"
+    );
+    let event = read_latest(&messenger, &out_entry.address)
+        .await
+        .expect("event present");
+    let remotes = event["remotes"].as_array().expect("remotes array");
+    assert_eq!(remotes.len(), 1);
+    assert_eq!(remotes[0].as_str(), Some("ssh://git@forge/rn/big.git"));
 }

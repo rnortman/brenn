@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use brenn_envelope::addressing::{NON_TEXT_FAMILY_REFUSAL, UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL};
+use brenn_envelope::addressing::{
+    INGRESS_NON_TEXT_REFUSAL, NON_TEXT_FAMILY_REFUSAL, UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL,
+};
 pub use brenn_envelope::channel_model::ChannelBlockRole;
 use brenn_envelope::channel_model::{
     ChannelDepthKey, TUNING_DURABILITY_IGNORED, depth_required, sink_admitted, standing_admitted,
@@ -323,14 +325,12 @@ pub struct ChannelConfigRaw {
     /// default. Class-uniform: every scheme is rate-gated.
     pub send_rate: Option<SendRate>,
     /// Whether the channel may carry non-text bodies. On a declaring block, the
-    /// declaration itself. On a tuning block, legal only for the `mqtt:` and
-    /// `webhook:` families, where it selects the raw ingress shape: the
-    /// transport's payload is the body. The other system families are written
-    /// and read by host code that parses text.
+    /// declaration itself. Refused on every tuning block: a system-minted
+    /// family's answer is fixed by the family.
     pub non_text: bool,
     /// The content type of a payload the broker delivers with none. Legal only
-    /// on an `mqtt:` tuning block that also states `non_text`; a well-formed
-    /// media type, as the operator wrote it.
+    /// on an `mqtt:` tuning block; a well-formed media type, as the operator
+    /// wrote it.
     pub untyped_content_type: Option<String>,
 }
 
@@ -2657,7 +2657,6 @@ struct SystemChannelTuningEntry {
     sink: Option<Sink>,
     wake_min: Option<WakeMin>,
     send_rate: Option<SendRate>,
-    non_text: bool,
     untyped_content_type: Option<String>,
 }
 
@@ -2717,10 +2716,10 @@ impl SystemChannelTuning {
 /// - an exact address or prefix in the `brenn:tool-requests/` family
 /// - a duplicate exact address or a duplicate prefix
 /// - `sink = "archive"` (stated or inherited) with no `[messaging].archive_path`
-/// - `non_text` on a block outside the `mqtt:` and `webhook:` families (the
-///   egress family is always `non_text` and does not state it)
-/// - `untyped_content_type` on a block outside the `mqtt:` family, on one that
-///   does not also state `non_text`, or naming no well-formed media type
+/// - `non_text` on any block (the ingress and egress families always carry
+///   non-text bodies, the others never do)
+/// - `untyped_content_type` on a block outside the `mqtt:` family, or naming
+///   no well-formed media type
 pub fn build_system_channel_tuning(
     raw_channels: &[ChannelConfigRaw],
     defaults: &MessagingGlobalConfig,
@@ -2822,12 +2821,18 @@ pub fn build_system_channel_tuning(
              description — the endpoint/tool that mints the channel owns it",
         );
         let family = SystemChannelFamily::of_prefix(&entry_key);
-        assert!(
-            !ch.non_text || family == Some(SystemChannelFamily::Ingress),
-            "config: [[channel]] {label} tunes a tool, device-location or egress channel and \
-             must not set non_text — {NON_TEXT_FAMILY_REFUSAL}; non_text on an mqtt: or \
-             webhook: block selects the raw ingress shape",
-        );
+        if ch.non_text {
+            if family == Some(SystemChannelFamily::Ingress) {
+                panic!(
+                    "config: [[channel]] {label} tunes an mqtt: or webhook: channel and must \
+                     not set non_text — {INGRESS_NON_TEXT_REFUSAL}"
+                );
+            }
+            panic!(
+                "config: [[channel]] {label} tunes a tool, device-location or egress channel \
+                 and must not set non_text — {NON_TEXT_FAMILY_REFUSAL}"
+            );
+        }
         if let Some(content_type) = &ch.untyped_content_type {
             assert!(
                 matches!(
@@ -2836,12 +2841,6 @@ pub fn build_system_channel_tuning(
                 ),
                 "config: [[channel]] {label} sets untyped_content_type outside the mqtt: \
                  family — {UNTYPED_CONTENT_TYPE_FAMILY_REFUSAL}",
-            );
-            assert!(
-                ch.non_text,
-                "config: [[channel]] {label} sets untyped_content_type without \
-                 non_text = true — a wrapped mqtt: channel's body is the wrapper, so the \
-                 word would type nothing",
             );
             brenn_envelope::check_content_type(content_type).unwrap_or_else(|e| {
                 panic!(
@@ -2880,7 +2879,6 @@ pub fn build_system_channel_tuning(
             sink: ch.sink,
             wake_min: ch.wake_min,
             send_rate: ch.send_rate,
-            non_text: ch.non_text,
             untyped_content_type: ch.untyped_content_type.clone(),
         };
         assert_rungs_within_standing(
@@ -3035,10 +3033,12 @@ pub fn resolve_system_channel(
         send_rate: tuned
             .and_then(|t| t.send_rate)
             .unwrap_or(defaults.default_send_rate),
-        // Only an ingress block may state `non_text`: a tool or
-        // device-location channel is always text-only, and an egress channel,
-        // whose bodies are payloads, never is.
-        non_text: family == SystemChannelFamily::Egress || tuned.is_some_and(|t| t.non_text),
+        // An ingress or egress channel's bodies are transport payloads, text
+        // or not; a tool or device-location channel is always text-only.
+        non_text: matches!(
+            family,
+            SystemChannelFamily::Ingress | SystemChannelFamily::Egress
+        ),
         untyped_content_type: tuned.and_then(|t| t.untyped_content_type.clone()),
     }
 }
@@ -4712,40 +4712,38 @@ channel demo at "ephemeral:protobar-demo" {
         tuning_of(&[block]);
     }
 
-    /// An ingress block stating `non_text` makes the channels it tunes raw,
-    /// exact or by prefix; a channel it does not reach stays text-only.
+    /// An `mqtt:` or `webhook:` block stating `non_text`, exact or by prefix,
+    /// is refused with the ingress reason.
     #[test]
-    fn an_ingress_tuning_block_carries_non_text() {
-        let raw = |mut block: ChannelConfigRaw| {
-            block.non_text = true;
-            block
-        };
-        let tuned = tuning_of(&[
-            raw(tuning_block("webhook:scanner", 1, 8, 8)),
-            raw(tuning_block("mqtt:broker:door/state", 1, 8, 8)),
-            raw(tuning_prefix("mqtt:broker:cam/", 1, 8, 8)),
-            tuning_prefix("mqtt:broker:", 1, 8, 8),
-        ]);
-        for (address, non_text) in [
-            ("webhook:scanner", true),
-            ("webhook:github", false),
-            ("mqtt:broker:door/state", true),
-            ("mqtt:broker:cam/+/frame", true),
-            ("mqtt:broker:hall/state", false),
-            ("mqtt:other:cam/+/frame", false),
+    fn an_ingress_tuning_block_with_non_text_panics() {
+        for block in [
+            tuning_block("webhook:scanner", 1, 8, 8),
+            tuning_block("mqtt:broker:door/state", 1, 8, 8),
+            tuning_prefix("mqtt:broker:cam/", 1, 8, 8),
         ] {
-            let ch = resolve_system_channel(address, &tuned, &global_defaults());
-            assert_eq!(ch.non_text, non_text, "{address}");
-            assert_eq!(ch.untyped_content_type, None, "{address}");
+            let address = block.address.clone().or(block.address_prefix.clone());
+            let block = ChannelConfigRaw {
+                non_text: true,
+                ..block
+            };
+            let panic = std::panic::catch_unwind(|| tuning_of(&[block]))
+                .expect_err("non_text on an ingress tuning is refused");
+            let message = panic
+                .downcast_ref::<String>()
+                .expect("a formatted panic message");
+            assert!(
+                message.contains("tunes an mqtt: or webhook: channel and must not set non_text")
+                    && message.contains(INGRESS_NON_TEXT_REFUSAL),
+                "{address:?}: {message}",
+            );
         }
     }
 
-    /// A raw `mqtt:` block's declared content type resolves onto the channels
-    /// it tunes, and onto nothing else.
+    /// An `mqtt:` block's declared content type, stated alone, resolves onto
+    /// the channels it tunes, and onto nothing else.
     #[test]
     fn an_mqtt_tuning_block_carries_its_untyped_content_type() {
         let declaring = |mut block: ChannelConfigRaw, content_type: &str| {
-            block.non_text = true;
             block.untyped_content_type = Some(content_type.to_string());
             block
         };
@@ -4758,10 +4756,7 @@ channel demo at "ephemeral:protobar-demo" {
                 tuning_prefix("mqtt:broker:cam/", 1, 8, 8),
                 "application/octet-stream",
             ),
-            ChannelConfigRaw {
-                non_text: true,
-                ..tuning_prefix("mqtt:broker:raw/", 1, 8, 8)
-            },
+            tuning_prefix("mqtt:broker:raw/", 1, 8, 8),
         ]);
         for (address, declared) in [
             ("mqtt:broker:door/state", Some("text/plain; charset=utf-8")),
@@ -4778,7 +4773,6 @@ channel demo at "ephemeral:protobar-demo" {
     #[should_panic(expected = "sets untyped_content_type outside the mqtt: family")]
     fn untyped_content_type_on_a_webhook_tuning_panics() {
         let mut block = tuning_block("webhook:scanner", 1, 8, 8);
-        block.non_text = true;
         block.untyped_content_type = Some("application/octet-stream".to_string());
         tuning_of(&[block]);
     }
@@ -4787,14 +4781,6 @@ channel demo at "ephemeral:protobar-demo" {
     #[should_panic(expected = "sets untyped_content_type outside the mqtt: family")]
     fn untyped_content_type_on_a_tool_tuning_panics() {
         let mut block = tuning_block("brenn:tools/git-repo-pull", 1, 8, 8);
-        block.untyped_content_type = Some("application/octet-stream".to_string());
-        tuning_of(&[block]);
-    }
-
-    #[test]
-    #[should_panic(expected = "sets untyped_content_type without non_text = true")]
-    fn untyped_content_type_on_a_wrapped_mqtt_tuning_panics() {
-        let mut block = tuning_prefix("mqtt:broker:cam/", 1, 8, 8);
         block.untyped_content_type = Some("application/octet-stream".to_string());
         tuning_of(&[block]);
     }
@@ -4819,7 +4805,6 @@ channel demo at "ephemeral:protobar-demo" {
             (over.as_str(), "longer than 255 bytes"),
         ] {
             let mut block = tuning_prefix("mqtt:broker:cam/", 1, 8, 8);
-            block.non_text = true;
             block.untyped_content_type = Some(content_type.to_string());
             let panic = std::panic::catch_unwind(|| tuning_of(&[block]))
                 .expect_err("a malformed type is refused");
@@ -4859,20 +4844,25 @@ channel demo at "ephemeral:protobar-demo" {
         assert!(by_address("brenn:state"));
     }
 
-    /// Every system-minted channel is text-only with no tuning block stating
-    /// `non_text`.
+    /// An ingress channel may carry non-text bodies and a tool channel is
+    /// text-only, tuned or not: the family decides.
     #[test]
-    fn every_system_channel_is_text_only_with_no_tuning_block_stating_it() {
-        let tuned = tuning_of(&[tuning_block("webhook:hook", 1, 8, 8)]);
-        for address in [
-            "webhook:hook",
-            "webhook:github",
-            "mqtt:home:sensors/temp",
-            "brenn:tools/git-repo-pull",
-            "brenn:tool-results/sync",
+    fn a_system_channels_non_text_follows_its_family() {
+        let tuned = tuning_of(&[
+            tuning_block("webhook:hook", 1, 8, 8),
+            tuning_prefix("mqtt:home:", 1, 8, 8),
+            tuning_block("brenn:tools/git-repo-pull", 1, 8, 8),
+        ]);
+        for (address, non_text) in [
+            ("webhook:hook", true),
+            ("webhook:github", true),
+            ("mqtt:home:sensors/temp", true),
+            ("mqtt:other:sensors/temp", true),
+            ("brenn:tools/git-repo-pull", false),
+            ("brenn:tool-results/sync", false),
         ] {
             let ch = resolve_system_channel(address, &tuned, &global_defaults());
-            assert!(!ch.non_text, "{address}");
+            assert_eq!(ch.non_text, non_text, "{address}");
         }
     }
 

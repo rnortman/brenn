@@ -60,9 +60,8 @@ pub use body::{Attachment, Body, BodyRef, Message};
 // ── re-exports ────────────────────────────────────────────────────────────────
 
 pub use brenn_envelope::{
-    AttachmentName, BodyError, ChannelScheme, MessageBody, MessageEnvelope, MqttEnvelope,
-    MqttPayloadBody, MqttTransport, PublishParameters, TransportMeta, Urgency, WebhookEnvelope,
-    WebhookTransport, is_text_content_type,
+    AttachmentName, BodyError, ChannelScheme, MessageBody, MessageEnvelope, MqttTransport,
+    PublishParameters, TransportMeta, Urgency, WebhookTransport, is_text_content_type,
 };
 pub use serde;
 pub use serde_json;
@@ -518,13 +517,10 @@ macro_rules! export_processor {
 
 /// Extension methods for `MessageEnvelope`.
 ///
-/// An `mqtt:` or `webhook:` message arrives in one of two shapes, chosen by
-/// the channel: *wrapped* (the default), whose body is the [`MqttEnvelope`] or
-/// [`WebhookEnvelope`] JSON, or *raw* (a channel tuned `non_text`), whose body
-/// is the payload itself and whose `transport` holds the metadata. The
-/// presence of `transport` tells them apart message by message; the
-/// `*_body` accessors read the wrapped shape and the `*_transport` accessors
-/// the raw one, each refusing the other with a named error.
+/// An `mqtt:` or `webhook:` message's body is the transport's payload itself
+/// and its `transport` holds the metadata, which the `*_transport` accessors
+/// read. A payload too large for a body is the message's `payload` attachment
+/// instead, its body empty text; [`blobs::payload`] reads either.
 pub trait MessageEnvelopeExt {
     /// The body's text.
     ///
@@ -538,34 +534,19 @@ pub trait MessageEnvelopeExt {
     /// Returns `Err(MalformedEnvelope)` with context on parse failure.
     fn json_body<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error>;
 
-    /// Parse `body` as a `WebhookEnvelope`.
-    ///
-    /// Returns `Err(ProcessingFailed)` if `envelope_type != "webhook"` or the
-    /// message is in the raw shape (its body is the request body; read
-    /// [`webhook_transport`](Self::webhook_transport) and the body);
-    /// `Err(MalformedEnvelope)` if the body JSON is malformed.
-    fn webhook_body(&self) -> Result<WebhookEnvelope, Error>;
-
-    /// Parse `body` as an `MqttEnvelope`.
+    /// The MQTT metadata of an `mqtt:` message.
     ///
     /// Returns `Err(ProcessingFailed)` if `envelope_type != "mqtt"` or the
-    /// message is in the raw shape (its body is the payload; read
-    /// [`mqtt_transport`](Self::mqtt_transport) and the body);
-    /// `Err(MalformedEnvelope)` if the body JSON is malformed.
-    fn mqtt_body(&self) -> Result<MqttEnvelope, Error>;
-
-    /// The MQTT metadata of a raw-shape message.
-    ///
-    /// Returns `Err(ProcessingFailed)` if `envelope_type != "mqtt"` or the
-    /// message has no `transport` (it is in the wrapped shape; read
-    /// [`mqtt_body`](Self::mqtt_body)).
+    /// message carries no MQTT `transport`.
+    // TODO(ingress-wrapped-shape-out-of-tree-readers): the owner's out-of-tree
+    // component repository that builds `profile-switcher` and `fleet-processor`
+    // still reads the retired wrapper; its readers move to this accessor.
     fn mqtt_transport(&self) -> Result<&MqttTransport, Error>;
 
-    /// The webhook metadata of a raw-shape message.
+    /// The webhook metadata of a `webhook:` message.
     ///
     /// Returns `Err(ProcessingFailed)` if `envelope_type != "webhook"` or the
-    /// message has no `transport` (it is in the wrapped shape; read
-    /// [`webhook_body`](Self::webhook_body)).
+    /// message carries no webhook `transport`.
     fn webhook_transport(&self) -> Result<&WebhookTransport, Error>;
 }
 
@@ -580,24 +561,9 @@ fn require_scheme(envelope: &MessageEnvelope, expected: ChannelScheme) -> Result
     Ok(())
 }
 
-/// `Err(ProcessingFailed)` when the envelope is in the raw shape, for an
-/// accessor that reads the wrapper.
-fn require_wrapped(envelope: &MessageEnvelope, transport_accessor: &str) -> Result<(), Error> {
-    if envelope.transport.is_some() {
-        return Err(Error::failed(format!(
-            "message is in the raw ingress shape: its body is the payload, not a wrapper; \
-             read `{transport_accessor}()` and the body"
-        )));
-    }
-    Ok(())
-}
-
-/// `Err(ProcessingFailed)` naming the wrapper accessor, for a message with no
-/// transport metadata.
-fn wrapped_shape_error(body_accessor: &str) -> Error {
-    Error::failed(format!(
-        "message is in the wrapped ingress shape and has no `transport`; read `{body_accessor}()`"
-    ))
+/// `Err(ProcessingFailed)` for an ingress message with no transport metadata.
+fn missing_transport(scheme: &str) -> Error {
+    Error::failed(format!("{scheme} message carries no transport metadata"))
 }
 
 impl MessageEnvelopeExt for MessageEnvelope {
@@ -612,20 +578,6 @@ impl MessageEnvelopeExt for MessageEnvelope {
             .map_err(|e| Error::malformed(format!("body JSON: {e}")))
     }
 
-    fn webhook_body(&self) -> Result<WebhookEnvelope, Error> {
-        require_scheme(self, ChannelScheme::Webhook)?;
-        require_wrapped(self, "webhook_transport")?;
-        serde_json::from_str(self.text_body()?)
-            .map_err(|e| Error::malformed(format!("webhook body JSON: {e}")))
-    }
-
-    fn mqtt_body(&self) -> Result<MqttEnvelope, Error> {
-        require_scheme(self, ChannelScheme::Mqtt)?;
-        require_wrapped(self, "mqtt_transport")?;
-        serde_json::from_str(self.text_body()?)
-            .map_err(|e| Error::malformed(format!("mqtt body JSON: {e}")))
-    }
-
     fn mqtt_transport(&self) -> Result<&MqttTransport, Error> {
         require_scheme(self, ChannelScheme::Mqtt)?;
         match &self.transport {
@@ -634,7 +586,7 @@ impl MessageEnvelopeExt for MessageEnvelope {
                 "mqtt message carries {:?} transport metadata",
                 other.scheme()
             ))),
-            None => Err(wrapped_shape_error("mqtt_body")),
+            None => Err(missing_transport("mqtt")),
         }
     }
 
@@ -646,7 +598,7 @@ impl MessageEnvelopeExt for MessageEnvelope {
                 "webhook message carries {:?} transport metadata",
                 other.scheme()
             ))),
-            None => Err(wrapped_shape_error("webhook_body")),
+            None => Err(missing_transport("webhook")),
         }
     }
 }
@@ -1595,8 +1547,31 @@ pub mod blobs {
     //! live handles, the blob calls and the bytes written per activation; each
     //! bound is a typed refusal, `QuotaExceeded` or `TooLarge`, never a wait.
 
+    use std::borrow::Cow;
+
     use super::{Error, Message};
     use crate::contract::{self, RawBlob, RawWriter};
+
+    pub use brenn_envelope::PAYLOAD_ATTACHMENT;
+
+    /// The payload of an `mqtt:` or `webhook:` message: the body's bytes, or,
+    /// when the message carries a [`PAYLOAD_ATTACHMENT`], that attachment's
+    /// bytes read whole (see [`Blob::read_all`] for the memory this needs).
+    ///
+    /// A component that calls this imports the `blobs` interface, so it loads
+    /// only with the `"blobs"` grant; one that reads only payloads within the
+    /// body cap reads [`Message::body`] and needs no grant.
+    pub fn payload(message: &Message) -> Result<Cow<'_, [u8]>, Error> {
+        let carried = message
+            .attachments()?
+            .iter()
+            .any(|attachment| attachment.name().as_str() == PAYLOAD_ATTACHMENT);
+        if !carried {
+            return Ok(Cow::Borrowed(message.body().as_bytes()));
+        }
+        let blob = open(message, PAYLOAD_ATTACHMENT)?;
+        Ok(Cow::Owned(blob.read_all()?))
+    }
 
     /// The host's per-call bounds, in bytes.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

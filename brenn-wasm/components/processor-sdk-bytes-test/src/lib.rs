@@ -44,9 +44,9 @@
 //             (parsed), content type, bytes in hex, three verdicts, each the
 //             value or the word `malformed`: `text_body` (through
 //             `Message::envelope`), `as_text` and `json` (on `Message::body`),
-//             and the four ingress accessors `mqtt_transport`,
-//             `webhook_transport`, `mqtt_body` and `webhook_body`, each
-//             `{"ok": <value>}` or `{"err": "<error kind>"}`
+//             and the two ingress accessors `mqtt_transport` and
+//             `webhook_transport`, each `{"ok": <value>}` or
+//             `{"err": "<error kind>"}`
 //   streams   always empty
 //   deferred  always empty
 //   results   one word per command run
@@ -208,8 +208,6 @@ fn report_message(message: &Message) -> Result<Value, Error> {
         "json": body.json::<Value>().unwrap_or_else(|_| Value::from(MALFORMED)),
         "mqtt_transport": accessor(&|e| e.mqtt_transport().map(ok_json)),
         "webhook_transport": accessor(&|e| e.webhook_transport().map(ok_json)),
-        "mqtt_body": accessor(&|e| e.mqtt_body().map(|v| ok_json(&v))),
-        "webhook_body": accessor(&|e| e.webhook_body().map(|v| ok_json(&v))),
     }))
 }
 

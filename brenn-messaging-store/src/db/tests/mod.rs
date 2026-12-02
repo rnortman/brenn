@@ -7,5 +7,6 @@ mod cursors;
 mod envelope_row;
 pub(super) mod helpers;
 mod ingress;
+mod pre_upgrade_ingress;
 mod sender_check;
 mod transport;

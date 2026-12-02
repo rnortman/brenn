@@ -359,6 +359,10 @@ fn a_deliver_row_keeps_transport_metadata() {
             topic: "cam/front".to_string(),
             qos: 2,
             received_at: at(1_700_000_002),
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
         },
     ));
     server_round_trip(ServerFrame::Deliver {

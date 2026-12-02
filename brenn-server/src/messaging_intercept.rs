@@ -4463,17 +4463,30 @@ mod tests {
             .directory()
             .resolve(addr)
             .expect("mqtt channel created by subscribe");
-        let body = r#"{"client_slug":"home","topic":"home/kitchen/state","payload":{"text":"22.5"},"received_at":"2023-11-14T22:13:20Z","qos":1}"#;
-        messenger
+        let payload = messenger
+            .ingress_payload(None, b"22.5")
+            .expect("an untyped UTF-8 payload is a body");
+        let outcome = messenger
             .publish_transport_ingress(
                 channel,
                 addr,
                 "home",
-                brenn_messaging::IngressMessage::Wrapped(body.to_owned()),
+                &payload,
+                brenn_lib::messaging::TransportMeta::Mqtt(brenn_lib::messaging::MqttTransport {
+                    client_slug: "home".to_string(),
+                    topic: "home/kitchen/state".to_string(),
+                    qos: 1,
+                    received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                    retained: false,
+                    response_topic: None,
+                    correlation_data_base64: None,
+                    user_properties: Vec::new(),
+                }),
                 brenn_lib::messaging::Urgency::Normal,
                 brenn_messaging::IngressAppend::Always,
             )
             .await;
+        assert_eq!(outcome, brenn_messaging::IngressOutcome::Appended);
 
         // Query via the renamed MessageChannelGet tool; success returns a JSON
         // array of envelopes (not a {ok:...} object).
@@ -4867,12 +4880,12 @@ mod tests {
         );
     }
 
-    /// `MessageChannelGet` shows a raw ingress message's transport metadata
+    /// `MessageChannelGet` shows an ingress message's transport metadata
     /// beside its body: the placeholder for a non-text body, the text and its
     /// type for a text one.
     #[tokio::test]
-    async fn message_channel_get_shows_raw_ingress_transport_metadata() {
-        let bridge = crate::active_bridge::ActiveBridge::test_new_for_mqtt_subscribe_raw().await;
+    async fn message_channel_get_shows_ingress_transport_metadata() {
+        let bridge = crate::active_bridge::ActiveBridge::test_new_for_mqtt_subscribe().await;
         let addr = "mqtt:home:home/camera/still";
         let sub = subscribe_result(
             &bridge,
@@ -4896,17 +4909,22 @@ mod tests {
                 topic: "home/camera/still".to_string(),
                 qos: 1,
                 received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                retained: false,
+                response_topic: None,
+                correlation_data_base64: None,
+                user_properties: Vec::new(),
             });
         for body in [markdown_body(), binary_body()] {
+            let payload = messenger
+                .ingress_payload(body.content_type(), body.as_bytes().to_vec())
+                .expect("a valid body classifies");
             messenger
                 .publish_transport_ingress(
                     channel.clone(),
                     "test",
                     "home",
-                    brenn_messaging::IngressMessage::Raw {
-                        body,
-                        transport: transport.clone(),
-                    },
+                    &payload,
+                    transport.clone(),
                     brenn_lib::messaging::Urgency::Normal,
                     brenn_messaging::IngressAppend::Always,
                 )
@@ -4931,6 +4949,7 @@ mod tests {
             "topic": "home/camera/still",
             "qos": 1,
             "received_at": "2023-11-14T22:13:20Z",
+            "retained": false,
         }});
         // Newest first.
         assert_eq!(

@@ -4,6 +4,66 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking for component authors and operators: one shape for MQTT and
+  webhook messages.** Every message on an `mqtt:` or `webhook:` channel is now
+  the transport's payload as the body, typed, with the transport's metadata
+  in the envelope's `transport` key; the wrapper JSON is gone everywhere.
+  - *Components.* `brenn-envelope`'s `WebhookEnvelope`, `MqttEnvelope` and
+    `MqttPayloadBody`, and `brenn-guest`'s `webhook_body()` and `mqtt_body()`,
+    are deleted. Read the metadata with `mqtt_transport()` or
+    `webhook_transport()` and the payload with `Message::body()`, or with the
+    new `blobs::payload()` (needs the `blobs` capability), which also reads a
+    payload too large for a body. **A component built against the old guest
+    SDK that calls either removed accessor fails on every ingress message, so
+    the component bundle and this Brenn deploy together.** The in-tree
+    `git-forge-parser` now requires `blobs`: an instance of it gains the
+    `blobs` grant.
+  - *Large payloads.* A payload over `messaging.max_body_bytes` is no longer
+    dropped (MQTT) or refused at config (webhook): it rides as the message's
+    attachment named `payload`, which a conversation reads with
+    `brenn-tool save <id> --attachment payload` or forwards by reference.
+    These blobs draw on the shared blob budget; when it is exhausted the MQTT
+    message is dropped and the webhook request answered 503. A webhook
+    endpoint's `transport_ceiling_bytes` may now be up to
+    `messaging.max_blob_bytes`.
+  - *MQTT metadata.* `transport.mqtt` gains `retained` (the RETAIN flag as
+    received; always present) and, when the publisher sent them,
+    `response_topic`, `correlation_data_base64` and `user_properties`. These
+    three together are capped at 8 KiB of stored JSON per message; a message
+    over it is dropped with a warning. An untyped MQTT payload that is not
+    UTF-8 is now delivered as `application/octet-stream` instead of being dropped.
+  - *Config.* `non_text` is refused on every channel tuning block, at
+    config-check, boot and reload; remove the word. `mqtt:` and `webhook:`
+    channels always carry non-text bodies, and `untyped_content_type` no
+    longer needs `non_text` beside it. A component built against the 0.1.0
+    contract can no longer bind any `mqtt:` or `webhook:` channel.
+  - *Webhook endpoints of a non-text content type* (for example
+    `application/x-www-form-urlencoded`, `application/xml`, or
+    `text/plain; charset=iso-8859-1`): bodies need not be UTF-8 and are
+    delivered as non-text bodies, which a conversation no longer sees inline
+    and reads with `brenn-tool save <id> --body`. Every endpoint's
+    `content_type` must now be a media type the bus accepts whose `charset`,
+    if any, is UTF-8 or US-ASCII; config-check refuses one that is not.
+  - *Stored messages.* At the first boot, `webhook` messages stored by an
+    earlier version are rewritten into the new shape, and `mqtt` messages
+    stored by an earlier version are deleted, unarchived even on a channel
+    whose sink is `archive`, and counted as dropped for subscribers that had
+    not yet been served them. Broker-retained topics return at the first
+    connection. **Copy the database before upgrading if those rows are
+    wanted.**
+  - *Rollback.* **Going back to the previous version on the upgraded
+    database is lossy and may not start.** The deleted `mqtt` messages do not
+    return; the previous version refuses to start if any `mqtt:` or
+    `webhook:` channel that its configuration does not tune
+    `non_text = true` has since received a non-text payload; if it starts,
+    components reading through `mqtt_body()` or `webhook_body()` fail on
+    every message stored by this version. To roll back, restore the copy of
+    the database taken before the upgrade. Upgrading again after a rollback
+    on the same database is safe, and on each `mqtt:` channel deletes
+    everything stored up to the last message the previous version wrote.
+  - Out-of-tree components that read the removed wrapper (known:
+    `profile-switcher` and `fleet-processor`) must be rebuilt against this
+    version (`ingress-wrapped-shape-out-of-tree-readers` in `TODO.md`).
 - **New for operators: a component's `out` port can be bound to MQTT.** A
   component's output port can now send straight to an MQTT broker, with the
   component's code unchanged:

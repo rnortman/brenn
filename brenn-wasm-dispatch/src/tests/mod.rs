@@ -25,8 +25,6 @@ pub use std::sync::Arc;
 
 // The alias encodes which migration slice the test DB uses; suites at higher
 // crate levels have their own alias over a wider slice.
-#[cfg(test)]
-use brenn_lib::messaging::WebhookEnvelope;
 pub use brenn_lib::messaging::config::{
     ActivationPacing, Depth, MessagingGlobalConfig, NoiseLevel, ResolvedChannel,
     ResolvedSubscription, Sink, WINDOW_DEPTH_CEILING, WasmInputPort, resolve_wasm_window_depth,

@@ -354,6 +354,12 @@ pub fn mqtt_port_channel(bare: &str) -> Option<(&str, &str, &str)> {
 pub const NON_TEXT_FAMILY_REFUSAL: &str = "the tool and device-location families are written \
      and read by host code that parses text, and the egress family is always non_text";
 
+/// Why no `mqtt:` or `webhook:` tuning takes `non_text`, so the config language
+/// and boot give the operator the same reason. Callers say first which tuning
+/// is refused.
+pub const INGRESS_NON_TEXT_REFUSAL: &str = "an `mqtt:` or `webhook:` channel always carries \
+     its transport's payload as the body, text or not, so the word selects nothing; remove it";
+
 /// Why no tuning outside the `mqtt:` family takes `untyped_content_type`, so
 /// the config language and boot give the operator the same reason. Callers say
 /// first which tuning is refused.

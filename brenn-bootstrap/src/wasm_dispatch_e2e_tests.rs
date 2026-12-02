@@ -5,11 +5,40 @@ use brenn_wasm_dispatch::{WasmConsumerConfig, apply_deferred_ops, drain_step};
 use std::collections::HashMap;
 
 use brenn_lib::access::test_fixtures::delivery_policy_for_addresses;
-use brenn_lib::messaging::{Urgency, WebhookEnvelope};
+use brenn_lib::messaging::{MessageBody, TransportMeta, Urgency, WebhookTransport};
 use brenn_messaging::{MountDebt, WasmPublish};
 use brenn_wasm::{ProcessorComponent, ProcessorDeferredOp};
 
 use chrono::Utc;
+
+/// A webhook request as the webhook adaptor stores it: the request body as the
+/// message body and the request's metadata as its `transport`.
+struct WebhookRequest {
+    body: MessageBody,
+    transport: TransportMeta,
+}
+
+fn webhook_request(body: impl Into<String>, endpoint_slug: impl Into<String>) -> WebhookRequest {
+    WebhookRequest {
+        body: MessageBody::text(body.into()),
+        transport: TransportMeta::Webhook(WebhookTransport {
+            headers: vec![],
+            key_id: "k".into(),
+            client_ip: "127.0.0.1".into(),
+            received_at: Utc::now(),
+            endpoint_slug: endpoint_slug.into(),
+        }),
+    }
+}
+
+/// Store `request` on `entry` as the webhook adaptor does.
+async fn insert_webhook(
+    messenger: &brenn_messaging::Messenger,
+    entry: &ChannelEntry,
+    request: &WebhookRequest,
+) -> uuid::Uuid {
+    testutils::insert_ingress_message(messenger, entry, &request.body, &request.transport).await
+}
 
 /// End-to-end demo: webhook envelope on subscribed
 /// channel → drain → second subscriber on the bound `brenn:` channel holds one
@@ -24,16 +53,8 @@ async fn end_to_end_demo_webhook_to_brenn_output() {
 
     // Insert a webhook envelope into the input channel.
     let inner_body = "hello-from-webhook-e2e";
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: inner_body.into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-    testutils::insert_bus_message(&messenger, &in_entry, &wh_body, ChannelScheme::Webhook).await;
+    let wh_env = webhook_request(inner_body, "e2e-in");
+    insert_webhook(&messenger, &in_entry, &wh_env).await;
 
     // Drain: demo component extracts inner body and publishes to "out" port.
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
@@ -102,16 +123,8 @@ async fn all_or_nothing_trap_after_publish_discards_output() {
         build_two_channel_setup(slug, out_slug).await;
 
     // Insert two rows: first a webhook (would publish), then a sentinel (traps).
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "some-payload".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-    testutils::insert_bus_message(&messenger, &in_entry, &wh_body, ChannelScheme::Webhook).await;
+    let wh_env = webhook_request("some-payload", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &wh_env).await;
     // The sentinel causes trap. Because both rows arrive in the same activation
     // window, the trap discards the buffered publish from the first envelope.
     testutils::insert_bus_message(
@@ -209,17 +222,8 @@ async fn err_outcome_acks_push_row_at_activation_start() {
     // Insert a webhook envelope. The demo calls publish("out", …); the port is
     // bound to a channel the output ACL denies, so the publish is NotPermitted
     // and the guest returns Err.
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "some-payload".into(),
-        endpoint_slug: channel_slug.into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-    let _ =
-        testutils::insert_bus_message(&messenger, &entry, &wh_body, ChannelScheme::Webhook).await;
+    let wh_env = webhook_request("some-payload", channel_slug);
+    let _ = insert_webhook(&messenger, &entry, &wh_env).await;
 
     // Build the component with "out" bound to a channel the ACL denies →
     // publish("out", …) → NotPermitted → the guest returns Err.
@@ -298,17 +302,8 @@ async fn call_order_flush_monotonic_timestamps() {
     // Insert 3 webhook envelopes — each causes one publish in call order.
     let n = 3usize;
     for i in 0..n {
-        let wh_env = WebhookEnvelope {
-            headers: vec![],
-            key_id: "k".into(),
-            client_ip: "127.0.0.1".into(),
-            received_at: Utc::now(),
-            body: format!("payload-{i}"),
-            endpoint_slug: "e2e-in".into(),
-        };
-        let wh_body = serde_json::to_string(&wh_env).unwrap();
-        testutils::insert_bus_message(&messenger, &in_entry, &wh_body, ChannelScheme::Webhook)
-            .await;
+        let wh_env = webhook_request(format!("payload-{i}"), "e2e-in");
+        insert_webhook(&messenger, &in_entry, &wh_env).await;
     }
 
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
@@ -363,16 +358,8 @@ async fn chaining_wake_store_walk_fires_eager_wake_for_downstream_subscriber() {
         build_two_channel_setup(slug, out_slug).await;
 
     // Insert a webhook envelope.
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "chained-payload".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-    testutils::insert_bus_message(&messenger, &in_entry, &wh_body, ChannelScheme::Webhook).await;
+    let wh_env = webhook_request("chained-payload", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &wh_env).await;
 
     // Drain: demo publishes to output channel → publish_from_wasm inserts push row
     // with wake=Immediate for the downstream subscriber.
@@ -477,16 +464,8 @@ async fn guest_publish_deferred_parks_with_a_host_stamped_now() {
     let (messenger, in_entry, _out_entry, wasm_sub, out_sub, cfg, _alert_handle, _db) =
         build_two_channel_setup(slug, out_slug).await;
 
-    let wh_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__defer__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    let wh_body = serde_json::to_string(&wh_env).unwrap();
-    testutils::insert_bus_message(&messenger, &in_entry, &wh_body, ChannelScheme::Webhook).await;
+    let wh_env = webhook_request("__defer__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &wh_env).await;
 
     let before = Utc::now();
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
@@ -539,21 +518,8 @@ async fn output_port_deferred_view_reflects_the_guests_own_parked_message() {
         build_two_channel_setup(slug, out_slug).await;
 
     // First activation: __defer__ parks a message on the "out" channel.
-    let defer_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__defer__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&defer_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let defer_env = webhook_request("__defer__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &defer_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     // Read the parked message's deliver_after so we can assert the guest saw it.
@@ -576,21 +542,8 @@ async fn output_port_deferred_view_reflects_the_guests_own_parked_message() {
 
     // Second activation: __viewcount__ makes the guest read its deferred view
     // for port "out" and publish a summary of it immediately.
-    let view_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__viewcount__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&view_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let view_env = webhook_request("__viewcount__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &view_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     // The immediate summary the guest published reports its own parked message.
@@ -625,21 +578,8 @@ async fn output_port_defer_cancel_removes_the_guests_own_parked_message() {
         build_two_channel_setup(slug, out_slug).await;
 
     // First activation: __defer__ parks a message on the "out" channel.
-    let defer_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__defer__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&defer_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let defer_env = webhook_request("__defer__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &defer_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     let parked_before: i64 = {
@@ -656,21 +596,8 @@ async fn output_port_defer_cancel_removes_the_guests_own_parked_message() {
     assert_eq!(parked_before, 1, "the deferred self-publish parked one row");
 
     // Second activation: __cancel__ cancels the parked message by its view index.
-    let cancel_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__cancel__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&cancel_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let cancel_env = webhook_request("__cancel__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &cancel_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     let parked_after: i64 = {
@@ -702,21 +629,8 @@ async fn output_port_defer_edit_reschedules_the_guests_own_parked_message() {
         build_two_channel_setup(slug, out_slug).await;
 
     // First activation: __defer__ parks a message on the "out" channel at now+60s.
-    let defer_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__defer__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&defer_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let defer_env = webhook_request("__defer__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &defer_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     let before_ms: i64 = {
@@ -740,21 +654,8 @@ async fn output_port_defer_edit_reschedules_the_guests_own_parked_message() {
 
     // Second activation: __reschedule__ edits the parked message's release to
     // now + 1h by its view index.
-    let edit_env = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: "__reschedule__".into(),
-        endpoint_slug: "e2e-in".into(),
-    };
-    testutils::insert_bus_message(
-        &messenger,
-        &in_entry,
-        &serde_json::to_string(&edit_env).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let edit_env = webhook_request("__reschedule__", "e2e-in");
+    insert_webhook(&messenger, &in_entry, &edit_env).await;
     drain_step(&cfg, &wasm_sub, MountDebt::Settled).await;
 
     let (after_ms, still_parked): (i64, i64) = {
@@ -1352,27 +1253,14 @@ fn no_apps() -> Arc<IndexMap<String, brenn_lib::config::AppConfig>> {
     Arc::new(IndexMap::new())
 }
 
-/// Insert one webhook-typed envelope carrying `body` on the trigger channel.
+/// Insert one webhook message carrying `body` on the trigger channel.
 async fn fire_trigger(messenger: &brenn_messaging::Messenger, body: &str) {
     let entry = messenger
         .directory()
         .resolve("brenn:e2e-trigger")
         .expect("the trigger channel is declared in every auto-channel config");
-    let envelope = WebhookEnvelope {
-        headers: vec![],
-        key_id: "k".into(),
-        client_ip: "127.0.0.1".into(),
-        received_at: Utc::now(),
-        body: body.into(),
-        endpoint_slug: "e2e-trigger".into(),
-    };
-    testutils::insert_bus_message(
-        messenger,
-        &entry,
-        &serde_json::to_string(&envelope).unwrap(),
-        ChannelScheme::Webhook,
-    )
-    .await;
+    let envelope = webhook_request(body, "e2e-trigger");
+    insert_webhook(messenger, &entry, &envelope).await;
 }
 
 /// Everything `subscriber` is owed, as `(channel address, body)` pairs.

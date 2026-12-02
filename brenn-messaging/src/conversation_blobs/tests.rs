@@ -997,3 +997,313 @@ async fn the_own_inbox_and_an_ordinary_channel_still_admit_attachments() {
         b"result bytes"
     );
 }
+
+// ── An ingress message ──────────────────────────────────────────────────
+
+/// The `mqtt:` channel of [`ingress_fixture`].
+const INGRESS_MQTT: &str = "mqtt:broker:cam/front";
+/// The `webhook:` endpoint of [`ingress_fixture`].
+const INGRESS_ENDPOINT: &str = "form";
+
+/// A messenger with a blob store over an `mqtt:` channel, a `webhook:`
+/// channel and a durable `brenn:` channel, and [`APP`]'s conversation
+/// [`CONV`]; the app may read all three and publish onto the durable one.
+/// Answers the messenger, the three entries and the blob directory.
+async fn ingress_fixture() -> (
+    Arc<Messenger>,
+    Arc<ChannelEntry>,
+    Arc<ChannelEntry>,
+    String,
+    TempBlobDir,
+) {
+    let mut mqtt = test_channel_entry("unused-mqtt", vec![]);
+    mqtt.address = INGRESS_MQTT.to_string();
+    mqtt.uuid = crate::mqtt_channel_uuid_from_address(INGRESS_MQTT);
+    mqtt.transport_type = crate::ChannelScheme::Mqtt;
+    mqtt.resolved_channel.non_text = true;
+    let mut webhook = test_channel_entry("unused-webhook", vec![]);
+    webhook.address = format!("webhook:{INGRESS_ENDPOINT}");
+    webhook.uuid = crate::webhook_channel_uuid_from_slug(INGRESS_ENDPOINT);
+    webhook.transport_type = crate::ChannelScheme::Webhook;
+    webhook.resolved_channel.non_text = true;
+    webhook.mount = Some(format!("/webhooks/{INGRESS_ENDPOINT}"));
+    let durable = test_channel_entry(DURABLE, vec![]);
+    let entries = vec![mqtt.clone(), webhook.clone(), durable.clone()];
+
+    let db = init_db_memory();
+    {
+        let conn = db.lock().await;
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, created_at) \
+             VALUES (1, 'alice', 'h', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, status, app_slug, created_at, updated_at) \
+             VALUES (?1, 1, 'active', ?2, '2024-01-01', '2024-01-01')",
+            rusqlite::params![CONV, APP],
+        )
+        .unwrap();
+        upsert_channels(&conn, &entries);
+    }
+    let mut cfg = test_app_config(
+        APP,
+        Some(ResolvedMessagingConfig {
+            send_budget: 100,
+            subscriptions: vec![],
+        }),
+        vec![],
+    );
+    let mut policy = AppPolicy::default();
+    for grant in [
+        AppCapability::MqttSubscribe,
+        AppCapability::Webhook,
+        AppCapability::MessagingPublish,
+        AppCapability::MessagingSubscribe,
+    ] {
+        policy.grants.insert(grant);
+    }
+    policy
+        .acls
+        .brenn_subscribe
+        .push(ChannelMatcher::Prefix(String::new()));
+    policy
+        .acls
+        .mqtt_subscribe
+        .push(brenn_lib::access::acl::MqttMatcher {
+            client: "broker".to_string(),
+            topic_filter: "cam/front".to_string(),
+        });
+    policy
+        .acls
+        .webhook
+        .push(brenn_lib::access::acl::WebhookMatcher {
+            endpoint: INGRESS_ENDPOINT.to_string(),
+        });
+    policy
+        .acls
+        .brenn_publish
+        .push(ChannelMatcher::Prefix(String::new()));
+    *cfg.policy_mut() = policy;
+    let mut apps = IndexMap::new();
+    apps.insert(APP.to_string(), cfg);
+    let m = Messenger::new(
+        db,
+        Arc::new(MessagingDirectory::with_entries(entries)),
+        Arc::from("test"),
+        Arc::new(apps),
+        Arc::new(NoopWakeRouter) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig::default(),
+    );
+    let blobs = TempBlobDir::new();
+    let m = install_blob_store_at(m, blobs.path()).await;
+    (m, Arc::new(mqtt), Arc::new(webhook), durable.address, blobs)
+}
+
+/// Publish `bytes` typed `content_type` on the ingress `channel` as its
+/// transport's adaptor does.
+async fn ingress(
+    m: &Messenger,
+    channel: &Arc<ChannelEntry>,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) {
+    let transport = match channel.transport_type {
+        crate::ChannelScheme::Mqtt => crate::TransportMeta::Mqtt(crate::MqttTransport {
+            client_slug: "broker".to_string(),
+            topic: "cam/front".to_string(),
+            qos: 1,
+            received_at: Utc::now(),
+            retained: false,
+            response_topic: None,
+            correlation_data_base64: None,
+            user_properties: Vec::new(),
+        }),
+        crate::ChannelScheme::Webhook => crate::TransportMeta::Webhook(crate::WebhookTransport {
+            headers: Vec::new(),
+            key_id: "phone".to_string(),
+            client_ip: "192.0.2.1".to_string(),
+            received_at: Utc::now(),
+            endpoint_slug: INGRESS_ENDPOINT.to_string(),
+        }),
+        other => panic!("not an ingress scheme: {other:?}"),
+    };
+    let payload = m
+        .ingress_payload(content_type, bytes.to_vec())
+        .unwrap_or_else(|refused| panic!("the payload is accepted: {refused:?}"));
+    let outcome = m
+        .publish_transport_ingress(
+            Arc::clone(channel),
+            &channel.address,
+            "adaptor",
+            &payload,
+            transport,
+            Urgency::Normal,
+            crate::IngressAppend::Always,
+        )
+        .await;
+    assert_eq!(outcome, crate::IngressOutcome::Appended);
+}
+
+/// `channel` as the conversation reads it, recorded as read; answers the
+/// envelopes and their conversation JSON.
+async fn read_as_conversation(
+    m: &Messenger,
+    channel: &str,
+) -> (Vec<crate::MessageEnvelope>, serde_json::Value) {
+    let envelopes = m
+        .query(&MessageQuery {
+            channel: channel.to_string(),
+            limit: 100,
+            before: None,
+            after: None,
+            sender: None,
+            search: None,
+            calling_app_slug: APP.to_string(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{channel}: the app reads it: {e:?}"));
+    m.note_conversation_read(CONV, &envelopes);
+    let shown =
+        serde_json::to_value(crate::format::ConversationEnvelopes(&envelopes)).expect("serializes");
+    (envelopes, shown)
+}
+
+/// A binary MQTT payload is shown to a conversation as the placeholder and
+/// its body is admitted byte-exact, as `brenn-tool save --body` asks; a
+/// payload over the body cap is shown as an empty body beside the `payload`
+/// attachment, which is admitted byte-exact, as `brenn-tool save --attachment
+/// payload` asks, and forwarded by reference, as `BrennSend`'s `attachments`
+/// does, naming the same blob.
+#[tokio::test]
+async fn an_mqtt_payload_is_saved_by_its_body_or_its_payload_attachment_and_forwarded() {
+    let (m, mqtt, _webhook, durable, _blobs) = ingress_fixture().await;
+    let binary: &[u8] = &[0xff, 0xd8, 0x00, 0x7f];
+    let cap = MessagingGlobalConfig::default().max_body_bytes;
+    let large: Vec<u8> = (0..=cap).map(|i| (i % 251) as u8).collect();
+    ingress(&m, &mqtt, Some("image/jpeg"), binary).await;
+    ingress(&m, &mqtt, Some("application/octet-stream"), &large).await;
+
+    let (envelopes, shown) = read_as_conversation(&m, INGRESS_MQTT).await;
+    let shown = shown.as_array().expect("an array");
+    let at = |index: usize| -> (&crate::MessageEnvelope, &serde_json::Value) {
+        let envelope = &envelopes[index];
+        let entry = shown
+            .iter()
+            .find(|entry| entry["message_id"] == envelope.message_id.to_string())
+            .expect("each envelope is shown");
+        (envelope, entry)
+    };
+    let (small_index, large_index) = if envelopes[0].attachments.is_empty() {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+
+    let (small, small_shown) = at(small_index);
+    assert_eq!(
+        small_shown["body"],
+        serde_json::json!({ "binary": true, "content_type": "image/jpeg", "size": binary.len() }),
+        "{small_shown}"
+    );
+    match m
+        .admit_conversation_name(CONV, APP, small.message_id, &NamedPart::Body)
+        .await
+    {
+        Ok(AdmittedPart::Body(body)) => {
+            assert_eq!(body.as_bytes(), binary);
+            assert_eq!(body.content_type(), Some("image/jpeg"));
+        }
+        other => panic!("expected the body, got {other:?}"),
+    }
+
+    let (big, big_shown) = at(large_index);
+    assert_eq!(big_shown["body"], "", "{big_shown}");
+    assert_eq!(
+        big_shown["attachments"]["payload"]["size"],
+        large.len(),
+        "{big_shown}"
+    );
+    assert_eq!(
+        big_shown["attachments"]["payload"]["content_type"], "application/octet-stream",
+        "{big_shown}"
+    );
+    let payload = name(crate::PAYLOAD_ATTACHMENT);
+    let Ok(AdmittedPart::Attachment(hold)) = m
+        .admit_conversation_name(
+            CONV,
+            APP,
+            big.message_id,
+            &NamedPart::Attachment(payload.clone()),
+        )
+        .await
+    else {
+        panic!("the payload attachment is admitted");
+    };
+    assert_eq!(hold.read(0, large.len()).unwrap(), large);
+
+    let blob_id = hold.id().clone();
+    let sealed = m.blob_store().unwrap().usage().sealed;
+    let held = HeldAttachments::new([(payload.clone(), hold)]).unwrap();
+    let result = m
+        .publish_with_attachments(
+            PublishOrigin::Conversation { id: CONV },
+            APP,
+            &durable,
+            "forward".into(),
+            Urgency::Normal,
+            None,
+            None,
+            None,
+            held,
+        )
+        .await;
+    let PublishResult::Ok { message_id, .. } = result else {
+        panic!("the forward is published: {result:?}");
+    };
+    m.note_conversation_sent(CONV, message_id, &durable);
+    let Ok(AdmittedPart::Attachment(forwarded)) = m
+        .admit_conversation_name(CONV, APP, message_id, &NamedPart::Attachment(payload))
+        .await
+    else {
+        panic!("the forward is retained and recorded");
+    };
+    assert_eq!(forwarded.id(), &blob_id, "the same blob");
+    assert_eq!(
+        m.blob_store().unwrap().usage().sealed,
+        sealed,
+        "no blob was made"
+    );
+}
+
+/// A UTF-8 body posted to an endpoint of a non-text type is shown to a
+/// conversation as the placeholder of that type, and its bytes are admitted
+/// as `brenn-tool save --body` asks.
+#[tokio::test]
+async fn a_non_text_webhook_body_is_shown_as_the_placeholder_and_saved_by_its_body() {
+    let (m, _mqtt, webhook, _durable, _blobs) = ingress_fixture().await;
+    let form = "application/x-www-form-urlencoded";
+    ingress(&m, &webhook, Some(form), b"a=1&b=2").await;
+
+    let (envelopes, shown) = read_as_conversation(&m, &webhook.address).await;
+    let [envelope] = envelopes.as_slice() else {
+        panic!("one message, got {envelopes:?}");
+    };
+    assert_eq!(
+        shown[0]["body"],
+        serde_json::json!({ "binary": true, "content_type": form, "size": 7 }),
+        "{shown}"
+    );
+    assert_eq!(
+        shown[0]["transport"]["webhook"]["endpoint_slug"],
+        INGRESS_ENDPOINT
+    );
+    match m
+        .admit_conversation_name(CONV, APP, envelope.message_id, &NamedPart::Body)
+        .await
+    {
+        Ok(AdmittedPart::Body(body)) => assert_eq!(body.as_bytes(), b"a=1&b=2"),
+        other => panic!("expected the body, got {other:?}"),
+    }
+}

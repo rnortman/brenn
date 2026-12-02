@@ -1,30 +1,5 @@
 # TODOs
 
-## `mqtt-retained-replay-repeated-on-resubscribe`
-
-A replayed retained message whose value its channel already holds as the
-newest for the topic adds no row (`brenn-server/src/mqtt_router.rs`,
-`deliver_inbound`), except a non-text payload on a wrapped channel: the
-wrapper holds a placeholder and not the bytes, so there is nothing to
-compare and the replay is appended on every reconnect and every repeated
-SUBSCRIBE. Closing it needs something in the wrapper to compare, which is a
-change to a shape components read. The replay itself stays: it is what
-brings a channel a retained value the broker's session did not queue (one
-published at QoS 0, to a `qos = 0` client, or lost to the broker's queue
-limit), so copies are kept out on Brenn's side or not at all. Done when a
-repeated non-text replay on a wrapped channel adds no row, or this is
-closed as not wanted.
-
-## `mqtt-inbound-retain-flag-not-on-envelope`
-
-An inbound PUBLISH's retain flag is not read onto the bus envelope or
-its transport metadata (the inbound arm reads topic, payload, QoS,
-Content Type and, since the routing change, Subscription
-Identifiers), so a subscriber cannot tell a retained replay from a
-live publish. Reading it was a non-goal of the routing cycle, with no
-reason given. Done when the flag reaches the subscriber with a test,
-or this is closed as not wanted.
-
 ## `mqtt-refused-status-alert-test-sees-two-alerts`
 
 `a_refused_status_holds_nothing_back_and_is_alerted` in `brenn-bootstrap`
@@ -663,18 +638,15 @@ comment sits on `mqtt_connection_spec` in
 ## `mqtt-correlation-data-and-inbound-response-topic`
 
 An MQTT publish with a `reply_to` is sent with the MQTT 5 Response
-Topic and no Correlation Data, and an inbound PUBLISH's Response Topic
-and Correlation Data are dropped: the inbound handler reads topic,
-payload, QoS and Content Type only. A sender that names a reply topic
-therefore matches a response to its request by the response's payload
-alone, and a Brenn subscriber cannot answer a request-response
-publisher on the topic it asked for. Done when either outbound
-publishes carry Correlation Data a sender can match on (the bus
-message id is the candidate) and an inbound PUBLISH's Response Topic
-and Correlation Data reach the subscriber on the bus envelope or its
-transport metadata, with a test of a round trip; or this is closed as
-not wanted, on the ground that payload-level correlation is what the
-brokers' peers in use do.
+Topic and no Correlation Data, so a peer that answers on that topic
+gives the sender nothing to match the response to its request by but
+the response's payload. An inbound PUBLISH's Response Topic and
+Correlation Data already reach the subscriber on the `mqtt` transport
+metadata. Done when outbound publishes carry Correlation Data a sender
+can match on (the bus message id is the candidate), with a test of a
+round trip through a broker; or this is closed as not wanted, on the
+ground that payload-level correlation is what the brokers' peers in use
+do.
 
 ## `mqtt-egress-clean-restart-test-flaky`
 
@@ -1445,31 +1417,6 @@ against the current one (or against the subset definition with its documented
 enumeration test is in the tree. Code site
 (`TODO(efficiency-covers-allocates-two-vecs-per-call-on-ingress-path)`):
 `brenn-lib/src/mqtt/topic_filter.rs`, `covers`.
-
-## `efficiency-replay-compare-parses-every-window-body-under-db-lock`
-
-A retained MQTT message replayed by the broker is compared against its
-channel's newest row for the same topic before it is appended. The read,
-`newest_retained_for_mqtt_topic`, walks the channel's newest
-`min(retain_depth, 1024)` retained rows until one's topic matches. On a wrapped
-channel the topic is inside the stored `MqttEnvelope` body, so each row walked
-has its whole body JSON-parsed (`json_valid`, then `json_extract`), and it runs
-under the messaging db lock that every publish and read takes. Each lookup is
-bounded by the 1024-row cap; a standalone SQLite run of the query over 1024
-rows of 4 KB wrapped bodies took about 3 ms when nothing matched, and about
-0.3 ms over 100 rows. A reconnect of a wide filter (hundreds of retained
-topics, as a Home Assistant discovery prefix has) on a deep or unbounded
-channel therefore spends hundreds of milliseconds of db-lock time in
-millisecond-sized holds. Making the lookup one index probe means storing the
-MQTT topic where the store can index it — a column, or a generated column over
-both stored shapes, with an index on `(channel_uuid, topic, retained_seq)` —
-which puts one transport's field into the generic message store's schema and
-needs a migration; that trade, against keeping the store transport-agnostic,
-wants a design ruling. Done when the replay comparison reads no message body
-to find its row and the store test that pins the topic in both shapes still
-passes. Code site
-(`TODO(efficiency-replay-compare-parses-every-window-body-under-db-lock)`):
-`brenn-messaging-store/src/db/bus.rs`, `newest_retained_for_mqtt_topic`.
 
 ## `efficiency-surface-type-check-recompiles-every-kind-every-scan`
 
@@ -3272,22 +3219,6 @@ the changed set.
 Code site (`TODO(chrome-stale-sections-on-shrink)`):
 `surface/chrome/src/logic.rs` (`ChromeCore::on_surface_state`).
 
-## `ingress-oversize-payload-as-blob`
-
-A raw (`non_text`) MQTT or webhook ingress channel refuses a payload larger
-than a bus body may be (`messaging.max_body_bytes`; a raw webhook endpoint's
-`transport_ceiling_bytes` lies within it), and the design that built the raw
-shape left such payloads to blobs. The blob store and message attachments now
-exist in the host, and no transport adaptor uses them. Decide whether an
-oversize payload on a raw ingress channel is published as a message whose
-attachment is the payload — under what opt-in, with what body, and against
-which bound, since an unauthenticated or merely signed sender then writes to
-the blob store's global budget — or stays refused. Done = the decision
-recorded here and, if built, a webhook and an MQTT test carrying a payload
-larger than `max_body_bytes` to a component as an attachment reference. Code
-site (`TODO(ingress-oversize-payload-as-blob)`): the size refusal in
-`Messenger::publish_transport_ingress` (`brenn-messaging/src/publish/mod.rs`).
-
 ## `ingress-retirement`
 
 **Urgency: near-term — user wants this tackled tomorrow afternoon.**
@@ -3814,6 +3745,68 @@ Code site (`TODO(dispatcher-completion-kick)`):
 arm).
 
 ---
+
+## `ingress-wrapped-shape-out-of-tree-readers`
+
+Two components of the owner's out-of-tree component repository, the one
+that builds `profile-switcher` and `fleet-processor` and pins brenn by
+`git_override` in its `MODULE.bazel`, read the wrapped ingress shape this
+repository retired, through `brenn_envelope::MqttEnvelope` and a local
+`mqtt_body` helper: those two. A brenn at or past the commit that retired
+the shape fails both on every MQTT message until they are rebuilt against
+it, so that repository's change, the bump of its brenn pin, and the
+deploy of brenn past that commit happen together. Nothing in brenn
+changes for this: no second shape and no compatibility accessor is to be
+added. Done when that repository's `MODULE.bazel` pins a brenn commit at
+or past the retirement and its components read the one shape; then this
+entry and its comment
+(`TODO(ingress-wrapped-shape-out-of-tree-readers)` on `mqtt_transport` in
+`brenn-wasm/components/guest/src/lib.rs`) are removed.
+
+A deployment that runs an instance of the in-tree `git-forge-parser` has a
+second edit in the same window. From that commit `git-forge-parser`
+requires `blobs`: a brenn at or past it refuses an instance that does not
+grant it, and a brenn before it refuses one that does, so the instance's
+`grants` gain `blobs` in the same change that moves that deployment to a
+brenn at or past that commit. This is not part of this entry's done
+condition: a deployment's configuration is not visible from this tree.
+
+The work is recorded where it happens by pasting the block below into
+that repository's `TODO.md` under a new second-level heading
+`brenn-one-ingress-shape`, with a `TODO(brenn-one-ingress-shape)` comment
+above the `mqtt_body` helper in `profile-switcher/src/lib.rs` and at the
+wrapper read in `fleet-processor/src/tree.rs`:
+
+```markdown
+brenn retired the wrapped ingress shape: an `mqtt:` message is now the
+payload as the body with the transport's metadata in the header's
+`transport` member, and `brenn_envelope::MqttEnvelope`, `MqttPayloadBody`
+and the guest SDK's `mqtt_body()` are deleted. Three files here read or
+write the wrapper:
+
+- `profile-switcher/src/lib.rs`: the `brenn_envelope::MqttEnvelope`
+  import, the local `mqtt_body` helper and its uses.
+- `fleet-processor/src/tree.rs`: its read of the wrapper.
+- `tests/src/backend.rs`: `mqtt_text` writes the wrapper as a literal.
+
+Each reader moves to the guest SDK's `mqtt_transport()` for `topic` and
+`received_at` and to the message body for the payload, where a non-text
+body is what `payload.text() == None` was; the `MqttEnvelope` import goes.
+`mqtt_text` builds a message with a text body and a
+`{"mqtt":{…,"retained":false}}` transport.
+
+The pin edit lands in the same change: in `MODULE.bazel`,
+`git_override(module_name = "brenn", commit = "<the brenn commit that
+retired the shape, or a later one>", …)`, with the fltk and toolchain
+restatements that file says move with the pin. The fetch is anonymous, so
+the commit must be one brenn's public remote serves.
+
+The two sides deploy together. A brenn at or past that commit running a
+bundle built before this change fails `profile-switcher` and
+`fleet-processor` on every MQTT message, and a bundle built after it reads
+a shape an older brenn does not send. Do not deploy brenn past that commit
+until this is done, and deploy the rebuilt bundle with it.
+```
 
 ## `intercept-noop-shape`
 
@@ -4811,7 +4804,7 @@ content-type check and under `FailActivation` by the codec's own decode error,
 which reaches the same arm of `around_on`; and its `TextOnlyChannel` refusal
 under both answers. A codec that refuses to encode is not run
 (`test-missing-codec-encode-failure-loss-path`). The existing suites
-run `json_body`, `webhook_body`, `publish_json`, the deferred ops, calls and
+run `json_body`, `publish_json`, the deferred ops, calls and
 JSON `RetainedState` through real components. Still with no test of its own:
 `calls::CallPort::call_json`'s refusal of a non-text reply — `Body::as_text`'s
 non-text arm, which is run, behind a `?` on `try_call`'s reply, which the call
@@ -6278,22 +6271,6 @@ executed after it, with a test that queues a call behind a held semaphore
 across such a reload. The `TODO(reload-grant-reaches-queued-calls)` comment
 sits where `invoke_for_llm` builds the call's context in
 `brenn-tool-registry/src/registry.rs`.
-
-
-## `mqtt-ingress-text-rule`
-
-The default MQTT ingress shape (`MqttEnvelope`) calls a payload text only when it is valid UTF-8
-and has no Content-Type or one starting with `text/`, case-sensitively (`classify_inbound`,
-`brenn-mqtt/src/payload.rs`). The bus's own rule (`is_text_content_type`,
-`brenn-envelope/src/body.rs`) also counts `application/json` and `+json` types,
-case-insensitively. So a UTF-8 JSON payload published with `Content-Type: application/json`
-reaches a default `mqtt:` channel as a placeholder with no bytes, and publishers are told to omit
-the Content-Type. Aligning the default path with the bus rule turns placeholders into
-`{"text": …}` for existing consumers of an external contract, so it was not done with the raw
-ingress shape, where the bus rule applies. Decide: align the default classification (a behaviour
-change to announce in `CHANGELOG.md`), or leave it and document the raw shape as the answer.
-Done = the default path uses the bus rule, or `docs/message-bus.md` says why it does not. Code
-site: `classify_inbound`.
 
 
 ## `mqtt-publish-client-only-packaged-form`
