@@ -1080,6 +1080,60 @@ fn a_resolved_consumer_carries_the_ports_its_class_declares_but_binds_none_of() 
     );
 }
 
+fn parameterized_consumer(params: &[(&str, &[&str])]) -> Vec<WasmConsumerConfigRaw> {
+    vec![WasmConsumerConfigRaw {
+        slug: "meter".to_string(),
+        package: "meter".to_string(),
+        grants: vec![ComponentGrant::Ports],
+        subscriptions: vec![sub_raw("brenn:in-ch", "inbound")],
+        declared_out_ports: vec!["reading".to_string()],
+        port_parameters: params
+            .iter()
+            .map(|(port, names)| {
+                (
+                    port.to_string(),
+                    names.iter().map(|name| name.to_string()).collect(),
+                )
+            })
+            .collect(),
+        ..minimal_wasm_consumer()
+    }]
+}
+
+/// A port's declared parameters reach the resolved consumer as lowering
+/// carried them.
+#[test]
+fn a_resolved_consumer_carries_its_port_parameters() {
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch")]);
+    let raw = parameterized_consumer(&[("reading", &["sensor", "site"])]);
+    let consumer = &resolve(&raw, &dir)[0];
+    assert_eq!(consumer.port_parameters, raw[0].port_parameters);
+}
+
+#[test]
+#[should_panic(expected = "declares parameters but is not in the class's declared out-port")]
+fn port_parameters_on_an_undeclared_port_panic() {
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch")]);
+    resolve(&parameterized_consumer(&[("other", &["site"])]), &dir);
+}
+
+#[test]
+#[should_panic(expected = "declares 9 parameters; a port that declares any declares 1 to 8")]
+fn more_port_parameters_than_a_port_may_declare_panic() {
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch")]);
+    resolve(
+        &parameterized_consumer(&[("reading", &["a", "b", "c", "d", "e", "f", "g", "h", "i"])]),
+        &dir,
+    );
+}
+
+#[test]
+#[should_panic(expected = "parameter of port \"reading\" \"bad name\" must consist of")]
+fn a_port_parameter_outside_the_charset_panics() {
+    let dir = dir_of(vec![brenn_entry("brenn:in-ch")]);
+    resolve(&parameterized_consumer(&[("reading", &["bad name"])]), &dir);
+}
+
 /// The sync vocabulary reaches the host as its own set, beside the outbound one
 /// and sharing nothing with it: a sync port is bound to no channel, so
 /// resolution has nothing else to carry it on.
@@ -1860,6 +1914,7 @@ fn wasm_mqtt_sink_defaults_from_publish_acl() {
         &dir,
         "64MiB",
         &declared_clients(&["home"]),
+        &[],
         &no_auto(),
     );
     assert_eq!(
@@ -1890,6 +1945,7 @@ fn several_publish_entries_for_one_client_seed_one_sink() {
         &dir,
         "64MiB",
         &declared_clients(&["home"]),
+        &[],
         &no_auto(),
     );
     assert_eq!(
@@ -1927,6 +1983,7 @@ fn wasm_mqtt_output_override_honored() {
         &dir,
         "64MiB",
         &declared_clients(&["home"]),
+        &[],
         &no_auto(),
     );
     assert_eq!(
@@ -2067,6 +2124,7 @@ fn wasm_mqtt_output_unlisted_client_panics() {
         &dir,
         "64MiB",
         &declared_clients(&["home", "away"]),
+        &[],
         &no_auto(),
     );
 }
@@ -2100,6 +2158,7 @@ fn wasm_mqtt_output_duplicate_client_panics() {
         &dir,
         "64MiB",
         &declared_clients(&["home"]),
+        &[],
         &no_auto(),
     );
 }
@@ -2240,6 +2299,7 @@ fn an_mqtt_input_channel_resolves() {
         &dir,
         "64MiB",
         &declared_clients(&["home"]),
+        &[],
         &no_auto(),
     );
     assert_eq!(

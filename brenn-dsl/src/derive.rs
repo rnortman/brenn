@@ -56,6 +56,7 @@ use brenn_envelope::channel_model::{
 use brenn_envelope::grants::{
     AppCapability, AttachGrant, ComponentGrant, ComponentHost, EntityKind, Plane, bindable_schemes,
 };
+use brenn_envelope::topic_template::TopicTemplate;
 
 use crate::derived::{
     DAclSet, DAuthorities, DAuthority, DMatcher, DMqttPub, DMqttSub, DRemoteAuthority,
@@ -1212,7 +1213,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
                 stamp: instance.stamp,
                 span: instance.instance.span().clone(),
                 acls: &instance.acls,
-                bounds: binding_bounds(&instance.bindings),
+                bounds: binding_bounds(&instance.bindings, &instance.class),
                 owns_bindings: false,
                 free_send: free_send(&instance.bindings),
                 words: instance.grants.as_ref().map(|list| list.words.as_slice()),
@@ -1227,7 +1228,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
         stamp: entity.stamp,
         span: handle_span(&entity.handle),
         acls: &entity.acls,
-        bounds: binding_bounds(&entity.bindings),
+        bounds: binding_bounds(&entity.bindings, &entity.class),
         owns_bindings: true,
         free_send: free_send(&entity.bindings),
         words: entity.grants.as_ref().map(|list| list.words.as_slice()),
@@ -2660,6 +2661,12 @@ struct Bound<'a> {
     span: Span,
     /// What the position is called in a diagnostic.
     what: &'static str,
+    /// The port it binds and the parameters the port's declaration names, for
+    /// a binding; `None` for a subscription and for an outcome destination.
+    port: Option<(&'a str, &'a [Spanned<String>])>,
+    /// Whether this is an `out` binding's outcome destination rather than the
+    /// binding's own target.
+    outcomes: bool,
 }
 
 /// One position, resolved: which family authorizes it and what has to be found
@@ -2693,7 +2700,7 @@ fn surface_bounds(surface: &RSurface) -> Vec<Bound<'_>> {
     surface
         .components
         .iter()
-        .flat_map(|instance| binding_bounds(&instance.bindings))
+        .flat_map(|instance| binding_bounds(&instance.bindings, &instance.class))
         .collect()
 }
 
@@ -2705,22 +2712,51 @@ fn surface_bounds(surface: &RSurface) -> Vec<Bound<'_>> {
 /// the endpoint set, and the transport capability and channel matcher its
 /// endpoints need are injected there — binding the port *is* the authorization,
 /// so there is nothing here to derive or to cover.
-fn binding_bounds(bindings: &[RBinding]) -> Vec<Bound<'_>> {
-    bindings
-        .iter()
-        .filter_map(|binding| {
-            let chan = binding.chan.as_ref()?;
-            if matches!(chan, RChanRef::Link(_)) {
-                return None;
-            }
-            Some(Bound {
-                dir: binding.dir(),
-                chan,
-                span: binding.port.span().clone(),
-                what: "binding",
-            })
-        })
-        .collect()
+///
+/// An `out` binding that names `outcomes` holds a second position, on that
+/// channel and at that reference: the host publishes each status there on the
+/// component's authority, so the walk derives and covers it as it does a
+/// binding to that channel.
+fn binding_bounds<'a>(bindings: &'a [RBinding], class: &'a ClassRef) -> Vec<Bound<'a>> {
+    let mut bounds = Vec::new();
+    for binding in bindings {
+        let Some(chan) = binding.chan.as_ref() else {
+            continue;
+        };
+        if matches!(chan, RChanRef::Link(_)) {
+            continue;
+        }
+        let port = binding.port.value().as_str();
+        let params = class
+            .ports
+            .iter()
+            .find(|declared| declared.name.value() == port)
+            .map_or(&[][..], |declared| declared.params.as_slice());
+        bounds.push(Bound {
+            dir: binding.dir(),
+            chan,
+            span: binding.port.span().clone(),
+            what: "binding",
+            port: Some((port, params)),
+            outcomes: false,
+        });
+        if let RTail::Out(tail) = &binding.tail
+            && let Some(attr) = &tail.outcomes
+        {
+            let RValue::Chan(outcomes) = attr.value.value() else {
+                unreachable!("a resolved `outcomes` is a channel");
+            };
+            bounds.push(Bound {
+                dir: PortDir::Out,
+                chan: outcomes,
+                span: attr.value.span().clone(),
+                what: "outcome destination",
+                port: None,
+                outcomes: true,
+            });
+        }
+    }
+    bounds
 }
 
 /// Where the first send this entity makes outside the position walk is.
@@ -2751,6 +2787,8 @@ fn agent_bounds(agent: &RAgent) -> Vec<Bound<'_>> {
             chan: &sub.chan,
             span: sub.span.clone(),
             what: "subscription",
+            port: None,
+            outcomes: false,
         })
         .collect()
 }
@@ -2812,8 +2850,10 @@ fn derive_bounds(
     // Dropping the non-owner's copy is sound only while the owner reaches the
     // same refusal, which rests on two tables: `bindable` admits the same
     // schemes to a surface and to a component placed on it, and `bound_entry`
-    // is infallible for every family those schemes reach (its fallible arms are
-    // mqtt and webhook, which `bindable` keeps off a surface). Widening either
+    // and the `mqtt:` output check are infallible or unreached for every family
+    // those schemes reach (their fallible arms are mqtt and webhook, which
+    // `bindable` keeps off a surface; the `mqtt:` output check is reached only
+    // by a top-level component, which owns its bindings). Widening either
     // table — lifting `mqtt` onto a page, say — must come with a pass that
     // reports here, or a refused document would carry no message at all.
     let mut shared = Vec::new();
@@ -2822,6 +2862,36 @@ fn derive_bounds(
             stated.refused = true;
             continue;
         };
+        // An `io` port is one channel in both directions, and a topic
+        // published to is not the filter subscribed from.
+        if scheme == ChannelScheme::Mqtt && bound.dir == PortDir::Io {
+            shared.push(Diagnostic::at(
+                format!(
+                    "this {} of {} `{label}` binds an `io` port to `mqtt:{bare}`: an `io` port \
+                     is one channel read and written, and an MQTT topic published to is not the \
+                     filter subscribed from; bind an `in` port and an `out` port",
+                    bound.what,
+                    kind.label(),
+                ),
+                bound.span.clone(),
+            ));
+            stated.refused = true;
+            continue;
+        }
+        if bound.outcomes && scheme != ChannelScheme::Brenn {
+            shared.push(Diagnostic::at(
+                format!(
+                    "this {} of {} `{label}` names `{}{bare}`: outcomes are published to a \
+                     declared `brenn:` channel",
+                    bound.what,
+                    kind.label(),
+                    scheme.prefix(),
+                ),
+                bound.span.clone(),
+            ));
+            stated.refused = true;
+            continue;
+        }
         for &plane in planes(bound.dir) {
             if plane == Plane::Publish && stated.output.is_none() {
                 stated.output = Some(bound.span.clone());
@@ -2839,6 +2909,15 @@ fn derive_bounds(
                 stated.refused = true;
                 continue;
             };
+            // An `mqtt:` output is authorized by its binding: the operator
+            // wrote the client and the topic template there, so it derives no
+            // entry and asks no cover. It is still a send, recorded above.
+            if family == Family::MqttPublish {
+                if !mqtt_output(bound, &bare, refs, &mut shared) {
+                    stated.refused = true;
+                }
+                continue;
+            }
             // A family the entity type does not hold derives nothing and is not
             // covered: a surface's `local:` frames are authorized by the page
             // they are served to, out of band from any list.
@@ -2896,6 +2975,70 @@ fn derive_bounds(
         errors.push(error);
         stated.refused = true;
     }
+}
+
+/// That an `out` binding to `mqtt:<client>:<topic template>` names a declared
+/// client and a well-formed template whose every placeholder is a parameter
+/// the port's declaration names.
+fn mqtt_output(
+    bound: &Bound<'_>,
+    bare: &str,
+    refs: &Refs<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> bool {
+    let Some((port, params)) = bound.port else {
+        unreachable!("an `mqtt:` publish position is an `out` binding");
+    };
+    let Some((client, template)) = bare.split_once(':').filter(|(_, topic)| !topic.is_empty())
+    else {
+        errors.push(Diagnostic::at(
+            format!(
+                "`mqtt:{bare}` names no topic; an `out` port bound to MQTT is written \
+                 `mqtt:<client>:<topic template>`"
+            ),
+            bound.span.clone(),
+        ));
+        return false;
+    };
+    if !refs.client(client, &bound.span, errors) {
+        return false;
+    }
+    let template = match TopicTemplate::parse(template) {
+        Ok(template) => template,
+        Err(why) => {
+            errors.push(Diagnostic::at(
+                format!("port `{port}` is bound to `mqtt:{bare}`: {why}"),
+                bound.span.clone(),
+            ));
+            return false;
+        }
+    };
+    let mut fine = true;
+    for name in template.placeholders() {
+        if params.iter().any(|param| param.value() == name) {
+            continue;
+        }
+        let declared = match params {
+            [] => "declares no parameters".to_string(),
+            _ => format!(
+                "declares {}",
+                params
+                    .iter()
+                    .map(|param| format!("`{}`", param.value()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        errors.push(Diagnostic::at(
+            format!(
+                "the topic template of port `{port}` uses `{{{name}}}`, which is no parameter \
+                 the port declares: it {declared}"
+            ),
+            bound.span.clone(),
+        ));
+        fine = false;
+    }
+    fine
 }
 
 /// The refusal for a position on a scheme the entity cannot attach to there.

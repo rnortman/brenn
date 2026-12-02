@@ -8,7 +8,7 @@
 //! Whole-struct equality is the default, and deliberately so: it is what catches
 //! a lowering arm setting a field the document never stated.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use brenn_dsl::diag::{Diagnostic, render_all};
@@ -4034,6 +4034,10 @@ new router: Router {
                         publish_per_activation: None,
                         publish_capacity: None,
                         non_text: false,
+                        qos: None,
+                        retain: None,
+                        lifetime_secs: None,
+                        outcomes: None,
                     },
                     WasmConsumerOutputRaw {
                         port: "outbound".to_string(),
@@ -4042,6 +4046,10 @@ new router: Router {
                         publish_per_activation: Some(2.0),
                         publish_capacity: Some(3.5),
                         non_text: false,
+                        qos: None,
+                        retain: None,
+                        lifetime_secs: None,
+                        outcomes: None,
                     },
                 ],
                 io_ports: vec![
@@ -4321,6 +4329,10 @@ new reserved: Reserved {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
+                    qos: None,
+                    retain: None,
+                    lifetime_secs: None,
+                    outcomes: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.utterance".to_string(),
@@ -4548,6 +4560,10 @@ new fan: Fan {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
+                    qos: None,
+                    retain: None,
+                    lifetime_secs: None,
+                    outcomes: None,
                 }],
                 subscribe_acl: vec![ChannelMatcherRaw::Exact("alice-alerts".to_string())],
                 publish_acl: vec![ChannelMatcherRaw::Exact("alice-digests".to_string())],
@@ -4620,6 +4636,10 @@ new sink: Sink {
                     publish_per_activation: Some(1.0),
                     publish_capacity: Some(1.0),
                     non_text: false,
+                    qos: None,
+                    retain: None,
+                    lifetime_secs: None,
+                    outcomes: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -4674,6 +4694,10 @@ new sink: Sink {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
+                    qos: None,
+                    retain: None,
+                    lifetime_secs: None,
+                    outcomes: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -6693,6 +6717,49 @@ fn a_sync_port_lowers_to_vocabulary_and_no_binding() {
     assert_eq!(consumer.outputs.len(), 1);
 }
 
+/// A port's declared parameters travel to the host as the class's fact, keyed
+/// by port, for every outbound port that declares any, bound or not; a port
+/// that declares none is absent.
+#[test]
+fn port_parameters_lower_as_the_class_declares_them() {
+    let config = config_from_dsl(concat!(
+        "channel outcomes at \"brenn:outcomes\" {\n",
+        "    push_depth = 8; retain_depth = 8; standing_retain_depth = 8;\n}\n",
+        "// ── packaged ──\n",
+        "component Meter {\n    abi = processor; requires = [ports];\n",
+        "    out reading(site, sensor);\n    optional io state(device);\n",
+        "    out outcomes;\n}\n",
+        "// ── packaged ──\n",
+        "new meter: Meter {\n",
+        "    grants = [ports];\n",
+        "    out reading -> outcomes;\n",
+        "    out outcomes -> outcomes;\n",
+        "}\n",
+    ));
+    let consumer = &config.wasm_consumers[0];
+    let expected: BTreeMap<String, BTreeSet<String>> = [
+        ("reading", vec!["sensor", "site"]),
+        ("state", vec!["device"]),
+    ]
+    .into_iter()
+    .map(|(port, params)| {
+        (
+            port.to_string(),
+            params.into_iter().map(str::to_string).collect(),
+        )
+    })
+    .collect();
+    assert_eq!(consumer.port_parameters, expected);
+    assert_eq!(
+        consumer.declared_out_ports,
+        vec![
+            "outcomes".to_string(),
+            "reading".to_string(),
+            "state".to_string()
+        ]
+    );
+}
+
 /// A top-level `call` binding lowers to the consumer's own call table, carrying
 /// the peer's slug: a call reaches an instance, so nothing about it lands in a
 /// subscription, an output or an `io_port`.
@@ -6919,6 +6986,10 @@ fn the_tool_result_inbox_port_never_reaches_the_lowered_consumer() {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
+            qos: None,
+            retain: None,
+            lifetime_secs: None,
+            outcomes: None,
         }]
     );
     assert_eq!(consumer.io_ports, vec![]);
@@ -8046,5 +8117,195 @@ extend surface "alice-pod" {
             }],
             ..Default::default()
         },
+    );
+}
+
+/// A document with one client, one outcomes channel, and a top-level component
+/// whose `state` port, declaring the parameter `device`, is bound by `binding`.
+fn mqtt_output_document(binding: &str) -> String {
+    format!(
+        concat!(
+            "mqtt_client broker {{ url = \"mqtts://broker.example.com:8883\"; }}\n",
+            "channel device_outcomes at \"brenn:alice-outcomes\" {{\n",
+            "    push_depth = 2;\n    retain_depth = 4;\n    standing_retain_depth = 4;\n}}\n",
+            "channel scratch at \"brenn:alice-scratch\" {{\n",
+            "    push_depth = 2;\n    retain_depth = 4;\n    standing_retain_depth = 4;\n}}\n",
+            "// ── packaged ──\n",
+            "component Emitter {{\n    {}\n    out state(device);\n}}\n",
+            "// ── packaged ──\n",
+            "new emitter: Emitter {{\n    grants = [ports];\n{}}}\n",
+        ),
+        processor_needs!("ports"),
+        binding,
+    )
+}
+
+/// The one output the document's consumer lowers to.
+fn lowered_output(binding: &str) -> WasmConsumerOutputRaw {
+    let config = config_from_dsl(&mqtt_output_document(binding));
+    let [output] = config.wasm_consumers[0].outputs.as_slice() else {
+        panic!("one output: {:?}", config.wasm_consumers[0].outputs);
+    };
+    output.clone()
+}
+
+#[test]
+fn an_mqtt_output_lowers_its_four_keys_flat() {
+    let output = lowered_output(concat!(
+        "    out state -> \"mqtt:broker:devices/{device}/state\" {\n",
+        "        qos = 1;\n        retain = true;\n        lifetime_secs = 3600;\n",
+        "        outcomes = device_outcomes;\n        non_text = true;\n    }\n",
+    ));
+    assert_eq!(
+        output,
+        WasmConsumerOutputRaw {
+            port: "state".to_string(),
+            channel: Some("mqtt:broker:devices/{device}/state".to_string()),
+            urgency: None,
+            publish_per_activation: None,
+            publish_capacity: None,
+            non_text: true,
+            qos: Some(1),
+            retain: Some(true),
+            lifetime_secs: Some(crate::mqtt::outbound::MqttLifetime::Seconds(
+                std::num::NonZeroU32::new(3600).unwrap()
+            )),
+            outcomes: Some("brenn:alice-outcomes".to_string()),
+        }
+    );
+}
+
+#[test]
+fn an_mqtt_output_lives_forever_when_its_binding_says_so() {
+    let output = lowered_output(
+        "    out state -> \"mqtt:broker:devices/{device}\" { qos = 0; lifetime_secs = forever; }\n",
+    );
+    assert_eq!(
+        output.lifetime_secs,
+        Some(crate::mqtt::outbound::MqttLifetime::Forever)
+    );
+    assert_eq!(output.qos, Some(0));
+    assert_eq!(output.retain, None);
+    assert_eq!(output.outcomes, None);
+    assert!(!output.non_text);
+}
+
+#[test]
+fn an_mqtt_output_states_its_qos_and_its_lifetime() {
+    for (missing, binding) in [
+        (
+            "qos",
+            "    out state -> \"mqtt:broker:d/{device}\" { lifetime_secs = 60; }\n",
+        ),
+        (
+            "lifetime_secs",
+            "    out state -> \"mqtt:broker:d/{device}\" { qos = 1; }\n",
+        ),
+    ] {
+        let refusal = refusal(&mqtt_output_document(binding));
+        assert_eq!(
+            refusal.message,
+            format!(
+                "the `state` port of consumer `emitter` is bound to MQTT and states no \
+                 `{missing}`: an `out` port bound to `mqtt:` states its `qos` and its \
+                 `lifetime_secs`, a count of seconds or `forever`"
+            ),
+        );
+    }
+}
+
+#[test]
+fn an_mqtt_output_refuses_each_out_of_range_value() {
+    for (binding, needle) in [
+        (
+            "{ qos = 3; lifetime_secs = 60; }",
+            "`qos`: 3 is not an MQTT QoS; expected 0, 1 or 2",
+        ),
+        (
+            "{ qos = -1; lifetime_secs = 60; }",
+            "`qos`: -1 is out of range for this key",
+        ),
+        (
+            "{ qos = 1; lifetime_secs = 0; }",
+            "`lifetime_secs`: 0 is not a lifetime",
+        ),
+        (
+            "{ qos = 1; lifetime_secs = 4294967296; }",
+            "`lifetime_secs`: 4294967296 is not a lifetime",
+        ),
+        (
+            "{ qos = 1; lifetime_secs = never; }",
+            "expected a count of seconds or the word `forever`",
+        ),
+        (
+            "{ qos = 1; lifetime_secs = 60; retain = 1; }",
+            "`retain`: expected a boolean",
+        ),
+    ] {
+        let refusals = refusals(&mqtt_output_document(&format!(
+            "    out state -> \"mqtt:broker:d/{{device}}\" {binding}\n"
+        )));
+        assert!(
+            refusals
+                .iter()
+                .any(|refusal| refusal.message.contains(needle)),
+            "{binding}: {}",
+            render_all(&refusals)
+        );
+    }
+}
+
+#[test]
+fn the_mqtt_keys_are_refused_on_a_channel_output() {
+    let document = mqtt_output_document(
+        "    out state -> scratch { qos = 1; retain = false; lifetime_secs = forever; outcomes = device_outcomes; }\n",
+    );
+    let refusals = refusals(&document);
+    for key in ["qos", "retain", "lifetime_secs", "outcomes"] {
+        assert!(
+            refusals.iter().any(|refusal| refusal.message
+                == format!(
+                    "`{key}` is not a key of the `state` port of consumer `emitter`; expected \
+                     `urgency`, `publish_per_activation`, `publish_capacity` or `non_text`"
+                )),
+            "{key}: {}",
+            render_all(&refusals)
+        );
+    }
+    assert_eq!(refusals.len(), 4, "{}", render_all(&refusals));
+}
+
+#[test]
+fn the_mqtt_keys_are_refused_on_a_surface_output() {
+    let refusal = refusal(concat!(
+        r#"
+channel acks at "brenn:alice-acks" {
+    push_depth = 4;
+    retain_depth = 16;
+    standing_retain_depth = 64;
+}
+
+component Widget {
+    "#,
+        processor_needs!("ports"),
+        r#"
+    out acks;
+}
+
+surface alice_pod {
+    grants = [publish];
+
+    new widget: Widget {
+        chrome = true;
+        grants = [ports];
+        out acks -> acks { qos = 1; }
+    }
+}
+"#
+    ));
+    assert_eq!(
+        refusal.message,
+        "`qos` is not a key of the `acks` port of instance `widget` of surface `alice_pod`; \
+         expected `urgency`, `publish_per_activation`, `publish_capacity` or `non_text`"
     );
 }

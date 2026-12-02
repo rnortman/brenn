@@ -8,9 +8,8 @@
 //! one host identity, [`delivery::DELIVERY_STATUS_SENDER`].
 
 use brenn_envelope::delivery::{self, StatusBody};
-use brenn_messaging_store::blob::HeldAttachments;
 
-use super::{PublishOrigin, PublishPrincipal, PublishResult};
+use super::{PublishOrigin, PublishPrincipal, PublishRequest, PublishResult, PublishTo};
 use crate::{ChannelScheme, MessageBody, Messenger, Urgency};
 
 /// What became of a status publish.
@@ -72,14 +71,11 @@ impl Messenger {
                 PublishPrincipal::DeliveryStatus {
                     sender: concerning_sender,
                 },
-                status_to,
-                MessageBody::text(delivery::encode(status)),
-                Urgency::Normal,
-                None,
-                None,
-                None,
-                None,
-                HeldAttachments::none(),
+                PublishRequest::new(
+                    PublishTo::Channel(status_to),
+                    MessageBody::text(delivery::encode(status)),
+                    Urgency::Normal,
+                ),
                 None,
             )
             .await;

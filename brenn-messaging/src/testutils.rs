@@ -354,7 +354,13 @@ pub async fn attach_wasm_port(
 ///
 /// If the client's egress channel is not in the messenger's directory.
 pub async fn attach_mqtt_egress_reader(messenger: &Messenger, client: &str) {
-    let address = super::mqtt_egress_address(client);
+    attach_egress_reader_at(messenger, &super::mqtt_egress_address(client)).await;
+}
+
+/// Attach `system:mqtt-outbound`'s position on the egress channel at
+/// `address`, a client channel or a port channel, at its retain depth.
+pub async fn attach_egress_reader_at(messenger: &Messenger, address: &str) {
+    let address = address.to_owned();
     let depth = messenger
         .directory()
         .resolve(&address)

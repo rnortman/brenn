@@ -24,6 +24,7 @@ use tracing::{info, warn};
 pub(crate) struct ConsumerLoadParts {
     pub output_ports: std::collections::HashMap<String, brenn_wasm::OutputPortSpec>,
     pub declared_out_ports: std::collections::BTreeSet<String>,
+    pub port_parameters: brenn_wasm::PortParameters,
     pub input_amplification_mt: std::collections::HashMap<String, u64>,
     pub mqtt_sinks: std::collections::HashMap<String, brenn_wasm::SinkBudget>,
     pub grants: std::collections::BTreeSet<brenn_wasm::ComponentGrant>,
@@ -125,6 +126,7 @@ pub(crate) fn lower_consumer_load_parts(
     ConsumerLoadParts {
         output_ports,
         declared_out_ports: consumer.declared_out_ports.clone(),
+        port_parameters: consumer.port_parameters.clone(),
         input_amplification_mt,
         mqtt_sinks,
         grants,
@@ -459,6 +461,7 @@ pub(crate) fn load_consumer(
     let ConsumerLoadParts {
         output_ports,
         declared_out_ports,
+        port_parameters,
         input_amplification_mt,
         mqtt_sinks,
         grants,
@@ -578,6 +581,7 @@ pub(crate) fn load_consumer(
             slug: &consumer.slug,
             output_ports,
             declared_out_ports,
+            port_parameters,
             input_amplification_mt,
             mqtt_sinks,
             config: consumer.config.clone(),
@@ -890,6 +894,7 @@ mod tests {
                 slug,
                 output_ports: Default::default(),
                 declared_out_ports: Default::default(),
+                port_parameters: Default::default(),
                 input_amplification_mt: Default::default(),
                 mqtt_sinks: Default::default(),
                 config: Default::default(),
@@ -1117,6 +1122,7 @@ mod tests {
             package: "tooler".to_string(),
             spec_sha256: String::new(),
             declared_out_ports: std::collections::BTreeSet::new(),
+            port_parameters: Default::default(),
             sync_ports: std::collections::BTreeSet::new(),
             call_ports: std::collections::BTreeSet::new(),
             grants: grants.iter().copied().collect(),

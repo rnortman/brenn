@@ -20,7 +20,7 @@ fn select_envelope_base_matches_prerefactor_literal() {
     let golden = "SELECT m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency, \
                   m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns, \
                   c.address, rc.address, m.envelope_type, m.impetus, m.content_type, m.transport, \
-                  m.attachments \
+                  m.attachments, m.parameters, m.deferred_until \
            FROM messaging_messages m \
            JOIN messaging_channels c ON c.uuid = m.channel_uuid \
            LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid ";
@@ -93,4 +93,71 @@ fn select_envelope_base_decodes_every_column_into_its_field() {
     assert_eq!(envelope.delivery_deadline, Some(deadline));
     assert_eq!(envelope.deliver_after, Some(after));
     assert_eq!(envelope.publish_ts, ns_to_utc(publish_ts_ns));
+}
+
+/// The two publish columns decode into their fields: a stored parameter map
+/// and a recorded release time, and NULL as none.
+#[test]
+fn the_publish_columns_decode_into_their_fields() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    let channel_uuid = channel(&conn, "row-channel");
+    let parked_for: DateTime<Utc> = "2026-03-05T06:07:08+00:00".parse().unwrap();
+    let parameters = brenn_lib::messaging::PublishParameters::from([
+        ("device".to_string(), "pump-1".to_string()),
+        ("site".to_string(), "north".to_string()),
+    ]);
+    let tx = conn.unchecked_transaction().unwrap();
+    let with = insert_message_in_tx(
+        &tx,
+        channel_uuid,
+        &MessageRow {
+            message_id: None,
+            source: "row-source",
+            sender: "row-sender",
+            body: &"with".into(),
+            urgency: Urgency::Normal,
+            envelope_type: ChannelScheme::Brenn,
+            reply_to_uuid: None,
+            delivery_deadline: None,
+            deliver_after: None,
+            impetus: None,
+            transport: None,
+            attachments: &crate::blob::HeldAttachments::none(),
+            parameters: &parameters,
+            publish_ts_ns: 0,
+        },
+    );
+    tx.commit().unwrap();
+    conn.execute(
+        "UPDATE messaging_messages SET deferred_until = ?2 WHERE id = ?1",
+        rusqlite::params![with.id, brenn_db::format_ts_for_db(parked_for)],
+    )
+    .unwrap();
+    let without = insert_message(
+        &conn,
+        channel_uuid,
+        "row-source",
+        "row-sender",
+        &"without".into(),
+        Urgency::Normal,
+        ChannelScheme::Brenn,
+        None,
+        None,
+        None,
+        None,
+        1,
+    );
+
+    let sql = format!("{SELECT_ENVELOPE_BASE}WHERE m.uuid = ?1");
+    let read = |uuid: Uuid| {
+        conn.query_row(&sql, [uuid.as_bytes().to_vec()], row_to_envelope)
+            .unwrap()
+    };
+    let envelope = read(with.uuid);
+    assert_eq!(envelope.parameters, parameters);
+    assert_eq!(envelope.deferred_until, Some(parked_for));
+    let envelope = read(without.uuid);
+    assert!(envelope.parameters.is_empty());
+    assert_eq!(envelope.deferred_until, None);
 }

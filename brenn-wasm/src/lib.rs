@@ -46,7 +46,8 @@ use brenn_activation::WINDOW_DEPTH_CEILING;
 use brenn_activation::sync::CallDisposition;
 use brenn_common::sanitize_untrusted_str;
 use brenn_envelope::addressing::PROVIDER_CONCURRENCY_CEILING;
-use brenn_envelope::{GuestBody, MessageBody, MessageEnvelope};
+use brenn_envelope::port_parameters::port_parameter_value_fault;
+use brenn_envelope::{GuestBody, MessageBody, MessageEnvelope, PublishParameters};
 /// The blobs a completion or a published message carries, named in the
 /// [`ProvidesHost`] and [`ProcessorPublish`] seams.
 pub use brenn_messaging_store::blob::{BlobHold, HeldAttachments};
@@ -850,7 +851,7 @@ impl std::fmt::Display for StatusChannelRefusal {
 pub enum MqttPublishLifetime {
     /// Kept until sent.
     Forever,
-    /// Kept this many seconds; `do_mqtt_publish` refuses zero before the
+    /// Kept this many seconds; the `mqtt` imports refuse zero before the
     /// callback runs.
     Seconds(u32),
 }
@@ -864,8 +865,8 @@ pub enum MqttPublishLifetime {
 pub struct MqttPublishProps {
     /// MQTT 5 content type; `None` sends none.
     pub content_type: Option<String>,
-    /// Delivery QoS as the guest sent it; `do_mqtt_publish` refuses any value
-    /// above 2 before the callback runs.
+    /// Delivery QoS as the guest sent it; [`MqttPublisher::admit`] answers
+    /// `InvalidPayload` for a value above 2.
     pub qos: u8,
     /// Whether the broker retains the message.
     pub retain: bool,
@@ -886,7 +887,7 @@ pub struct MqttPublishProps {
 ///
 /// `client` is the broker session the publish reaches, exactly as the ACL and
 /// the session lookup see it. It, not the guest's `client` text, keys
-/// everything `do_mqtt_publish` charges per client: the guest's two strings are
+/// everything the publish routine charges per client: the guest's two strings are
 /// joined and split again by the parser, so several spellings name one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MqttTarget {
@@ -903,7 +904,7 @@ pub struct MqttTarget {
 /// and the consumer slug. Same seam as `OutputAclFn` / `ProcessorAlerter`.
 ///
 /// Neither method performs I/O or waits. The decision is two steps so that the
-/// host's one parser hands `do_mqtt_publish` the key it charges per client
+/// host's one parser hands the publish routine the key it charges per client
 /// before anything is charged: [`resolve`](Self::resolve) parses,
 /// [`admit`](Self::admit) decides. An admitted publish is buffered with the
 /// activation and committed to the client's egress channel with the
@@ -911,7 +912,7 @@ pub struct MqttTarget {
 ///
 /// Contract: neither method may panic on any *guest-supplied input* — bad
 /// client/topic/payload/props must map to an `Err` from `resolve` or a refusal
-/// from `admit`, never a panic, because `do_mqtt_publish` invokes both without
+/// from `admit`, never a panic, because the publish routine invokes both without
 /// a `catch_unwind` boundary. A *host-side invariant violation* (a wiring bug
 /// in the implementation's own plumbing, not a guest input) SHOULD panic per
 /// the project posture. Out-of-tree hosts must likewise handle every guest
@@ -926,7 +927,7 @@ pub trait MqttPublisher: Send + Sync {
     // dependents still test and document the broker outcome this replaced.
     /// Whether this consumer may publish `payload_len` bytes to a target
     /// [`resolve`](Self::resolve) returned, with `props`. No I/O, no wait,
-    /// nothing spent.
+    /// nothing spent. A QoS above 2 is `InvalidPayload`.
     fn admit(
         &self,
         target: &MqttTarget,
@@ -939,6 +940,10 @@ pub trait MqttPublisher: Send + Sync {
 /// egress pass `None` (the `Mqtt` capability is then never linked, so the host
 /// fn is unreachable; the `None` is a structural backstop).
 pub type MqttPublishFn = Arc<dyn MqttPublisher>;
+
+/// Port name → the parameter names its declaration lists, for each declared
+/// port that lists any.
+pub type PortParameters = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
 /// Failure modes returned across the `ToolHost` seam.
 ///
@@ -1703,6 +1708,12 @@ pub struct ProcessorPublish {
     /// flush hands them to the store. Empty for a `ports` publish and an async
     /// tool request, which carry no attachments.
     pub attachments: HeldAttachments,
+    /// The id the message is committed under, minted at the call where the
+    /// guest is answered one; `None` lets the store mint it.
+    pub message_id: Option<Uuid>,
+    /// The per-publish parameters, name to value; empty for a publish that
+    /// gave none.
+    pub parameters: PublishParameters,
     /// `Some` for an `mqtt` publish: where it goes and how. `channel_address`
     /// is then the client's egress channel and `port` a log label.
     pub mqtt: Option<ProcessorMqttPublish>,
@@ -1711,8 +1722,6 @@ pub struct ProcessorPublish {
 /// Where a buffered `mqtt` publish goes and with what MQTT properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessorMqttPublish {
-    /// The id the message is committed under, minted at the call.
-    pub message_id: Uuid,
     /// The client and topic the host's parser resolved.
     pub target: MqttTarget,
     /// The guest's QoS, retain flag, content type and lifetime, and the
@@ -1991,6 +2000,9 @@ struct ProcessorData {
     /// a bound port (delivered), a declared-but-unwired port (dropped), or
     /// nothing in here at all (a contract violation that traps the activation).
     declared_out_ports: Arc<std::collections::BTreeSet<String>>,
+    /// Port name → the parameters its declaration names, for each declared
+    /// port that names any. A port absent here declares none.
+    port_parameters: Arc<PortParameters>,
     config: Arc<HashMap<String, String>>,
     slug: Arc<str>,
     /// The shared per-activation gate: the payload cap, the per-sink millitoken
@@ -2144,6 +2156,13 @@ enum PublishRefusal {
     /// An attachment name given twice; the name.
     DuplicateAttachmentName(String),
     TooManyAttachments,
+    /// An MQTT reply topic outside the publish ACL.
+    ReplyTopicNotPermitted,
+    /// An MQTT status port wired to a channel that cannot take the
+    /// component's delivery statuses.
+    StatusChannelRefused,
+    /// A port parameter's value outside the grammar; the diagnostic.
+    InvalidParameter(String),
 }
 
 impl PublishRefusal {
@@ -2152,7 +2171,8 @@ impl PublishRefusal {
     /// # Panics
     ///
     /// On a body refusal: a 0.1.0 body is untyped text, which is always
-    /// well-formed and always text, so drawing one is a host bug.
+    /// well-formed and always text, so drawing one is a host bug. On an
+    /// attachment or MQTT refusal, which a port publish cannot draw.
     fn into_v0_1(self) -> PublishError {
         match self {
             Self::NotPermitted => PublishError::NotPermitted,
@@ -2163,11 +2183,10 @@ impl PublishRefusal {
             }
             Self::InvalidAttachmentName(_)
             | Self::DuplicateAttachmentName(_)
-            | Self::TooManyAttachments => {
-                panic!(
-                    "host invariant: a `ports` publish drew {self:?}, and it carries no attachments"
-                )
-            }
+            | Self::TooManyAttachments
+            | Self::ReplyTopicNotPermitted
+            | Self::StatusChannelRefused
+            | Self::InvalidParameter(_) => self.port_publish_cannot_draw(),
         }
     }
 
@@ -2175,7 +2194,7 @@ impl PublishRefusal {
     ///
     /// # Panics
     ///
-    /// On an attachment refusal: a `ports` publish carries no attachments.
+    /// On an attachment or MQTT refusal, which a `ports` publish cannot draw.
     fn into_v0_2(self) -> ports_v0_2::PublishError {
         match self {
             Self::NotPermitted => ports_v0_2::PublishError::NotPermitted,
@@ -2185,12 +2204,70 @@ impl PublishRefusal {
             Self::QuotaExceeded => ports_v0_2::PublishError::QuotaExceeded,
             Self::InvalidAttachmentName(_)
             | Self::DuplicateAttachmentName(_)
-            | Self::TooManyAttachments => {
-                panic!(
-                    "host invariant: a `ports` publish drew {self:?}, and it carries no attachments"
-                )
-            }
+            | Self::TooManyAttachments
+            | Self::ReplyTopicNotPermitted
+            | Self::StatusChannelRefused
+            | Self::InvalidParameter(_) => self.port_publish_cannot_draw(),
         }
+    }
+
+    /// The refusal as `mqtt-publish` and `mqtt-publish-expiring` spell it.
+    ///
+    /// # Panics
+    ///
+    /// On a reply-topic or status-port refusal: a legacy call states neither.
+    /// On a body or attachment refusal, which an MQTT publish cannot draw.
+    fn into_mqtt_legacy(self) -> MqttPublishWitError {
+        match self {
+            Self::NotPermitted => MqttPublishWitError::NotPermitted,
+            Self::InvalidPayload(why) => MqttPublishWitError::InvalidPayload(why),
+            Self::QuotaExceeded => MqttPublishWitError::QuotaExceeded,
+            Self::ReplyTopicNotPermitted | Self::StatusChannelRefused => panic!(
+                "host invariant: a legacy mqtt publish drew {self:?}, and it states no reply \
+                 topic and no status port"
+            ),
+            Self::InvalidBody(_)
+            | Self::TextOnlyChannel
+            | Self::InvalidAttachmentName(_)
+            | Self::DuplicateAttachmentName(_)
+            | Self::TooManyAttachments
+            | Self::InvalidParameter(_) => self.mqtt_publish_cannot_draw(),
+        }
+    }
+
+    /// The refusal as `mqtt-publish-tracked` spells it.
+    ///
+    /// # Panics
+    ///
+    /// On a body or attachment refusal, which an MQTT publish cannot draw.
+    fn into_mqtt_tracked(self) -> TrackedPublishWitError {
+        match self {
+            Self::NotPermitted => TrackedPublishWitError::NotPermitted,
+            Self::InvalidPayload(why) => TrackedPublishWitError::InvalidPublish(why),
+            Self::QuotaExceeded => TrackedPublishWitError::QuotaExceeded,
+            Self::ReplyTopicNotPermitted => TrackedPublishWitError::ReplyTopicNotPermitted,
+            Self::StatusChannelRefused => TrackedPublishWitError::StatusPortUnusable,
+            Self::InvalidBody(_)
+            | Self::TextOnlyChannel
+            | Self::InvalidAttachmentName(_)
+            | Self::DuplicateAttachmentName(_)
+            | Self::TooManyAttachments
+            | Self::InvalidParameter(_) => self.mqtt_publish_cannot_draw(),
+        }
+    }
+
+    fn port_publish_cannot_draw(&self) -> ! {
+        panic!(
+            "host invariant: a `ports` publish drew {self:?}, and it carries no attachments, \
+             gives no parameters and names no MQTT topic"
+        )
+    }
+
+    fn mqtt_publish_cannot_draw(&self) -> ! {
+        panic!(
+            "host invariant: an mqtt publish drew {self:?}; its body is the payload, never \
+             text-only, and it carries no attachments and no parameters"
+        )
     }
 }
 
@@ -2341,13 +2418,96 @@ struct GuestEdit {
     deliver_after: Option<u64>,
 }
 
+/// Where a component's publish goes, with its payload as the guest handed it.
+enum GuestPublishTo {
+    /// An output port, by the guest's name. `parameters` is `None` for a
+    /// parameterless publish and the guest's `(name, value)` list for
+    /// `publish-parameterized`.
+    Port {
+        port: String,
+        body: GuestBody,
+        parameters: Option<Vec<(String, String)>>,
+    },
+    /// A topic the guest names on a client, with the MQTT options it states:
+    /// the destination of the three `mqtt` functions.
+    Mqtt {
+        client: String,
+        topic: String,
+        payload: Vec<u8>,
+        publish: GuestMqttPublish,
+    },
+}
+
+impl GuestPublishTo {
+    fn port(port: String, body: GuestBody) -> Self {
+        Self::Port {
+            port,
+            body,
+            parameters: None,
+        }
+    }
+
+    fn parameterized(port: String, body: GuestBody, parameters: Vec<(String, String)>) -> Self {
+        Self::Port {
+            port,
+            body,
+            parameters: Some(parameters),
+        }
+    }
+}
+
+/// A destination [`ProcessorData::do_publish`] has resolved, up to the
+/// admission: a bound port's binding, or the MQTT target with the properties
+/// its seam judges.
+enum ResolvedPublishTo<'a> {
+    Port {
+        port: String,
+        spec: &'a OutputPortSpec,
+        parameters: PublishParameters,
+        message_id: Option<Uuid>,
+    },
+    Mqtt {
+        publisher: Arc<dyn MqttPublisher>,
+        /// The guest's own text, for the denial logs.
+        client: String,
+        topic: String,
+        status_port: Option<String>,
+        target: MqttTarget,
+        props: MqttPublishProps,
+    },
+}
+
+/// A destination [`ProcessorData::do_publish`] has admitted: a bound port's
+/// binding, or the MQTT publish the admission decided.
+enum AdmittedPublishTo<'a> {
+    Port {
+        port: String,
+        spec: &'a OutputPortSpec,
+        parameters: PublishParameters,
+        message_id: Option<Uuid>,
+    },
+    Mqtt(ProcessorMqttPublish),
+}
+
+impl AdmittedPublishTo<'_> {
+    /// The rate-gate sink this publish is charged to.
+    fn sink_key(&self) -> SinkKey {
+        match self {
+            Self::Port { port, .. } => SinkKey::Port(port.clone()),
+            Self::Mqtt(mqtt) => SinkKey::MqttClient(mqtt.target.client.clone()),
+        }
+    }
+}
+
 impl ProcessorData {
-    /// Inner publish implementation shared by `publish` and `publish_with_urgency`.
+    /// The one publish routine: the `ports` publishes, `blobs.publish` and the
+    /// three `mqtt` functions all run it.
     ///
     /// `guest_urgency` is `Some(u)` for an explicit guest-supplied urgency (from
-    /// `publish-with-urgency`) or `None` to use the port's configured default.
+    /// `publish-with-urgency`) or `None` for the default: the port's configured
+    /// one, or normal for an MQTT destination.
     ///
-    /// The port name lands in one of three places. A **bound** port delivers. A
+    /// A port name lands in one of three places. A **bound** port delivers. A
     /// port the specification **declares** that the deployer did not wire is a
     /// sink with no channel: the publish succeeds and the message is dropped,
     /// because wiring is the deployer's business and a guest does not get to read
@@ -2355,17 +2515,36 @@ impl ProcessorData {
     /// declare at all is a contract violation, and the outer `Err` traps the
     /// activation.
     ///
-    /// `attachments` is empty for a `ports` publish. Its names are checked
-    /// after the body and before the budgets, and each blob is held from the
-    /// buffering on.
+    /// An MQTT destination is resolved through the host's seam, and an address
+    /// the seam cannot parse is `invalid-payload`. Its status port, when one is
+    /// named, is judged by the same three-way rule: a wired port names its
+    /// channel as `status_to`, a declared port the deployer left unwired names
+    /// none, and a name the specification does not declare traps. Its body is
+    /// the payload under the stated content type and is never text-only; its
+    /// sink is the resolved client's bucket.
+    ///
+    /// A port's parameters are held to its declaration: a parameterless
+    /// publish on a port that declares parameters, or a parameterized one
+    /// giving any set of names but the declared one, traps; a value outside
+    /// the grammar is `invalid-parameter`. Both are judged on a bound and on
+    /// an unwired port alike.
+    ///
+    /// Order: the call ceiling; the destination; a port's parameters, names
+    /// then values; the output ACL, for a port; the body and the text-only
+    /// rule; the attachments, whose names are checked and whose blobs are held
+    /// from the buffering on; the host's MQTT admission, for an MQTT
+    /// destination; then the gate — body cap, `deliver-after`
+    /// representability, the sink's bucket and the buffered ceilings. A
+    /// refusal at any step buffers nothing and spends nothing but the call.
+    /// Answers the id minted for an MQTT destination's entry and for a
+    /// parameterized publish, and `None` for a parameterless one.
     fn do_publish(
         &mut self,
-        port: String,
-        body: GuestBody,
+        to: GuestPublishTo,
         guest_urgency: Option<ProcessorUrgency>,
         deliver_after: Option<u64>,
         attachments: &[(String, Resource<blobs::BlobHandle>)],
-    ) -> wasmtime::Result<Result<(), PublishRefusal>> {
+    ) -> wasmtime::Result<Result<Option<Uuid>, PublishRefusal>> {
         // Per-activation total-call budget (successful + failed).
         // Checked first to bound log-flood DoS from repeated unbound-port calls by
         // hostile out-of-tree components. Failed calls consume budget because they
@@ -2377,56 +2556,178 @@ impl ProcessorData {
             return Ok(Err(publish_error(refusal)));
         }
 
-        // Resolve port name → binding + budget (attenuation check). Held through a
-        // local `Arc` so the lookup does not borrow `self` across the gate charges
-        // below.
+        // Held through a local `Arc` so the binding borrowed from it outlives
+        // the `&mut self` calls below.
         let output_ports = Arc::clone(&self.output_ports);
-        let Some(spec) = output_ports.get(&port) else {
-            return self.publish_unwired(port, body, deliver_after, attachments);
+        let (to, body) = match to {
+            GuestPublishTo::Port {
+                port,
+                body,
+                parameters,
+            } => {
+                let spec = output_ports.get(&port);
+                if spec.is_none() && !self.declared_out_ports.contains(&port) {
+                    return Err(undeclared_port_trap(&self.slug, &port));
+                }
+                let parameterized = parameters.is_some();
+                let parameters = match self.port_parameters_given(&port, parameters)? {
+                    Ok(parameters) => parameters,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                // A parameterized publish answers the id its message is
+                // committed under, on every kind of port.
+                let message_id = parameterized.then(Uuid::new_v4);
+                let Some(spec) = spec else {
+                    return Ok(self
+                        .publish_unwired(port, body, deliver_after, attachments)?
+                        .map(|()| message_id));
+                };
+                // Output-channel ACL gate. The bound channel must also be in the
+                // component's `brenn_publish` allowlist (belt-and-suspenders with
+                // the static port binding; load-bearing if WASM ever gains dynamic
+                // outputs). `channel_address` is host-resolved from operator
+                // config, so it is logged verbatim; `port` is guest-controlled and
+                // is capped and debug-escaped.
+                if !(self.output_acl)(&spec.channel_address) {
+                    warn!(
+                        slug = %self.slug,
+                        port = %cap_guest_for_log(&port),
+                        channel = %spec.channel_address,
+                        "wasm publish: not-permitted — channel outside output ACL"
+                    );
+                    return Ok(Err(PublishRefusal::NotPermitted));
+                }
+                let body = match body.build() {
+                    Ok(body) => body,
+                    Err(e) => return Ok(Err(PublishRefusal::InvalidBody(e.to_string()))),
+                };
+                // A text-only channel never holds a non-text body; refused here,
+                // before anything is buffered or charged beyond the call.
+                if !body.is_text() && !spec.non_text {
+                    *self
+                        .text_only_refusals
+                        .entry((port, spec.channel_address.clone()))
+                        .or_insert(0) += 1;
+                    return Ok(Err(PublishRefusal::TextOnlyChannel));
+                }
+                (
+                    ResolvedPublishTo::Port {
+                        port,
+                        spec,
+                        parameters,
+                        message_id,
+                    },
+                    body,
+                )
+            }
+            GuestPublishTo::Mqtt {
+                client,
+                topic,
+                payload,
+                publish,
+            } => {
+                // The callback is `Some` iff the `Mqtt` capability is linked (the
+                // host fn is unreachable otherwise). `.expect` is the structural
+                // backstop; linker gating is the real gate.
+                let publisher = Arc::clone(self.mqtt_publish.as_ref().expect(
+                    "mqtt-publish host fn invoked without an mqtt_publish callback (Mqtt grant \
+                     linked but callback unset)",
+                ));
+                // The host's parser names the session this call reaches;
+                // everything charged per client below is keyed on it, not on the
+                // guest's text.
+                let target = match publisher.resolve(&client, &topic) {
+                    Ok(target) => target,
+                    Err(reason) => return Ok(Err(PublishRefusal::InvalidPayload(reason))),
+                };
+                let status_to = match publish.status_port.as_deref() {
+                    None => None,
+                    Some(port) => match output_ports.get(port) {
+                        Some(spec) => Some(spec.channel_address.clone()),
+                        None if self.declared_out_ports.contains(port) => None,
+                        None => return Err(undeclared_port_trap(&self.slug, port)),
+                    },
+                };
+                assert_ne!(
+                    publish.lifetime,
+                    MqttPublishLifetime::Seconds(0),
+                    "consumer {}: a zero MQTT lifetime reached the publish routine; the mqtt \
+                     imports refuse it (host bug)",
+                    self.slug,
+                );
+                let props = MqttPublishProps {
+                    content_type: publish.content_type,
+                    qos: publish.qos,
+                    retain: publish.retain,
+                    lifetime: publish.lifetime,
+                    status_to,
+                    reply_topic: publish.reply_topic,
+                };
+                let body = MessageBody::carrying(props.content_type.as_deref(), &payload);
+                (
+                    ResolvedPublishTo::Mqtt {
+                        publisher,
+                        client,
+                        topic,
+                        status_port: publish.status_port,
+                        target,
+                        props,
+                    },
+                    body,
+                )
+            }
         };
-        let channel_address = &spec.channel_address;
-        let port_default_urgency = &spec.default_urgency;
-        // Output-channel ACL gate. The bound channel must also be in the
-        // component's `brenn_publish` allowlist (belt-and-suspenders with the
-        // static port binding; load-bearing if WASM ever gains dynamic outputs).
-        // `channel_address` is host-resolved from operator config (not
-        // guest-controlled), so it is safe to log verbatim — unlike `port`.
-        if !(self.output_acl)(channel_address) {
-            // `port` is guest-controlled: cap and debug-escape before logging,
-            // identical to the unbound-port path above. `channel_address` is
-            // host-resolved (operator config), so it is logged verbatim.
-            warn!(
-                slug = %self.slug,
-                port = %cap_guest_for_log(&port),
-                channel = %channel_address,
-                "wasm publish: not-permitted — channel outside output ACL"
-            );
-            return Ok(Err(PublishRefusal::NotPermitted));
-        }
-        let urgency = guest_urgency.unwrap_or(*port_default_urgency);
-        let body = match body.build() {
-            Ok(body) => body,
-            Err(e) => return Ok(Err(PublishRefusal::InvalidBody(e.to_string()))),
-        };
-        // A text-only channel never holds a non-text body; refused here, before
-        // anything is buffered or charged beyond the call.
-        if !body.is_text() && !spec.non_text {
-            *self
-                .text_only_refusals
-                .entry((port, spec.channel_address.clone()))
-                .or_insert(0) += 1;
-            return Ok(Err(PublishRefusal::TextOnlyChannel));
-        }
+
         let held = match self.held_attachments(attachments) {
             Ok(held) => held,
             Err(refusal) => return Ok(Err(refusal.into())),
         };
-        // A bound port always has a seeded bucket, so the gate's miss panic is a
-        // host invariant violation. Buffered async tool requests ride the entry
-        // ceiling with the port publishes — both flush as bus publishes — so
-        // they travel as the addend. The sink key is the one allocation a refused
-        // publish makes; the channel name is cloned below, on acceptance only.
-        let sink_key = SinkKey::Port(port.clone());
+
+        let admitted = match to {
+            ResolvedPublishTo::Port {
+                port,
+                spec,
+                parameters,
+                message_id,
+            } => AdmittedPublishTo::Port {
+                port,
+                spec,
+                parameters,
+                message_id,
+            },
+            ResolvedPublishTo::Mqtt {
+                publisher,
+                client,
+                topic,
+                status_port,
+                target,
+                props,
+            } => {
+                let response_topic = match self.admit_mqtt(
+                    publisher.as_ref(),
+                    &target,
+                    body.len(),
+                    &props,
+                    (&client, &topic, status_port.as_deref()),
+                ) {
+                    Ok(response_topic) => response_topic,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                AdmittedPublishTo::Mqtt(ProcessorMqttPublish {
+                    target,
+                    props,
+                    response_topic,
+                })
+            }
+        };
+        let sink_key = admitted.sink_key();
+
+        // Every sink a publish reaches here has a seeded bucket — a bound
+        // port's, or the bucket of a client the admission found in the
+        // component's MQTT publish ACL — so the gate's miss panic is a host
+        // invariant violation. Buffered async tool requests ride the entry
+        // ceiling with the publishes — both flush as bus publishes — so they
+        // travel as the addend.
         if let Err(refusal) = self.gate.admit_publish(PublishCheck {
             sink: &sink_key,
             body_len: body.len(),
@@ -2438,21 +2739,185 @@ impl ProcessorData {
             }
             return Ok(Err(publish_error(refusal)));
         }
+
+        let (port, channel_address, urgency, message_id, parameters, mqtt) = match admitted {
+            AdmittedPublishTo::Port {
+                port,
+                spec,
+                parameters,
+                message_id,
+            } => (
+                port,
+                spec.channel_address.clone(),
+                guest_urgency.unwrap_or(spec.default_urgency),
+                message_id,
+                parameters,
+                None,
+            ),
+            AdmittedPublishTo::Mqtt(mqtt) => (
+                MQTT_PUBLISH_LOG_PORT.to_string(),
+                brenn_envelope::addressing::mqtt_egress_address(&mqtt.target.client),
+                guest_urgency.unwrap_or(ProcessorUrgency::Normal),
+                Some(Uuid::new_v4()),
+                PublishParameters::new(),
+                Some(mqtt),
+            ),
+        };
         self.publish_buffer.push(ProcessorPublish {
             port,
-            channel_address: spec.channel_address.clone(),
+            channel_address,
             body,
             urgency,
             reply_to: None,
             deliver_after,
             attachments: held,
-            mqtt: None,
+            message_id,
+            parameters,
+            mqtt,
         });
-        Ok(Ok(()))
+        Ok(Ok(message_id))
     }
 
-    /// The publish path for a port with no binding: either a declared port the
-    /// deployer left unwired, or a name outside the specification entirely.
+    /// The parameters a publish on `port` gave, held to the port's
+    /// declaration. `given` is `None` for a parameterless publish.
+    ///
+    /// A set of names other than the declared one — including none given on
+    /// a port that declares some, and one name given twice — is the component
+    /// contradicting its specification, and the outer `Err` traps the
+    /// activation. A value outside the grammar is `invalid-parameter`, judged
+    /// in the order given.
+    fn port_parameters_given(
+        &self,
+        port: &str,
+        given: Option<Vec<(String, String)>>,
+    ) -> wasmtime::Result<Result<PublishParameters, PublishRefusal>> {
+        let none = std::collections::BTreeSet::new();
+        let declared = self.port_parameters.get(port).unwrap_or(&none);
+        let Some(given) = given else {
+            if declared.is_empty() {
+                return Ok(Ok(PublishParameters::new()));
+            }
+            return Err(wasmtime::Error::msg(format!(
+                "processor {}: published on port {} without parameters; its specification \
+                 declares {declared:?}, which only `publish-parameterized` gives",
+                self.slug,
+                cap_guest_for_log(port),
+            )));
+        };
+        let mut parameters = PublishParameters::new();
+        let mut order = Vec::with_capacity(given.len());
+        for (name, value) in given {
+            let fault = if !declared.contains(&name) {
+                Some("that it does not declare")
+            } else if parameters.contains_key(&name) {
+                Some("more than once")
+            } else {
+                None
+            };
+            if let Some(fault) = fault {
+                return Err(wasmtime::Error::msg(format!(
+                    "processor {}: publish on port {} gave parameter {} {fault}; the port \
+                     declares {declared:?}",
+                    self.slug,
+                    cap_guest_for_log(port),
+                    cap_guest_for_log(&name),
+                )));
+            }
+            order.push(name.clone());
+            parameters.insert(name, value);
+        }
+        if parameters.len() != declared.len() {
+            let missing: Vec<&String> = declared
+                .iter()
+                .filter(|name| !parameters.contains_key(*name))
+                .collect();
+            return Err(wasmtime::Error::msg(format!(
+                "processor {}: publish on port {} gave no value for its declared parameters \
+                 {missing:?}",
+                self.slug,
+                cap_guest_for_log(port),
+            )));
+        }
+        for name in &order {
+            if let Some(fault) = port_parameter_value_fault(&parameters[name]) {
+                return Ok(Err(PublishRefusal::InvalidParameter(format!(
+                    "parameter `{name}` {fault}"
+                ))));
+            }
+        }
+        Ok(Ok(parameters))
+    }
+
+    /// Ask the host's MQTT admission about a resolved target, logging each
+    /// security-relevant refusal. `guest` is the guest's own client, topic and
+    /// status port, for the logs.
+    ///
+    /// Answers the response topic the admission parsed for a stated reply
+    /// topic.
+    fn admit_mqtt(
+        &self,
+        publisher: &dyn MqttPublisher,
+        target: &MqttTarget,
+        payload_len: usize,
+        props: &MqttPublishProps,
+        guest: (&str, &str, Option<&str>),
+    ) -> Result<Option<String>, PublishRefusal> {
+        let (client, topic, status_port) = guest;
+        let response_topic = match publisher.admit(target, payload_len, props) {
+            MqttAdmission::Admitted { response_topic } => response_topic,
+            MqttAdmission::NotPermitted => {
+                // Security-relevant: an operator policy actively blocking a WASM
+                // publish. ACL denials must be logged on both the WASM and LLM
+                // publish paths; without this a deny would be invisible.
+                warn!(
+                    slug = %self.slug,
+                    client = %cap_guest_for_log(client),
+                    topic = %cap_guest_for_log(topic),
+                    "wasm mqtt-publish: not-permitted — target outside the publish ACL"
+                );
+                return Err(PublishRefusal::NotPermitted);
+            }
+            MqttAdmission::InvalidPayload(reason) => {
+                return Err(PublishRefusal::InvalidPayload(reason));
+            }
+            MqttAdmission::ReplyTopicNotPermitted => {
+                warn!(
+                    slug = %self.slug,
+                    client = %cap_guest_for_log(client),
+                    reply_topic = %cap_guest_for_log(props.reply_topic.as_deref().unwrap_or("")),
+                    "wasm mqtt-publish: reply-topic-not-permitted — reply topic outside the \
+                     publish ACL"
+                );
+                return Err(PublishRefusal::ReplyTopicNotPermitted);
+            }
+            MqttAdmission::StatusChannelRefused { cause } => {
+                // The channel is host-resolved from the deployer's binding, so it
+                // is logged verbatim; the port name is the guest's.
+                warn!(
+                    slug = %self.slug,
+                    port = %cap_guest_for_log(status_port.unwrap_or("")),
+                    channel = %props.status_to.as_deref().unwrap_or(""),
+                    cause = %cause,
+                    "wasm mqtt-publish: status-port-unusable — the wired channel cannot take \
+                     this component's delivery statuses"
+                );
+                return Err(PublishRefusal::StatusChannelRefused);
+            }
+        };
+        assert_eq!(
+            response_topic.is_some(),
+            props.reply_topic.is_some(),
+            "consumer {}: mqtt admission answered a response topic {response_topic:?} for a \
+             stated reply topic {:?} (host bug)",
+            self.slug,
+            props.reply_topic.as_deref().map(cap_guest_for_log),
+        );
+        Ok(response_topic)
+    }
+
+    /// The publish path for a declared port the deployer left unwired. The
+    /// caller has already trapped a name outside the specification and judged
+    /// the port's parameters.
     ///
     /// Unwired is not a short-circuit. Everything a bound publish validates that
     /// does not need a sink still runs, in the same order, and charges the same
@@ -2469,9 +2934,6 @@ impl ProcessorData {
         deliver_after: Option<u64>,
         attachments: &[(String, Resource<blobs::BlobHandle>)],
     ) -> wasmtime::Result<Result<(), PublishRefusal>> {
-        if !self.declared_out_ports.contains(&port) {
-            return Err(undeclared_port_trap(&self.slug, &port));
-        }
         // A malformed body is answered as on a wired port. The channel rule
         // needs a channel, so a well-formed non-text body is dropped like any
         // other.
@@ -2636,11 +3098,10 @@ impl ProcessorData {
         if !self.declared_call_ports.contains(&port) {
             return Err(undeclared_port_trap(&self.slug, &port));
         }
-        // Per-activation total-call budget, shared with `do_publish` and
-        // `do_mqtt_publish`: one counter bounds how many of all three this
-        // activation makes. It does not make a call as cheap as a publish — a
-        // call runs a whole peer activation, uncoalesced and with the peer's own
-        // budgets — so what is bounded here is the number of peers this
+        // Per-activation total-call budget, shared with `do_publish`: one
+        // counter bounds how many publishes and calls this activation makes.
+        // It does not make a call as cheap as a publish — a call runs a whole
+        // peer activation, uncoalesced and with the peer's own budgets — so what is bounded here is the number of peers this
         // activation raises. Charged first, and a refused call consumes budget
         // too, exactly as on those paths.
         if let Err(refusal) = self.gate.charge_call() {
@@ -2698,189 +3159,10 @@ impl ProcessorData {
             },
         )
     }
-
-    /// One MQTT publish: the `mqtt-publish`, `mqtt-publish-expiring` and
-    /// `mqtt-publish-tracked` imports share this body. Answers the id the
-    /// buffered entry carries.
-    ///
-    /// Buffered like `do_publish`: an admitted publish joins the activation's
-    /// publish buffer as an entry for the client's egress channel, committed
-    /// with the activation's other publishes on a guest ok and discarded on an
-    /// err or trap. The call returns the host's decision and never waits on a
-    /// broker.
-    ///
-    /// Order: the shared call ceiling; the status port, when one is named; the
-    /// argument checks and the body cap; resolving the client; the client's
-    /// bucket, charged on attempt; the host's admission; the buffered-entry
-    /// ceiling and the byte aggregate. Each refusal buffers nothing and mints
-    /// no id. The status port is judged by `do_publish`'s three-way rule: a
-    /// wired port names its channel as `status_to`, a declared port the
-    /// deployer left unwired names none, and a name the specification does not
-    /// declare `out` or `io` takes the outer `Err` and traps the activation.
-    fn do_mqtt_publish(
-        &mut self,
-        client: String,
-        topic: String,
-        payload: Vec<u8>,
-        publish: GuestMqttPublish,
-    ) -> wasmtime::Result<Result<Uuid, MqttPublishRefusal>> {
-        // Per-activation total-call budget, shared with `do_publish`. Bumped and
-        // checked first (anti-flood) — a failed call consumes budget too, exactly
-        // as in `do_publish`, and a guest looping on an undeclared status port
-        // cannot escape the bound by trapping.
-        if self.gate.charge_call().is_err() {
-            return Ok(Err(MqttPublishRefusal::QuotaExceeded));
-        }
-
-        let status_to = match publish.status_port.as_deref() {
-            None => None,
-            Some(port) => match self.output_ports.get(port) {
-                Some(spec) => Some(spec.channel_address.clone()),
-                None if self.declared_out_ports.contains(port) => None,
-                None => return Err(undeclared_port_trap(&self.slug, port)),
-            },
-        };
-        let props = MqttPublishProps {
-            content_type: publish.content_type,
-            qos: publish.qos,
-            retain: publish.retain,
-            lifetime: publish.lifetime,
-            status_to,
-            reply_topic: publish.reply_topic,
-        };
-
-        // Malformed guest input is a permanent `invalid-payload`. The WIT qos
-        // type is `u8` but only 0/1/2 are valid.
-        if props.qos > 2 {
-            return Ok(Err(MqttPublishRefusal::InvalidPayload(format!(
-                "invalid qos {}: must be 0, 1, or 2",
-                props.qos
-            ))));
-        }
-        // A zero lifetime would have the message expire on commit; it is a
-        // guest bug, refused as permanent.
-        if props.lifetime == MqttPublishLifetime::Seconds(0) {
-            return Ok(Err(MqttPublishRefusal::ZeroLifetime));
-        }
-        // The payload becomes a bus message body, so it takes the bus body cap.
-        let max_payload_bytes = self.gate.max_body_bytes();
-        if payload.len() > max_payload_bytes {
-            return Ok(Err(MqttPublishRefusal::InvalidPayload(format!(
-                "payload {} bytes exceeds max {max_payload_bytes}",
-                payload.len(),
-            ))));
-        }
-
-        // The callback is `Some` iff the `Mqtt` capability is linked (the host fn
-        // is unreachable otherwise). `.expect` is the structural backstop, like
-        // the `kv_store` store-host impls — linker gating is the real gate.
-        let publisher = Arc::clone(
-            self.mqtt_publish
-                .as_ref()
-                .expect("mqtt-publish host fn invoked without an mqtt_publish callback (Mqtt grant linked but callback unset)"),
-        );
-
-        // The host's parser names the session this call reaches; everything
-        // charged per client below is keyed on it, not on the guest's text.
-        let target = match publisher.resolve(&client, &topic) {
-            Ok(target) => target,
-            Err(reason) => return Ok(Err(MqttPublishRefusal::InvalidPayload(reason))),
-        };
-
-        // Per-sink token-bucket budget, keyed by the resolved client and charged
-        // on attempt: a topic the ACL refuses on a client the component holds
-        // spends a token too, which bounds the denial signals one activation
-        // raises on that client. A client with no bucket entry is by
-        // construction outside the ACL, and the admission refuses it.
-        let sink_key = SinkKey::MqttClient(target.client.clone());
-        if self.gate.charge_sink_on_attempt(&sink_key).is_err() {
-            *self.publish_suppressed_by_sink.entry(sink_key).or_insert(0) += 1;
-            return Ok(Err(MqttPublishRefusal::QuotaExceeded));
-        }
-
-        let response_topic = match publisher.admit(&target, payload.len(), &props) {
-            MqttAdmission::Admitted { response_topic } => response_topic,
-            MqttAdmission::NotPermitted => {
-                // Security-relevant: an operator policy actively blocking a WASM
-                // publish. ACL denials must be logged on both the WASM and LLM
-                // publish paths; without this a deny would be invisible.
-                warn!(
-                    slug = %self.slug,
-                    client = %cap_guest_for_log(&client),
-                    topic = %cap_guest_for_log(&topic),
-                    "wasm mqtt-publish: not-permitted — target outside the publish ACL"
-                );
-                return Ok(Err(MqttPublishRefusal::NotPermitted));
-            }
-            MqttAdmission::InvalidPayload(reason) => {
-                return Ok(Err(MqttPublishRefusal::InvalidPayload(reason)));
-            }
-            MqttAdmission::ReplyTopicNotPermitted => {
-                warn!(
-                    slug = %self.slug,
-                    client = %cap_guest_for_log(&client),
-                    reply_topic = %cap_guest_for_log(props.reply_topic.as_deref().unwrap_or("")),
-                    "wasm mqtt-publish: reply-topic-not-permitted — reply topic outside the \
-                     publish ACL"
-                );
-                return Ok(Err(MqttPublishRefusal::ReplyTopicNotPermitted));
-            }
-            MqttAdmission::StatusChannelRefused { cause } => {
-                // The channel is host-resolved from the deployer's binding, so it
-                // is logged verbatim; the port name is the guest's.
-                warn!(
-                    slug = %self.slug,
-                    port = %cap_guest_for_log(publish.status_port.as_deref().unwrap_or("")),
-                    channel = %props.status_to.as_deref().unwrap_or(""),
-                    cause = %cause,
-                    "wasm mqtt-publish: status-port-unusable — the wired channel cannot take \
-                     this component's delivery statuses"
-                );
-                return Ok(Err(MqttPublishRefusal::StatusChannelRefused));
-            }
-        };
-        assert_eq!(
-            response_topic.is_some(),
-            props.reply_topic.is_some(),
-            "consumer {}: mqtt admission answered a response topic {response_topic:?} for a \
-             stated reply topic {:?} (host bug)",
-            self.slug,
-            props.reply_topic.as_deref().map(cap_guest_for_log),
-        );
-
-        // MQTT entries ride the entry ceiling and the byte aggregate with the
-        // port publishes; buffered async tool requests travel as the addend.
-        if self
-            .gate
-            .admit_buffered(payload.len(), self.tool_request_buffer.len())
-            .is_err()
-        {
-            return Ok(Err(MqttPublishRefusal::QuotaExceeded));
-        }
-
-        let message_id = Uuid::new_v4();
-        let body = MessageBody::carrying(props.content_type.as_deref(), &payload);
-        self.publish_buffer.push(ProcessorPublish {
-            port: MQTT_PUBLISH_LOG_PORT.to_string(),
-            channel_address: brenn_envelope::addressing::mqtt_egress_address(&target.client),
-            body,
-            urgency: ProcessorUrgency::Normal,
-            reply_to: None,
-            deliver_after: None,
-            attachments: HeldAttachments::none(),
-            mqtt: Some(ProcessorMqttPublish {
-                message_id,
-                target,
-                props,
-                response_topic,
-            }),
-        });
-        Ok(Ok(message_id))
-    }
 }
 
 /// An MQTT publish as the guest made it, before any check has run. The status
-/// port is the guest's name; `do_mqtt_publish` resolves it to a channel.
+/// port is the guest's name; `do_publish` resolves it to a channel.
 struct GuestMqttPublish {
     content_type: Option<String>,
     qos: u8,
@@ -2909,55 +3191,6 @@ impl GuestMqttPublish {
     }
 }
 
-/// Why an MQTT publish was refused, in the host's own terms; each function
-/// spells it as its own error variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MqttPublishRefusal {
-    NotPermitted,
-    InvalidPayload(String),
-    /// A lifetime of zero seconds.
-    ZeroLifetime,
-    QuotaExceeded,
-    ReplyTopicNotPermitted,
-    StatusChannelRefused,
-}
-
-impl MqttPublishRefusal {
-    /// The refusal as `mqtt-publish` and `mqtt-publish-expiring` spell it.
-    ///
-    /// # Panics
-    ///
-    /// On a reply-topic or status-port refusal: a legacy call states neither.
-    fn into_legacy(self) -> MqttPublishWitError {
-        match self {
-            Self::NotPermitted => MqttPublishWitError::NotPermitted,
-            Self::InvalidPayload(why) => MqttPublishWitError::InvalidPayload(why),
-            Self::ZeroLifetime => {
-                MqttPublishWitError::InvalidPayload("message-expiry-s must be at least 1".into())
-            }
-            Self::QuotaExceeded => MqttPublishWitError::QuotaExceeded,
-            Self::ReplyTopicNotPermitted | Self::StatusChannelRefused => panic!(
-                "host invariant: a legacy mqtt publish drew {self:?}, and it states no reply \
-                 topic and no status port"
-            ),
-        }
-    }
-
-    /// The refusal as `mqtt-publish-tracked` spells it.
-    fn into_tracked(self) -> TrackedPublishWitError {
-        match self {
-            Self::NotPermitted => TrackedPublishWitError::NotPermitted,
-            Self::InvalidPayload(why) => TrackedPublishWitError::InvalidPublish(why),
-            Self::ZeroLifetime => {
-                TrackedPublishWitError::InvalidPublish("lifetime seconds must be at least 1".into())
-            }
-            Self::QuotaExceeded => TrackedPublishWitError::QuotaExceeded,
-            Self::ReplyTopicNotPermitted => TrackedPublishWitError::ReplyTopicNotPermitted,
-            Self::StatusChannelRefused => TrackedPublishWitError::StatusPortUnusable,
-        }
-    }
-}
-
 /// The five `ports` entry points are trappable imports: the outer
 /// `wasmtime::Result` is the host's own verdict on whether the activation may
 /// continue, and the inner result is what the guest sees. Only a publish naming
@@ -2969,7 +3202,13 @@ impl processor_bindings::brenn::processor::ports::Host for ProcessorData {
         payload: String,
     ) -> wasmtime::Result<Result<(), PublishError>> {
         Ok(self
-            .do_publish(port, GuestBody::Text(payload), None, None, &[])?
+            .do_publish(
+                GuestPublishTo::port(port, GuestBody::Text(payload)),
+                None,
+                None,
+                &[],
+            )?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_1))
     }
 
@@ -2987,7 +3226,13 @@ impl processor_bindings::brenn::processor::ports::Host for ProcessorData {
             WitUrgency::High => ProcessorUrgency::High,
         };
         Ok(self
-            .do_publish(port, GuestBody::Text(payload), Some(urgency), None, &[])?
+            .do_publish(
+                GuestPublishTo::port(port, GuestBody::Text(payload)),
+                Some(urgency),
+                None,
+                &[],
+            )?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_1))
     }
 
@@ -3000,12 +3245,12 @@ impl processor_bindings::brenn::processor::ports::Host for ProcessorData {
         // No clock read here; the host decides park-vs-immediate at flush.
         Ok(self
             .do_publish(
-                port,
-                GuestBody::Text(payload),
+                GuestPublishTo::port(port, GuestBody::Text(payload)),
                 None,
                 Some(deliver_after),
                 &[],
             )?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_1))
     }
 
@@ -3049,7 +3294,8 @@ impl ports_v0_2::Host for ProcessorData {
         body: bus_v0_2::Body,
     ) -> wasmtime::Result<Result<(), ports_v0_2::PublishError>> {
         Ok(self
-            .do_publish(port, body.into(), None, None, &[])?
+            .do_publish(GuestPublishTo::port(port, body.into()), None, None, &[])?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_2))
     }
 
@@ -3066,7 +3312,13 @@ impl ports_v0_2::Host for ProcessorData {
             ports_v0_2::Urgency::High => ProcessorUrgency::High,
         };
         Ok(self
-            .do_publish(port, body.into(), Some(urgency), None, &[])?
+            .do_publish(
+                GuestPublishTo::port(port, body.into()),
+                Some(urgency),
+                None,
+                &[],
+            )?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_2))
     }
 
@@ -3077,7 +3329,13 @@ impl ports_v0_2::Host for ProcessorData {
         deliver_after: u64,
     ) -> wasmtime::Result<Result<(), ports_v0_2::PublishError>> {
         Ok(self
-            .do_publish(port, body.into(), None, Some(deliver_after), &[])?
+            .do_publish(
+                GuestPublishTo::port(port, body.into()),
+                None,
+                Some(deliver_after),
+                &[],
+            )?
+            .map(drop)
             .map_err(PublishRefusal::into_v0_2))
     }
 
@@ -3129,13 +3387,13 @@ impl ProcessorData {
         deliver_after: Option<u64>,
     ) -> Result<(), PublishRefusal> {
         self.do_publish(
-            port,
-            GuestBody::Text(payload),
+            GuestPublishTo::port(port, GuestBody::Text(payload)),
             guest_urgency,
             deliver_after,
             &[],
         )
         .expect("the port is in the component's declared vocabulary")
+        .map(drop)
     }
 
     /// Takes the op a test expects buffered, so the test can compare the two;
@@ -3249,9 +3507,9 @@ impl processor_bindings::brenn::processor::mqtt::Host for ProcessorData {
         let publish =
             GuestMqttPublish::legacy(content_type, qos, retain, MqttPublishLifetime::Forever);
         Ok(self
-            .do_mqtt_publish(client, topic, payload, publish)?
+            .publish_to_topic(client, topic, payload, publish)?
             .map(drop)
-            .map_err(MqttPublishRefusal::into_legacy))
+            .map_err(PublishRefusal::into_mqtt_legacy))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3265,6 +3523,13 @@ impl processor_bindings::brenn::processor::mqtt::Host for ProcessorData {
         retain: bool,
         message_expiry_s: u32,
     ) -> wasmtime::Result<Result<(), MqttPublishWitError>> {
+        // A zero lifetime would have the message expire on commit; it is a
+        // guest bug, refused before anything is charged.
+        if message_expiry_s == 0 {
+            return Ok(Err(MqttPublishWitError::InvalidPayload(
+                "message-expiry-s must be at least 1".into(),
+            )));
+        }
         let publish = GuestMqttPublish::legacy(
             content_type,
             qos,
@@ -3272,9 +3537,9 @@ impl processor_bindings::brenn::processor::mqtt::Host for ProcessorData {
             MqttPublishLifetime::Seconds(message_expiry_s),
         );
         Ok(self
-            .do_mqtt_publish(client, topic, payload, publish)?
+            .publish_to_topic(client, topic, payload, publish)?
             .map(drop)
-            .map_err(MqttPublishRefusal::into_legacy))
+            .map_err(PublishRefusal::into_mqtt_legacy))
     }
 
     fn mqtt_publish_tracked(
@@ -3285,6 +3550,13 @@ impl processor_bindings::brenn::processor::mqtt::Host for ProcessorData {
         options: TrackedPublishWitOptions,
     ) -> wasmtime::Result<Result<String, TrackedPublishWitError>> {
         let lifetime = match options.lifetime {
+            // A zero lifetime would have the message expire on commit; it is a
+            // guest bug, refused before anything is charged.
+            MessageLifetimeWit::Seconds(0) => {
+                return Ok(Err(TrackedPublishWitError::InvalidPublish(
+                    "lifetime seconds must be at least 1".into(),
+                )));
+            }
             MessageLifetimeWit::Seconds(s) => MqttPublishLifetime::Seconds(s),
             MessageLifetimeWit::Forever => MqttPublishLifetime::Forever,
         };
@@ -3297,9 +3569,32 @@ impl processor_bindings::brenn::processor::mqtt::Host for ProcessorData {
             reply_topic: options.reply_topic,
         };
         Ok(self
-            .do_mqtt_publish(client, topic, payload, publish)?
+            .publish_to_topic(client, topic, payload, publish)?
             .map(|id| id.to_string())
-            .map_err(MqttPublishRefusal::into_tracked))
+            .map_err(PublishRefusal::into_mqtt_tracked))
+    }
+}
+
+impl ProcessorData {
+    /// [`Self::do_publish`] to a topic the guest names, answering the id the
+    /// buffered entry is committed under. The `mqtt` functions state no
+    /// urgency, release time or attachment.
+    fn publish_to_topic(
+        &mut self,
+        client: String,
+        topic: String,
+        payload: Vec<u8>,
+        publish: GuestMqttPublish,
+    ) -> wasmtime::Result<Result<Uuid, PublishRefusal>> {
+        let to = GuestPublishTo::Mqtt {
+            client,
+            topic,
+            payload,
+            publish,
+        };
+        Ok(self
+            .do_publish(to, None, None, &[])?
+            .map(|id| id.expect("do_publish mints an id for every MQTT entry it buffers")))
     }
 }
 
@@ -3635,6 +3930,8 @@ impl ProcessorData {
                 reply_to: Some(request.reply_to),
                 deliver_after: None,
                 attachments,
+                message_id: None,
+                parameters: PublishParameters::new(),
                 mqtt: None,
             });
         }
@@ -4580,6 +4877,11 @@ pub struct ProcessorLoadSpec<'a> {
     /// to it is dropped rather than refused. A name absent from this set is a
     /// contract violation and traps the activation.
     pub declared_out_ports: std::collections::BTreeSet<String>,
+    /// Every declared port whose specification names parameters, with the
+    /// names it declares. A publish on such a port gives exactly that set; one
+    /// that gives another set, or none, traps the activation. Every key is in
+    /// `declared_out_ports`.
+    pub port_parameters: PortParameters,
     /// Logical input port name → publish amplification in millitokens. Every
     /// bound input port must appear (windows are built from the same config);
     /// a missing entry for a driven window is a host invariant violation.
@@ -4666,6 +4968,7 @@ impl<'a> ProcessorLoadSpec<'a> {
             slug,
             output_ports: HashMap::new(),
             declared_out_ports: std::collections::BTreeSet::new(),
+            port_parameters: Default::default(),
             input_amplification_mt: HashMap::new(),
             mqtt_sinks: HashMap::new(),
             config: HashMap::new(),
@@ -4763,6 +5066,8 @@ pub struct ProcessorComponent {
     /// The specification's declared `out`/`io` port vocabulary; a superset of
     /// `output_ports`' keys, asserted so at load.
     declared_out_ports: Arc<std::collections::BTreeSet<String>>,
+    /// The declared parameters of each port that has any.
+    port_parameters: Arc<PortParameters>,
     /// Logical input port name → publish amplification in millitokens.
     input_amplification_mt: Arc<HashMap<String, u64>>,
     /// ACL-allowed MQTT client slug → per-sink publish budget.
@@ -5019,6 +5324,18 @@ impl ProcessorComponent {
                 });
         }
 
+        // A parameterized port outside the vocabulary would trap every publish
+        // on it before its parameters were read.
+        for port in spec.port_parameters.keys() {
+            assert!(
+                spec.declared_out_ports.contains(port),
+                "processor {}: port {port:?} declares parameters but is not in the \
+                 component's declared port vocabulary {:?}",
+                spec.slug,
+                spec.declared_out_ports,
+            );
+        }
+
         // Persistent carryover starts at 0 for every sink (each output port and
         // each MQTT client slug). Missing keys read as 0, but seeding them keeps
         // the map self-describing.
@@ -5063,6 +5380,7 @@ impl ProcessorComponent {
             store,
             output_ports: Arc::new(spec.output_ports),
             declared_out_ports: Arc::new(spec.declared_out_ports),
+            port_parameters: Arc::new(spec.port_parameters),
             input_amplification_mt: Arc::new(spec.input_amplification_mt),
             mqtt_sinks: Arc::new(spec.mqtt_sinks),
             publish_carry: std::sync::Mutex::new(publish_carry),
@@ -5168,6 +5486,7 @@ impl ProcessorComponent {
                 kv_store: self.kv_store(),
                 output_ports: Arc::clone(&self.output_ports),
                 declared_out_ports: Arc::clone(&self.declared_out_ports),
+                port_parameters: Arc::clone(&self.port_parameters),
                 config: Arc::clone(&self.config),
                 slug: Arc::clone(&self.slug),
                 gate: ActivationGate::new(self.max_payload_bytes, publish_budget_by_sink),
@@ -5849,6 +6168,7 @@ mod processor_store_host_tests {
             kv_store: Some(Arc::clone(&kv)),
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
+            port_parameters: Arc::new(PortParameters::new()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -5911,6 +6231,7 @@ mod processor_store_host_tests {
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             declared_out_ports: Arc::new(declared),
+            port_parameters: Arc::new(Default::default()),
             output_ports: Arc::new(ports),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
@@ -6056,8 +6377,10 @@ mod processor_store_host_tests {
         let mut data = make_publish_data("brenn:allowed", Arc::new(|_| true));
         let trap = data
             .do_publish(
-                UNDECLARED_PORT.to_string(),
-                GuestBody::Text("body".to_string()),
+                GuestPublishTo::port(
+                    UNDECLARED_PORT.to_string(),
+                    GuestBody::Text("body".to_string()),
+                ),
                 None,
                 None,
                 &[],
@@ -6076,6 +6399,240 @@ mod processor_store_host_tests {
         assert_eq!(data.gate.calls(), 1);
     }
 
+    /// [`make_publish_data`] with parameters declared: `device` and `site` on
+    /// the bound `"out"`, `device` on [`UNWIRED_PORT`].
+    fn make_parameterized_data(output_acl: OutputAclFn) -> ProcessorData {
+        let mut data = make_publish_data("brenn:allowed", output_acl);
+        data.port_parameters = Arc::new(PortParameters::from([
+            (
+                "out".to_string(),
+                ["device", "site"].map(String::from).into(),
+            ),
+            (
+                UNWIRED_PORT.to_string(),
+                ["device"].map(String::from).into(),
+            ),
+        ]));
+        data
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn publish_parameterized(
+        data: &mut ProcessorData,
+        port: &str,
+        given: Vec<(String, String)>,
+    ) -> wasmtime::Result<Result<Option<Uuid>, PublishRefusal>> {
+        data.do_publish(
+            GuestPublishTo::parameterized(
+                port.to_string(),
+                GuestBody::Text("body".to_string()),
+                given,
+            ),
+            None,
+            None,
+            &[],
+        )
+    }
+
+    /// A parameterized publish buffers its parameters and answers the id its
+    /// entry carries, given in any order.
+    #[test]
+    fn a_parameterized_publish_buffers_its_parameters_under_the_id_it_answers() {
+        let mut data = make_parameterized_data(Arc::new(|_| true));
+        let id = publish_parameterized(
+            &mut data,
+            "out",
+            params(&[("site", "home"), ("device", "kitchen-light")]),
+        )
+        .expect("the declared set")
+        .expect("legal values")
+        .expect("a parameterized publish answers an id");
+        let [entry] = data.publish_buffer.as_slice() else {
+            panic!("one entry: {:?}", data.publish_buffer);
+        };
+        assert_eq!(entry.message_id, Some(id));
+        assert_eq!(
+            entry.parameters,
+            PublishParameters::from([
+                ("device".to_string(), "kitchen-light".to_string()),
+                ("site".to_string(), "home".to_string()),
+            ])
+        );
+        assert_eq!(entry.channel_address, "brenn:allowed");
+    }
+
+    /// The id is owed on every port: one that declares no parameters takes the
+    /// call with an empty list, and an unwired one answers an id that names
+    /// nothing.
+    #[test]
+    fn every_kind_of_port_answers_a_parameterized_publish_with_an_id() {
+        let mut data = make_publish_data("brenn:allowed", Arc::new(|_| true));
+        let id = publish_parameterized(&mut data, "out", Vec::new())
+            .expect("a port declaring none takes an empty list")
+            .expect("accepted")
+            .expect("an id");
+        assert_eq!(data.publish_buffer[0].message_id, Some(id));
+        assert!(data.publish_buffer[0].parameters.is_empty());
+
+        let mut data = make_parameterized_data(Arc::new(|_| true));
+        let id = publish_parameterized(&mut data, UNWIRED_PORT, params(&[("device", "a")]))
+            .expect("the declared set")
+            .expect("accepted");
+        assert!(id.is_some(), "an unwired port still answers an id");
+        assert!(data.publish_buffer.is_empty(), "and drops the message");
+    }
+
+    /// A parameterless publish keeps answering no id and buffering no
+    /// parameters.
+    #[test]
+    fn a_parameterless_publish_carries_no_id_and_no_parameters() {
+        let mut data = make_publish_data("brenn:allowed", Arc::new(|_| true));
+        let id = data
+            .do_publish(
+                GuestPublishTo::port("out".to_string(), GuestBody::Text("b".to_string())),
+                None,
+                None,
+                &[],
+            )
+            .expect("declared")
+            .expect("accepted");
+        assert_eq!(id, None);
+        assert_eq!(data.publish_buffer[0].message_id, None);
+        assert!(data.publish_buffer[0].parameters.is_empty());
+    }
+
+    /// Any set of names but the declared one is the component contradicting
+    /// its specification, on a bound and on an unwired port: the activation
+    /// traps after the call is charged, and nothing is buffered.
+    #[test]
+    fn a_parameter_set_other_than_the_declared_one_traps() {
+        let cases = [
+            ("out", params(&[("device", "a")]), "no value for"),
+            (
+                "out",
+                params(&[("device", "a"), ("site", "b"), ("room", "c")]),
+                "does not declare",
+            ),
+            (
+                "out",
+                params(&[("device", "a"), ("device", "b"), ("site", "c")]),
+                "more than once",
+            ),
+            ("out", Vec::new(), "no value for"),
+            (UNWIRED_PORT, params(&[("site", "a")]), "does not declare"),
+            (UNWIRED_PORT, Vec::new(), "no value for"),
+        ];
+        for (port, given, why) in cases {
+            let mut data = make_parameterized_data(Arc::new(|_| true));
+            let trap = publish_parameterized(&mut data, port, given.clone())
+                .expect_err("a mismatched set traps");
+            let msg = trap.to_string();
+            assert!(
+                msg.contains("test-slug") && msg.contains(port) && msg.contains(why),
+                "{port} {given:?}: {msg}"
+            );
+            assert!(data.publish_buffer.is_empty());
+            assert_eq!(data.gate.calls(), 1);
+        }
+    }
+
+    /// The parameterless publishes trap on a port that declares parameters,
+    /// wired or not, since they cannot give what the specification requires.
+    #[test]
+    fn a_parameterless_publish_on_a_parameterized_port_traps() {
+        for port in ["out", UNWIRED_PORT] {
+            let mut data = make_parameterized_data(Arc::new(|_| true));
+            let trap = data
+                .do_publish(
+                    GuestPublishTo::port(port.to_string(), GuestBody::Text("b".to_string())),
+                    None,
+                    None,
+                    &[],
+                )
+                .expect_err("a parameterless publish on a parameterized port traps");
+            let msg = trap.to_string();
+            assert!(
+                msg.contains(port) && msg.contains("without parameters"),
+                "{msg}"
+            );
+            assert!(data.publish_buffer.is_empty());
+        }
+    }
+
+    /// A value outside the grammar is `invalid-parameter` naming the
+    /// parameter, the same on a bound and an unwired port; the first value at
+    /// fault in the order given decides.
+    #[test]
+    fn a_parameter_value_outside_the_grammar_is_invalid_parameter() {
+        let too_long = "x".repeat(129);
+        let faults = [
+            ("", "is empty"),
+            (too_long.as_str(), "is longer than 128 bytes"),
+            ("$SYS", "begins with `$`"),
+            ("a\tb", "contains a control character"),
+            ("a/b", "contains `/`, `+` or `#`"),
+            ("+", "contains `/`, `+` or `#`"),
+            ("#", "contains `/`, `+` or `#`"),
+        ];
+        for (value, fault) in faults {
+            for port in ["out", UNWIRED_PORT] {
+                let mut data = make_parameterized_data(Arc::new(|_| true));
+                let mut given = params(&[("device", value)]);
+                if port == "out" {
+                    given.push(("site".to_string(), "home".to_string()));
+                }
+                let refusal = publish_parameterized(&mut data, port, given)
+                    .expect("the declared set")
+                    .expect_err("an illegal value is refused");
+                assert_eq!(
+                    refusal,
+                    PublishRefusal::InvalidParameter(format!("parameter `device` {fault}")),
+                    "{port} {value:?}"
+                );
+                assert!(data.publish_buffer.is_empty());
+            }
+        }
+        let mut data = make_parameterized_data(Arc::new(|_| true));
+        let refusal =
+            publish_parameterized(&mut data, "out", params(&[("site", "a/b"), ("device", "")]))
+                .expect("the declared set")
+                .expect_err("two faults");
+        assert_eq!(
+            refusal,
+            PublishRefusal::InvalidParameter("parameter `site` contains `/`, `+` or `#`".into()),
+            "the first value given at fault decides"
+        );
+    }
+
+    /// The parameters are judged after the port and before the output ACL: a
+    /// port outside the ACL still answers its parameter fault first.
+    #[test]
+    fn the_parameters_are_judged_before_the_output_acl() {
+        let mut data = make_parameterized_data(Arc::new(|_| false));
+        let refusal = publish_parameterized(
+            &mut data,
+            "out",
+            params(&[("device", "$x"), ("site", "home")]),
+        )
+        .expect("the declared set")
+        .expect_err("refused");
+        assert!(matches!(refusal, PublishRefusal::InvalidParameter(_)));
+        let refusal = publish_parameterized(
+            &mut data,
+            "out",
+            params(&[("device", "x"), ("site", "home")]),
+        )
+        .expect("the declared set")
+        .expect_err("refused");
+        assert_eq!(refusal, PublishRefusal::NotPermitted);
+    }
+
     /// The call ceiling is charged ahead of the vocabulary check, so a component
     /// that has already spent its calls gets the budget refusal rather than the
     /// trap — the flood bound answers first, on every port name.
@@ -6087,8 +6644,10 @@ mod processor_store_host_tests {
         }
         let err = data
             .do_publish(
-                UNDECLARED_PORT.to_string(),
-                GuestBody::Text("x".to_string()),
+                GuestPublishTo::port(
+                    UNDECLARED_PORT.to_string(),
+                    GuestBody::Text("x".to_string()),
+                ),
                 None,
                 None,
                 &[],
@@ -6546,7 +7105,7 @@ mod processor_store_host_tests {
         assert_eq!(data.deferred_op_buffer.len(), 0);
     }
 
-    // --- do_mqtt_publish host-fn tests ---
+    // --- mqtt host-fn tests ---
 
     /// What a [`ScriptedMqtt`] saw in one `admit` call.
     type SeenAdmit = (MqttTarget, usize, MqttPublishProps);
@@ -6622,7 +7181,7 @@ mod processor_store_host_tests {
         }
     }
 
-    /// The legacy imports' view of `do_mqtt_publish`: a call that must not
+    /// The legacy imports' view of the publish routine: a call that must not
     /// trap, answered in `mqtt-publish-error`.
     trait LegacyMqtt {
         fn legacy_mqtt(
@@ -6642,14 +7201,14 @@ mod processor_store_host_tests {
             payload: Vec<u8>,
             publish: GuestMqttPublish,
         ) -> Result<(), MqttPublishWitError> {
-            self.do_mqtt_publish(client, topic, payload, publish)
+            self.publish_to_topic(client, topic, payload, publish)
                 .expect("a legacy publish never traps")
                 .map(drop)
-                .map_err(MqttPublishRefusal::into_legacy)
+                .map_err(PublishRefusal::into_mqtt_legacy)
         }
     }
 
-    /// `do_mqtt_publish` for `mqtt-publish-tracked`, answered in its error
+    /// The publish routine for `mqtt-publish-tracked`, answered in its error
     /// variant; the outer `Err` is the trap.
     fn tracked(
         data: &mut ProcessorData,
@@ -6657,8 +7216,8 @@ mod processor_store_host_tests {
         publish: GuestMqttPublish,
     ) -> wasmtime::Result<Result<Uuid, TrackedPublishWitError>> {
         Ok(data
-            .do_mqtt_publish("home".into(), topic.into(), b"p".to_vec(), publish)?
-            .map_err(MqttPublishRefusal::into_tracked))
+            .publish_to_topic("home".into(), topic.into(), b"p".to_vec(), publish)?
+            .map_err(PublishRefusal::into_mqtt_tracked))
     }
 
     /// A tracked publish at QoS 1, kept 60 seconds, naming `status_port` and
@@ -6682,8 +7241,21 @@ mod processor_store_host_tests {
             .collect()
     }
 
+    /// The gate `make_mqtt_data` seeds: body cap `max_body_bytes`, and a
+    /// generous bucket for each of `home` and `office`, the clients its
+    /// admissions admit.
+    fn mqtt_gate(max_body_bytes: usize) -> ActivationGate<SinkKey> {
+        ActivationGate::new(
+            max_body_bytes,
+            HashMap::from([
+                (SinkKey::MqttClient("home".to_string()), TEST_GENEROUS_MT),
+                (SinkKey::MqttClient("office".to_string()), TEST_GENEROUS_MT),
+            ]),
+        )
+    }
+
     /// Build a `ProcessorData` whose MQTT seam resolves addresses unchanged and
-    /// answers every admission with `admission`. Body cap 1024, no buckets.
+    /// answers every admission with `admission`, gated by [`mqtt_gate`].
     fn make_mqtt_data(admission: MqttAdmission) -> ProcessorData {
         let mut data = ProcessorData {
             resource_table: ResourceTable::new(),
@@ -6691,9 +7263,10 @@ mod processor_store_host_tests {
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
+            port_parameters: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
-            gate: ActivationGate::new(1024, HashMap::new()),
+            gate: mqtt_gate(1024),
             publish_suppressed_by_sink: HashMap::new(),
             text_only_refusals: HashMap::new(),
             publish_buffer: Vec::new(),
@@ -6773,6 +7346,8 @@ mod processor_store_host_tests {
         assert_eq!(entry.urgency, ProcessorUrgency::Normal);
         assert_eq!(entry.reply_to, None);
         assert_eq!(entry.deliver_after, None);
+        assert!(entry.message_id.is_some(), "an mqtt entry is minted its id");
+        assert!(entry.parameters.is_empty());
         let mqtt = entry.mqtt.as_ref().expect("an mqtt entry");
         assert_eq!(mqtt.target, target);
         assert_eq!(mqtt.props, props);
@@ -6819,10 +7394,9 @@ mod processor_store_host_tests {
             &mut data,
             HashMap::from([("out".to_string(), test_out_spec("brenn:out"))]),
         );
-        data.gate = ActivationGate::new(
-            1024,
-            HashMap::from([(SinkKey::Port("out".to_string()), TEST_GENEROUS_MT)]),
-        );
+        let mut sinks = mqtt_gate(1024).into_sinks();
+        sinks.insert(SinkKey::Port("out".to_string()), TEST_GENEROUS_MT);
+        data.gate = ActivationGate::new(1024, sinks);
         data.legacy_mqtt("home".into(), "a".into(), b"1".to_vec(), mqtt_qos1())
             .expect("mqtt 1");
         data.do_publish_declared("out".to_string(), "2".to_string(), None, None)
@@ -6848,10 +7422,10 @@ mod processor_store_host_tests {
     }
 
     /// The admission's refusals reach the guest as their variants, buffer
-    /// nothing, and have spent the client's token.
+    /// nothing, and spend none of the client's tokens.
     #[traced_test]
     #[test]
-    fn admission_refusals_buffer_nothing_and_still_spend_a_token() {
+    fn admission_refusals_buffer_nothing_and_spend_no_token() {
         let mut np = make_mqtt_data(MqttAdmission::NotPermitted);
         np.gate = ActivationGate::new(
             1024,
@@ -6865,8 +7439,8 @@ mod processor_store_host_tests {
         assert_eq!(np.gate.entries(), 0);
         assert_eq!(
             np.gate.sinks()[&SinkKey::MqttClient("blocked-client".to_string())],
-            4000,
-            "the denied call spent its token"
+            5000,
+            "the denied call spent no token"
         );
         assert!(logs_contain("not-permitted"));
         assert!(logs_contain("test-slug"));
@@ -6882,22 +7456,25 @@ mod processor_store_host_tests {
         assert_eq!(ip.gate.bytes(), 0);
     }
 
-    /// The client's bucket is charged on attempt: a refused admission spends a
-    /// token, and the empty bucket answers `quota-exceeded` before the
-    /// admission runs.
+    /// The client's bucket is charged on acceptance: refused admissions leave
+    /// it whole, and once admitted publishes have spent it the next admitted
+    /// one is `quota-exceeded`, counted against the client.
     #[test]
-    fn the_client_bucket_is_charged_on_attempt() {
+    fn the_client_bucket_is_charged_on_acceptance() {
         let mut data = make_mqtt_data(MqttAdmission::NotPermitted);
-        data.gate = ActivationGate::new(
-            1024,
-            HashMap::from([(SinkKey::MqttClient("home".to_string()), 2000u64)]),
-        );
-        let seen = script_mqtt(&mut data, resolve_unchanged, MqttAdmission::NotPermitted);
+        let home = SinkKey::MqttClient("home".to_string());
+        data.gate = ActivationGate::new(1024, HashMap::from([(home.clone(), 2000u64)]));
         for _ in 0..2 {
             assert!(matches!(
                 data.legacy_mqtt("home".into(), "t".into(), vec![], mqtt_qos1()),
                 Err(MqttPublishWitError::NotPermitted)
             ));
+        }
+        assert_eq!(data.gate.sinks()[&home], 2000, "refusals spent nothing");
+        let seen = script_mqtt(&mut data, resolve_unchanged, admitted());
+        for _ in 0..2 {
+            data.legacy_mqtt("home".into(), "t".into(), vec![], mqtt_qos1())
+                .expect("the bucket pays");
         }
         assert!(matches!(
             data.legacy_mqtt("home".into(), "t".into(), vec![], mqtt_qos1()),
@@ -6905,27 +7482,21 @@ mod processor_store_host_tests {
         ));
         assert_eq!(
             seen.lock().unwrap().len(),
-            2,
-            "the empty bucket answers first"
+            3,
+            "the admission answers ahead of the bucket"
         );
-        assert_eq!(
-            data.publish_suppressed_by_sink
-                .get(&SinkKey::MqttClient("home".to_string())),
-            Some(&1)
-        );
+        assert_eq!(mqtt_entries(&data).len(), 2);
+        assert_eq!(data.publish_suppressed_by_sink.get(&home), Some(&1));
     }
 
-    /// A client with no bucket entry is not per-sink metered; the admission
-    /// governs it.
+    /// An admitted client with no bucket is a host bug: boot seeds a bucket
+    /// for every client the component's MQTT publish ACL names.
     #[test]
-    fn a_client_with_no_bucket_is_unmetered() {
+    #[should_panic(expected = "no sink budget")]
+    fn an_admitted_client_with_no_bucket_panics() {
         let mut data = make_mqtt_data(admitted());
-        for _ in 0..50 {
-            data.legacy_mqtt("home".into(), "t".into(), vec![], mqtt_qos1())
-                .expect("no per-sink limit when the client has no bucket");
-        }
-        assert!(data.publish_suppressed_by_sink.is_empty());
-        assert_eq!(mqtt_entries(&data).len(), 50);
+        data.gate = ActivationGate::new(1024, HashMap::new());
+        let _ = data.legacy_mqtt("home".into(), "t".into(), vec![], mqtt_qos1());
     }
 
     /// Spellings that resolve to one client share its one token bucket.
@@ -6977,38 +7548,64 @@ mod processor_store_host_tests {
         );
     }
 
-    /// The argument checks answer `invalid-payload` before the seam is
-    /// reached, buffer nothing, and still cost a call: QoS above 2, a zero
-    /// expiry, a payload over the body cap. A payload exactly at the cap is
-    /// accepted.
+    /// A payload over the body cap is `invalid-payload` from the gate, after
+    /// the seam has admitted it, and buffers nothing; a payload exactly at the
+    /// cap is accepted.
     #[test]
-    fn argument_checks_refuse_before_the_seam() {
-        let forever =
-            |qos| GuestMqttPublish::legacy(None, qos, false, MqttPublishLifetime::Forever);
-        let cases: [(GuestMqttPublish, usize, &str); 3] = [
-            (forever(3), 1, "invalid qos 3: must be 0, 1, or 2"),
-            (
-                GuestMqttPublish::legacy(None, 1, false, MqttPublishLifetime::Seconds(0)),
-                1,
-                "message-expiry-s must be at least 1",
-            ),
-            (forever(0), 1025, "payload 1025 bytes exceeds max 1024"),
-        ];
-        for (props, len, needle) in cases {
-            let mut data = make_mqtt_data(admitted());
-            let seen = script_mqtt(&mut data, resolve_unchanged, admitted());
-            match data.legacy_mqtt("home".into(), "t".into(), vec![0u8; len], props) {
-                Err(MqttPublishWitError::InvalidPayload(s)) => assert_eq!(s, needle),
-                other => panic!("{needle}: expected invalid-payload, got {other:?}"),
+    fn a_payload_over_the_body_cap_is_invalid_payload() {
+        let mut data = make_mqtt_data(admitted());
+        let seen = script_mqtt(&mut data, resolve_unchanged, admitted());
+        match data.legacy_mqtt("home".into(), "t".into(), vec![0u8; 1025], mqtt_qos1()) {
+            Err(MqttPublishWitError::InvalidPayload(s)) => {
+                assert_eq!(s, "payload 1025 bytes exceeds max 1024");
             }
-            assert!(seen.lock().unwrap().is_empty(), "{needle}: seam reached");
-            assert!(data.publish_buffer.is_empty());
-            assert_eq!(data.gate.calls(), 1);
+            other => panic!("expected invalid-payload, got {other:?}"),
         }
-        let mut at_cap = make_mqtt_data(admitted());
-        at_cap
-            .legacy_mqtt("home".into(), "t".into(), vec![0u8; 1024], forever(0))
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(data.publish_buffer.is_empty());
+        assert_eq!(data.gate.calls(), 1);
+        data.legacy_mqtt("home".into(), "t".into(), vec![0u8; 1024], mqtt_qos1())
             .expect("a payload exactly at the body cap is accepted");
+    }
+
+    /// A QoS above 2 reaches the seam, whose admission judges it.
+    #[test]
+    fn a_qos_above_two_is_the_admissions_to_judge() {
+        let mut data = make_mqtt_data(admitted());
+        let seen = script_mqtt(
+            &mut data,
+            resolve_unchanged,
+            MqttAdmission::InvalidPayload("invalid qos 3: must be 0, 1, or 2".into()),
+        );
+        let publish = GuestMqttPublish::legacy(None, 3, false, MqttPublishLifetime::Forever);
+        match data.legacy_mqtt("home".into(), "t".into(), vec![], publish) {
+            Err(MqttPublishWitError::InvalidPayload(s)) => {
+                assert_eq!(s, "invalid qos 3: must be 0, 1, or 2");
+            }
+            other => panic!("expected invalid-payload, got {other:?}"),
+        }
+        assert_eq!(seen.lock().unwrap()[0].2.qos, 3);
+    }
+
+    /// `mqtt-publish-expiring` refuses a zero expiry before anything is
+    /// charged or asked.
+    #[test]
+    fn a_zero_expiry_is_refused_by_the_import() {
+        use processor_bindings::brenn::processor::mqtt::Host as _;
+        let mut data = make_mqtt_data(admitted());
+        let seen = script_mqtt(&mut data, resolve_unchanged, admitted());
+        match data
+            .mqtt_publish_expiring("home".into(), "t".into(), vec![1], None, 1, false, 0)
+            .expect("no trap")
+        {
+            Err(MqttPublishWitError::InvalidPayload(s)) => {
+                assert_eq!(s, "message-expiry-s must be at least 1");
+            }
+            other => panic!("expected invalid-payload, got {other:?}"),
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(data.publish_buffer.is_empty());
+        assert_eq!(data.gate.calls(), 0);
     }
 
     /// The call ceiling is shared with `ports.publish` and counts refused calls:
@@ -7020,10 +7617,9 @@ mod processor_store_host_tests {
             &mut data,
             HashMap::from([("out".to_string(), test_out_spec("brenn:out"))]),
         );
-        data.gate = ActivationGate::new(
-            1024,
-            HashMap::from([(SinkKey::Port("out".to_string()), TEST_GENEROUS_MT)]),
-        );
+        let mut sinks = mqtt_gate(1024).into_sinks();
+        sinks.insert(SinkKey::Port("out".to_string()), TEST_GENEROUS_MT);
+        data.gate = ActivationGate::new(1024, sinks);
         let half = MAX_PUBLISH_CALLS_PER_ACTIVATION / 2;
         for _ in 0..half {
             data.do_publish_declared("out".to_string(), "p".to_string(), None, None)
@@ -7073,7 +7669,7 @@ mod processor_store_host_tests {
     fn the_byte_aggregate_bounds_mqtt_payloads() {
         let mut data = make_mqtt_data(admitted());
         let chunk = MAX_PUBLISH_BYTES_PER_ACTIVATION / 4;
-        data.gate = ActivationGate::new(chunk, HashMap::new());
+        data.gate = mqtt_gate(chunk);
         for _ in 0..4 {
             data.legacy_mqtt("home".into(), "t".into(), vec![0u8; chunk], mqtt_qos1())
                 .expect("within the aggregate");
@@ -7142,8 +7738,8 @@ mod processor_store_host_tests {
         assert_eq!(seen.lock().unwrap()[0].2, expected);
         let entries = mqtt_entries(&data);
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message_id, Some(id));
         let mqtt = entries[0].mqtt.as_ref().unwrap();
-        assert_eq!(mqtt.message_id, id);
         assert_eq!(mqtt.props, expected);
         assert_eq!(mqtt.response_topic.as_deref(), Some("lights/replies"));
         assert_eq!(
@@ -7227,16 +7823,26 @@ mod processor_store_host_tests {
         assert!(logs_contain("not covered by the component"));
     }
 
-    /// A zero lifetime is refused before the seam, in the tracked function's
-    /// own words.
+    /// A zero lifetime is refused by the import before anything is charged
+    /// or asked, in the tracked function's own words.
     #[test]
     fn a_zero_lifetime_is_invalid_publish() {
+        use processor_bindings::brenn::processor::mqtt::Host as _;
         let mut data = make_tracked_data(admitted());
         let seen = script_mqtt(&mut data, resolve_unchanged, admitted());
-        let mut publish = tracked_publish(None, None);
-        publish.lifetime = MqttPublishLifetime::Seconds(0);
+        let options = TrackedPublishWitOptions {
+            content_type: None,
+            qos: 1,
+            retain: false,
+            lifetime: MessageLifetimeWit::Seconds(0),
+            status_port: None,
+            reply_topic: None,
+        };
+        let answer = data
+            .mqtt_publish_tracked("home".into(), "t".into(), b"p".to_vec(), options)
+            .expect("no trap");
         assert_eq!(
-            refused(tracked(&mut data, "t", publish).expect("no trap")),
+            format!("{:?}", answer.expect_err("refused")),
             format!(
                 "{:?}",
                 TrackedPublishWitError::InvalidPublish(
@@ -7245,6 +7851,7 @@ mod processor_store_host_tests {
             )
         );
         assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(data.gate.calls(), 0);
     }
 
     /// `forever` reaches the seam as `Forever`; the call ceiling's refusal is
@@ -7288,7 +7895,7 @@ mod processor_store_host_tests {
             .unwrap();
         let ids: Vec<Uuid> = mqtt_entries(&data)
             .iter()
-            .map(|p| p.mqtt.as_ref().unwrap().message_id)
+            .map(|p| p.message_id.expect("an mqtt entry is minted its id"))
             .collect();
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[1], id);
@@ -7300,7 +7907,7 @@ mod processor_store_host_tests {
     #[test]
     #[should_panic(expected = "a legacy mqtt publish drew")]
     fn a_legacy_call_drawing_a_status_port_refusal_panics() {
-        MqttPublishRefusal::StatusChannelRefused.into_legacy();
+        PublishRefusal::StatusChannelRefused.into_mqtt_legacy();
     }
 
     /// An admission answering a response topic for a publish that stated no
@@ -7382,6 +7989,7 @@ mod processor_store_host_tests {
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
+            port_parameters: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -7873,14 +8481,24 @@ mod processor_store_host_tests {
         let mut data = make_publish_data("brenn:out", Arc::new(|_| true));
         let sink = SinkKey::Port("out".to_string());
         let refusal = data
-            .do_publish("out".to_string(), malformed_body(), None, None, &[])
+            .do_publish(
+                GuestPublishTo::port("out".to_string(), malformed_body()),
+                None,
+                None,
+                &[],
+            )
             .expect("declared");
         assert!(
             matches!(refusal, Err(PublishRefusal::InvalidBody(_))),
             "{refusal:?}"
         );
         let refusal = data
-            .do_publish("out".to_string(), non_text_body(), None, None, &[])
+            .do_publish(
+                GuestPublishTo::port("out".to_string(), non_text_body()),
+                None,
+                None,
+                &[],
+            )
             .expect("declared");
         assert_eq!(refusal, Err(PublishRefusal::TextOnlyChannel));
         assert_eq!(data.gate.calls(), 2);
@@ -7907,9 +8525,14 @@ mod processor_store_host_tests {
             },
         );
         data.output_ports = Arc::new(ports);
-        data.do_publish("out".to_string(), non_text_body(), None, None, &[])
-            .expect("declared")
-            .expect("a non-text channel takes a non-text body");
+        data.do_publish(
+            GuestPublishTo::port("out".to_string(), non_text_body()),
+            None,
+            None,
+            &[],
+        )
+        .expect("declared")
+        .expect("a non-text channel takes a non-text body");
         let published = &data.publish_buffer[0].body;
         assert_eq!(published.content_type(), Some("image/png"));
         assert_eq!(published.as_bytes(), [0x89, 0x50, 0xff]);
@@ -7921,12 +8544,22 @@ mod processor_store_host_tests {
     fn a_malformed_body_past_the_call_budget_is_quota_exceeded() {
         let mut data = make_publish_data("brenn:out", Arc::new(|_| true));
         for _ in 0..MAX_PUBLISH_CALLS_PER_ACTIVATION {
-            data.do_publish("out".to_string(), malformed_body(), None, None, &[])
-                .expect("declared")
-                .expect_err("malformed");
+            data.do_publish(
+                GuestPublishTo::port("out".to_string(), malformed_body()),
+                None,
+                None,
+                &[],
+            )
+            .expect("declared")
+            .expect_err("malformed");
         }
         let refusal = data
-            .do_publish("out".to_string(), malformed_body(), None, None, &[])
+            .do_publish(
+                GuestPublishTo::port("out".to_string(), malformed_body()),
+                None,
+                None,
+                &[],
+            )
             .expect("declared");
         assert_eq!(refusal, Err(PublishRefusal::QuotaExceeded));
     }
@@ -8140,6 +8773,7 @@ mod processor_store_host_tests {
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             declared_out_ports: Arc::new(ports.keys().cloned().collect()),
+            port_parameters: Arc::new(Default::default()),
             output_ports: Arc::new(ports),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
@@ -8341,8 +8975,14 @@ mod processor_store_host_tests {
         body: GuestBody,
         attachments: &[(String, Resource<blobs::BlobHandle>)],
     ) -> Result<(), PublishRefusal> {
-        data.do_publish(port.to_string(), body, None, None, attachments)
-            .expect("declared")
+        data.do_publish(
+            GuestPublishTo::port(port.to_string(), body),
+            None,
+            None,
+            attachments,
+        )
+        .expect("declared")
+        .map(drop)
     }
 
     #[test]
@@ -9061,6 +9701,7 @@ mod processor_calls_host_tests {
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(BTreeSet::new()),
+            port_parameters: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("menu"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -9262,8 +9903,7 @@ mod processor_calls_host_tests {
         assert!(
             matches!(
                 data.do_publish(
-                    "out".to_string(),
-                    GuestBody::Text(String::new()),
+                    GuestPublishTo::port("out".to_string(), GuestBody::Text(String::new())),
                     None,
                     None,
                     &[]
@@ -9459,6 +10099,7 @@ mod processor_config_host_tests {
             kv_store: Some(Arc::clone(&kv)),
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
+            port_parameters: Arc::new(Default::default()),
             config: Arc::new(config),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),

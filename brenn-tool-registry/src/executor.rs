@@ -2668,6 +2668,8 @@ mod tests {
                     reply_to: Some("brenn:tool-results/sync"),
                     deliver_after: None,
                     attachments: &attachments,
+                    message_id: None,
+                    parameters: Default::default(),
                     mqtt: None,
                 }],
             )

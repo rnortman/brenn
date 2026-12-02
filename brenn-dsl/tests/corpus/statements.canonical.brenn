@@ -61,6 +61,15 @@ component EchoStub {
   optional io acks;
 }
 
+// A port's parameters sit between its name and its doctype: the values each
+// publish on the port supplies.
+component Reading {
+  abi = processor;
+  requires = [ports];
+  out reading(site, sensor): "acme.reading@1";
+  io state(device);
+}
+
 // Port names are the component's own and nothing reserves the binding or
 // declaration keywords, so a port literally named `in` reads as `in in <- …`
 // and one named `optional` can itself be optional.

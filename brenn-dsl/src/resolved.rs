@@ -23,14 +23,16 @@
 //! unchecked. Resolution answers "what does this text mean"; whether what it
 //! means is legal is the next pass's question.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use brenn_envelope::grants::ComponentGrant;
 use fltk_cst_core::Span;
 use fltk_serde_core::Spanned;
 
 use crate::model::{
     AgentAttrs, ChannelAttrs, DocComment, InTail, IntOrWord, IoTail, McpServerAttrs, MountAttrs,
-    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SubscribeTail, SurfaceAttrs,
-    WebhookAttrs, Word, WordList,
+    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SecsOrForever, SubscribeTail,
+    SurfaceAttrs, WebhookAttrs, Word, WordList,
 };
 
 /// A whole configuration, resolved.
@@ -142,6 +144,20 @@ impl IntoRVal for IntOrWord {
     }
 }
 
+impl IntoRVal for SecsOrForever {
+    fn into_rval(self) -> RVal {
+        match self {
+            SecsOrForever::Secs(count) => {
+                let span = count.span().clone();
+                Spanned::new(RValue::Int(*count.value()), span)
+            }
+            SecsOrForever::Forever(span) => {
+                Spanned::new(RValue::Str(crate::model::FOREVER.to_string()), span)
+            }
+        }
+    }
+}
+
 /// A value with the language removed.
 ///
 /// Gone relative to `model::Value`: a reference (resolved to its referent's
@@ -159,6 +175,9 @@ pub enum RValue {
     /// the order they were written.
     Table(Vec<(String, RVal)>),
     Matcher(RMatcher),
+    /// A channel, where a tail key names one the way a binding names its
+    /// target.
+    Chan(RChanRef),
 }
 
 impl RValue {
@@ -172,6 +191,7 @@ impl RValue {
             RValue::List(_) => "a list",
             RValue::Table(_) => "a table",
             RValue::Matcher(_) => "a matcher",
+            RValue::Chan(_) => "a channel",
         }
     }
 }
@@ -666,6 +686,28 @@ impl ClassRef {
         self.ports_where(PortDir::call)
     }
 
+    /// Every outbound port that declares parameters, by name, with the names
+    /// it declares. A port that declares none is absent.
+    ///
+    /// The host holds every publish on a port to exactly this set: a publish
+    /// naming another set, or giving none on a port that declares some,
+    /// contradicts the specification and traps the activation.
+    pub fn port_parameters(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.ports
+            .iter()
+            .filter(|port| PortDir::outbound(port.dir) && !port.params.is_empty())
+            .map(|port| {
+                (
+                    port.name.value().clone(),
+                    port.params
+                        .iter()
+                        .map(|param| param.value().clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// The names of every port whose direction `admits`, sorted and
     /// duplicate-free.
     fn ports_where(&self, admits: fn(PortDir) -> bool) -> Vec<String> {
@@ -695,6 +737,9 @@ pub struct RPort {
     /// channel and all other doctyped ports on the same address must agree.
     /// `None` binds to any channel regardless of doctype.
     pub doctype: Option<Spanned<String>>,
+    /// The parameters a publish on this port supplies, in declaration order;
+    /// empty when the port declares none. Only an `out` or `io` port has any.
+    pub params: Vec<Spanned<String>>,
 }
 
 /// Which way a port faces. The resolved counterpart of the model's, with the
@@ -1243,27 +1288,62 @@ mod tests {
             dir,
             optional: false,
             doctype: None,
+            params: Vec::new(),
         }
     }
 
-    #[test]
-    fn a_class_splits_its_ports_by_what_each_direction_admits() {
-        let class = ClassRef {
+    fn class_with_ports(ports: Vec<RPort>) -> ClassRef {
+        ClassRef {
             name: Spanned::new("widget".into(), Span::unknown()),
             abi: Spanned::new(Abi::Processor, Span::unknown()),
             requires: Vec::new(),
             optional: Vec::new(),
-            ports: vec![
-                port("state", PortDir::Io),
-                port("press", PortDir::Sync),
-                port("events", PortDir::In),
-                port("receipts", PortDir::Out),
-                port("ask", PortDir::Call),
-            ],
+            ports,
             spec_sha256: "00".into(),
             package: None,
             provides: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn port_parameters_name_the_outbound_ports_that_declare_any() {
+        let with = |name: &str, dir: PortDir, params: &[&str]| RPort {
+            params: params
+                .iter()
+                .map(|param| Spanned::new(param.to_string(), Span::unknown()))
+                .collect(),
+            ..port(name, dir)
         };
+        let class = class_with_ports(vec![
+            with("reading", PortDir::Out, &["site", "sensor"]),
+            with("state", PortDir::Io, &["device"]),
+            port("plain", PortDir::Out),
+            port("messages", PortDir::In),
+        ]);
+        let expected: BTreeMap<String, BTreeSet<String>> = [
+            ("reading", &["sensor", "site"][..]),
+            ("state", &["device"][..]),
+        ]
+        .into_iter()
+        .map(|(port, params)| {
+            (
+                port.to_string(),
+                params.iter().map(|param| param.to_string()).collect(),
+            )
+        })
+        .collect();
+        assert_eq!(class.port_parameters(), expected);
+    }
+
+    #[test]
+    fn a_class_splits_its_ports_by_what_each_direction_admits() {
+        let class = class_with_ports(vec![
+            port("state", PortDir::Io),
+            port("press", PortDir::Sync),
+            port("events", PortDir::In),
+            port("receipts", PortDir::Out),
+            port("ask", PortDir::Call),
+        ]);
         assert_eq!(class.outbound_ports(), ["receipts", "state"]);
         assert_eq!(class.sync_ports(), ["press"]);
         assert_eq!(class.call_ports(), ["ask"]);

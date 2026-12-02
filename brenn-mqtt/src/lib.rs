@@ -42,8 +42,8 @@ pub use payload::{
     InboundClass, InboundPayload, OutboundArg, OutboundPayload, classify_inbound, decode_outbound,
 };
 pub use reader::{
-    EgressBus, EgressItem, EgressMessage, EgressMeta, EgressReport, UnknownCause,
-    start_egress_reader,
+    Advanced, EgressBus, EgressItem, EgressKey, EgressMessage, EgressMeta, EgressReport,
+    UnknownCause, start_egress_reader,
 };
 pub use service::{
     InboundRouting, IngressSubscribeOutcome, IngressUnsubscribeOutcome, MqttEventRouter,

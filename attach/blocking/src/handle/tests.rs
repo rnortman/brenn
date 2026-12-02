@@ -85,11 +85,13 @@ fn envelope(channel: &str, text: &str) -> MessageEnvelope {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: ChannelScheme::Ephemeral,
         transport: None,
         attachments: Default::default(),
+        parameters: Default::default(),
     }
 }
 

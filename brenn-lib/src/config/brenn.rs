@@ -300,6 +300,7 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
             package: _,
             spec_sha256: _,
             declared_out_ports: _,
+            port_parameters: _,
             sync_ports: _,
             call_ports: _,
             calls: _,

@@ -18,7 +18,8 @@ use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    Attachments, ChannelScheme, Impetus, MessageBody, MessageEnvelope, TransportMeta, Urgency,
+    Attachments, ChannelScheme, Impetus, MessageBody, MessageEnvelope, PublishParameters,
+    TransportMeta, Urgency,
 };
 
 /// What a contract writes at the two positions where shapes differ.
@@ -28,7 +29,7 @@ pub trait EnvelopeShape {
     fn serialize_body<S: SerializeStruct>(body: &MessageBody, out: &mut S) -> Result<(), S::Error>;
 
     /// Write the `attachments` entry, or nothing. Written last, after
-    /// `transport`.
+    /// `parameters`.
     fn serialize_attachments<S: SerializeStruct>(
         attachments: &Attachments,
         out: &mut S,
@@ -113,15 +114,17 @@ impl<B: EnvelopeShape> Serialize for ShapedEnvelope<'_, B> {
             reply_to,
             delivery_deadline,
             deliver_after,
+            deferred_until,
             impetus,
             urgency,
             envelope_type,
             transport,
             attachments,
+            parameters,
         } = self.envelope;
         // Every field, plus one for a shape that writes a second body entry;
         // a length hint only, which JSON ignores.
-        let mut out = serializer.serialize_struct("MessageEnvelope", 15)?;
+        let mut out = serializer.serialize_struct("MessageEnvelope", 17)?;
         out.serialize_field("message_id", message_id)?;
         out.serialize_field("source", source)?;
         out.serialize_field("channel", channel)?;
@@ -131,10 +134,16 @@ impl<B: EnvelopeShape> Serialize for ShapedEnvelope<'_, B> {
         optional_field(&mut out, "reply_to", reply_to)?;
         optional_field(&mut out, "delivery_deadline", delivery_deadline)?;
         optional_field(&mut out, "deliver_after", deliver_after)?;
+        optional_field(&mut out, "deferred_until", deferred_until)?;
         optional_field(&mut out, "impetus", impetus)?;
         out.serialize_field("urgency", urgency)?;
         out.serialize_field("envelope_type", envelope_type)?;
         optional_field(&mut out, "transport", transport)?;
+        if parameters.is_empty() {
+            out.skip_field("parameters")?;
+        } else {
+            out.serialize_field("parameters", parameters)?;
+        }
         B::serialize_attachments(attachments, &mut out)?;
         out.end()
     }
@@ -288,10 +297,13 @@ struct TextShapeIn {
     reply_to: Option<String>,
     delivery_deadline: Option<chrono::DateTime<chrono::Utc>>,
     deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    deferred_until: Option<chrono::DateTime<chrono::Utc>>,
     impetus: Option<Impetus>,
     urgency: Urgency,
     envelope_type: ChannelScheme,
     transport: Option<TransportMeta>,
+    #[serde(default)]
+    parameters: PublishParameters,
 }
 
 fn refuse_content_type<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -319,11 +331,13 @@ impl<'de> Deserialize<'de> for MessageEnvelope {
             reply_to: w.reply_to,
             delivery_deadline: w.delivery_deadline,
             deliver_after: w.deliver_after,
+            deferred_until: w.deferred_until,
             impetus: w.impetus,
             urgency: w.urgency,
             envelope_type: w.envelope_type,
             transport: w.transport,
             attachments: Attachments::new(),
+            parameters: w.parameters,
         })
     }
 }
@@ -348,10 +362,13 @@ pub struct EnvelopeHeader {
     reply_to: Option<String>,
     delivery_deadline: Option<chrono::DateTime<chrono::Utc>>,
     deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    deferred_until: Option<chrono::DateTime<chrono::Utc>>,
     impetus: Option<Impetus>,
     urgency: Urgency,
     envelope_type: ChannelScheme,
     transport: Option<TransportMeta>,
+    #[serde(default)]
+    parameters: PublishParameters,
     #[serde(default)]
     attachments: Attachments,
 }
@@ -371,11 +388,13 @@ impl MessageEnvelope {
             reply_to,
             delivery_deadline,
             deliver_after,
+            deferred_until,
             impetus,
             urgency,
             envelope_type,
             transport,
             attachments,
+            parameters,
         } = self;
         EnvelopeHeader {
             message_id: *message_id,
@@ -386,10 +405,12 @@ impl MessageEnvelope {
             reply_to: reply_to.clone(),
             delivery_deadline: *delivery_deadline,
             deliver_after: *deliver_after,
+            deferred_until: *deferred_until,
             impetus: *impetus,
             urgency: *urgency,
             envelope_type: *envelope_type,
             transport: transport.clone(),
+            parameters: parameters.clone(),
             attachments: attachments.clone(),
         }
     }
@@ -405,10 +426,12 @@ impl MessageEnvelope {
             reply_to,
             delivery_deadline,
             deliver_after,
+            deferred_until,
             impetus,
             urgency,
             envelope_type,
             transport,
+            parameters,
             attachments,
         } = header;
         MessageEnvelope {
@@ -421,11 +444,13 @@ impl MessageEnvelope {
             reply_to,
             delivery_deadline,
             deliver_after,
+            deferred_until,
             impetus,
             urgency,
             envelope_type,
             transport,
             attachments,
+            parameters,
         }
     }
 }
@@ -448,12 +473,21 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: ChannelScheme::Brenn,
             transport: None,
             attachments: Attachments::new(),
+            parameters: Default::default(),
         }
+    }
+
+    fn two_parameters() -> PublishParameters {
+        PublishParameters::from([
+            ("site".to_string(), "north".to_string()),
+            ("device".to_string(), "pump-1".to_string()),
+        ])
     }
 
     fn binary() -> MessageBody {
@@ -540,11 +574,13 @@ mod tests {
             reply_to: Some("brenn:replies".to_string()),
             delivery_deadline: Some(at(1_700_000_100)),
             deliver_after: Some(at(1_700_000_050)),
+            deferred_until: Some(at(1_700_000_040)),
             impetus: Some(Impetus::Replenish),
             urgency: Urgency::High,
             envelope_type: ChannelScheme::Ephemeral,
             transport: None,
             attachments: Attachments::new(),
+            parameters: two_parameters(),
         };
         let parsed: MessageEnvelope = serde_json::from_str(&env.to_envelope_json()).unwrap();
         assert_eq!(parsed, env);
@@ -614,11 +650,13 @@ mod tests {
             reply_to: Some("brenn:replies".to_string()),
             delivery_deadline: Some(at(1_700_000_100)),
             deliver_after: Some(at(1_700_000_050)),
+            deferred_until: Some(at(1_700_000_040)),
             impetus: Some(Impetus::Replenish),
             urgency: Urgency::High,
             envelope_type: ChannelScheme::Ephemeral,
             transport: None,
             attachments: Attachments::new(),
+            parameters: two_parameters(),
         }
     }
 
@@ -852,6 +890,66 @@ mod tests {
         let header: EnvelopeHeader = serde_json::from_value(v).unwrap();
         let rebuilt = MessageEnvelope::from_header(header, env.body.clone());
         assert!(rebuilt.attachments.is_empty());
+    }
+
+    /// `deferred_until` follows `deliver_after` and `parameters` follows
+    /// `transport`, in name order, before the attachments; both shapes write
+    /// them. Pinned literally.
+    #[test]
+    fn the_publish_members_are_written_in_place_in_every_shape() {
+        let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+        let mut env = with_transport(MessageBody::text("x"), mqtt_transport());
+        env.deferred_until = Some(at(1_700_000_050));
+        env.parameters = two_parameters();
+        env.attachments = two_attachments();
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        assert_eq!(
+            env.to_header_json(),
+            format!(
+                concat!(
+                    r#"{{"message_id":"00000000-0000-0000-0000-000000000000","source":"src","#,
+                    r#""channel":"mqtt:broker:cam/front","sender":"alice","#,
+                    r#""publish_ts":"2023-11-14T22:13:20Z","#,
+                    r#""deferred_until":"2023-11-14T22:14:10Z","urgency":"normal","#,
+                    r#""envelope_type":"mqtt","transport":{{"mqtt":{{"client_slug":"broker","#,
+                    r#""topic":"cam/front","qos":1,"received_at":"2023-11-14T22:13:21Z"}}}},"#,
+                    r#""parameters":{{"device":"pump-1","site":"north"}},"#,
+                    r#""attachments":{{"notes.txt":{{"id":"{b}","size":7,"content_type":"text/plain"}},"#,
+                    r#""photo":{{"id":"{a}","size":102400,"content_type":"image/jpeg"}}}}}}"#
+                ),
+                a = a,
+                b = b
+            )
+        );
+        let mut text: serde_json::Value = serde_json::from_str(&env.to_envelope_json()).unwrap();
+        assert_eq!(text["deferred_until"], json!("2023-11-14T22:14:10Z"));
+        assert_eq!(
+            text["parameters"],
+            json!({"device": "pump-1", "site": "north"})
+        );
+        text.as_object_mut().unwrap().remove("body");
+        let mut header: serde_json::Value = serde_json::from_str(&env.to_header_json()).unwrap();
+        header.as_object_mut().unwrap().remove("attachments");
+        assert_eq!(header, text);
+    }
+
+    /// An envelope without the two members writes neither key, and a text or
+    /// header written without them reads as none.
+    #[test]
+    fn absent_publish_members_write_no_key_and_read_as_none() {
+        let env = envelope(MessageBody::text("x"));
+        for json in [env.to_envelope_json(), env.to_header_json()] {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(v.get("deferred_until").is_none(), "{json}");
+            assert!(v.get("parameters").is_none(), "{json}");
+        }
+        let parsed: MessageEnvelope = serde_json::from_str(&env.to_envelope_json()).unwrap();
+        assert_eq!(parsed.deferred_until, None);
+        assert!(parsed.parameters.is_empty());
+        let header: EnvelopeHeader = serde_json::from_str(&env.to_header_json()).unwrap();
+        let rebuilt = MessageEnvelope::from_header(header, env.body.clone());
+        assert_eq!(rebuilt, env);
     }
 
     /// The text shape writes no attachments: an envelope's text is the same

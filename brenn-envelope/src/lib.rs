@@ -35,10 +35,12 @@ pub mod chat;
 pub mod delivery;
 pub mod grants;
 pub mod mqtt_connection;
+pub mod port_parameters;
 pub mod shape;
 #[cfg(feature = "testutils")]
 pub mod testutils;
 pub mod tool_schema;
+pub mod topic_template;
 pub mod versioned;
 pub mod written_ranges;
 
@@ -824,6 +826,11 @@ pub struct MessageEnvelope {
     pub delivery_deadline: Option<DateTime<Utc>>,
     /// Omitted from every shape when absent.
     pub deliver_after: Option<DateTime<Utc>>,
+    /// On a message that was parked and has been released, the release time
+    /// it was parked for. `None` on a message never parked and on one still
+    /// parked, whose release time is `deliver_after`. Omitted from every shape
+    /// when absent.
+    pub deferred_until: Option<DateTime<Utc>>,
     /// Carried user-interaction authority, or `None` — which is what nearly
     /// every message carries. Omitted when absent, so an impetus-free envelope
     /// carries no `impetus` key on the wire.
@@ -850,7 +857,14 @@ pub struct MessageEnvelope {
     /// ([`EnvelopeShape::serialize_attachments`]); every shape omits the key
     /// when the map is empty.
     pub attachments: Attachments,
+    /// The per-publish parameters the publisher supplied, name to value;
+    /// empty on a message published with none. Written after `transport` and
+    /// before the attachments, and omitted from every shape when empty.
+    pub parameters: PublishParameters,
 }
+
+/// The parameters of one publish, name to value, in name order.
+pub type PublishParameters = std::collections::BTreeMap<String, String>;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -873,11 +887,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency,
             envelope_type,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         }
     }
 
@@ -1376,11 +1392,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: ChannelScheme::Brenn,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         };
         let v: Value = serde_json::from_str(&env.to_envelope_json()).unwrap();
         assert_eq!(

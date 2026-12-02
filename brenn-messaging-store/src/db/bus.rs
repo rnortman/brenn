@@ -14,7 +14,7 @@ use crate::store::OverflowEvent;
 use brenn_db::format_ts_for_db;
 use brenn_lib::messaging::{
     Attachments, ChannelScheme, EnvelopeShape, Impetus, MessageBody, MessageEnvelope,
-    ParticipantId, TransportMeta, Urgency, write_attachment_refs,
+    ParticipantId, PublishParameters, TransportMeta, Urgency, write_attachment_refs,
 };
 
 // ---------------------------------------------------------------------------
@@ -53,23 +53,48 @@ pub fn insert_message(
     let tx = conn.unchecked_transaction().expect("messaging: begin tx");
     let result = insert_message_in_tx(
         &tx,
-        None,
         channel_uuid,
-        source,
-        sender,
-        body,
-        urgency,
-        envelope_type,
-        reply_to_uuid,
-        delivery_deadline,
-        deliver_after,
-        impetus,
-        None,
-        &HeldAttachments::none(),
-        publish_ts_ns,
+        &MessageRow {
+            message_id: None,
+            source,
+            sender,
+            body,
+            urgency,
+            envelope_type,
+            reply_to_uuid,
+            delivery_deadline,
+            deliver_after,
+            impetus,
+            transport: None,
+            attachments: &HeldAttachments::none(),
+            parameters: &PublishParameters::new(),
+            publish_ts_ns,
+        },
     );
     tx.commit().expect("messaging: commit tx");
     result
+}
+
+/// One message row as [`insert_message_in_tx`] writes it, every column but
+/// its channel's.
+pub struct MessageRow<'a> {
+    /// The row's id when the caller minted one; `None` mints a fresh
+    /// version-4 UUID.
+    pub message_id: Option<Uuid>,
+    pub source: &'a str,
+    pub sender: &'a str,
+    pub body: &'a MessageBody,
+    pub urgency: Urgency,
+    pub envelope_type: ChannelScheme,
+    pub reply_to_uuid: Option<Uuid>,
+    pub delivery_deadline: Option<DateTime<Utc>>,
+    /// The release time of a parked message; `None` retains it at once.
+    pub deliver_after: Option<DateTime<Utc>>,
+    pub impetus: Option<Impetus>,
+    pub transport: Option<&'a TransportMeta>,
+    pub attachments: &'a HeldAttachments,
+    pub parameters: &'a PublishParameters,
+    pub publish_ts_ns: i64,
 }
 
 /// Insert a message row under a caller-owned `Transaction`. The caller is
@@ -86,24 +111,27 @@ pub fn insert_message(
 ///
 /// Used by the `Messenger`, which batches messages into one outer transaction
 /// and is the one writer of `transport`; other callers use `insert_message`.
-#[allow(clippy::too_many_arguments)]
 pub fn insert_message_in_tx(
     tx: &rusqlite::Transaction<'_>,
-    message_id: Option<Uuid>,
     channel_uuid: Uuid,
-    source: &str,
-    sender: &str,
-    body: &MessageBody,
-    urgency: Urgency,
-    envelope_type: ChannelScheme,
-    reply_to_uuid: Option<Uuid>,
-    delivery_deadline: Option<DateTime<Utc>>,
-    deliver_after: Option<DateTime<Utc>>,
-    impetus: Option<Impetus>,
-    transport: Option<&TransportMeta>,
-    attachments: &HeldAttachments,
-    publish_ts_ns: i64,
+    row: &MessageRow<'_>,
 ) -> InsertedMessage {
+    let &MessageRow {
+        message_id,
+        source,
+        sender,
+        body,
+        urgency,
+        envelope_type,
+        reply_to_uuid,
+        delivery_deadline,
+        deliver_after,
+        impetus,
+        transport,
+        attachments,
+        parameters,
+        publish_ts_ns,
+    } = row;
     let now = format_ts_for_db(Utc::now());
     let uuid = message_id.unwrap_or_else(Uuid::new_v4);
     let uuid_bytes = uuid.as_bytes().to_vec();
@@ -122,8 +150,9 @@ pub fn insert_message_in_tx(
         "INSERT INTO messaging_messages
          (uuid, channel_uuid, source, sender, body, urgency, envelope_type,
           reply_to_uuid, delivery_deadline, deliver_after, publish_ts_ns, created_at,
-          retained_seq, impetus, content_type, transport, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+          retained_seq, impetus, content_type, transport, attachments, parameters)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18)",
         rusqlite::params![
             uuid_bytes,
             channel_bytes,
@@ -142,6 +171,7 @@ pub fn insert_message_in_tx(
             content_type,
             transport.map(super::transport_column),
             super::attachments_column(attachments.refs()),
+            super::parameters_column(parameters),
         ],
     )
     .expect("messaging: insert message");
@@ -376,7 +406,8 @@ pub fn bus_gc_evict_channel(
             .prepare(
                 "SELECT m.uuid, m.source, m.sender, m.body, m.urgency,
                         m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
-                        rc.address, m.impetus, m.content_type, m.transport, m.attachments
+                        rc.address, m.impetus, m.content_type, m.transport, m.attachments,
+                        m.parameters, m.deferred_until
                  FROM messaging_messages m
                  LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
                  WHERE m.channel_uuid = ?1
@@ -411,6 +442,8 @@ pub fn bus_gc_evict_channel(
                     let impetus_str: Option<String> = row.get(9)?;
                     let transport = super::read_transport(row, 11, message_id)?;
                     let attachments = super::read_attachments(row, 12, message_id)?;
+                    let parameters = super::read_parameters(row, 13, message_id)?;
+                    let deferred_until = super::read_deferred_until(row, 14, message_id)?;
                     Ok((
                         message_id,
                         source,
@@ -424,6 +457,8 @@ pub fn bus_gc_evict_channel(
                         impetus_str,
                         transport,
                         attachments,
+                        parameters,
+                        deferred_until,
                     ))
                 },
             )
@@ -442,6 +477,8 @@ pub fn bus_gc_evict_channel(
                     impetus_str,
                     transport,
                     attachments,
+                    parameters,
+                    deferred_until,
                 ) = r.expect("bus_gc_evict_channel: archive SELECT row");
                 let urgency = Urgency::parse(&urgency_str).unwrap_or_else(|| {
                     panic!("bus_gc_evict_channel: invalid urgency: {urgency_str:?}")
@@ -468,11 +505,13 @@ pub fn bus_gc_evict_channel(
                     reply_to,
                     delivery_deadline,
                     deliver_after,
+                    deferred_until,
                     impetus,
                     urgency,
                     envelope_type: channel_envelope_type,
                     transport,
                     attachments,
+                    parameters,
                 }
             })
             .collect();
@@ -682,7 +721,7 @@ pub fn load_channel_retained_from_seq(
     let rows = stmt
         .query_map(
             rusqlite::params![channel_uuid.as_bytes().to_vec(), from_seq, limit],
-            |row| Ok((row.get::<_, i64>(18)?, super::row_to_envelope(row)?)),
+            |row| Ok((row.get::<_, i64>(20)?, super::row_to_envelope(row)?)),
         )
         .expect("query load_channel_retained_from_seq");
     rows.map(|r| r.expect("read load_channel_retained_from_seq row"))
@@ -707,8 +746,8 @@ fn depth_limit(depth: brenn_lib::messaging::config::Depth) -> i64 {
 
 /// The one retained-window query body, shared by every retention-order read.
 ///
-/// Selects the 17 envelope columns `super::row_to_envelope` decodes (0-16) plus
-/// `m.id` (17) and `m.retained_seq` (18), newest-first, for channel `?1`.
+/// Selects the 19 envelope columns `super::row_to_envelope` decodes (0-18) plus
+/// `m.id` (19) and `m.retained_seq` (20), newest-first, for channel `?1`.
 /// `where_tail` adds predicates after the retained-set predicate; `limit_param`
 /// names the bind holding the row cap. One copy so a change to the retained-set
 /// predicate cannot land on some reads and miss others.
@@ -731,8 +770,8 @@ fn read_retained_rows(
         .query_map(params, |row| {
             let envelope = super::row_to_envelope(row)?;
             Ok(RetainedRow {
-                id: row.get(17)?,
-                seq: row.get(18)?,
+                id: row.get(19)?,
+                seq: row.get(20)?,
                 envelope,
             })
         })
@@ -958,7 +997,7 @@ pub fn retained_message_by_uuid(conn: &Connection, uuid: Uuid) -> Option<Retaine
             });
             Ok(RetainedByUuid {
                 channel_uuid,
-                retained_seq: row.get(17)?,
+                retained_seq: row.get(19)?,
                 envelope,
             })
         },
@@ -1255,8 +1294,9 @@ pub fn update_parked_message(
 /// Deserialize a `MessageEnvelope` from a row with columns:
 /// 0:uuid, 1:source, 2:sender, 3:body, 4:urgency, 5:delivery_deadline,
 /// 6:deliver_after, 7:publish_ts_ns, 8:channel_address, 9:reply_to,
-/// 10:envelope_type, 11:impetus, 12:content_type, 13:transport, 14:attachments.
-/// A SELECT that carries further columns puts them after column 14.
+/// 10:envelope_type, 11:impetus, 12:content_type, 13:transport, 14:attachments,
+/// 15:parameters, 16:deferred_until.
+/// A SELECT that carries further columns puts them after column 16.
 pub(super) fn row_to_message_envelope(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<MessageEnvelope> {
@@ -1277,6 +1317,8 @@ pub(super) fn row_to_message_envelope(
     let body = super::read_body(row, 3, 12, message_id)?;
     let transport = super::read_transport(row, 13, message_id)?;
     let attachments = super::read_attachments(row, 14, message_id)?;
+    let parameters = super::read_parameters(row, 15, message_id)?;
+    let deferred_until = super::read_deferred_until(row, 16, message_id)?;
     let urgency = Urgency::parse(&urgency_str)
         .unwrap_or_else(|| panic!("messaging: invalid urgency in row: {urgency_str:?}"));
     let delivery_deadline = delivery_deadline_s.map(|s| {
@@ -1304,11 +1346,13 @@ pub(super) fn row_to_message_envelope(
         reply_to,
         delivery_deadline,
         deliver_after,
+        deferred_until,
         impetus,
         urgency,
         envelope_type,
         transport,
         attachments,
+        parameters,
     })
 }
 
@@ -1330,7 +1374,7 @@ pub fn list_pending_messages_for_sender(
         "SELECT m.uuid, m.source, m.sender, m.body, m.urgency,
                 m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
                 c.address, rc.address, m.envelope_type, m.impetus, m.content_type,
-                m.transport, m.attachments
+                m.transport, m.attachments, m.parameters, m.deferred_until
          FROM messaging_messages m
          JOIN messaging_channels c ON c.uuid = m.channel_uuid
          LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
@@ -1369,7 +1413,7 @@ pub fn load_envelope_by_uuid(conn: &Connection, uuid: Uuid) -> Option<MessageEnv
         "SELECT m.uuid, m.source, m.sender, m.body, m.urgency,
                 m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
                 c.address, rc.address, m.envelope_type, m.impetus, m.content_type,
-                m.transport, m.attachments
+                m.transport, m.attachments, m.parameters, m.deferred_until
          FROM messaging_messages m
          JOIN messaging_channels c ON c.uuid = m.channel_uuid
          LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid

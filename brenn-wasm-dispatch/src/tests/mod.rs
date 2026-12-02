@@ -895,6 +895,8 @@ mod non_text;
 #[cfg(test)]
 mod pacing;
 #[cfg(test)]
+mod port_channel;
+#[cfg(test)]
 mod provider;
 #[cfg(test)]
 mod renotify;

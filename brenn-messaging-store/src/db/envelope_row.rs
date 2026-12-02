@@ -18,7 +18,7 @@ macro_rules! envelope_columns {
         "m.uuid, m.channel_uuid, m.source, m.sender, m.body, m.urgency, \
          m.reply_to_uuid, m.delivery_deadline, m.deliver_after, m.publish_ts_ns, \
          c.address, rc.address, m.envelope_type, m.impetus, m.content_type, m.transport, \
-         m.attachments"
+         m.attachments, m.parameters, m.deferred_until"
     };
 }
 
@@ -31,7 +31,7 @@ macro_rules! envelope_from_joins {
     };
 }
 
-/// Columns 0–16 (m.uuid .. m.attachments) that [`row_to_envelope`] decodes, in
+/// Columns 0–18 (m.uuid .. m.deferred_until) that [`row_to_envelope`] decodes, in
 /// its order; do not reorder or add columns here without updating that
 /// decoder and the byte-identity tests. A read that needs further columns
 /// selects them after these, then [`ENVELOPE_FROM_JOINS`].
@@ -54,7 +54,7 @@ pub const SELECT_ENVELOPE_BASE: &str = concat!(
     " "
 );
 
-/// Decode one SELECT row (columns 0–16) into a [`MessageEnvelope`].
+/// Decode one SELECT row (columns 0–18) into a [`MessageEnvelope`].
 ///
 /// Column layout expected:
 /// - 0: m.uuid (bytes)  1: m.channel_uuid (bytes, unused)  2: m.source  3: m.sender
@@ -63,8 +63,9 @@ pub const SELECT_ENVELOPE_BASE: &str = concat!(
 /// - 10: c.address (channel address string)  11: rc.address (reply_to, nullable)
 /// - 12: m.envelope_type  13: m.impetus (nullable)  14: m.content_type (nullable)
 /// - 15: m.transport (nullable)  16: m.attachments (nullable)
+/// - 17: m.parameters (nullable)  18: m.deferred_until (nullable)
 ///
-/// A SELECT that carries further columns puts them after column 16.
+/// A SELECT that carries further columns puts them after column 18.
 pub fn row_to_envelope(row: &Row) -> rusqlite::Result<MessageEnvelope> {
     let msg_uuid_bytes: Vec<u8> = row.get(0)?;
     // col 1 (channel_uuid bytes) is selected but not used here — address is in col 10.
@@ -85,6 +86,8 @@ pub fn row_to_envelope(row: &Row) -> rusqlite::Result<MessageEnvelope> {
     let body = super::read_body(row, 4, 14, message_id)?;
     let transport = super::read_transport(row, 15, message_id)?;
     let attachments = super::read_attachments(row, 16, message_id)?;
+    let parameters = super::read_parameters(row, 17, message_id)?;
+    let deferred_until = super::read_deferred_until(row, 18, message_id)?;
     let urgency = Urgency::parse(&urgency_str)
         .unwrap_or_else(|| panic!("messaging: invalid urgency {urgency_str:?}"));
     let delivery_deadline = delivery_deadline_s.and_then(|s| parse_rfc3339(&s));
@@ -107,10 +110,12 @@ pub fn row_to_envelope(row: &Row) -> rusqlite::Result<MessageEnvelope> {
         reply_to,
         delivery_deadline,
         deliver_after,
+        deferred_until,
         impetus,
         urgency,
         envelope_type,
         transport,
         attachments,
+        parameters,
     })
 }

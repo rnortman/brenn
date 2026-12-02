@@ -1595,9 +1595,13 @@ fn a_position_on_a_scheme_it_cannot_carry_is_refused() {
             panel_surface("", "        in messages <- \"webhook:alice-inbox\";\n"),
         ),
         (
-            "mqtt on a consumer output",
-            "a consumer binding on the publish plane cannot name `mqtt:`",
-            relay("    out outbound -> \"mqtt:bob_hub\";\n"),
+            "mqtt on a surface output",
+            "surface `alice_desk` can hold no `mqtt_publish` authority, so this binding \
+             cannot name `mqtt:`",
+            panel_surface(
+                "",
+                "        out acks -> \"mqtt:bob_hub:alice/acks\" { qos = 1; lifetime_secs = 60; }\n",
+            ),
         ),
         (
             "a confined channel on an agent subscription",
@@ -1626,6 +1630,233 @@ fn an_io_binding_is_refused_on_the_plane_the_scheme_cannot_carry() {
     assert!(
         refusals.iter().any(|refusal| refusal
             .contains("a consumer binding on the publish plane cannot name `webhook:`")),
+        "{refusals:?}"
+    );
+}
+
+// ── an `out` port bound to MQTT ──────────────────────────────────────────────
+
+/// A processor class with a parameterized `out` port, a parameterless one and
+/// an `io` port, every one optional.
+fn emitter_class(requires: &str) -> String {
+    format!(
+        "{}component Emitter {{\n    {}\n    optional out state(device);\n    \
+         optional out plain;\n    optional io acks;\n}}\n{}",
+        PACKAGED,
+        processor_header(requires),
+        PACKAGED,
+    )
+}
+
+/// A top-level `Emitter` instance granting the capabilities named and holding
+/// the statements and bindings written into it, beside a client and the
+/// channels the cases name.
+fn emitter_with(grants: &str, body: &str) -> String {
+    format!(
+        "{INGRESS}{}{}{}new alice_emitter: Emitter {{\n    \n    grants = [{grants}];\n{body}}}\n",
+        durable("outcomes", "brenn:alice.outcomes"),
+        nondurable("scratch", "ephemeral:alice.scratch"),
+        emitter_class(grants),
+    )
+}
+
+/// One `out state` binding to `target`, with the two required MQTT keys and
+/// whatever else `extra` states.
+fn mqtt_state(target: &str, extra: &str) -> String {
+    format!("    out state -> \"{target}\" {{ qos = 1; lifetime_secs = 60;{extra} }}\n")
+}
+
+#[test]
+fn an_mqtt_output_derives_no_entry_and_needs_no_mqtt_grant() {
+    let config = derived(&emitter_with(
+        "ports",
+        &mqtt_state("mqtt:bob_hub:devices/{device}/state", ""),
+    ));
+    let acl = &config.consumers[0].acl;
+    assert!(acl.mqtt_publish.is_empty(), "{:?}", acl.mqtt_publish);
+    assert!(acl.brenn_publish.is_empty());
+}
+
+#[test]
+fn an_explicit_publish_list_need_not_cover_an_mqtt_output() {
+    let config = derived(&emitter_with(
+        "ports",
+        &format!(
+            "    acl publish [prefix \"brenn:alice.elsewhere.\"];\n{}",
+            mqtt_state("mqtt:bob_hub:devices/{device}/state", ""),
+        ),
+    ));
+    let acl = &config.consumers[0].acl;
+    assert_eq!(patterns(&acl.brenn_publish), ["alice.elsewhere."]);
+    assert!(acl.mqtt_publish.is_empty());
+}
+
+#[test]
+fn an_mqtt_output_is_a_send_the_ports_rule_counts() {
+    let refusals = derive_refusals(&emitter_with(
+        "",
+        &mqtt_state("mqtt:bob_hub:devices/{device}/state", ""),
+    ));
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.contains("sends and grants no `ports`")),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn an_outcome_destination_derives_an_exact_publish_entry() {
+    for outcomes in ["outcomes", "\"brenn:alice.outcomes\""] {
+        let source = emitter_with(
+            "ports",
+            &mqtt_state(
+                "mqtt:bob_hub:devices/{device}/state",
+                &format!(" outcomes = {outcomes};"),
+            ),
+        );
+        // A literal naming a channel declared in the same document is refused
+        // for its handle, as a binding target's is.
+        if outcomes.starts_with('"') {
+            let refusals = derive_refusals(&source);
+            assert!(
+                refusals.iter().any(|refusal| refusal
+                    .contains("`brenn:alice.outcomes` is the address channel `outcomes` declares")),
+                "{refusals:?}"
+            );
+            continue;
+        }
+        let config = derived(&source);
+        assert_eq!(
+            patterns(&config.consumers[0].acl.brenn_publish),
+            ["alice.outcomes"]
+        );
+    }
+}
+
+#[test]
+fn an_outcome_destination_an_explicit_list_does_not_cover_is_refused() {
+    let source = emitter_with(
+        "ports",
+        &format!(
+            "    acl publish [prefix \"brenn:alice.elsewhere.\"];\n{}",
+            mqtt_state(
+                "mqtt:bob_hub:devices/{device}/state",
+                " outcomes = outcomes;"
+            ),
+        ),
+    );
+    let errors = derive_errors(&source);
+    let refusal = errors
+        .iter()
+        .find(|error| error.message.contains("this outcome destination reaches"))
+        .unwrap_or_else(|| panic!("{:?}", messages(&errors)));
+    assert!(
+        refusal.message.contains("`brenn:alice.outcomes`"),
+        "{}",
+        refusal.message
+    );
+    assert_eq!(
+        refusal.line_col(),
+        at(&source, "outcomes;"),
+        "the refusal cites the `outcomes` reference"
+    );
+}
+
+#[test]
+fn an_outcome_destination_that_is_not_a_brenn_channel_is_refused() {
+    let refusals = derive_refusals(&emitter_with(
+        "ports",
+        &mqtt_state(
+            "mqtt:bob_hub:devices/{device}/state",
+            " outcomes = scratch;",
+        ),
+    ));
+    assert!(
+        refusals.iter().any(|refusal| refusal.contains(
+            "names `ephemeral:alice.scratch`: outcomes are published to a declared \
+                       `brenn:` channel"
+        )),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn each_fault_of_an_mqtt_output_is_refused() {
+    for (what, target, needle) in [
+        (
+            "an undeclared client",
+            "mqtt:charlie_hub:devices/{device}/state",
+            "no `mqtt_client` is named `charlie_hub`",
+        ),
+        ("no topic", "mqtt:bob_hub", "`mqtt:bob_hub` names no topic"),
+        (
+            "an empty topic",
+            "mqtt:bob_hub:",
+            "`mqtt:bob_hub:` names no topic",
+        ),
+        (
+            "a single-level wildcard",
+            "mqtt:bob_hub:devices/+/state",
+            "contains `+` or `#`",
+        ),
+        (
+            "a multi-level wildcard",
+            "mqtt:bob_hub:devices/#",
+            "contains `+` or `#`",
+        ),
+        (
+            "a brace inside a level",
+            "mqtt:bob_hub:devices/x{device}/state",
+            "the level `x{device}` holds a brace",
+        ),
+        (
+            "an undeclared placeholder",
+            "mqtt:bob_hub:devices/{room}/state",
+            "uses `{room}`, which is no parameter the port declares: it declares `device`",
+        ),
+    ] {
+        let refusals = derive_refusals(&emitter_with("ports", &mqtt_state(target, "")));
+        assert!(
+            refusals.iter().any(|refusal| refusal.contains(needle)),
+            "{what}: {refusals:?}"
+        );
+    }
+}
+
+#[test]
+fn a_placeholder_on_a_parameterless_port_is_refused() {
+    let refusals = derive_refusals(&emitter_with(
+        "ports",
+        "    out plain -> \"mqtt:bob_hub:devices/{device}\" { qos = 0; lifetime_secs = forever; }\n",
+    ));
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.contains("it declares no parameters")),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn a_template_need_not_use_every_declared_parameter() {
+    derived(&emitter_with(
+        "ports",
+        &mqtt_state("mqtt:bob_hub:devices/all", ""),
+    ));
+}
+
+#[test]
+fn an_io_port_bound_to_mqtt_is_refused_with_its_own_message() {
+    let refusals = derive_refusals(&emitter_with(
+        "ports",
+        "    io acks <-> \"mqtt:bob_hub:alice/acks\";\n",
+    ));
+    assert!(
+        refusals.iter().any(|refusal| refusal.contains(
+            "binds an `io` port to `mqtt:bob_hub:alice/acks`: an `io` port is one channel read \
+             and written"
+        )),
         "{refusals:?}"
     );
 }

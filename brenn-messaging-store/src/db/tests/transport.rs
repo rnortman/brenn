@@ -70,20 +70,23 @@ fn insert(
     let tx = conn.unchecked_transaction().unwrap();
     let inserted = insert_message_in_tx(
         &tx,
-        None,
         channel_uuid,
-        "src",
-        "alice",
-        body,
-        Urgency::Low,
-        scheme,
-        None,
-        None,
-        deliver_after,
-        None,
-        transport,
-        &crate::blob::HeldAttachments::none(),
-        utc_to_ns(Utc::now()),
+        &MessageRow {
+            message_id: None,
+            source: "src",
+            sender: "alice",
+            body,
+            urgency: Urgency::Low,
+            envelope_type: scheme,
+            reply_to_uuid: None,
+            delivery_deadline: None,
+            deliver_after,
+            impetus: None,
+            transport,
+            attachments: &crate::blob::HeldAttachments::none(),
+            parameters: &Default::default(),
+            publish_ts_ns: utc_to_ns(Utc::now()),
+        },
     );
     tx.commit().unwrap();
     inserted

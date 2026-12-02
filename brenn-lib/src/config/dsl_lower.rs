@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -37,8 +38,8 @@ use brenn_dsl::derived::{
 use brenn_dsl::diag::{Diagnostic, duplicate_statement, or_list};
 use brenn_dsl::model::{
     AgentAttrs, Attr, ChannelAttrs, DocComment, InTail, IntOrWord, IoTail, McpServerAttrs,
-    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SubscribeTail, SurfaceAttrs,
-    WebhookAttrs, Word, section_key,
+    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SecsOrForever, SubscribeTail,
+    SurfaceAttrs, WebhookAttrs, Word, section_key,
 };
 use brenn_dsl::resolve::SURFACE_CHROME_KEY;
 use brenn_dsl::resolved::{
@@ -65,6 +66,7 @@ use crate::mqtt::config::{
     default_outbound_payload_cap, default_stop_wait, default_subscription_qos,
     default_tls_version_min,
 };
+use crate::mqtt::outbound::MqttLifetime;
 use crate::pwa_push::config::{
     PwaPushGlobalConfig, default_endpoint_host_allowlist, default_endpoint_host_allowlist_enforce,
 };
@@ -378,7 +380,7 @@ fn rval_to_toml(value: &RVal, key: &str) -> Result<toml::Value, Diagnostic> {
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         RValue::Table(entries) => toml::Value::Table(toml_table(entries, key)?),
-        RValue::Matcher(_) => return Err(mismatch(value, key, "a value")),
+        RValue::Matcher(_) | RValue::Chan(_) => return Err(mismatch(value, key, "a value")),
     })
 }
 
@@ -3114,11 +3116,122 @@ fn in_tail(tail: &InTail<RVal>, errors: &mut Vec<Diagnostic>) -> LoweredIn {
 }
 
 /// The lowered values of an `out` binding tail.
+///
+/// The four MQTT keys are the caller's to read or refuse, by the address the
+/// binding names: [`mqtt_out_tail`] lowers them, and [`refuse_mqtt_out_keys`]
+/// refuses them where the target is not `mqtt:`.
 struct LoweredOut {
     urgency: Option<Urgency>,
     publish_per_activation: Option<f64>,
     publish_capacity: Option<f64>,
     non_text: bool,
+}
+
+/// The `out` tail keys that only an `out` binding to `mqtt:` reads.
+const MQTT_OUT_KEYS: [&str; 4] = ["qos", "retain", "lifetime_secs", "outcomes"];
+
+/// The `out` tail keys a binding to anything but `mqtt:` reads, for the
+/// refusal that says one of [`MQTT_OUT_KEYS`] is not one of them.
+static CHANNEL_OUT_KEYS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| keys_without(OutTail::<()>::KEYS, &MQTT_OUT_KEYS));
+
+/// Each of the four MQTT keys the tail states, refused at its own token.
+fn refuse_mqtt_out_keys(tail: &OutTail<RVal>, what: &str, errors: &mut Vec<Diagnostic>) {
+    let spans = [
+        tail.qos.as_ref().map(|attr| attr.value.span().clone()),
+        tail.retain.as_ref().map(|attr| attr.value.span().clone()),
+        tail.lifetime_secs
+            .as_ref()
+            .map(|attr| attr.value.span().clone()),
+        tail.outcomes.as_ref().map(|attr| attr.value.span().clone()),
+    ];
+    for (key, span) in MQTT_OUT_KEYS.iter().zip(spans) {
+        if let Some(span) = span {
+            refuse_key(&span, key, what, &CHANNEL_OUT_KEYS, errors);
+        }
+    }
+}
+
+/// The lowered MQTT keys of an `out` binding to `mqtt:`.
+struct LoweredMqttOut {
+    qos: Option<u8>,
+    retain: Option<bool>,
+    lifetime_secs: Option<MqttLifetime>,
+    outcomes: Option<String>,
+}
+
+/// The four MQTT keys of an `out` binding whose target is `mqtt:`. `qos` and
+/// `lifetime_secs` are required: the binding states every option a broker is
+/// handed a message with, and a lifetime has no default.
+fn mqtt_out_tail(
+    resolved: &DslResolved,
+    tail: &OutTail<RVal>,
+    port: &Spanned<String>,
+    what: &str,
+    errors: &mut Vec<Diagnostic>,
+) -> LoweredMqttOut {
+    let qos = opt_int::<u8>(tail.qos.as_ref(), "qos", errors);
+    if let (Some(qos), Some(attr)) = (qos, &tail.qos)
+        && qos > 2
+    {
+        errors.push(Diagnostic::at(
+            format!("`qos`: {qos} is not an MQTT QoS; expected 0, 1 or 2"),
+            attr.value.span().clone(),
+        ));
+    }
+    let lifetime_secs = tail
+        .lifetime_secs
+        .as_ref()
+        .and_then(|attr| keep(lifetime(&attr.value), errors));
+    for (key, missing) in [
+        ("qos", tail.qos.is_none()),
+        ("lifetime_secs", tail.lifetime_secs.is_none()),
+    ] {
+        if missing {
+            errors.push(Diagnostic::at(
+                format!(
+                    "{what} is bound to MQTT and states no `{key}`: an `out` port bound to \
+                     `mqtt:` states its `qos` and its `lifetime_secs`, a count of seconds or \
+                     `forever`"
+                ),
+                port.span().clone(),
+            ));
+        }
+    }
+    let outcomes = tail.outcomes.as_ref().map(|attr| {
+        let RValue::Chan(chan) = attr.value.value() else {
+            unreachable!("a resolved `outcomes` is a channel");
+        };
+        chan_address(resolved, chan)
+    });
+    LoweredMqttOut {
+        qos,
+        retain: opt_bool(tail.retain.as_ref(), "retain", errors),
+        lifetime_secs,
+        outcomes,
+    }
+}
+
+/// A lifetime: a positive count of seconds, or `forever`.
+fn lifetime(value: &SecsOrForever) -> Result<MqttLifetime, Diagnostic> {
+    match value {
+        SecsOrForever::Forever(_) => Ok(MqttLifetime::Forever),
+        SecsOrForever::Secs(count) => u32::try_from(*count.value())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(MqttLifetime::Seconds)
+            .ok_or_else(|| {
+                Diagnostic::at(
+                    format!(
+                        "`lifetime_secs`: {} is not a lifetime; expected a positive count of \
+                         seconds up to {} or `forever`",
+                        count.value(),
+                        u32::MAX
+                    ),
+                    count.span().clone(),
+                )
+            }),
+    }
 }
 
 fn out_tail(tail: &OutTail<RVal>, errors: &mut Vec<Diagnostic>) -> LoweredOut {
@@ -3127,6 +3240,10 @@ fn out_tail(tail: &OutTail<RVal>, errors: &mut Vec<Diagnostic>) -> LoweredOut {
         publish_per_activation,
         publish_capacity,
         non_text,
+        qos: _,
+        retain: _,
+        lifetime_secs: _,
+        outcomes: _,
     } = tail;
     LoweredOut {
         urgency: opt_token(urgency.as_ref(), "urgency", errors),
@@ -3315,6 +3432,7 @@ fn consumer(
         // to. Neither do doctypes or optionality — nothing at runtime reads
         // them, and the configuration carries no fact without a reader.
         declared_out_ports: instance.class.outbound_ports(),
+        port_parameters: instance.class.port_parameters(),
         sync_ports: instance.class.sync_ports(),
         call_ports: instance.class.call_ports(),
         calls: instance
@@ -3450,8 +3568,23 @@ fn wasm_bindings(
                     non_text: tail.non_text,
                 });
             }
-            RTail::Out(tail) => {
-                let tail = out_tail(tail, errors);
+            RTail::Out(written) => {
+                let tail = out_tail(written, errors);
+                let what = format!("the `{port}` port of {owner}");
+                let mqtt = if channel
+                    .as_deref()
+                    .is_some_and(crate::mqtt::address::is_mqtt_address)
+                {
+                    mqtt_out_tail(resolved, written, &binding.port, &what, errors)
+                } else {
+                    refuse_mqtt_out_keys(written, &what, errors);
+                    LoweredMqttOut {
+                        qos: None,
+                        retain: None,
+                        lifetime_secs: None,
+                        outcomes: None,
+                    }
+                };
                 link_endpoint(
                     endpoints,
                     binding.chan.as_ref(),
@@ -3470,6 +3603,10 @@ fn wasm_bindings(
                     publish_per_activation: tail.publish_per_activation,
                     publish_capacity: tail.publish_capacity,
                     non_text: tail.non_text,
+                    qos: mqtt.qos,
+                    retain: mqtt.retain,
+                    lifetime_secs: mqtt.lifetime_secs,
+                    outcomes: mqtt.outcomes,
                 });
             }
             RTail::Io(tail) => {
@@ -3504,6 +3641,10 @@ fn wasm_bindings(
                             publish_per_activation: tail.publish_per_activation,
                             publish_capacity: tail.publish_capacity,
                             non_text: tail.non_text,
+                            qos: None,
+                            retain: None,
+                            lifetime_secs: None,
+                            outcomes: None,
                         });
                     }
                     IoShape::Port(channel) => {
@@ -3919,6 +4060,7 @@ fn surface_bindings(
                 });
             }
             RTail::Out(tail) => {
+                refuse_mqtt_out_keys(tail, &what, errors);
                 let lowered = out_tail(tail, errors);
                 let non_text = surface_non_text(
                     tail.non_text.as_ref(),

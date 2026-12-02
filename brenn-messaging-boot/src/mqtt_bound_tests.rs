@@ -1,0 +1,522 @@
+//! The bound-output records boot builds for `out` ports bound to an MQTT
+//! topic, the port channels the plan mints for them, and how a consumer's
+//! output resolves to one.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use brenn_envelope::grants::AppCapability;
+use brenn_lib::access::acl::ChannelMatcher;
+use brenn_lib::config::BrennConfig;
+use brenn_lib::messaging::config::{
+    Depth, NoiseLevel, WasmConsumerConfigRaw, WasmConsumerOutputRaw,
+};
+use brenn_lib::messaging::{ComponentGrant, SubscriberEntryKind, egress_channel_uuid};
+use brenn_lib::mqtt::config::{MqttClientIdentity, resolve_client_identities};
+use brenn_lib::mqtt::outbound::MqttLifetime;
+use brenn_messaging::mqtt_outbound::{MQTT_OUTBOUND_COMPONENT, mqtt_port_channel_entry};
+use indexmap::IndexMap;
+
+use super::{assert_outcomes_channels_exist, mqtt_bound_outputs};
+use crate::test_fixtures::{
+    brenn_entry, dir_of, durable_channel, minimal_mqtt_client, out_raw, resolve, sub_raw,
+};
+use crate::{PlanInputs, plan_messaging};
+
+const PORT_CHANNEL: &str = "brenn:egress/mqtt/home/port/sensor/state";
+
+fn clients(slugs: &[&str]) -> IndexMap<String, MqttClientIdentity> {
+    let raw: Vec<_> = slugs.iter().map(|slug| minimal_mqtt_client(slug)).collect();
+    resolve_client_identities(&raw)
+}
+
+/// An `out state(device)` port bound to `channel` with `qos = 1` and a one-hour
+/// lifetime, on a consumer subscribed to `brenn:in`.
+fn bound_out(channel: &str) -> WasmConsumerOutputRaw {
+    WasmConsumerOutputRaw {
+        qos: Some(1),
+        lifetime_secs: Some(MqttLifetime::Seconds(NonZeroU32::new(3600).unwrap())),
+        ..out_raw("state", channel)
+    }
+}
+
+fn sensor(out: WasmConsumerOutputRaw) -> WasmConsumerConfigRaw {
+    let mut consumer = WasmConsumerConfigRaw::minimal("sensor", "processor-demo", &["brenn:in"]);
+    consumer.grants = vec![ComponentGrant::Ports];
+    consumer.declared_out_ports = vec![out.port.clone()];
+    consumer.port_parameters =
+        BTreeMap::from([(out.port.clone(), BTreeSet::from(["device".to_string()]))]);
+    consumer.outputs = vec![out];
+    consumer
+}
+
+/// Resolve `consumers` as the plan does, with the records of their bindings
+/// to the `home` client.
+fn resolve_bound(
+    consumers: &[WasmConsumerConfigRaw],
+    dir: &brenn_lib::messaging::MessagingDirectory,
+) -> Vec<crate::ResolvedWasmConsumer> {
+    let records = mqtt_bound_outputs(consumers, &clients(&["home"]), 64 * 1024);
+    crate::resolve_wasm_consumers(
+        consumers,
+        dir,
+        "64MiB",
+        &IndexMap::new(),
+        &records,
+        &crate::auto::AutoWiring::default(),
+    )
+}
+
+fn records_of(out: WasmConsumerOutputRaw) -> Vec<brenn_messaging::mqtt_outbound::MqttBoundOutput> {
+    mqtt_bound_outputs(&[sensor(out)], &clients(&["home"]), 64 * 1024)
+}
+
+#[test]
+fn a_bound_output_records_what_its_binding_states() {
+    let [record] = records_of(WasmConsumerOutputRaw {
+        outcomes: Some("brenn:outcomes".to_string()),
+        ..bound_out("mqtt:home:devices/{device}/state")
+    })
+    .try_into()
+    .unwrap();
+    assert_eq!(record.client, "home");
+    assert_eq!(record.consumer, "sensor");
+    assert_eq!(record.port, "state");
+    assert_eq!(record.address, PORT_CHANNEL);
+    assert_eq!(record.template.placeholders(), BTreeSet::from(["device"]),);
+    assert_eq!(
+        record.template.render(&BTreeMap::from([(
+            "device".to_string(),
+            "lamp".to_string()
+        )])),
+        Ok("devices/lamp/state".to_string())
+    );
+    assert_eq!(record.qos, 1);
+    assert!(!record.retain, "retain is false when the binding omits it");
+    assert_eq!(
+        record.lifetime,
+        MqttLifetime::Seconds(NonZeroU32::new(3600).unwrap())
+    );
+    assert_eq!(record.outcomes.as_deref(), Some("brenn:outcomes"));
+}
+
+#[test]
+fn an_output_bound_to_a_channel_has_no_record() {
+    let consumer = WasmConsumerConfigRaw {
+        outputs: vec![out_raw("state", "brenn:state")],
+        ..sensor(bound_out("mqtt:home:t"))
+    };
+    assert!(mqtt_bound_outputs(&[consumer], &clients(&["home"]), 64 * 1024).is_empty());
+}
+
+#[test]
+fn an_mqtt_key_on_a_channel_output_panics() {
+    let channel = || out_raw("state", "brenn:state");
+    let cases = [
+        (
+            "qos",
+            WasmConsumerOutputRaw {
+                qos: Some(0),
+                ..channel()
+            },
+        ),
+        (
+            "retain",
+            WasmConsumerOutputRaw {
+                retain: Some(true),
+                ..channel()
+            },
+        ),
+        (
+            "lifetime_secs",
+            WasmConsumerOutputRaw {
+                lifetime_secs: Some(MqttLifetime::Forever),
+                ..channel()
+            },
+        ),
+        (
+            "outcomes",
+            WasmConsumerOutputRaw {
+                outcomes: Some("brenn:x".to_string()),
+                ..channel()
+            },
+        ),
+    ];
+    for (key, out) in cases {
+        let refused = std::panic::catch_unwind(|| records_of(out)).expect_err(key);
+        let message = refused.downcast::<String>().expect("a formatted panic");
+        assert!(
+            message.contains(&format!("states `{key}`, but its channel")),
+            "{key}: {message}"
+        );
+    }
+}
+
+/// Every refusal of what a binding states, by the words of its panic.
+#[test]
+fn a_binding_boot_cannot_honour_panics() {
+    // Within the address's own length limit as written; over the topic limit
+    // once the placeholder takes its longest value.
+    let long = "x".repeat(brenn_envelope::topic_template::MAX_TOPIC_BYTES - 10);
+    let cases: Vec<(WasmConsumerOutputRaw, &str)> = vec![
+        (bound_out("mqtt:ghost:t"), "no [[mqtt_client]] \"ghost\""),
+        (bound_out("mqtt:home:a/+/b"), "contains `+` or `#`"),
+        (
+            bound_out("mqtt:home:a/x{device}"),
+            "a brace that is not a whole",
+        ),
+        (
+            bound_out("mqtt:home:a/{room}"),
+            "uses `{room}`, which is no parameter",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                qos: None,
+                ..bound_out("mqtt:home:t")
+            },
+            "states no `qos`",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                qos: Some(3),
+                ..bound_out("mqtt:home:t")
+            },
+            "MQTT QoS is 0, 1 or 2",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                lifetime_secs: None,
+                ..bound_out("mqtt:home:t")
+            },
+            "states no `lifetime_secs`",
+        ),
+        (
+            bound_out(&format!("mqtt:home:{long}/{{device}}")),
+            "over MQTT's 65535",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                outcomes: Some("ephemeral:outcomes".to_string()),
+                ..bound_out("mqtt:home:t")
+            },
+            "delivery statuses are published to a brenn: channel",
+        ),
+    ];
+    for (out, expected) in cases {
+        let channel = out.channel.clone();
+        let refused = std::panic::catch_unwind(|| records_of(out)).expect_err(expected);
+        let message = refused.downcast::<String>().expect("a formatted panic");
+        assert!(message.contains(expected), "{channel:?}: {message}");
+    }
+}
+
+/// A status names the topic, so a template a status about could not fit the
+/// body cap is refused, sized by the widest value a placeholder can take.
+#[test]
+fn a_status_over_the_body_cap_panics_and_one_within_it_does_not() {
+    let out = || WasmConsumerOutputRaw {
+        outcomes: Some("brenn:outcomes".to_string()),
+        ..bound_out("mqtt:home:devices/{device}/state")
+    };
+    let widest = brenn_envelope::delivery::max_encoded_len(
+        "home",
+        &format!("devices/{}/state", "\\".repeat(128)),
+    );
+    let consumers = [sensor(out())];
+    mqtt_bound_outputs(&consumers, &clients(&["home"]), widest);
+    let refused = std::panic::catch_unwind(|| {
+        mqtt_bound_outputs(&consumers, &clients(&["home"]), widest - 1)
+    })
+    .expect_err("one byte under the widest status");
+    let message = refused.downcast::<String>().expect("a formatted panic");
+    assert!(
+        message.contains("a delivery status about this binding's topics"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_undeclared_outcomes_channel_panics_and_a_declared_one_passes() {
+    let records = records_of(WasmConsumerOutputRaw {
+        outcomes: Some("brenn:outcomes".to_string()),
+        ..bound_out("mqtt:home:t")
+    });
+    assert_outcomes_channels_exist(&records, &dir_of(vec![brenn_entry("brenn:outcomes")]));
+    let refused = std::panic::catch_unwind(|| {
+        assert_outcomes_channels_exist(&records, &dir_of(vec![brenn_entry("brenn:other")]))
+    })
+    .expect_err("no such channel");
+    let message = refused.downcast::<String>().expect("a formatted panic");
+    assert!(
+        message.contains("which is not a declared channel"),
+        "{message}"
+    );
+}
+
+/// The output resolves to its port channel and is served the binding's own
+/// `non_text`, though the channel carries any body. Binding the port is its
+/// authorization: boot injects the exact matcher and the publish capability,
+/// and asks no authored ACL and no `mqtt` grant.
+#[test]
+fn a_bound_output_resolves_to_its_port_channel_with_an_injected_grant() {
+    let entry = mqtt_port_channel_entry(
+        "home",
+        "sensor",
+        "state",
+        &Default::default(),
+        &Default::default(),
+    );
+    assert!(entry.resolved_channel.non_text);
+    let dir = dir_of(vec![brenn_entry("brenn:in"), entry]);
+    let resolved = resolve_bound(
+        &[sensor(bound_out("mqtt:home:devices/{device}/state"))],
+        &dir,
+    );
+    let [consumer] = resolved.as_slice() else {
+        panic!("one consumer");
+    };
+    let [output] = consumer.outputs.as_slice() else {
+        panic!("one output");
+    };
+    assert_eq!(output.channel_address, PORT_CHANNEL);
+    assert_eq!(output.channel_uuid, egress_channel_uuid(PORT_CHANNEL));
+    assert!(!output.non_text, "the binding stated no non_text");
+    assert_eq!(
+        consumer.policy.acls.brenn_publish,
+        vec![ChannelMatcher::Exact(
+            "egress/mqtt/home/port/sensor/state".to_string()
+        )]
+    );
+    assert!(consumer.policy.grants.has(AppCapability::MessagingPublish));
+    assert!(!consumer.policy.grants.has(AppCapability::MqttPublish));
+    assert!(
+        consumer
+            .policy
+            .allows_brenn_publish("egress/mqtt/home/port/sensor/state")
+    );
+
+    let stated = WasmConsumerOutputRaw {
+        non_text: true,
+        ..bound_out("mqtt:home:devices/{device}/state")
+    };
+    let resolved = resolve_bound(&[sensor(stated)], &dir);
+    assert!(resolved[0].outputs[0].non_text);
+}
+
+/// Two consumers with a bound port of the same name each resolve to their
+/// own port channel, with a grant on that channel alone.
+#[test]
+fn two_consumers_with_a_port_of_one_name_resolve_to_their_own_port_channels() {
+    let lamp_channel = "brenn:egress/mqtt/home/port/lamp/state";
+    let entry = |consumer| {
+        mqtt_port_channel_entry(
+            "home",
+            consumer,
+            "state",
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    let dir = dir_of(vec![
+        brenn_entry("brenn:in"),
+        entry("sensor"),
+        entry("lamp"),
+    ]);
+    let lamp = WasmConsumerConfigRaw {
+        slug: "lamp".to_string(),
+        ..sensor(bound_out("mqtt:home:lamps/{device}/state"))
+    };
+    let resolved = resolve_bound(
+        &[sensor(bound_out("mqtt:home:devices/{device}/state")), lamp],
+        &dir,
+    );
+    for (slug, address) in [("sensor", PORT_CHANNEL), ("lamp", lamp_channel)] {
+        let consumer = resolved
+            .iter()
+            .find(|consumer| consumer.slug == slug)
+            .unwrap_or_else(|| panic!("{slug} resolved"));
+        let [output] = consumer.outputs.as_slice() else {
+            panic!("one output");
+        };
+        assert_eq!(output.channel_address, address, "{slug}");
+        let bare = address.strip_prefix("brenn:").unwrap();
+        assert_eq!(
+            consumer.policy.acls.brenn_publish,
+            vec![ChannelMatcher::Exact(bare.to_string())],
+            "{slug}"
+        );
+    }
+}
+
+/// An `mqtt:` output the plan holds no record of is a host bug.
+#[test]
+#[should_panic(expected = "the plan holds no record of the binding")]
+fn a_bound_output_with_no_record_panics() {
+    let dir = dir_of(vec![
+        brenn_entry("brenn:in"),
+        mqtt_port_channel_entry(
+            "home",
+            "sensor",
+            "state",
+            &Default::default(),
+            &Default::default(),
+        ),
+    ]);
+    crate::resolve_wasm_consumers(
+        &[sensor(bound_out("mqtt:home:devices/{device}/state"))],
+        &dir,
+        "64MiB",
+        &IndexMap::new(),
+        &[],
+        &crate::auto::AutoWiring::default(),
+    );
+}
+
+/// The port channel is the binding's to create; an output written straight
+/// at its address is in the egress namespace and refused as any is.
+#[test]
+#[should_panic(expected = "which is in the egress namespace")]
+fn an_output_written_at_a_port_channel_address_panics() {
+    let entry = mqtt_port_channel_entry(
+        "home",
+        "sensor",
+        "state",
+        &Default::default(),
+        &Default::default(),
+    );
+    let dir = dir_of(vec![brenn_entry("brenn:in"), entry]);
+    resolve(&[sensor(out_raw("state", PORT_CHANNEL))], &dir);
+}
+
+/// An io port is one channel in both directions, and a topic published to is
+/// not the filter subscribed from.
+#[test]
+#[should_panic(expected = "in both directions")]
+fn an_input_and_output_of_one_name_on_mqtt_panic() {
+    let entry = mqtt_port_channel_entry(
+        "home",
+        "sensor",
+        "state",
+        &Default::default(),
+        &Default::default(),
+    );
+    let dir = dir_of(vec![
+        brenn_entry("brenn:in"),
+        brenn_entry("brenn:in2"),
+        entry,
+    ]);
+    let mut consumer = sensor(bound_out("mqtt:home:t"));
+    consumer.subscriptions.push(sub_raw("brenn:in2", "state"));
+    resolve_bound(&[consumer], &dir);
+}
+
+fn plan_of(config: &BrennConfig) -> crate::MessagingPlan {
+    let clients = resolve_client_identities(&config.mqtt_clients);
+    plan_messaging(&PlanInputs {
+        config,
+        apps: None,
+        mqtt_clients: &clients,
+        tool_registry: None,
+        replay_store_paths: &[],
+        device_location_users: &[],
+    })
+    .expect("a channel-declaring document configures messaging")
+}
+
+fn document(out: WasmConsumerOutputRaw) -> BrennConfig {
+    let mut config = BrennConfig::default();
+    config
+        .channels
+        .push(durable_channel("brenn:surface.index", Depth::Unbounded));
+    config
+        .channels
+        .push(durable_channel("brenn:in", Depth::Bounded(4)));
+    config.mqtt_clients = vec![minimal_mqtt_client("home")];
+    let mut consumer = sensor(out);
+    consumer.subscribe_acl = vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
+        "in".to_string(),
+    )];
+    config.wasm_consumers = vec![consumer];
+    config
+}
+
+/// The plan mints the port channel in the egress family, puts the egress
+/// reader on it after the client channel, resolves the output to it, and
+/// carries the record.
+#[test]
+fn a_plan_mints_the_port_channel_with_the_reader_subscribed() {
+    let plan = plan_of(&document(bound_out("mqtt:home:devices/{device}/state")));
+
+    let entry = plan
+        .directory
+        .resolve(PORT_CHANNEL)
+        .expect("the port channel is minted");
+    assert_eq!(entry.uuid, egress_channel_uuid(PORT_CHANNEL));
+    assert!(entry.capabilities().durable);
+    assert!(entry.resolved_channel.non_text);
+    assert_eq!(entry.resolved_channel.retain_depth, Depth::Bounded(256));
+    let participant = SubscriberEntryKind::System(MQTT_OUTBOUND_COMPONENT.to_string());
+    let [subscriber] = entry.subscribers.as_slice() else {
+        panic!("exactly one subscriber, the egress reader");
+    };
+    assert_eq!(subscriber.kind, participant);
+    assert_eq!(subscriber.noise, NoiseLevel::Alarm);
+
+    let spec = plan
+        .system_participants
+        .iter()
+        .find(|spec| spec.component == MQTT_OUTBOUND_COMPONENT)
+        .expect("the reader is declared");
+    assert_eq!(spec.subscriptions, ["brenn:egress/mqtt/home", PORT_CHANNEL]);
+
+    let [record] = plan.mqtt_bound_outputs.as_slice() else {
+        panic!("one record");
+    };
+    assert_eq!(record.address, PORT_CHANNEL);
+    assert_eq!(
+        plan.wasm_consumers[0].outputs[0].channel_address,
+        PORT_CHANNEL
+    );
+}
+
+/// An operator tunes a port channel as it tunes a client channel, by an exact
+/// block on its address; a block naming a port channel no binding creates is
+/// refused as any unminted egress name is.
+#[test]
+fn an_exact_tuning_block_sizes_a_port_channel_and_one_naming_none_panics() {
+    let tuning = |address: &str| brenn_lib::messaging::config::ChannelConfigRaw {
+        push_depth: Some(Depth::Bounded(4)),
+        retain_depth: Some(Depth::Bounded(32)),
+        standing_retain_depth: Some(Depth::Bounded(32)),
+        ..brenn_lib::messaging::config::ChannelConfigRaw::minimal(address)
+    };
+
+    let mut config = document(bound_out("mqtt:home:devices/{device}/state"));
+    config.channels.push(tuning(PORT_CHANNEL));
+    let plan = plan_of(&config);
+    let entry = plan.directory.resolve(PORT_CHANNEL).unwrap();
+    assert_eq!(entry.resolved_channel.retain_depth, Depth::Bounded(32));
+
+    let mut config = document(bound_out("mqtt:home:devices/{device}/state"));
+    config
+        .channels
+        .push(tuning("brenn:egress/mqtt/home/port/sensor/other"));
+    let Err(refused) = std::panic::catch_unwind(|| plan_of(&config)) else {
+        panic!("no such binding");
+    };
+    let message = refused.downcast::<String>().expect("a formatted panic");
+    assert!(
+        message.contains("tunes a channel this config never mints"),
+        "{message}"
+    );
+}
+
+/// The plan checks `outcomes` against the channels the document declares.
+#[test]
+#[should_panic(expected = "which is not a declared channel")]
+fn a_plan_with_an_undeclared_outcomes_channel_panics() {
+    plan_of(&document(WasmConsumerOutputRaw {
+        outcomes: Some("brenn:outcomes".to_string()),
+        ..bound_out("mqtt:home:t")
+    }));
+}

@@ -13,7 +13,7 @@ package brenn:processor@0.3.0;
 /// Served by the backend host in full. A surface host serves `limits`,
 /// `open`, the `blob` resource, `create`, the `writer` resource and
 /// `publish`, and refuses a component that imports `open-request`,
-/// `call-async`, `call-async-for` or `complete`.
+/// `call-async`, `call-async-for`, `complete` or `publish-parameterized`.
 ///
 /// STABLE. No type or function of `blobs@0.3.0` is changed or removed, no
 /// case is added to a variant or an enum and no field to a record, and each
@@ -340,6 +340,72 @@ interface blobs {
     publish: func(port: string, body: body,
         attachments: list<tuple<string, borrow<blob>>>,
         options: publish-options) -> result<_, publish-error>;
+
+    record parameterized-publish-options {
+        /// `none` is the port's configured default.
+        urgency: option<urgency>,
+        /// As `publish-options.deliver-after`.
+        deliver-after: option<u64>,
+        /// One value for each parameter the port's declaration names, as
+        /// `(name, value)`.
+        parameters: list<tuple<string, string>>,
+    }
+
+    variant parameterized-publish-error {
+        /// A refusal `publish` gives, with its meaning.
+        plain(publish-error),
+        /// A parameter value outside the grammar. The string is a host
+        /// diagnostic naming the parameter and the fault.
+        invalid-parameter(string),
+    }
+
+    /// `publish`, on a port whose declaration names parameters, giving a
+    /// value for each; answers the id the message is committed under.
+    ///
+    /// The names given are exactly the names the port's declaration lists,
+    /// each once, in any order. Any other set is the component contradicting
+    /// its own specification and traps the activation, as a publish to an
+    /// undeclared port does. A port that declares no parameters takes this
+    /// call with an empty list. The parameterless publishes, `publish` here
+    /// and the `ports` ones, trap on a port that declares parameters.
+    ///
+    /// A value is 1 to 128 bytes of UTF-8 with no control character, none of
+    /// `/`, `+` and `#`, and a first character that is not `$`; any other
+    /// value is `invalid-parameter`. The rule is the same on every port, so
+    /// the answer never depends on what the port is bound to. The message
+    /// carries the parameters in its envelope's `parameters`, so a subscriber
+    /// of the channel sees them, and `defer-edit` leaves a parked message's
+    /// parameters as they were published.
+    ///
+    /// The id is the message's id: the canonical lowercase hyphenated UUID
+    /// it is committed under when the activation returns `ok`. On a
+    /// declared, unwired port the message is dropped and the id names
+    /// nothing.
+    ///
+    /// A deployer's binding may send a port's messages off the bus. Where
+    /// the binding names an outcome destination, the host reports there what
+    /// became of each message, in the delivery-status body, whose
+    /// `message-id` is this id; a component that wants the reports reads
+    /// them on an `in` port its deployer binds to that channel. A report can
+    /// be lost, for instance one due while a reconfiguration restarts this
+    /// component (`TODO(mqtt-outcome-lost-across-consumer-restart)`), so a
+    /// component never waits without bound for one. A destination
+    /// off the bus may be unable to carry a message the bus accepted, for
+    /// instance one with both a body and an attachment, with several
+    /// attachments, or over the destination's size limit. Such a message is
+    /// reported `rejected` and not sent.
+    ///
+    /// Needs the `ports` grant, as `publish` does; an artifact that calls it
+    /// imports `brenn:processor/ports@0.2.0` for its error type, so its class
+    /// requires `ports`. Not served on a surface: a component that imports
+    /// it is refused there.
+    ///
+    /// The checks run in `publish`'s order, with the parameters after the
+    /// port: the names (a mismatch traps), then each value in list order.
+    publish-parameterized: func(port: string, body: body,
+        attachments: list<tuple<string, borrow<blob>>>,
+        options: parameterized-publish-options)
+        -> result<string, parameterized-publish-error>;
 
     /// Why a tool call that carries attachments was refused.
     variant call-error {

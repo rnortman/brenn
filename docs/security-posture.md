@@ -199,6 +199,33 @@ In rough order of severity if compromised:
   deferred cap is shared by every sender to it, so one sender can fill it
   and refuse others' scheduled publishes until some release; immediate
   publishes are unaffected.
+- **The egress namespace and a port bound to MQTT.** A channel under
+  `brenn:egress/mqtt/` holds messages bound off the bus, and whoever writes it
+  reaches a broker. A client channel, `brenn:egress/mqtt/<client>`, is written
+  only by the host's admission, after the sender's `acl publish` entries
+  admitted the topic. A port channel,
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, exists only as the
+  product of a top-level consumer's `out` binding to an MQTT topic, and its one
+  writer is that consumer: boot writes the one `exact` entry for it into the
+  consumer's policy, and `AppPolicy::allows_brenn_publish` admits a name in the
+  namespace only for a port channel and only by an `exact` entry equal to it,
+  never by a `prefix` entry. No document can declare a channel there, bind to
+  one or write a matcher reaching into it, and the general publish entry
+  refuses any name containing `/`, which is every path a conversation, a
+  surface and a remote publishes by, so no operator configuration attaches a
+  channel a remote or a page can write onto a broker. The binding is the
+  operator's authorization of its client and topic template, as a link's is:
+  it derives no `mqtt_publish` entry and needs no `mqtt` grant, and the topics
+  the consumer reaches are the ones its template renders. A parameter value
+  fills one level and can never be empty, hold `/`, `+`, `#` or a control
+  character, or begin with `$`, so a component cannot render a wildcard, a
+  deeper topic or a `$` topic the template did not spell. Its output is
+  bounded by its port's bucket and the per-activation ceilings, as any port's;
+  a message one MQTT payload cannot carry is reported `rejected` and never
+  sent in part. Its delivery statuses go to the binding's `outcomes`, on the
+  consumer's authority (above); a reload that restarts the consumer refuses
+  those reported until its successor starts, and the operator is told
+  (`TODO(mqtt-outcome-lost-across-consumer-restart)`).
 - **Cross-user and cross-app isolation.** Conversation history, per-app data,
   per-app filesystem scope, per-component WASM storage. One user or one app must
   not reach another's data.
@@ -1601,8 +1628,10 @@ the call is admitted and buffered with the activation's other publishes, and
 committed to the client's egress channel when the activation returns ok
 (`docs/message-bus.md` §2.7.2). What bounds a component's MQTT output is the
 shared per-activation call ceiling, the client's per-activation token bucket
-(charged on every attempt, refused or not), the per-activation count of
-buffered publishes shared with `ports.publish`, and their total payload bytes;
+(charged for each buffered publish; a refused call spends none of it, and the
+call ceiling bounds the refusals one activation can raise), the per-activation
+count of buffered publishes shared with `ports.publish`, and their total
+payload bytes;
 past any of them the call answers `quota-exceeded`. The token bucket is keyed
 on the client the host parsed out of the `mqtt:<client>:<topic>` address — the
 session the call reaches — not on the guest's `client` text, so a guest cannot

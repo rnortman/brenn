@@ -91,7 +91,13 @@ component_class := doc:doc? , %"component" : name:cname , %"{" ,
 // consumes the word as a key before failing for want of `=`; the declaration
 // form then gets the input back, exactly as `channel_def`'s two alternatives
 // rely on.
-port_decl := optional:"optional"? , dir:port_dir : name:name , doctype:port_doctype? , %";" , ;
+//
+// `out state(device);` — the parenthesised names are the port's parameters,
+// the values every publish on the port supplies. Legal on `out` and `io`; the
+// resolver refuses them elsewhere.
+port_decl := optional:"optional"? , dir:port_dir : name:name , params:port_params? ,
+    doctype:port_doctype? , %";" , ;
+port_params := %"(" , names:name , (%"," , names:name)* , %")" ;
 // `sync` and `call` are the two odd classes: neither is bound to a channel, so
 // neither takes a tail, a doctype or `optional`. `sync` names the port a caller
 // — a browser gesture, host code, or a peer component — raises a sync-call

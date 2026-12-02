@@ -640,38 +640,62 @@ async fn subscribe_tool_executor(
 /// Put each client this reload adds into egress service: its position on its
 /// egress channel and its connection-state writer (`prepare_client`), the
 /// candidate plan's subscriber entry for the participant, and its reader on
-/// the session `start_added_clients` registered.
+/// the session `start_added_clients` registered. Put each port channel this
+/// reload adds into its client's sources the same way: the position (taken
+/// here for a client that is already open, and by `prepare_client` with the
+/// client's others for one this reload adds), then the entry. Give each
+/// retuned binding's options to its client's reader.
 ///
 /// After `add_channels`, so the channel is in the directory; position before
 /// entry, for the reason `subscribe_tool_executor` gives. Before `swap_agents`,
 /// and no policy names a client before the swap that introduces it, so no
-/// publish precedes the position. A position created over a channel row an
-/// earlier client of the slug left skips what that row retains.
+/// publish precedes the position; before `start_consumers`, which starts the
+/// one publisher a port channel has. A position created over a channel row an
+/// earlier client of the slug, or an earlier binding of the port, left skips
+/// what that row retains.
 async fn start_egress_readers(
     env: &ReloadEnv,
     delta: &PlanDelta,
     planned: &PlannedSubscribers<'_>,
 ) {
-    if delta.mqtt_clients.added.is_empty() {
+    for bound in &delta.mqtt_bound.changed {
+        env.mqtt_egress.rebind(bound.clone());
+        info!(channel = %bound.address, "reload: MQTT bound output retuned");
+    }
+    if delta.mqtt_clients.added.is_empty() && delta.mqtt_bound.added.is_empty() {
         return;
     }
     let kind = SubscriberEntryKind::System(MQTT_OUTBOUND_COMPONENT.to_string());
     let mut arriving: HashSet<Uuid> = HashSet::new();
-    for client in &delta.mqtt_clients.added {
-        let address = mqtt_egress_address(&client.identity.slug);
+    let addresses = delta
+        .mqtt_clients
+        .added
+        .iter()
+        .map(|client| mqtt_egress_address(&client.identity.slug))
+        .chain(
+            delta
+                .mqtt_bound
+                .added
+                .iter()
+                .map(|bound| bound.address.clone()),
+        );
+    for address in addresses {
         let entry = planned
             .of_principal(&kind)
             .iter()
             .find(|(entry, _)| entry.address == address)
             .unwrap_or_else(|| {
                 panic!(
-                    "reload commit: client {:?} is added but the plan holds no egress subscriber \
-                     entry on {address:?} — the plan derives one per declared client, so this \
-                     is a host bug",
-                    client.identity.slug,
+                    "reload commit: {address:?} is added but the plan holds no egress subscriber \
+                     entry on it — the plan derives one per declared client and per bound \
+                     output, so this is a host bug",
                 )
             });
         arriving.insert(entry.0.uuid);
+    }
+    for bound in &delta.mqtt_bound.added {
+        env.mqtt_egress.open_source(bound.clone()).await;
+        info!(channel = %bound.address, "reload: MQTT port channel opened");
     }
     let found_at_ms = chrono::Utc::now().timestamp_millis();
     let mut buses = Vec::new();
@@ -712,8 +736,9 @@ async fn start_egress_readers(
 /// position is dropped and everything the channel held unread is taken, then
 /// reported `dropped`, `removed`. From then on a commit to the channel is
 /// refused. A reader that had already ended for the session's stop is closed
-/// the same way. Then the client's connection-state writer is finished, so
-/// `stopped` is the last message on its state channel before that channel
+/// the same way. The client's port channels were closed by
+/// `retire_consumers`. Then the client's connection-state writer is finished,
+/// so `stopped` is the last message on its state channel before that channel
 /// leaves. The session stops later, after `swap_agents`.
 ///
 /// The retires run concurrently, so the step waits up to the largest
@@ -759,6 +784,50 @@ async fn retire_egress_readers(env: &ReloadEnv, delta: &PlanDelta) {
         env.mqtt_egress.close(slug).await;
         env.mqtt_connection.finish(slug).await;
         info!(client = %slug, "reload: MQTT egress reader retired");
+    }
+}
+
+/// Take each port channel this reload removes that `slug` publishes on out of
+/// its client's sources while the channel is still in the directory: remove
+/// the participant's subscriber entry, then close the source, which gives up
+/// the position, takes everything the channel held unread or parked, and
+/// reports it `dropped`, `removed`, while the client's reader keeps reading
+/// its other sources. A port channel of a client this reload removes is
+/// closed here too, so the client's `close` settles only its egress channel.
+///
+/// Called by `retire_consumers` for each departing consumer after its task
+/// has stopped, so the channel's one publisher has stopped and nothing is
+/// committed to it after the take, and before its registration is retired,
+/// so each status is published on the authority of the consumer that sent
+/// the message.
+///
+/// The channel row and what it retains stay, as for every durable channel
+/// that leaves the directory.
+async fn close_port_channels_of(env: &ReloadEnv, delta: &PlanDelta, slug: &str) {
+    // TODO(mqtt-egress-removed-client-rows): nothing reaps a removed binding's
+    // port channel row or its retained messages.
+    let kind = SubscriberEntryKind::System(MQTT_OUTBOUND_COMPONENT.to_string());
+    let live = env.messenger.directory();
+    for bound in delta
+        .mqtt_bound
+        .removed
+        .iter()
+        .filter(|b| b.consumer == slug)
+    {
+        let address = &bound.address;
+        let channel = live.resolve(address).unwrap_or_else(|| {
+            panic!(
+                "reload commit: the port channel {address:?} is removed but is not in the live \
+                 directory — host bug",
+            )
+        });
+        assert!(
+            live.remove_subscriber(&channel.uuid, &kind).is_some(),
+            "reload commit: the port channel {address:?} holds no subscriber entry for the \
+             egress participant — host bug",
+        );
+        env.mqtt_egress.close_source(address).await;
+        info!(channel = %address, "reload: MQTT port channel closed");
     }
 }
 
@@ -1820,16 +1889,28 @@ fn departing_surfaces(
 /// signal and the join come next, so the activation in flight finishes and its
 /// publishes go out — they were owed to the old document, and they are made
 /// under a registration that is still live, so they are ACL-checked and
-/// delivered as any other. Only then do the binding and the registration become
-/// tombstones, which is what makes a wake still in flight resolve "gone"
-/// instead of tearing the process down.
+/// delivered as any other. The port channels this reload removes that the
+/// consumer publishes on are closed next, while its registration still
+/// carries the authority their `dropped` statuses are published on. Only then
+/// do the binding and the registration become tombstones, which is what makes
+/// a wake still in flight resolve "gone" instead of tearing the process down.
 async fn retire_consumers(
     env: &ReloadEnv,
     registry: &mut ConsumerRegistry,
     plan: &MessagingPlan,
     delta: &PlanDelta,
 ) {
-    for slug in departing(delta) {
+    let departing = departing(delta);
+    for bound in &delta.mqtt_bound.removed {
+        assert!(
+            departing.contains(&bound.consumer),
+            "reload commit: the port channel {:?} is removed but its consumer {:?} is not \
+             departing — a binding's channel moving changes its consumer, so this is a host bug",
+            bound.address,
+            bound.consumer,
+        );
+    }
+    for slug in departing {
         let kind = SubscriberEntryKind::Wasm(slug.clone());
         let live = env.messenger.directory();
 
@@ -1859,6 +1940,7 @@ async fn retire_consumers(
             component, handle, ..
         } = running;
         stop_and_report(&slug, handle).await;
+        close_port_channels_of(env, delta, &slug).await;
         // The component holds the consumer's KV store open, and the store file
         // admits one holder. Dropping it here — after the task that shares it
         // has joined — is what lets a replacement under the same slug open the

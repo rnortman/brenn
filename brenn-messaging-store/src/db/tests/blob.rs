@@ -95,6 +95,8 @@ fn message(body: &str, attachments: HeldAttachments) -> NewMessage {
         delivery_deadline: None,
         impetus: None,
         publish_ts_ns: utc_to_ns(Utc::now()),
+        parameters: Default::default(),
+        message_id: None,
         attachments,
     }
 }
@@ -432,20 +434,23 @@ async fn a_rolled_back_insert_leaves_a_blob_the_next_reap_collects() {
         let tx = conn.unchecked_transaction().unwrap();
         insert_message_in_tx(
             &tx,
-            None,
             f.channel,
-            "node",
-            "alice",
-            &"m".into(),
-            Urgency::Normal,
-            ChannelScheme::Brenn,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &held,
-            0,
+            &MessageRow {
+                message_id: None,
+                source: "node",
+                sender: "alice",
+                body: &"m".into(),
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Brenn,
+                reply_to_uuid: None,
+                delivery_deadline: None,
+                deliver_after: None,
+                impetus: None,
+                transport: None,
+                attachments: &held,
+                parameters: &Default::default(),
+                publish_ts_ns: 0,
+            },
         );
         tx.rollback().unwrap();
     }

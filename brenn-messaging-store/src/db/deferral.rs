@@ -38,7 +38,7 @@ pub struct DeferredLookup {
     pub release_at: DateTime<Utc>,
 }
 
-/// Columns 0-14 as `row_to_message_envelope` expects them, plus `m.id` at 15,
+/// Columns 0-16 as `row_to_message_envelope` expects them, plus `m.id` at 17,
 /// for the messages on one channel that are unreleased, optionally narrowed to
 /// those whose `deliver_after` stands in the `cmp` relation to `?2`.
 ///
@@ -57,7 +57,7 @@ fn deferred_select(cmp: Option<&str>) -> String {
         "SELECT m.uuid, m.source, m.sender, m.body, m.urgency,
                 m.delivery_deadline, m.deliver_after, m.publish_ts_ns,
                 c.address, rc.address, m.envelope_type, m.impetus, m.content_type,
-                m.transport, m.attachments, m.id
+                m.transport, m.attachments, m.parameters, m.deferred_until, m.id
          FROM messaging_messages m
          JOIN messaging_channels c ON c.uuid = m.channel_uuid
          LEFT JOIN messaging_channels rc ON rc.uuid = m.reply_to_uuid
@@ -71,7 +71,7 @@ fn deferred_select(cmp: Option<&str>) -> String {
 fn deferred_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeferredRow> {
     let deliver_after: String = row.get(6)?;
     Ok(DeferredRow {
-        message_id: row.get(15)?,
+        message_id: row.get(17)?,
         release_at: parse_release(&deliver_after),
         envelope: super::bus::row_to_message_envelope(row)?,
     })
@@ -409,9 +409,10 @@ pub fn release_due_for_channel(
             .query_map(rusqlite::params![channel_bytes, now_str], |row| {
                 let mut envelope = super::bus::row_to_message_envelope(row)?;
                 // The row still carries the release time this call is about to
-                // clear; a released message is not a deferred one.
-                envelope.deliver_after = None;
-                Ok((row.get(15)?, envelope))
+                // move to `deferred_until`; a released message is not a
+                // deferred one.
+                envelope.deferred_until = envelope.deliver_after.take();
+                Ok((row.get(17)?, envelope))
             })
             .expect("query release_due_for_channel");
         for r in rows {
@@ -426,7 +427,9 @@ pub fn release_due_for_channel(
     for (message_id, envelope) in due {
         let retained_seq = super::bus::allocate_retained_seq(&tx, channel_uuid);
         tx.execute(
-            "UPDATE messaging_messages SET retained_seq = ?2, deliver_after = NULL WHERE id = ?1",
+            "UPDATE messaging_messages
+             SET retained_seq = ?2, deferred_until = deliver_after, deliver_after = NULL
+             WHERE id = ?1",
             rusqlite::params![message_id, retained_seq],
         )
         .expect("messaging: release message row");

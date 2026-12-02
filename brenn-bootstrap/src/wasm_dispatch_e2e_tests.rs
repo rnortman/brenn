@@ -821,6 +821,8 @@ async fn a_deferred_op_naming_another_senders_parked_message_panics() {
                 reply_to: None,
                 deliver_after: Some(Utc::now() + chrono::Duration::seconds(60)),
                 attachments: &brenn_messaging_store::blob::HeldAttachments::none(),
+                message_id: None,
+                parameters: Default::default(),
                 mqtt: None,
             }],
         )
@@ -945,6 +947,8 @@ async fn append_ring_message(
             delivery_deadline: None,
             impetus: None,
             publish_ts_ns: Utc::now().timestamp_nanos_opt().unwrap(),
+            parameters: Default::default(),
+            message_id: None,
             attachments: brenn_messaging_store::blob::HeldAttachments::none(),
         })
         .await;
@@ -1298,6 +1302,7 @@ async fn boot_dispatch_with(
             let ConsumerLoadParts {
                 output_ports,
                 declared_out_ports,
+                port_parameters,
                 input_amplification_mt,
                 mqtt_sinks,
                 grants,
@@ -1308,6 +1313,7 @@ async fn boot_dispatch_with(
                 // the workspace: what it exercises is the wiring above the
                 // loader, not the package resolution boot does.
                 declared_out_ports,
+                port_parameters,
                 output_ports,
                 input_amplification_mt,
                 mqtt_sinks,
@@ -1507,6 +1513,10 @@ fn link_config() -> brenn_lib::config::BrennConfig {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
+            qos: None,
+            retain: None,
+            lifetime_secs: None,
+            outcomes: None,
         }],
         ..demo_consumer_raw("producer")
     }
@@ -1866,6 +1876,10 @@ fn recycler_config(store_path: &std::path::Path) -> brenn_lib::config::BrennConf
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
+                    qos: None,
+                    retain: None,
+                    lifetime_secs: None,
+                    outcomes: None,
                 }],
                 subscribe_acl: vec![
                     ChannelMatcherRaw::Exact("recycler-e2e.utterance".to_string()),

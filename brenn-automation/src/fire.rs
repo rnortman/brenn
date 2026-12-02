@@ -16,7 +16,8 @@ use brenn_db::auth::user::get_user_by_username;
 use brenn_db::conversation::{create_conversation, get_or_create_singleton_conversation};
 use brenn_lib::messaging::Urgency;
 use brenn_messaging::publish::{
-    MqttPayload, MqttRefusal, PublishOrigin, PublishResult, ReplyToRefusal, StatusToRefusal,
+    MqttRefusal, PublishOrigin, PublishRequest, PublishResult, PublishTo, ReplyToRefusal,
+    StatusToRefusal,
 };
 
 use crate::schema::{
@@ -373,11 +374,11 @@ async fn fire_send_message(
              impetus; job uuid={}",
             job.uuid
         ),
-        // Only the MQTT entry runs the MQTT admission, and a `brenn:` publish
-        // does not go through it.
+        // This entry passes a channel destination, which the MQTT admission
+        // never decides.
         PublishResult::MqttRefused(refusal) => unreachable!(
-            "automation fire publish returned MqttRefused({refusal:?}): only \
-             Messenger::publish_mqtt runs the MQTT admission; job uuid={}",
+            "automation fire publish returned MqttRefused({refusal:?}): this entry passes a \
+             channel destination; job uuid={}",
             job.uuid
         ),
     }
@@ -396,20 +397,26 @@ async fn fire_mqtt_publish(
     mpa: &MqttPublishAction,
 ) -> FireOutcome {
     let to = &mpa.to;
-    let result = engine
+    let options = mpa.options();
+    let payload = engine.messenger.payload_of_bytes(
+        mpa.payload.as_bytes().to_vec(),
+        options.content_type.as_deref(),
+    );
+    let request = PublishRequest::new(
+        PublishTo::Mqtt {
+            address: to,
+            options: &options,
+        },
+        payload,
+        Urgency::Normal,
+    );
+    let refused = match engine
         .messenger
-        .publish_mqtt(
-            origin,
-            &job.owner_app_slug,
-            to,
-            MqttPayload::Inline(mpa.payload.as_bytes().to_vec()),
-            &mpa.options(),
-            None,
-        )
-        .await;
-    let refused = match result {
-        Ok(_) => return (OUTCOME_OK, None, None),
-        Err(refused) => refused,
+        .publish_request(origin, &job.owner_app_slug, request)
+        .await
+    {
+        PublishResult::Ok { .. } => return (OUTCOME_OK, None, None),
+        refused => refused,
     };
     let owner = &job.owner_app_slug;
     match refused {

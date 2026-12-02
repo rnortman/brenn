@@ -259,11 +259,13 @@ impl Messenger {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency,
             envelope_type: dest.scheme,
             transport: None,
             attachments,
+            parameters: Default::default(),
         };
         (envelope, holds)
     }

@@ -31,11 +31,13 @@ fn env(body: &str) -> MessageEnvelope {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: ChannelScheme::Ephemeral,
         transport: None,
         attachments: Default::default(),
+        parameters: Default::default(),
     }
 }
 
@@ -508,6 +510,18 @@ fn a_release_enters_retention_as_an_ordinary_arrival() {
     let report = s.release_due(5_000);
     assert_eq!(report.released.len(), 1);
     assert_eq!(report.released[0].message.body.as_text(), Some("second"));
+    assert_eq!(
+        report.released[0].message.deferred_until,
+        brenn_envelope::utc_from_epoch_ms(5_000),
+        "the release time it was parked for"
+    );
+    assert_eq!(
+        s.retained()
+            .map(|(e, _)| e.deferred_until)
+            .collect::<Vec<_>>(),
+        [None, brenn_envelope::utc_from_epoch_ms(5_000)],
+        "retention holds the released envelope"
+    );
     assert_eq!(
         report.released[0].seq, 2,
         "the tail seq, as any arrival takes"

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use brenn_envelope::ChannelScheme;
 use brenn_lib::messaging::ChannelEntry;
 use brenn_lib::mqtt::config::{MqttClientConfig, ResolvedMqttIngressChannel};
+use brenn_messaging::mqtt_outbound::MqttBoundOutput;
 use brenn_mqtt::union_subscriptions;
 use brenn_server::mqtt_router::IngressRoute;
 use indexmap::IndexMap;
@@ -99,6 +100,55 @@ pub(crate) fn mqtt_clients_delta(
         .keys()
         .filter(|slug| !candidate.contains_key(*slug))
         .cloned()
+        .collect();
+    delta
+}
+
+/// Which `out` ports bound to an MQTT topic a reload adds, removes or retunes,
+/// compared between the two plans by port channel address. The address names
+/// the client, consumer and port, so a binding moved to another client is one
+/// removed and one added.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MqttBoundDelta {
+    /// In the candidate and not the baseline, in address order.
+    pub added: Vec<MqttBoundOutput>,
+    /// In the baseline and not the candidate, in address order.
+    pub removed: Vec<MqttBoundOutput>,
+    /// In both, with other options: the candidate's, in address order.
+    pub changed: Vec<MqttBoundOutput>,
+}
+
+impl MqttBoundDelta {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Which bound outputs moved between `baseline` and `candidate`.
+pub(crate) fn mqtt_bound_delta(
+    baseline: &[MqttBoundOutput],
+    candidate: &[MqttBoundOutput],
+) -> MqttBoundDelta {
+    let by_address = |outputs: &[MqttBoundOutput]| -> BTreeMap<String, MqttBoundOutput> {
+        outputs
+            .iter()
+            .map(|output| (output.address.clone(), output.clone()))
+            .collect()
+    };
+    let old = by_address(baseline);
+    let new = by_address(candidate);
+    let mut delta = MqttBoundDelta::default();
+    for (address, output) in &new {
+        match old.get(address) {
+            None => delta.added.push(output.clone()),
+            Some(previous) if previous != output => delta.changed.push(output.clone()),
+            Some(_) => {}
+        }
+    }
+    delta.removed = old
+        .into_iter()
+        .filter(|(address, _)| !new.contains_key(address))
+        .map(|(_, output)| output)
         .collect();
     delta
 }
@@ -849,5 +899,50 @@ mod tests {
         );
         assert!(delta.unsubscribed().is_empty());
         assert_eq!(delta.routes_removed.len(), 1);
+    }
+
+    fn bound(client: &str, port: &str, qos: u8) -> MqttBoundOutput {
+        MqttBoundOutput {
+            client: client.to_string(),
+            consumer: "lamp".to_string(),
+            port: port.to_string(),
+            address: brenn_lib::messaging::mqtt_port_channel_address(client, "lamp", port),
+            template: brenn_envelope::topic_template::TopicTemplate::parse("lamp/{device}")
+                .unwrap(),
+            qos,
+            retain: false,
+            lifetime: brenn_lib::mqtt::MqttLifetime::Forever,
+            outcomes: None,
+        }
+    }
+
+    #[test]
+    fn unmoved_bound_outputs_are_an_empty_delta() {
+        let both = [bound("home", "state", 1)];
+        assert!(mqtt_bound_delta(&both, &both).is_empty());
+    }
+
+    #[test]
+    fn bound_outputs_are_added_removed_and_changed_by_address() {
+        let delta = mqtt_bound_delta(
+            &[bound("home", "state", 1), bound("home", "level", 0)],
+            &[bound("home", "state", 2), bound("home", "beat", 0)],
+        );
+        assert_eq!(
+            delta,
+            MqttBoundDelta {
+                added: vec![bound("home", "beat", 0)],
+                removed: vec![bound("home", "level", 0)],
+                changed: vec![bound("home", "state", 2)],
+            }
+        );
+    }
+
+    #[test]
+    fn a_binding_moved_to_another_client_is_one_removed_and_one_added() {
+        let delta = mqtt_bound_delta(&[bound("home", "state", 1)], &[bound("barn", "state", 1)]);
+        assert_eq!(delta.removed, vec![bound("home", "state", 1)]);
+        assert_eq!(delta.added, vec![bound("barn", "state", 1)]);
+        assert!(delta.changed.is_empty());
     }
 }

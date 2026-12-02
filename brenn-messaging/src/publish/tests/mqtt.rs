@@ -1,8 +1,8 @@
-//! The MQTT admission and `Messenger::publish_mqtt`: each refusal in its
-//! order, spending nothing; a committed publish's row on its client's egress
-//! channel; the blob carrier for an inline payload over the body cap; the live
-//! feed of an egress channel; and the general entries' refusal of an `mqtt:`
-//! address.
+//! The MQTT admission and an app's publish to an MQTT destination through
+//! `Messenger::publish_request`: each refusal in its order, spending nothing;
+//! a committed publish's row on its client's egress channel; the blob carrier
+//! for an inline payload over the body cap; the live feed of an egress
+//! channel; and the general entries' refusal of an `mqtt:` address.
 
 use super::super::*;
 use super::{CountingRouter, test_app_config};
@@ -47,6 +47,23 @@ const EGRESS_HOME: &str = "brenn:egress/mqtt/home";
 /// A plain `brenn:` channel in the directory, named as a `status_to`.
 const STATUS: &str = "brenn:light-status";
 const ORIGIN: PublishOrigin = PublishOrigin::Conversation { id: CONVERSATION };
+
+/// What a test publishes to an MQTT destination, as `MqttSend` states it.
+#[derive(Debug)]
+enum MqttPayload {
+    /// The bytes themselves: a body, or [`PublishPayload::Oversize`] over the
+    /// body cap.
+    Inline(Vec<u8>),
+    /// Held attachments beside an empty body.
+    Attached(HeldAttachments),
+}
+
+/// A committed publish's answer.
+#[derive(Debug)]
+struct MqttCommitted {
+    message_id: uuid::Uuid,
+    remaining_budget: Option<u32>,
+}
 
 struct Fixture {
     m: Arc<Messenger>,
@@ -283,9 +300,52 @@ impl Fixture {
         payload: MqttPayload,
         options: &MqttPublishOptions,
     ) -> Result<MqttCommitted, PublishResult> {
-        self.m
-            .publish_mqtt(ORIGIN, APP, addr, payload, options, None)
-            .await
+        self.publish(addr, payload, options, None, None).await
+    }
+
+    /// The app entry with an MQTT destination at `addr`, as `MqttSend` builds
+    /// it: an inline payload through [`Messenger::payload_of_bytes`], held
+    /// attachments beside an empty body.
+    async fn publish(
+        &self,
+        addr: &str,
+        payload: MqttPayload,
+        options: &MqttPublishOptions,
+        deliver_after: Option<chrono::DateTime<Utc>>,
+        delivery_deadline: Option<chrono::DateTime<Utc>>,
+    ) -> Result<MqttCommitted, PublishResult> {
+        let (payload, attachments) = match payload {
+            MqttPayload::Inline(bytes) => (
+                self.m
+                    .payload_of_bytes(bytes, options.content_type.as_deref()),
+                HeldAttachments::none(),
+            ),
+            MqttPayload::Attached(held) => (PublishPayload::Body(MessageBody::text("")), held),
+        };
+        let request = PublishRequest {
+            deliver_after,
+            delivery_deadline,
+            attachments,
+            ..PublishRequest::new(
+                PublishTo::Mqtt {
+                    address: addr,
+                    options,
+                },
+                payload,
+                Urgency::Normal,
+            )
+        };
+        match self.m.publish_request(ORIGIN, APP, request).await {
+            PublishResult::Ok {
+                message_id,
+                remaining_budget,
+                ..
+            } => Ok(MqttCommitted {
+                message_id,
+                remaining_budget,
+            }),
+            refused => Err(refused),
+        }
     }
 
     /// An inline publish to [`ADDR`] stating `deliver_after`.
@@ -295,41 +355,19 @@ impl Fixture {
         options: &MqttPublishOptions,
         deliver_after: chrono::DateTime<Utc>,
     ) -> Result<MqttCommitted, PublishResult> {
-        self.m
-            .publish_mqtt(
-                ORIGIN,
-                APP,
-                ADDR,
-                MqttPayload::Inline(bytes.to_vec()),
-                options,
-                Some(deliver_after),
-            )
-            .await
+        self.publish(
+            ADDR,
+            MqttPayload::Inline(bytes.to_vec()),
+            options,
+            Some(deliver_after),
+            None,
+        )
+        .await
     }
 
     async fn send_inline(&self, bytes: &[u8]) -> Result<MqttCommitted, PublishResult> {
         self.send(ADDR, MqttPayload::Inline(bytes.to_vec()), &options())
             .await
-    }
-
-    /// The MQTT admission under the fixture app's policy with the option
-    /// argument a bus publish can carry beside its MQTT options.
-    fn admit(
-        &self,
-        body: &[u8],
-        delivery_deadline: Option<chrono::DateTime<Utc>>,
-    ) -> Result<(), PublishResult> {
-        let apps = self.m.apps.load();
-        let policy = Arc::clone(&apps.get(APP).unwrap().policy);
-        self.m
-            .admit_mqtt(
-                &policy,
-                ADDR,
-                &options(),
-                Some(body.len() as u64),
-                delivery_deadline,
-            )
-            .map(|_| ())
     }
 }
 
@@ -497,16 +535,78 @@ async fn a_messenger_with_no_client_table_knows_no_client() {
 }
 
 /// A `delivery_deadline`, which a broker cannot carry, is refused whenever
-/// stated.
+/// stated, spending nothing; the admission itself takes none.
 #[tokio::test]
 async fn a_delivery_deadline_is_refused_whenever_stated() {
     let f = fixture().await;
     let future = Utc::now() + Duration::hours(1);
-    match f.admit(b"on", Some(future)) {
-        Err(PublishResult::MqttRefused(MqttRefusal::DeliveryDeadline)) => {}
-        other => panic!("expected MqttRefused(DeliveryDeadline), got {other:?}"),
-    }
-    assert!(f.admit(b"on", None).is_ok());
+    let refusal = expect_refused(
+        f.publish(
+            ADDR,
+            MqttPayload::Inline(b"on".to_vec()),
+            &options(),
+            None,
+            Some(future),
+        )
+        .await,
+    );
+    assert!(
+        matches!(
+            refusal,
+            PublishResult::MqttRefused(MqttRefusal::DeliveryDeadline)
+        ),
+        "{refusal:?}"
+    );
+    f.assert_spent_nothing().await;
+    assert!(
+        f.m.admit_mqtt(&f.policy(), ADDR, &options(), Some(2))
+            .is_ok()
+    );
+}
+
+/// The publisher's authority is answered ahead of a stated deadline.
+#[tokio::test]
+async fn a_denied_topic_with_a_deadline_is_answered_on_its_acl() {
+    let f = fixture().await;
+    let future = Utc::now() + Duration::hours(1);
+    let refusal = expect_refused(
+        f.publish(
+            "mqtt:home:locks/front/set",
+            MqttPayload::Inline(b"on".to_vec()),
+            &options(),
+            None,
+            Some(future),
+        )
+        .await,
+    );
+    assert!(
+        matches!(refusal, PublishResult::AclDenied(_)),
+        "{refusal:?}"
+    );
+    f.assert_spent_nothing().await;
+}
+
+/// An `mqtt:` address given as a channel destination is malformed, as at
+/// every general entry.
+#[tokio::test]
+async fn an_mqtt_address_as_a_channel_destination_is_malformed() {
+    let f = fixture().await;
+    let result =
+        f.m.publish_request(
+            ORIGIN,
+            APP,
+            PublishRequest::new(
+                PublishTo::Channel(ADDR),
+                MessageBody::text("on"),
+                Urgency::Normal,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(&result, PublishResult::MalformedAddress(a) if a == ADDR),
+        "{result:?}"
+    );
+    f.assert_spent_nothing().await;
 }
 
 // ── reply_to ─────────────────────────────────────────────────────────────
@@ -773,25 +873,24 @@ async fn the_payload_is_the_body_or_one_attachment_beside_an_empty_body() {
         "{refusal:?}"
     );
 
-    // A body beside an attachment reaches the admission only through
-    // `publish_core`, which every entry shares.
+    // A body beside an attachment.
     let one = held(&f, &[("a", b"one")]);
+    let opts = options();
     let result =
-        f.m.publish_core(
+        f.m.publish_request(
             ORIGIN,
-            PublishPrincipal::App { slug: APP },
-            ADDR,
-            "beside".into(),
-            Urgency::Normal,
-            None,
-            None,
-            None,
-            None,
-            one,
-            Some(super::super::mqtt::MqttTarget {
-                options: &options(),
-                over_cap: None,
-            }),
+            APP,
+            PublishRequest {
+                attachments: one,
+                ..PublishRequest::new(
+                    PublishTo::Mqtt {
+                        address: ADDR,
+                        options: &opts,
+                    },
+                    MessageBody::from("beside"),
+                    Urgency::Normal,
+                )
+            },
         )
         .await;
     assert!(
@@ -992,6 +1091,28 @@ async fn an_inline_payload_over_the_body_cap_needs_a_blob_store() {
         "{refusal:?}"
     );
     f.assert_spent_nothing().await;
+}
+
+/// An oversize payload rides only to an MQTT destination; a request pairing it
+/// with a channel destination is a host bug.
+#[tokio::test]
+#[should_panic(expected = "names a channel destination; only an MQTT destination carries one")]
+async fn an_oversize_payload_to_a_channel_destination_panics() {
+    let f = fixture().await;
+    let over = vec![b'x'; f.m.max_body_bytes() + 1];
+    let payload = f.m.payload_of_bytes(over, None);
+    let result =
+        f.m.publish_request(
+            ORIGIN,
+            APP,
+            PublishRequest::new(
+                PublishTo::Channel("brenn:anything"),
+                payload,
+                Urgency::Normal,
+            ),
+        )
+        .await;
+    unreachable!("the publish answered {result:?}");
 }
 
 /// A denied publisher learns nothing of the payload's size against the client.
@@ -1256,8 +1377,9 @@ fn wasm_mqtt<'a>(
         reply_to: None,
         deliver_after: None,
         attachments: none,
+        message_id: Some(Uuid::new_v4()),
+        parameters: Default::default(),
         mqtt: Some(WasmMqttPublish {
-            message_id: Uuid::new_v4(),
             client,
             topic,
             options,
@@ -1271,6 +1393,26 @@ impl Fixture {
         let apps = self.m.apps.load();
         Arc::clone(&apps.get(APP).unwrap().policy)
     }
+}
+
+/// The MQTT admission as the component host's seam asks it: under `policy`,
+/// for `mqtt:<client>:<topic>` with a stated length, answering the admitted
+/// bare reply topic.
+fn admit_component(
+    m: &Messenger,
+    policy: &brenn_lib::access::AppPolicy,
+    client: &str,
+    topic: &str,
+    options: &MqttPublishOptions,
+    len: u64,
+) -> Result<Option<String>, PublishResult> {
+    m.admit_mqtt(
+        policy,
+        &format!("mqtt:{client}:{topic}"),
+        options,
+        Some(len),
+    )
+    .map(|admitted| admitted.response_topic().map(str::to_owned))
 }
 
 /// The component's entry point answers each case it can reach with the
@@ -1354,7 +1496,7 @@ async fn the_components_admission_answers_each_case() {
         }),
     ];
     for (client, topic, opts, len, expect) in cases {
-        let answer = f.m.admit_mqtt_from_wasm(&policy, client, topic, &opts, len);
+        let answer = admit_component(&f.m, &policy, client, topic, &opts, len);
         assert!(
             expect(&answer),
             "{client}:{topic} {opts:?} {len}: {answer:?}"
@@ -1370,85 +1512,9 @@ async fn the_components_admission_needs_the_grant() {
     policy.grants = brenn_lib::access::GrantSet::default();
     policy.grants.insert(AppCapability::MessagingPublish);
     assert!(matches!(
-        f.m.admit_mqtt_from_wasm(&policy, CLIENT, "lights/kitchen/set", &options(), 2),
+        admit_component(&f.m, &policy, CLIENT, "lights/kitchen/set", &options(), 2),
         Err(PublishResult::MissingSender)
     ));
-}
-
-/// The app entry answers each case with the admission's own decision under the
-/// app's current policy, and spends nothing deciding.
-#[tokio::test]
-async fn the_apps_admission_is_the_admissions_decision() {
-    let f = fixture().await;
-    let typed = |ct: &str| MqttPublishOptions {
-        content_type: Some(ct.to_string()),
-        ..options()
-    };
-    let cases: Vec<(&str, MqttPublishOptions, u64)> = vec![
-        (ADDR, options(), 2),
-        (ADDR, typed("application/json"), 2),
-        ("mqtt:home:lights/+/set", options(), 2),
-        ("brenn:light-status", options(), 2),
-        ("mqtt:home:locks/front/set", options(), 2),
-        ("mqtt:nowhere:lights/kitchen/set", options(), 2),
-        ("mqtt:loft:lights/kitchen/set", options(), 2),
-        (ADDR, typed("text/"), 2),
-        (
-            ADDR,
-            MqttPublishOptions {
-                qos: 3,
-                ..options()
-            },
-            2,
-        ),
-        (ADDR, naming(STATUS), 2),
-        (ADDR, naming("brenn:nowhere"), 2),
-        (ADDR, naming("light-status"), 2),
-        (ADDR, replying("mqtt:home:lights/kitchen/set"), 2),
-        (ADDR, replying("mqtt:home:lights/kitchen/get"), 2),
-        (ADDR, replying("mqtt:away:lights/kitchen/set"), 2),
-        (ADDR, replying("mqtt:home:lights/#"), 2),
-        (ADDR, options(), u64::from(CLIENT_CAP)),
-        (ADDR, options(), u64::from(CLIENT_CAP) + 1),
-    ];
-    let policy = f.policy();
-    for (addr, opts, len) in cases {
-        let answer = f.m.admit_mqtt_for_app(APP, addr, &opts, len);
-        let expected =
-            f.m.admit_mqtt(&policy, addr, &opts, Some(len), None)
-                .map(|_| ());
-        assert_eq!(
-            format!("{answer:?}"),
-            format!("{expected:?}"),
-            "{addr} {opts:?} {len}"
-        );
-    }
-    assert!(f.m.admit_mqtt_for_app(APP, ADDR, &options(), 2).is_ok());
-    assert!(matches!(
-        f.m.admit_mqtt_for_app(APP, "mqtt:home:locks/front/set", &options(), 2),
-        Err(PublishResult::AclDenied(_))
-    ));
-    f.assert_spent_nothing().await;
-}
-
-/// The app entry reads the app table as it stands at the call, and an app the
-/// table does not hold is `MissingSender`.
-#[tokio::test]
-async fn the_apps_admission_reads_the_current_policy_and_knows_no_stranger() {
-    let f = fixture().await;
-    assert!(matches!(
-        f.m.admit_mqtt_for_app("stranger", ADDR, &options(), 2),
-        Err(PublishResult::MissingSender)
-    ));
-    f.edit_policy(|policy| {
-        policy.grants = brenn_lib::access::GrantSet::default();
-        policy.grants.insert(AppCapability::MessagingPublish);
-    });
-    assert!(matches!(
-        f.m.admit_mqtt_for_app(APP, ADDR, &options(), 2),
-        Err(PublishResult::MissingSender)
-    ));
-    f.assert_spent_nothing().await;
 }
 
 /// A component's MQTT entry commits to its client's egress channel as the
@@ -1591,6 +1657,16 @@ async fn a_flushed_mqtt_entry_aimed_at_another_clients_channel_panics() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "carries no message id")]
+async fn a_flushed_mqtt_entry_without_a_message_id_panics() {
+    let f = fixture().await;
+    let none = HeldAttachments::none();
+    let mut entry = wasm_mqtt(EGRESS_HOME, CLIENT, "lights/a/set", b"1", options(), &none);
+    entry.message_id = None;
+    f.m.publish_from_wasm(COMPONENT, &[entry]).await;
+}
+
+#[tokio::test]
 #[should_panic(expected = "carries a reply_to, a release time or an attachment")]
 async fn a_flushed_mqtt_entry_with_a_reply_to_panics() {
     let f = fixture().await;
@@ -1674,8 +1750,8 @@ async fn a_flushed_mqtt_entry_commits_under_its_id_with_status_to_and_response_t
     };
     let mut entry = wasm_mqtt(EGRESS_HOME, CLIENT, "lights/a/set", b"1", opts, &none);
     let id = Uuid::new_v4();
+    entry.message_id = Some(id);
     let mqtt = entry.mqtt.as_mut().unwrap();
-    mqtt.message_id = id;
     mqtt.response_topic = Some("lights/replies/set");
     f.m.publish_from_wasm(COMPONENT, &[entry]).await;
     let rows = f.rows(&f.outbound).await;
@@ -1738,12 +1814,12 @@ async fn the_components_admission_answers_the_reply_topic() {
         ..options()
     };
     assert_eq!(
-        f.m.admit_mqtt_from_wasm(&policy, CLIENT, "lights/kitchen/set", &replying, 2)
+        admit_component(&f.m, &policy, CLIENT, "lights/kitchen/set", &replying, 2)
             .expect("admitted"),
         Some("lights/replies/set".to_string())
     );
     assert_eq!(
-        f.m.admit_mqtt_from_wasm(&policy, CLIENT, "lights/kitchen/set", &options(), 2)
+        admit_component(&f.m, &policy, CLIENT, "lights/kitchen/set", &options(), 2)
             .expect("admitted"),
         None
     );

@@ -36,6 +36,7 @@ const SDK_COMPONENTS: &[&str] = &[
     "processor-mqtt-test",
     "processor-mqtt-tracked-test",
     "processor-multiport",
+    "processor-params-test",
     "processor-provider-test",
     "processor-sdk-bytes-test",
     "processor-store-rt",
@@ -404,4 +405,27 @@ fn an_mqtt_component_imports_only_the_functions_it_calls() {
         mqtt_functions(&engine, "processor-mqtt-tracked-test"),
         ["mqtt-publish-tracked"]
     );
+}
+
+/// The parameterized-publish fixture calls `publish-parameterized` and no other
+/// `blobs` function, so that is the one `blobs` function it imports; it
+/// publishes its report through `ports.publish`.
+#[test]
+fn the_params_fixture_imports_publish_parameterized() {
+    const BLOBS: &str = "brenn:processor/blobs@0.3.0";
+    let engine = engine();
+    let members = instance_members(&engine, "processor-params-test", BLOBS)
+        .expect("processor-params-test imports blobs");
+    let functions: Vec<&String> = members
+        .iter()
+        .filter(|m| is_function(&engine, "processor-params-test", BLOBS, m))
+        .collect();
+    assert_eq!(functions, ["publish-parameterized"], "{members:?}");
+    let ports = instance_members(
+        &engine,
+        "processor-params-test",
+        "brenn:processor/ports@0.2.0",
+    )
+    .expect("processor-params-test imports ports");
+    assert!(ports.iter().any(|m| m == "publish"), "{ports:?}");
 }

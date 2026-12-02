@@ -341,6 +341,20 @@ refuses each without trapping, or a recorded decision beside
 the figures in `docs/component-packages.md`. The comment is at
 `parse_request` in `brenn-wasm/components/guest/src/lib.rs`.
 
+## `efficiency-head-read-rereads-every-source-each-pass`
+
+The MQTT egress reader's head read (`brenn-server/src/mqtt_egress.rs`,
+`ClientEgress::unhanded`) reads up to `limit` unseen messages from every
+source of the client — its egress channel and each bound port channel — one
+after another, keeps the oldest `limit` across them, and drops the rest; the
+next pass reads the dropped ones again. While a backlog is drained across N
+sources a pass reads about N times the rows it hands, each with its body, and
+every wake costs one store read per source. Decide whether to keep each
+source's unserved read-ahead in the reader's view between passes (new state
+that a source's close and rebind must invalidate, holding up to `limit` per
+source), to read each source in smaller pages refilled as its head is taken,
+or to accept the cost at the number of bound ports clients carry.
+
 ## `errhandling-panic-hook-tests-silence-other-tests-panic-messages`
 
 The six `panic_hook::tests` that take the test lock
@@ -588,7 +602,10 @@ Code site (`TODO(mqtt-added-client-clean-start-lost-to-restart)`):
 commit the publish to the client's egress channel and return, with no new
 contract version: a behaviour-only change to a published WIT contract, decided
 by a planning agent and not confirmed by the owner. `docs/component-packages.md`
-records the cut and the survey of component repositories it rests on. The
+records the cut and the survey of component repositories it rests on. A
+second behaviour-only change to the same interface waits on the same answer:
+the three `mqtt` functions no longer spend a token of the client's bucket on a
+publish the host refuses. The
 owner has not said (a) whether the rule that a WIT contract changes only
 additively or under a new version covers a change of behaviour with no change
 of signature; (b) whether a component repository exists that the survey could
@@ -754,6 +771,13 @@ whatever is still parked and logs the count beside the retained messages
 it skips; those are not reported either. Done for this half includes the
 parked rows.
 
+A port channel (`brenn:egress/mqtt/<client>/port/<consumer>/<port>`, the
+channel of a component `out` port bound to an MQTT topic) is left the same
+way when its binding is removed, or moved to another client, while the server
+is down: its row and its unread and parked messages stay, nothing reports or
+reaps them, and a binding that later returns gets a fresh position that
+discards what the channel held. Done for this entry covers port channels too.
+
 ## `mqtt-egress-shutdown-answers-test-flaky`
 
 `the_shutdown_waits_for_every_sessions_answers_before_it_returns` in
@@ -862,6 +886,62 @@ the message among the lost connection's events deterministically, passing
 reliably under the full `make check`; a retry is not a fix. Code site
 (`TODO(mqtt-lost-events-incoming-test-flaky)`): the reconnect assertion in
 `incoming_among_the_lost_events_row`.
+
+## `mqtt-outcome-lost-across-consumer-restart`
+
+A configuration reload that restarts a component loses delivery statuses
+about that component's MQTT messages. A status is published on its message's
+sender's authority at report time; for a component that is its live
+subscriber registration (`publish_core`'s delivery-status arm,
+`brenn-messaging/src/publish/mod.rs`). The reload commit
+(`brenn-bootstrap/src/reload/commit.rs`) retires the registration of every
+changed and removed component in `retire_consumers`, among its first steps,
+and registers a changed component's successor in `start_consumers`, among its
+last. Between the two it waits for the other departing components to stop,
+for surfaces to close and for changed and removed MQTT clients' sessions to
+stop, and the MQTT readers run throughout. Every status reported in that
+interval about one of the component's messages is refused `SenderGone` and
+is not retried. What is lost:
+
+- the `handed` and the outcome of a message the reader reaches in the
+  interval, on the client's egress channel (a publish through the `mqtt`
+  functions that names a status port) or on a port channel whose binding
+  stays and names `outcomes`;
+- the outcome of a message already handed whose broker answer, expiry or
+  rejection is reported in the interval;
+- what a session stopped by the same reload reports about the component's
+  messages: `unknown`, `stopped` for those in flight on a changed or
+  removed client, and `dropped`, `removed` for the rows a removed client's
+  egress channel still held.
+
+The publisher sees no status for that id, or a `handed` and never an
+outcome, and nothing tells it so: the client's connection-state channel does
+not change for a client the reload leaves alone, and `found_at_ms` is not
+moved by a reload, so the rule that settles a `handed` with no outcome
+(`docs/message-bus.md`, *What a sender may infer*) reads such a message as
+still in flight for ever. The operator sees one "status not published" alert
+per episode, the rest counted, and a failure whose status was refused is
+alerted as though the message named no status channel. A component removed
+outright is refused the same way from its retirement on, which is the
+documented rule ("a retired component's statuses are refused"). An app's
+statuses are not affected: the app table is swapped in one step.
+
+The work: decide how a status is authorised while its sender is between two
+registrations, and build it. The order inside `retire_consumers` (binding
+and registration become tombstones together, after the stop) is load-bearing
+for wakes in flight, and a status must not be published on an authority the
+candidate document took away, so this needs a design. Done = a reload that
+changes a component loses no delivery status about its messages, with a
+test over a real reload for each of the three cases above, for a publish
+through the `mqtt` functions and for a bound port; and the sentences in
+`docs/message-bus.md`, `docs/config-dsl.md`, `docs/component-packages.md`,
+`docs/security-posture.md` and the `publish-parameterized` comment in
+`brenn-wasm/wit/processor-0.3.wit` that name this entry are removed. For a
+component the reload removes outright, Done = the statuses reported during
+that reload's commit are published under the authority it held, or that
+half is closed as not wanted and the documents keep saying so. Code site
+(`TODO(mqtt-outcome-lost-across-consumer-restart)`): the `MissingSender`
+return of the delivery-status arm in `publish_core`.
 
 ## `mqtt-publish-acl-ops-config`
 

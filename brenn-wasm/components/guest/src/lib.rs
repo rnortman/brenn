@@ -61,8 +61,8 @@ pub use body::{Attachment, Body, BodyRef, Message};
 
 pub use brenn_envelope::{
     AttachmentName, BodyError, ChannelScheme, MessageBody, MessageEnvelope, MqttEnvelope,
-    MqttPayloadBody, MqttTransport, TransportMeta, Urgency, WebhookEnvelope, WebhookTransport,
-    is_text_content_type,
+    MqttPayloadBody, MqttTransport, PublishParameters, TransportMeta, Urgency, WebhookEnvelope,
+    WebhookTransport, is_text_content_type,
 };
 pub use serde;
 pub use serde_json;
@@ -789,6 +789,115 @@ pub fn publish_with_attachments<'a>(
     )
 }
 
+/// Why [`publish_parameterized`] refused a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishParameterizedError {
+    /// A refusal [`publish_with_attachments`] gives, with its meaning.
+    Plain(PublishAttachmentsError),
+    /// A parameter value outside the grammar, with the host's diagnostic
+    /// naming the parameter.
+    InvalidParameter(String),
+}
+
+impl From<PublishParameterizedError> for Error {
+    fn from(e: PublishParameterizedError) -> Error {
+        match e {
+            PublishParameterizedError::Plain(plain) => plain.into(),
+            PublishParameterizedError::InvalidParameter(why) => Error::ProcessingFailed(format!(
+                "publish with parameters: invalid-parameter: {why}"
+            )),
+        }
+    }
+}
+
+/// Buffer a message on the named output port, giving a value for each
+/// parameter the port's declaration names, as [`publish_with_attachments`]
+/// otherwise does; returns the id the message is committed under.
+///
+/// **Requires grants:** as [`publish_with_attachments`].
+///
+/// `parameters` names exactly the parameters the specification declares on
+/// `port`, each once, in any order; a port that declares none takes an empty
+/// slice. Any other set traps the activation, as a publish to an undeclared
+/// port does, and so does a parameterless publish ([`publish`] and its
+/// siblings) on a port that declares parameters. A value is 1 to 128 bytes
+/// with no control character, none of `/`, `+` and `#`, and no leading `$`;
+/// any other is [`PublishParameterizedError::InvalidParameter`].
+///
+/// The id is what a delivery status's `message_id` names when the deployer's
+/// binding reports outcomes ([`delivery`]). On a declared, unwired port the
+/// message is dropped and the id names nothing.
+///
+/// # Panics
+///
+/// If the host returns an id that is not a UUID: a host contract violation.
+pub fn publish_parameterized<'a>(
+    port: &str,
+    body: impl Into<BodyRef<'a>>,
+    attachments: &[(&str, &blobs::Blob)],
+    parameters: &[(&str, &str)],
+    options: PublishOptions,
+) -> Result<uuid::Uuid, PublishParameterizedError> {
+    contract::publish_parameterized(
+        port,
+        body.into(),
+        &blobs::raw_attachments(attachments),
+        parameters,
+        options,
+    )
+}
+
+/// Why [`publish_parameterized_json`] refused a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishParameterizedJsonError {
+    /// The value did not serialize, with the serializer's diagnostic; nothing
+    /// reached the host.
+    Serialize(String),
+    /// What [`publish_parameterized`] refused, with its meaning.
+    Publish(PublishParameterizedError),
+}
+
+impl From<PublishParameterizedJsonError> for Error {
+    fn from(e: PublishParameterizedJsonError) -> Error {
+        match e {
+            PublishParameterizedJsonError::Serialize(why) => {
+                Error::failed(format!("serialize: {why}"))
+            }
+            PublishParameterizedJsonError::Publish(publish) => publish.into(),
+        }
+    }
+}
+
+/// Serialize `value` to JSON and publish it on the named output port with
+/// `parameters`, as [`publish_parameterized`] does with no attachments;
+/// returns the id the message is committed under.
+///
+/// **Requires grants:** `"ports"` and `"blobs"`, as [`publish_parameterized`].
+///
+/// This is to [`publish_parameterized`] what [`publish_json`] is to
+/// [`publish`]: the body is untyped text, and everything else — the parameter
+/// rules, the traps, the id — is [`publish_parameterized`]'s.
+///
+/// The error stays typed because one refusal depends on the data: a component
+/// that fills a parameter from an inbound message matches
+/// `Err(PublishParameterizedJsonError::Publish(PublishParameterizedError::InvalidParameter(_)))`
+/// to drop that message, and sends every other error through `?`.
+///
+/// # Panics
+///
+/// As [`publish_parameterized`].
+pub fn publish_parameterized_json<T: serde::Serialize>(
+    port: &str,
+    value: &T,
+    parameters: &[(&str, &str)],
+    options: PublishOptions,
+) -> Result<uuid::Uuid, PublishParameterizedJsonError> {
+    let payload = serde_json::to_string(value)
+        .map_err(|e| PublishParameterizedJsonError::Serialize(e.to_string()))?;
+    publish_parameterized(port, &payload, &[], parameters, options)
+        .map_err(PublishParameterizedJsonError::Publish)
+}
+
 /// Cancel one of this component's own parked messages on `port`, named by its
 /// `index` into the deferred window this activation delivered
 /// ([`DeferredWindow::entries`]). Buffered and applied atomically iff `receive`
@@ -993,6 +1102,9 @@ impl<T: serde::Serialize + serde::de::DeserializeOwned> StateCodec<T> for Json {
 /// ```text
 /// io state;
 /// ```
+///
+/// It declares no parameters: a state cell stores through the parameterless
+/// publish, which traps on a port that declares any.
 ///
 /// and an ordinary binding in the document that stamps the instance:
 ///

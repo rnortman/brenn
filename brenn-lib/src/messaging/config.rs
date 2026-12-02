@@ -577,6 +577,11 @@ pub struct WasmConsumerConfigRaw {
     /// port (publish drops) from a name the specification never declared (the
     /// activation traps).
     pub declared_out_ports: Vec<String>,
+    /// Every port in `declared_out_ports` whose declaration names parameters,
+    /// with the names it declares. Not a body key: the class's fact, carried
+    /// through lowering so the host can hold each publish on the port to
+    /// exactly that set.
+    pub port_parameters: BTreeMap<String, BTreeSet<String>>,
     /// Every port name this instance's class declares `sync`, sorted and
     /// duplicate-free — the complete vocabulary of names a caller may raise a
     /// sync-call activation of this component on. Not a body key: the class's
@@ -777,6 +782,7 @@ impl WasmConsumerConfigRaw {
             package: package.to_string(),
             spec_sha256: String::new(),
             declared_out_ports: vec![],
+            port_parameters: Default::default(),
             sync_ports: vec![],
             call_ports: vec![],
             calls: vec![],
@@ -916,6 +922,19 @@ pub struct WasmConsumerOutputRaw {
     /// Whether the port needs a channel that may carry non-text bodies. Same
     /// semantics as [`WasmConsumerSubscriptionRaw::non_text`].
     pub non_text: bool,
+    /// The QoS each message is handed to the broker with, 0 to 2. Set exactly
+    /// when `channel` is an `mqtt:` address, which requires it.
+    pub qos: Option<u8>,
+    /// Whether the broker retains each message; `None` is `false`. Set only
+    /// when `channel` is an `mqtt:` address.
+    pub retain: Option<bool>,
+    /// How long a message may wait to be handed to the broker, counted from
+    /// when it may first be sent. Set exactly when `channel` is an `mqtt:`
+    /// address, which requires it.
+    pub lifetime_secs: Option<crate::mqtt::outbound::MqttLifetime>,
+    /// The `brenn:` channel the host reports what became of each message on.
+    /// Set only when `channel` is an `mqtt:` address.
+    pub outcomes: Option<String>,
 }
 
 /// A combined input+output port on a `[[wasm_consumer]]`
@@ -1731,6 +1750,10 @@ pub struct ResolvedWasmConsumer {
     /// name outside it contradicts the specification the artifact is hash-bound
     /// to, and traps the activation.
     pub declared_out_ports: BTreeSet<String>,
+    /// Every port in `declared_out_ports` that declares parameters, with the
+    /// names it declares. A publish on such a port names exactly that set; one
+    /// naming another set, or a parameterless publish, traps the activation.
+    pub port_parameters: BTreeMap<String, BTreeSet<String>>,
     /// Every port name the class declares `sync`: the complete vocabulary of
     /// names a caller may raise a sync-call activation of this consumer on. A
     /// caller naming anything else is a caller bug, and the host says so

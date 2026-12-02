@@ -1186,12 +1186,12 @@ mod tests {
     #[test]
     fn the_mqtt_egress_participant_may_gain_and_lose_subscriptions() {
         use brenn_messaging::mqtt_outbound::mqtt_outbound_spec;
-        let one = vec![mqtt_outbound_spec(["home", "away"])];
-        let two = vec![mqtt_outbound_spec(["away", "loft"])];
+        let one = vec![mqtt_outbound_spec(["home", "away"], &[])];
+        let two = vec![mqtt_outbound_spec(["away", "loft"], &[])];
         assert!(system_participant_refusals(&one, &two).is_empty());
-        assert!(system_participant_refusals(&one, &[mqtt_outbound_spec([])]).is_empty());
+        assert!(system_participant_refusals(&one, &[mqtt_outbound_spec([], &[])]).is_empty());
 
-        let mut quieter = mqtt_outbound_spec(["home"]);
+        let mut quieter = mqtt_outbound_spec(["home"], &[]);
         quieter.noise = brenn_lib::messaging::NoiseLevel::Metered;
         assert_eq!(
             system_participant_refusals(&one, &[quieter]),
@@ -1200,7 +1200,7 @@ mod tests {
                  process is running: {NEEDS_RESTART}"
             )],
         );
-        let mut widened = mqtt_outbound_spec(["home"]);
+        let mut widened = mqtt_outbound_spec(["home"], &[]);
         widened
             .policy
             .grants

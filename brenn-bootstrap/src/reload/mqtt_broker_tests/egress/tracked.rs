@@ -11,21 +11,15 @@ use uuid::Uuid;
 
 use brenn_envelope::delivery::DeliveryKind;
 use brenn_lib::messaging::ParticipantId;
-use brenn_lib::messaging::config::Depth;
-use brenn_messaging::PublishOrigin;
-use brenn_messaging_store::db::load_channel_retained_window_seq;
 use brenn_mqtt::broker_gate;
-use brenn_mqtt::state::ConnectorHealthLabel;
-use brenn_mqtt::test_support::{BrokerHarness, wait_for_health};
+use brenn_mqtt::test_support::BrokerHarness;
 
-use super::super::super::driver::tests::{
-    BootFixture, Booted, Tree, boot_with, install_package_from, staged_module,
-};
+use super::super::super::driver::tests::{Booted, Tree};
 use super::super::{BROKER_WAIT_SECS, trusted_ca};
 use super::{
-    BROKER_REFUSED_TOPIC, SENDER, TOPIC_PREFIX, activation_failures, await_egress_rows,
-    await_rejected_alerts, await_statuses, egress_document_with, kinds, next_publish,
-    sender_conversation, status_channel, subscriber,
+    BROKER_REFUSED_TOPIC, TOPIC_PREFIX, activation_failures, await_egress_rows,
+    await_rejected_alerts, await_statuses, boot_connected, egress_document_with, kinds,
+    next_publish, sender_conversation, status_channel, subscriber, wake, window,
 };
 
 /// The consumer of the tracked fixture.
@@ -88,33 +82,9 @@ new {TRACKED}: TrackedTest {{
     )
 }
 
-/// Boot `tree` over a fresh database with the tracked fixture's package
-/// installed under `components`, and wait for `ha` to connect.
+/// [`boot_connected`] with the tracked fixture's package.
 async fn boot_tracked(tree: &Tree, components: &std::path::Path) -> Booted {
-    install_package_from(
-        components,
-        &staged_module(tree),
-        "brenn_processor_mqtt_tracked_test.wasm",
-    );
-    let booted = boot_with(
-        tree,
-        BootFixture {
-            components_roots: vec![components.to_path_buf()],
-            mqtt_live: true,
-            dispatcher: true,
-            ..BootFixture::default()
-        },
-    )
-    .await;
-    wait_for_health(
-        &booted.mqtt.0,
-        "ha",
-        &[ConnectorHealthLabel::Connected],
-        BROKER_WAIT_SECS,
-        "the client never connected",
-    )
-    .await;
-    booted
+    boot_connected(tree, components, "brenn_processor_mqtt_tracked_test.wasm").await
 }
 
 /// Wake [`TRACKED`] with one tracked publish through `ha`: QoS 1, no retain,
@@ -131,37 +101,15 @@ async fn wake_tracked(
         "TRACKED\nha\n{topic}\n1\n0\n{lifetime}\n-\n{status_port}\n{}\n{payload}",
         reply_topic()
     );
-    let published = booted
-        .messenger
-        .publish(
-            PublishOrigin::Conversation { id: conversation },
-            SENDER,
-            "brenn:work",
-            body.into(),
-            brenn_messaging::Urgency::Normal,
-            None,
-            None,
-            None,
-        )
-        .await;
-    assert!(
-        matches!(published, brenn_messaging::PublishResult::Ok { .. }),
-        "{published:?}"
-    );
+    wake(booted, conversation, body).await;
 }
 
 /// The component's report lines on [`TRACKED_OUT`], oldest first.
 async fn out_lines(booted: &Booted) -> Vec<String> {
-    let uuid = booted
-        .messenger
-        .directory()
-        .resolve(TRACKED_OUT)
-        .expect("the out channel is declared")
-        .uuid;
-    let conn = booted.db.lock().await;
-    load_channel_retained_window_seq(&conn, uuid, Depth::Unbounded)
+    window(booted, TRACKED_OUT)
+        .await
         .into_iter()
-        .map(|(_, envelope)| {
+        .map(|envelope| {
             envelope
                 .body
                 .as_text()

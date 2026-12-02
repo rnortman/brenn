@@ -84,6 +84,13 @@ pub fn run_messaging_migrations(conn: &Connection) {
             -- `Attachments` JSON on a row that names blobs; NULL on every other
             -- row. Written at insert only (`messaging_messages_blob_au`).
             attachments         TEXT,
+            -- `PublishParameters` JSON on a row published with parameters; NULL
+            -- on every other row.
+            parameters          TEXT,
+            -- On a row that was parked and has been released, the release time
+            -- it was parked for: set from `deliver_after` in the statement that
+            -- clears it. NULL on a row never parked and on one still parked.
+            deferred_until      TEXT,
             -- Non-brenn envelope rows must never have deliver_after or delivery_deadline;
             -- those are bus-only dispatch fields. This constraint makes the
             -- invariant machine-enforced rather than convention-enforced.
@@ -194,6 +201,14 @@ pub fn run_messaging_migrations(conn: &Connection) {
     if !brenn_db::column_exists(conn, "messaging_messages", "attachments") {
         conn.execute_batch("ALTER TABLE messaging_messages ADD COLUMN attachments TEXT;")
             .expect("failed to add messaging_messages.attachments column");
+    }
+    if !brenn_db::column_exists(conn, "messaging_messages", "parameters") {
+        conn.execute_batch("ALTER TABLE messaging_messages ADD COLUMN parameters TEXT;")
+            .expect("failed to add messaging_messages.parameters column");
+    }
+    if !brenn_db::column_exists(conn, "messaging_messages", "deferred_until") {
+        conn.execute_batch("ALTER TABLE messaging_messages ADD COLUMN deferred_until TEXT;")
+            .expect("failed to add messaging_messages.deferred_until column");
     }
     // A database from before dynamic subscriptions stopped storing an MQTT QoS
     // still has the column; an mqtt: filter is held at its client's qos.
@@ -803,7 +818,8 @@ fn backfill_retained_seqs(conn: &Connection) {
 }
 
 /// Release the messages that came due with nothing left holding them: clear the
-/// message-row half of the deferral hold and mint each one a retention sequence.
+/// message-row half of the deferral hold, recording the release time it held in
+/// `deferred_until`, and mint each one a retention sequence.
 ///
 /// A message is parked while `messaging_messages.deliver_after` is set, and
 /// released when a release pass clears it along with its push rows'
@@ -855,7 +871,10 @@ fn normalize_released_messages(conn: &Connection) {
     drop(stmt);
 
     conn.execute(
-        &format!("UPDATE messaging_messages SET deliver_after = NULL WHERE {RELEASABLE}"),
+        &format!(
+            "UPDATE messaging_messages SET deferred_until = deliver_after, deliver_after = NULL
+             WHERE {RELEASABLE}"
+        ),
         rusqlite::params![now],
     )
     .expect("failed to normalize released messaging_messages rows");
@@ -945,6 +964,18 @@ mod tests {
             parked,
             vec![2, 3],
             "only the message whose pushes were released without it is converged"
+        );
+        let deferred_until: Vec<(i64, Option<String>)> = conn
+            .prepare("SELECT id, deferred_until FROM messaging_messages ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .map(|r| r.expect("read"))
+            .collect();
+        assert_eq!(
+            deferred_until,
+            vec![(1, Some(past.clone())), (2, None), (3, None)],
+            "the converged message records the release time it was parked for"
         );
     }
 
@@ -1174,6 +1205,8 @@ mod tests {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: 0,
+                parameters: Default::default(),
+                message_id: None,
                 attachments: crate::blob::HeldAttachments::none(),
             })
             .await;

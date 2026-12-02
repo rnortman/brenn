@@ -1282,6 +1282,8 @@ async fn seed_with_attachment(
             delivery_deadline: None,
             impetus: None,
             publish_ts_ns: 100,
+            parameters: Default::default(),
+            message_id: None,
             attachments: brenn_messaging_store::testutils::held(&[("photo", &photo)]),
         })
         .await;

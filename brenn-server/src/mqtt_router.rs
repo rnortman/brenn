@@ -32,11 +32,11 @@ use std::sync::RwLock;
 
 use brenn_common::sanitize_untrusted_str;
 use brenn_envelope::body::MAX_CONTENT_TYPE_LEN;
+use brenn_envelope::topic_template::topic_name_has_wildcard;
 use brenn_lib::messaging::{
     BodyError, ChannelEntry, MessageBody, MqttEnvelope, MqttPayloadBody, MqttTransport,
     TransportMeta, Urgency,
 };
-use brenn_lib::mqtt::address::topic_name_has_wildcard;
 use brenn_lib::mqtt::topic_filter;
 use brenn_messaging::{IngressAppend, IngressMessage};
 use brenn_mqtt::payload::{InboundClass, InboundPayload, classify_inbound};
@@ -2211,7 +2211,7 @@ mod tests {
     #[tokio::test]
     async fn a_newest_row_of_the_other_shape_is_not_equal() {
         use brenn_messaging_store::blob::HeldAttachments;
-        use brenn_messaging_store::db::{insert_message_in_tx, utc_to_ns};
+        use brenn_messaging_store::db::{MessageRow, insert_message_in_tx, utc_to_ns};
 
         let (router, db) = replay_router(Depth::Bounded(100));
         let received_at = chrono::Utc::now();
@@ -2240,20 +2240,23 @@ mod tests {
             ] {
                 insert_message_in_tx(
                     &tx,
-                    None,
                     mqtt_channel_uuid_from_address(address),
-                    address,
-                    "broker",
-                    &body,
-                    Urgency::Normal,
-                    ChannelScheme::Mqtt,
-                    None,
-                    None,
-                    None,
-                    None,
-                    transport,
-                    &HeldAttachments::none(),
-                    utc_to_ns(received_at),
+                    &MessageRow {
+                        message_id: None,
+                        source: address,
+                        sender: "broker",
+                        body: &body,
+                        urgency: Urgency::Normal,
+                        envelope_type: ChannelScheme::Mqtt,
+                        reply_to_uuid: None,
+                        delivery_deadline: None,
+                        deliver_after: None,
+                        impetus: None,
+                        transport,
+                        attachments: &HeldAttachments::none(),
+                        parameters: &Default::default(),
+                        publish_ts_ns: utc_to_ns(received_at),
+                    },
                 );
             }
             tx.commit().unwrap();

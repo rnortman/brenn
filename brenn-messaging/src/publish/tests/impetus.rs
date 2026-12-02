@@ -116,15 +116,12 @@ async fn publish_with(m: &Messenger, addr: &str, impetus: Option<Impetus>) -> cr
     m.publish_core(
         crate::PublishOrigin::Conversation { id: CONVERSATION },
         PublishPrincipal::App { slug: APP },
-        addr,
-        "hi".into(),
-        Urgency::Low,
-        None,
-        None,
-        None,
+        PublishRequest::new(
+            PublishTo::Channel(addr),
+            crate::MessageBody::from("hi"),
+            Urgency::Low,
+        ),
         impetus,
-        brenn_messaging_store::blob::HeldAttachments::none(),
-        None,
     )
     .await
 }
@@ -299,15 +296,15 @@ async fn a_parked_message_keeps_its_impetus() {
         .publish_core(
             crate::PublishOrigin::Conversation { id: CONVERSATION },
             PublishPrincipal::App { slug: APP },
-            &addr,
-            "later".into(),
-            Urgency::Low,
-            None,
-            Some(release_at),
-            None,
+            PublishRequest {
+                deliver_after: Some(release_at),
+                ..PublishRequest::new(
+                    PublishTo::Channel(&addr),
+                    crate::MessageBody::from("later"),
+                    Urgency::Low,
+                )
+            },
             Some(Impetus::Replenish),
-            brenn_messaging_store::blob::HeldAttachments::none(),
-            None,
         )
         .await
     {

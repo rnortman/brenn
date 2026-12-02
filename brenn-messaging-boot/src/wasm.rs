@@ -62,6 +62,7 @@ pub(crate) fn resolve_wasm_consumers(
     directory: &MessagingDirectory,
     global_store_size_limit: &str,
     mqtt_clients: &IndexMap<String, brenn_lib::mqtt::config::MqttClientIdentity>,
+    bound_outputs: &[brenn_messaging::mqtt_outbound::MqttBoundOutput],
     auto_wiring: &AutoWiring,
 ) -> Vec<ResolvedWasmConsumer> {
     use brenn_lib::config::wasm::{byte_size_to_max_page_count, resolve_component_config};
@@ -527,6 +528,10 @@ pub(crate) fn resolve_wasm_consumers(
         // from an injected matcher rather than an authored ACL.
         let mut outputs = Vec::with_capacity(consumer.outputs.len() + io_outputs.len());
         let mut address_bound_outputs: Vec<String> = Vec::new();
+        // The port channels of the outputs bound to an MQTT topic. Binding the
+        // port is the authorization, as a link is: each gets an injected exact
+        // matcher below rather than an authored one.
+        let mut mqtt_port_channels: Vec<String> = Vec::new();
         // An io_port's name was already registered by its input half, so
         // `is_io_port` skips the name checks that would reject the second
         // direction. An ordinary output repeating an input's name is checked
@@ -541,22 +546,49 @@ pub(crate) fn resolve_wasm_consumers(
                 validate_port_name(&out.port, kind);
             }
 
-            let channel = super::bound_channel(
+            let written = super::bound_channel(
                 &format!("[[wasm_consumer]] {slug:?}"),
                 &format!("{kind} port {:?}", out.port),
                 out.channel.as_deref(),
                 auto_wiring.wasm_channel(slug, &out.port),
             );
+            // An output bound to an MQTT topic publishes into the port channel
+            // the plan's record of its binding names; every check below that
+            // judges what the operator wrote judges `written`.
+            let mqtt_bound = brenn_lib::mqtt::address::is_mqtt_address(&written);
+            let channel = if mqtt_bound {
+                assert!(
+                    !is_io_port && !seen_port_names.contains(&out.port),
+                    "[[wasm_consumer]] {slug:?}: {kind} port {:?} is bound to {written:?} in \
+                     both directions; an io port is one channel, and a topic published to is \
+                     not the filter subscribed from",
+                    out.port,
+                );
+                bound_outputs
+                    .iter()
+                    .find(|bound| bound.consumer == *slug && bound.port == out.port)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "[[wasm_consumer]] {slug:?}: {kind} port {:?} is bound to \
+                             {written:?}, and the plan holds no record of the binding",
+                            out.port,
+                        )
+                    })
+                    .address
+                    .clone()
+            } else {
+                written.clone()
+            };
             let entry = directory.resolve(&channel).unwrap_or_else(|| {
                 panic!(
                     "[[wasm_consumer]] {slug:?}: output.channel {channel:?} is not a known \
                      channel address",
                 )
             });
-            validate_bound_address(&entry.address, kind, &out.port);
+            validate_bound_address(&written, kind, &out.port);
             crate::assert_not_egress_output(
                 &format!("[[wasm_consumer]] {slug:?}: {kind} port {:?}", out.port),
-                &entry.address,
+                &written,
             );
             // `remove` rather than `get`: the exception admits one output per
             // input, so a third binding on the name finds nothing and collides.
@@ -573,17 +605,14 @@ pub(crate) fn resolve_wasm_consumers(
                     out.port,
                 );
             }
-            // The buffered `ports.publish` path serves pub/sub schemes only
-            // (brenn:/ephemeral:/local:). Do NOT let mqtt:/webhook:/pwa_push:
-            // ride this path — MQTT egress uses the `mqtt-publish` host fn,
-            // which admits each publish against the consumer's MQTT ACL and
-            // commits it to the client's egress channel.
-            let out_scheme = brenn_lib::messaging::ChannelScheme::of(&entry.address)
-                .unwrap_or_else(|| {
+            // The buffered `ports.publish` path commits to a pub/sub channel:
+            // the bound channel itself, or the port channel of an output bound
+            // to an MQTT topic. `webhook:` and `pwa_push:` never ride it.
+            let out_scheme =
+                brenn_lib::messaging::ChannelScheme::of(&written).unwrap_or_else(|| {
                     panic!(
-                        "[[wasm_consumer]] {slug:?}: output.channel {:?} carries no recognized \
-                         scheme prefix",
-                        entry.address,
+                        "[[wasm_consumer]] {slug:?}: output.channel {written:?} carries no \
+                         recognized scheme prefix",
                     )
                 });
             assert!(
@@ -592,11 +621,9 @@ pub(crate) fn resolve_wasm_consumers(
                     Plane::Publish
                 )
                 .contains(&out_scheme),
-                "[[wasm_consumer]] {slug:?}: output.channel {:?} must be a pub/sub address \
-                 (brenn:/ephemeral:/local:); the buffered ports.publish path never carries \
-                 mqtt:/webhook:/pwa_push: egress — MQTT egress uses the separate mqtt-publish \
-                 host fn, not ports.publish",
-                entry.address,
+                "[[wasm_consumer]] {slug:?}: output.channel {written:?} must be a pub/sub \
+                 address (brenn:/ephemeral:/local:) or an MQTT topic (mqtt:); the buffered \
+                 ports.publish path never carries webhook:/pwa_push: egress",
             );
 
             let fill_mt = resolve_publish_millitokens(
@@ -616,7 +643,9 @@ pub(crate) fn resolve_wasm_consumers(
                 ),
             );
 
-            if out.channel.is_some() {
+            if mqtt_bound {
+                mqtt_port_channels.push(entry.address.clone());
+            } else if out.channel.is_some() {
                 address_bound_outputs.push(entry.address.clone());
             }
             outputs.push(WasmOutputPort {
@@ -628,14 +657,20 @@ pub(crate) fn resolve_wasm_consumers(
                     fill_mt,
                     capacity_mt,
                 },
-                non_text: served_non_text(
-                    slug,
-                    kind,
-                    &out.port,
-                    out.non_text,
-                    &entry.resolved_channel,
-                    &entry.address,
-                ),
+                // A port channel carries any body; the port is held to what its
+                // binding states.
+                non_text: if mqtt_bound {
+                    out.non_text
+                } else {
+                    served_non_text(
+                        slug,
+                        kind,
+                        &out.port,
+                        out.non_text,
+                        &entry.resolved_channel,
+                        &entry.address,
+                    )
+                },
             });
         }
 
@@ -905,6 +940,9 @@ pub(crate) fn resolve_wasm_consumers(
         // declaration is the authorization signal, the way a tool grant is for the
         // async-tool substrate.
         auto_wiring.inject_wasm_grants(slug, &mut policy);
+        for address in &mqtt_port_channels {
+            crate::auto::inject_wasm_publish_grant(slug, address, &mut policy);
+        }
 
         // Ring delivery has no runtime ACL gate, so an uncovered ephemeral:
         // subscription would be silently dead. Fail-fast.
@@ -951,6 +989,31 @@ pub(crate) fn resolve_wasm_consumers(
                  vocabulary does not describe the lowered bindings",
                 out.port,
             );
+        }
+
+        // The class's port parameters, as lowering carried them. The host holds
+        // every publish on such a port to exactly the set, so a set the
+        // resolver would have refused would trap a component that did nothing
+        // wrong.
+        for (port, params) in &consumer.port_parameters {
+            assert!(
+                declared_out_ports.contains(port),
+                "[[wasm_consumer]] {slug:?}: port {port:?} declares parameters but is not in \
+                 the class's declared out-port vocabulary {declared_out_ports:?}",
+            );
+            assert!(
+                (1..=brenn_envelope::port_parameters::MAX_PORT_PARAMETERS).contains(&params.len()),
+                "[[wasm_consumer]] {slug:?}: port {port:?} declares {} parameters; a port that \
+                 declares any declares 1 to {}",
+                params.len(),
+                brenn_envelope::port_parameters::MAX_PORT_PARAMETERS,
+            );
+            for param in params {
+                crate::assert_port_name(
+                    &format!("[[wasm_consumer]] {slug:?}: parameter of port {port:?}"),
+                    param,
+                );
+            }
         }
 
         // The class's sync vocabulary, as lowering carried it: the names a
@@ -1016,6 +1079,7 @@ pub(crate) fn resolve_wasm_consumers(
             package: consumer.package.clone(),
             spec_sha256: consumer.spec_sha256.clone(),
             declared_out_ports,
+            port_parameters: consumer.port_parameters.clone(),
             sync_ports,
             call_ports,
             calls,

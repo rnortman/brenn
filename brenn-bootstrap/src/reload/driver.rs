@@ -64,7 +64,7 @@ use crate::reload::delta::{
     text_only_flips_under_surface_publishers,
 };
 use crate::reload::dynamic::DynamicSnapshot;
-use crate::reload::mqtt::mqtt_clients_delta;
+use crate::reload::mqtt::{mqtt_bound_delta, mqtt_clients_delta};
 use crate::reload::surfaces::{
     SurfaceDocInputs, SurfaceDocParams, SurfaceDocs, SurfacePlatform, arriving, build_surface_docs,
     system_participant_refusals,
@@ -75,6 +75,7 @@ use brenn_messaging::config_reload::{
     Outcome, ReloadStatus, STATUS_VERSION, StatusDelta, StatusMount, Trigger, now, publish_status,
     refusal_alert_body,
 };
+use brenn_messaging::mqtt_outbound::MqttBoundOutput;
 use brenn_messaging::system::SystemParticipantSpec;
 
 /// Which door a reload came through.
@@ -250,6 +251,9 @@ pub(crate) struct Baseline {
     /// previous value; like the directory, it is the *planned* list and not
     /// whatever the runtime table happens to hold.
     surfaces: Vec<ResolvedSurface>,
+    /// The `out` ports bound to an MQTT topic a fresh boot of this document
+    /// plans: the bound-output delta's previous value.
+    mqtt_bound: Vec<MqttBoundOutput>,
 }
 
 impl Baseline {
@@ -264,23 +268,21 @@ impl Baseline {
             mqtt_ingress: plan.mqtt_ingress_channels.clone(),
             system_participants: plan.system_participants.clone(),
             surfaces: plan.surfaces.clone(),
+            mqtt_bound: plan.mqtt_bound_outputs.clone(),
         }
     }
 
     /// Build a baseline from the parts that survive after `commit_messaging`
     /// consumes the plan.
-    ///
-    /// The directory must be the *planned* one, not the live one — see
-    /// [`Baseline`].
-    pub fn from_parts(
-        document: LoadedDocument,
-        mounts: LoadedMounts,
-        directory: MessagingDirectory,
-        consumers: Vec<ResolvedWasmConsumer>,
-        mqtt_ingress: Vec<ResolvedMqttIngressChannel>,
-        system_participants: Vec<SystemParticipantSpec>,
-        surfaces: Vec<ResolvedSurface>,
-    ) -> Self {
+    pub fn from_parts(document: LoadedDocument, mounts: LoadedMounts, planned: Planned) -> Self {
+        let Planned {
+            directory,
+            consumers,
+            mqtt_ingress,
+            system_participants,
+            surfaces,
+            mqtt_bound,
+        } = planned;
         Self {
             document,
             mounts,
@@ -289,8 +291,20 @@ impl Baseline {
             mqtt_ingress,
             system_participants,
             surfaces,
+            mqtt_bound,
         }
     }
+}
+
+/// What [`Baseline::from_parts`] keeps of a plan `commit_messaging` consumed.
+pub(crate) struct Planned {
+    /// The *planned* directory, not the live one — see [`Baseline`].
+    pub directory: MessagingDirectory,
+    pub consumers: Vec<ResolvedWasmConsumer>,
+    pub mqtt_ingress: Vec<ResolvedMqttIngressChannel>,
+    pub system_participants: Vec<SystemParticipantSpec>,
+    pub surfaces: Vec<ResolvedSurface>,
+    pub mqtt_bound: Vec<MqttBoundOutput>,
 }
 
 #[cfg(test)]
@@ -725,6 +739,7 @@ impl ReloadDriver {
         );
         delta.webhook = webhook;
         delta.mqtt_clients = mqtt_clients;
+        delta.mqtt_bound = mqtt_bound_delta(&self.baseline.mqtt_bound, &plan.mqtt_bound_outputs);
         delta.api_keys = api_keys;
         delta.tools = tools;
         let mut refusals = convergibility_refusals(
@@ -2798,6 +2813,7 @@ channel scratch at "ephemeral:scratch" {{
             messenger.clone(),
             alert_dispatcher.clone(),
             egress_notify,
+            &plan.mqtt_bound_outputs,
         )
         .await;
         // Boot's order: the router gets its state and the supervisors are
@@ -5811,6 +5827,8 @@ channel sink at "brenn:sink" {{
                     reply_to: None,
                     deliver_after: None,
                     attachments: &brenn_messaging_store::blob::HeldAttachments::none(),
+                    message_id: None,
+                    parameters: Default::default(),
                     mqtt: None,
                 }],
             )

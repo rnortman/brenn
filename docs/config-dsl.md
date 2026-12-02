@@ -1460,6 +1460,17 @@ assembly StandardChrome(slug: String, layout: Channel) {
   it reaches is the deployer's, written as a `call` binding on the instance. The
   scaffold generates one `CallPort` handle per `call` port, which is how a guest
   reaches the import; there is no spelling of the port name in guest code.
+- An `out` or `io` port may name **parameters** in parentheses after its name,
+  before its doctype: `out reading(site, sensor): "acme.reading@1";`. They are
+  the values every publish on the port supplies, through
+  `publish-parameterized` (`docs/component-packages.md`), and the message
+  carries them in its envelope's `parameters`. Names follow the port-name
+  grammar, are unique within the port, and number at most eight; parameters
+  on an `in`, `sync` or `call` port are a compile error. A publish naming any
+  other set of names, or a parameterless publish on such a port, ends the
+  activation, on the same terms a publish to an undeclared port does. A page
+  does not serve the publish that supplies them, so a surface cannot place a
+  class that declares any.
 - `optional` before the direction is the author saying an instance may
   legitimately leave this port unwired. Every port without it must be bound by
   every instance, at every placement; the resolver refuses the instance
@@ -1671,7 +1682,8 @@ system-minted `webhook:`/`mqtt:` channels, a user's
 `brenn:device-location.<username>` channel, a declared client's
 `brenn:egress/mqtt/<client>` channel, which only an `in` port may name, and a
 declared client's `brenn:mqtt-connection.<client>` channel, which likewise only
-an `in` port may name; one naming no declared client is refused). The
+an `in` port may name; one naming no declared client is refused; and an `out`
+port's `mqtt:<client>:<topic template>`, below). The
 trailing block tunes *this subscription* — `push_depth` is what wakes this
 instance, `retain_depth` what it can see — and both are held at or under the channel's ceiling: its
 `standing_retain_depth` on a durable channel, its `retain_depth` on every other
@@ -1796,6 +1808,90 @@ as new in one activation; `amplification` on the binding is what a status
 funds in further publishes (`docs/security-posture.md` §8.2). The `broker`
 binding is how the component settles a `handed` with no outcome. A status port
 bound `out` to a channel another participant reads is equally legal.
+
+**An `out` port bound to MQTT.** A consumer's `out` port may name an MQTT topic
+on a declared client instead of a channel. The component publishes on the
+port as on any port — with its urgency, `deliver_after`, attachments, deferred
+window, cancel and edit — and its code does not know where the port goes:
+
+```
+component Lamp {
+  abi = processor;
+  requires = [ports, blobs];
+  in commands;
+  out state(device);
+}
+
+new lamp: Lamp {
+  grants = [ports, blobs];
+  in commands <- lamp_cmds { push_depth = 4; }
+  out state -> "mqtt:ha:devices/{device}/state" {
+    qos = 1;
+    retain = true;
+    lifetime_secs = 3600;        // or: lifetime_secs = forever
+    outcomes = lamp_outcomes;    // optional: a declared brenn: channel
+  }
+}
+```
+
+- The target is `mqtt:<client>:<topic template>`, a literal address; the
+  client must be a declared `mqtt_client`. The **topic template** is a topic
+  name in which a whole level may be a placeholder `{name}`; each placeholder
+  is a parameter the port's declaration names (Component classes, above), and
+  each publish fills it from the message's parameters. A declared parameter
+  the template does not use is allowed; a template with no placeholder is one
+  topic. `+` and `#` are refused, and so is a `{` or `}` anywhere but as a
+  whole `{name}` level. In an f-string a placeholder is written `{{name}}`.
+- Four tail keys belong to this target alone and are refused on any other:
+  `qos` (0, 1 or 2; required), `lifetime_secs` (a positive number of seconds,
+  or the word `forever`; required — there is no default lifetime), `retain`
+  (`false` when absent) and `outcomes`, a channel written as a binding target
+  is, a handle or a literal address, which must be a declared `brenn:`
+  channel. `urgency`, `publish_per_activation`, `publish_capacity` and
+  `non_text` keep their meaning; `non_text` is the binding's own statement,
+  `false` when absent, so a text-only port bound to MQTT refuses a byte body
+  with `text-only-channel` as any text-only port does.
+- Refused: an `io` port naming `mqtt:` (one channel in both directions, and a
+  topic published to is not the filter subscribed from); an `out` port of a
+  surface or of a component placed on one (a page reaches no broker); a
+  template whose longest rendering (its literal bytes plus 128 per
+  placeholder) is over the MQTT topic limit; and, with `outcomes`, a status
+  about such a topic that would not fit `[messaging] max_body_bytes`.
+- **Authority.** The binding is its own authorization, as a link is: it
+  derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
+  nor has to, and it needs no `mqtt` grant. It needs `ports`, as every `out`
+  does. `outcomes` derives one `brenn_publish` entry for its channel, since a
+  status is published on the component's authority; under an explicit
+  `acl publish` that channel must be covered, as any binding's must
+  (Authority, below).
+- **The port channel.** The binding creates a durable channel
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, which the port
+  publishes into and the client's reader reads (`docs/message-bus.md`
+  §2.7.3). No document can declare it, bind to it or name it in an ACL. Its
+  window is 256 by default; an exact block
+  `channel at "brenn:egress/mqtt/<client>/port/<consumer>/<port>" { … }` or the
+  prefix block on `brenn:egress/mqtt/` tunes it, as a client's egress channel
+  is tuned, and a retune needs a restart. A binding moved to another client is
+  another channel.
+- **Options are read at hand-off.** The reader takes QoS, retain, lifetime,
+  template and `outcomes` from the binding when it sends a message, not when
+  the message was published: a message queued or parked across a reload that
+  changes them goes out under the new ones, and one whose parameters lack a
+  placeholder the new template uses is reported `rejected` and not sent. The
+  lifetime counts from when the message became sendable: its release time
+  when it was parked, its commit otherwise. A reload that removes the binding,
+  or moves it to another client, reports what its channel still held
+  `dropped`, `removed`.
+- **Outcomes.** With `outcomes`, the host publishes there what became of each
+  message, in the delivery-status body, whose `message_id` is the id
+  `publish-parameterized` returned; a component reads them on an `in` port
+  bound to that channel. A message one MQTT payload cannot carry — a body
+  beside an attachment, several attachments, or over the client's payload cap
+  — is accepted at the call and reported `rejected`. A report can be lost: a
+  reload that restarts the publishing component can lose the outcomes of its
+  messages in flight (`TODO(mqtt-outcome-lost-across-consumer-restart)`;
+  `docs/message-bus.md`, *Delivery status*). Without `outcomes`, every
+  failure is alerted to the operator.
 
 `io port { … }` with no arrow is a **free io** form: it claims the port and tunes
 it without connecting it, which is how a timer port gets an anonymous
@@ -2531,6 +2627,17 @@ budget. Two budgeted entries naming one client are refused, and only a
 top-level component holds a sink of its own — the tail on any other entity's
 publish entry is refused too, and so is a tail on a ceiling's publish line: a
 ceiling caps reach, and a budget is the arrangement's own.
+
+An `out` port bound to an MQTT topic (*Instances and bindings*, above) needs no
+publish entry: the binding is its own authorization, as a link's is. It
+derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
+nor has to, and it does not pair with the `mqtt` grant, which reaches only the
+`mqtt` functions' publisher-stated topics. Its `outcomes` channel is the
+exception: a delivery status is published on the component's authority, so
+`outcomes` derives an `exact` `brenn_publish` entry for that channel, and under
+an explicit `acl publish` the channel must be covered. A bound port's bucket is
+the port's own, from its binding's tail; a tail on a `topic_filter` entry
+stays the budget of the `mqtt` functions' client.
 
 A component states no plane at all: its transport rights are read off its
 bindings and ACL entries. Two of its capability words therefore pair with

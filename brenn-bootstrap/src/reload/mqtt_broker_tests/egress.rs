@@ -5,6 +5,7 @@
 //! brenn sent that does not depend on a subscriber being connected at the
 //! instant it was sent.
 
+mod bound;
 mod connection_state;
 mod stop;
 mod tracked;
@@ -17,10 +18,11 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use brenn_envelope::delivery::{self, DELIVERY_STATUS_SENDER, DeliveryKind, DeliveryStatus};
+use brenn_lib::messaging::MessageEnvelope;
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::mqtt::{MqttLifetime, MqttPublishOptions};
 use brenn_messaging::config_reload::Outcome;
-use brenn_messaging::{MqttPayload, PublishOrigin};
+use brenn_messaging::{PublishOrigin, PublishRequest, PublishResult, PublishTo};
 use brenn_messaging_store::db::load_channel_retained_window_seq;
 use brenn_mqtt::broker_gate;
 use brenn_mqtt::state::ConnectorHealthLabel;
@@ -161,14 +163,11 @@ async fn boot_dispatching(tree: &Tree, db: Option<brenn_db::Db>) -> Booted {
     .await
 }
 
-/// [`boot_dispatching`] over a fresh database with the fixture's package
-/// installed under `components`, for a document from [`component_document`].
-async fn boot_component(tree: &Tree, components: &std::path::Path) -> Booted {
-    install_package_from(
-        components,
-        &staged_module(tree),
-        "brenn_processor_mqtt_test.wasm",
-    );
+/// [`boot_dispatching`] over a fresh database with `artifact` installed as the
+/// document's package under `components`. It does not wait for a session to
+/// connect.
+async fn boot_package(tree: &Tree, components: &std::path::Path, artifact: &str) -> Booted {
+    install_package_from(components, &staged_module(tree), artifact);
     boot_with(
         tree,
         BootFixture {
@@ -179,6 +178,63 @@ async fn boot_component(tree: &Tree, components: &std::path::Path) -> Booted {
         },
     )
     .await
+}
+
+/// [`boot_package`], then wait for `ha` to connect.
+async fn boot_connected(tree: &Tree, components: &std::path::Path, artifact: &str) -> Booted {
+    let booted = boot_package(tree, components, artifact).await;
+    wait_for_health(
+        &booted.mqtt.0,
+        "ha",
+        &[ConnectorHealthLabel::Connected],
+        BROKER_WAIT_SECS,
+        "the client never connected",
+    )
+    .await;
+    booted
+}
+
+/// [`boot_package`] with the fixture's package, for a document from
+/// [`component_document`].
+async fn boot_component(tree: &Tree, components: &std::path::Path) -> Booted {
+    boot_package(tree, components, "brenn_processor_mqtt_test.wasm").await
+}
+
+/// Publish `body` on `brenn:work` as the sender agent, waking the component
+/// the document wires to it.
+async fn wake(booted: &Booted, conversation: i64, body: String) {
+    let published = booted
+        .messenger
+        .publish(
+            PublishOrigin::Conversation { id: conversation },
+            SENDER,
+            "brenn:work",
+            body.into(),
+            brenn_messaging::Urgency::Normal,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(published, brenn_messaging::PublishResult::Ok { .. }),
+        "{published:?}"
+    );
+}
+
+/// The envelopes retained on `address`, oldest first.
+async fn window(booted: &Booted, address: &str) -> Vec<MessageEnvelope> {
+    let uuid = booted
+        .messenger
+        .directory()
+        .resolve(address)
+        .unwrap_or_else(|| panic!("{address} is declared"))
+        .uuid;
+    let conn = booted.db.lock().await;
+    load_channel_retained_window_seq(&conn, uuid, Depth::Unbounded)
+        .into_iter()
+        .map(|(_, envelope)| envelope)
+        .collect()
 }
 
 /// A user and a conversation of the sender agent for the publishes to be
@@ -216,19 +272,51 @@ async fn send(
     payload: &[u8],
     options: &MqttPublishOptions,
 ) -> Uuid {
-    booted
+    publish_as_sender(
+        booted,
+        conversation,
+        &format!("mqtt:{client}:{topic}"),
+        payload,
+        options,
+        None,
+    )
+    .await
+}
+
+/// Publish `payload` to the MQTT address `address` as the sender agent with
+/// `options`, parked until `deliver_after` when given, and return the
+/// committed message's id.
+async fn publish_as_sender(
+    booted: &Booted,
+    conversation: i64,
+    address: &str,
+    payload: &[u8],
+    options: &MqttPublishOptions,
+    deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+) -> Uuid {
+    let payload = booted
         .messenger
-        .publish_mqtt(
+        .payload_of_bytes(payload.to_vec(), options.content_type.as_deref());
+    let request = PublishRequest {
+        deliver_after,
+        ..PublishRequest::new(
+            PublishTo::Mqtt { address, options },
+            payload,
+            brenn_lib::messaging::Urgency::Normal,
+        )
+    };
+    match booted
+        .messenger
+        .publish_request(
             PublishOrigin::Conversation { id: conversation },
             SENDER,
-            &format!("mqtt:{client}:{topic}"),
-            MqttPayload::Inline(payload.to_vec()),
-            options,
-            None,
+            request,
         )
         .await
-        .unwrap_or_else(|refused| panic!("the publish to {client} was refused: {refused:?}"))
-        .message_id
+    {
+        PublishResult::Ok { message_id, .. } => message_id,
+        refused => panic!("the publish to {address} was refused: {refused:?}"),
+    }
 }
 
 /// Wake [`COMPONENT`] with the fixture's parameterised publish: one call
@@ -245,23 +333,7 @@ async fn wake_component(
         "PUBLISH_TO\nha\n{topic}\n1\n{}\n-\n{content_type}\n{payload}",
         u8::from(retain)
     );
-    let published = booted
-        .messenger
-        .publish(
-            PublishOrigin::Conversation { id: conversation },
-            SENDER,
-            "brenn:work",
-            body.into(),
-            brenn_messaging::Urgency::Normal,
-            None,
-            None,
-            None,
-        )
-        .await;
-    assert!(
-        matches!(published, brenn_messaging::PublishResult::Ok { .. }),
-        "{published:?}"
-    );
+    wake(booted, conversation, body).await;
 }
 
 /// The rows on `client`'s egress channel, oldest first, once there are
@@ -931,16 +1003,10 @@ fn telling(status_to: Option<&str>, lifetime: MqttLifetime) -> MqttPublishOption
 /// The statuses on [`STATUS`], oldest first, each checked to be from
 /// `system:delivery-status`.
 async fn statuses(booted: &Booted) -> Vec<DeliveryStatus> {
-    let uuid = booted
-        .messenger
-        .directory()
-        .resolve(STATUS)
-        .expect("the status channel is declared")
-        .uuid;
-    let conn = booted.db.lock().await;
-    load_channel_retained_window_seq(&conn, uuid, Depth::Unbounded)
+    window(booted, STATUS)
+        .await
         .into_iter()
-        .map(|(_, envelope)| {
+        .map(|envelope| {
             assert_eq!(envelope.sender, DELIVERY_STATUS_SENDER, "{envelope:?}");
             match delivery::decode(envelope.body.as_text().expect("a status is text"))
                 .expect("a v1 status")
@@ -1336,19 +1402,15 @@ async fn send_at(
     options: &MqttPublishOptions,
     release_at: chrono::DateTime<chrono::Utc>,
 ) -> Uuid {
-    booted
-        .messenger
-        .publish_mqtt(
-            PublishOrigin::Conversation { id: conversation },
-            SENDER,
-            &format!("mqtt:ha:{topic}"),
-            MqttPayload::Inline(b"later".to_vec()),
-            options,
-            Some(release_at),
-        )
-        .await
-        .unwrap_or_else(|refused| panic!("the deferred publish was refused: {refused:?}"))
-        .message_id
+    publish_as_sender(
+        booted,
+        conversation,
+        &format!("mqtt:ha:{topic}"),
+        b"later",
+        options,
+        Some(release_at),
+    )
+    .await
 }
 
 /// A whole-second instant `secs` from now: the database keeps release times

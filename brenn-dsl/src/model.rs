@@ -298,7 +298,17 @@ pub struct PortDecl {
     pub optional: bool,
     pub dir: Spanned<PortDir>,
     pub name: Spanned<String>,
+    /// The parameters a publish on this port supplies, as written.
+    pub params: Option<PortParams>,
     pub doctype: Option<Spanned<StrLike>>,
+}
+
+/// `(device, sensor)`: a port's parameter names, in the order written. Which
+/// directions may carry them, and how many, is the resolver's.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PortParams {
+    pub names: Vec<Spanned<String>>,
 }
 
 /// Which way a port faces. The direction is the alternative, never a string:
@@ -1407,18 +1417,29 @@ vocabulary! {
         opt fetch_bytes: V,
     }
 
-    /// An `out` binding's tail: the union across the consumer and surface
-    /// output families, whose fields are identical.
+    /// An `out` binding's tail: the consumer output family's fields.
     ///
-    /// `WasmConsumerOutputRaw`'s and `SurfaceOutputRaw`'s fields other than
-    /// the port and the channel, held equal to them by a parity gate in
-    /// `brenn-lib`.
+    /// `WasmConsumerOutputRaw`'s fields other than the port and the channel,
+    /// held equal to them by a parity gate in `brenn-lib`. The surface output
+    /// family's fields are the same less the four MQTT keys — `qos`, `retain`,
+    /// `lifetime_secs` and `outcomes` — which a surface output refuses, as a
+    /// consumer output does on any target but an `mqtt:` address.
     struct OutTail<V> {
         opt urgency: Word,
         opt publish_per_activation: V,
         opt publish_capacity: V,
         /// As on an `in` tail.
         opt non_text: V,
+        /// The QoS a broker is handed each message with: 0, 1 or 2.
+        opt qos: V,
+        /// Whether the broker retains each message.
+        opt retain: V,
+        /// How long a message may wait to be handed to the broker, counted
+        /// from when it may first be sent.
+        opt lifetime_secs: SecsOrForever,
+        /// The channel the host reports what became of each message on: a
+        /// handle or a literal address, resolved as a binding target is.
+        opt outcomes: V,
     }
 
     /// An `io` binding's tail: a port that reads and writes, so the union of
@@ -2470,7 +2491,47 @@ impl IntOrWord {
     }
 }
 
-/// The three projections deserialize by reading the value and projecting it.
+/// The word a lifetime spells "no lifetime" with.
+pub const FOREVER: &str = "forever";
+
+/// A count of seconds, or the word `forever`.
+///
+/// A projection, final at parse time: the word is read as a word and never
+/// looked up, and a count is written as a literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SecsOrForever {
+    Secs(Spanned<i64>),
+    Forever(Span),
+}
+
+impl SecsOrForever {
+    /// Project a value written where a lifetime goes.
+    pub fn from_value(value: &Spanned<Value>) -> Result<SecsOrForever, Diagnostic> {
+        match value.value() {
+            Value::Int(count) => Ok(SecsOrForever::Secs(count.clone())),
+            Value::Ref(path) if path.segs.is_empty() && path.head.value() == FOREVER => {
+                Ok(SecsOrForever::Forever(value.span().clone()))
+            }
+            other => Err(Diagnostic::at(
+                format!(
+                    "expected a count of seconds or the word `{FOREVER}`, found {}",
+                    value_kind(other)
+                ),
+                value.span().clone(),
+            )),
+        }
+    }
+
+    /// Where it was written.
+    pub fn span(&self) -> &Span {
+        match self {
+            SecsOrForever::Secs(count) => count.span(),
+            SecsOrForever::Forever(span) => span,
+        }
+    }
+}
+
+/// The four projections deserialize by reading the value and projecting it.
 ///
 /// Reading `Spanned<Value>` first is what gives `from_value` the span, and the
 /// refusal returns through [`positioned_error`], so the bridge path reports the
@@ -2495,6 +2556,7 @@ macro_rules! projection_deserialize {
 projection_deserialize!(Word);
 projection_deserialize!(WordList);
 projection_deserialize!(IntOrWord);
+projection_deserialize!(SecsOrForever);
 
 /// Anywhere a string literal or an f-string is equally legal.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -2698,7 +2760,11 @@ mod tests {
                 "urgency",
                 "publish_per_activation",
                 "publish_capacity",
-                "non_text"
+                "non_text",
+                "qos",
+                "retain",
+                "lifetime_secs",
+                "outcomes"
             ]
         );
         assert_eq!(

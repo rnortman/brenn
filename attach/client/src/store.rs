@@ -372,9 +372,16 @@ impl<K: Eq + Hash + Clone> ChannelStore<K> {
     ///
     /// Each released message takes a fresh tail seq and charges exactly as a
     /// fresh arrival does, because to every reader of this channel that is what
-    /// it is.
+    /// it is. It records the release time it was parked for in
+    /// `deferred_until`.
     pub fn release_due(&mut self, now: ReleaseTime) -> ReleaseReport<MessageEnvelope, K> {
-        self.core.release_due(now)
+        self.core.release_due_with(now, |mut envelope, release_at| {
+            envelope.deferred_until = Some(
+                brenn_envelope::utc_from_epoch_ms(release_at)
+                    .expect("a parked release time is a representable instant"),
+            );
+            envelope
+        })
     }
 
     /// One sender's unreleased messages, soonest release first — the view a

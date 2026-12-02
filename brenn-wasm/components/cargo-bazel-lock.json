@@ -1,5 +1,5 @@
 {
-  "checksum": "681858dc3e8cae23e9aec1fa9bec87bc174338228d79ee4cc4a0b6dd83514db4",
+  "checksum": "77bc63fbdf50b1c0cd85d223c8827154a1afe6539384caedf85aa6730cafdbcc",
   "crates": {
     "anyhow 1.0.104": {
       "name": "anyhow",
@@ -1034,6 +1034,24 @@
           ],
           "selects": {}
         },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-processor-params-test 0.1.0": {
+      "name": "brenn-processor-params-test",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [],
+      "library_target_name": null,
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
         "edition": "2024",
         "version": "0.1.0"
       },
@@ -4625,6 +4643,7 @@
     "brenn-processor-page-blobs-test 0.1.0": "brenn-wasm/components/processor-page-blobs-test",
     "brenn-processor-page-bytes-test 0.1.0": "brenn-wasm/components/processor-page-bytes-test",
     "brenn-processor-page-test 0.1.0": "brenn-wasm/components/processor-page-test",
+    "brenn-processor-params-test 0.1.0": "brenn-wasm/components/processor-params-test",
     "brenn-processor-provider-test 0.1.0": "brenn-wasm/components/processor-provider-test",
     "brenn-processor-sdk-bytes-test 0.1.0": "brenn-wasm/components/processor-sdk-bytes-test",
     "brenn-processor-stale-contract-test 0.1.0": "brenn-wasm/components/processor-stale-contract-test",

@@ -146,6 +146,45 @@ fn a_port_declaration_carries_a_direction_and_an_optional_doctype() {
     assert!(class.ports[1].doctype.is_none());
 }
 
+/// A port's parameters are its names in the order written, between the port's
+/// name and its doctype; a port without them carries none.
+#[test]
+fn a_port_declaration_carries_its_parameters() {
+    let file = statements();
+    let class = file
+        .components()
+        .find(|class| class.name.value() == "Reading")
+        .expect("Reading is declared");
+    let params: Vec<(&str, Vec<&str>)> = class
+        .ports
+        .iter()
+        .map(|port| {
+            (
+                port.name.value().as_str(),
+                port.params
+                    .iter()
+                    .flat_map(|params| params.names.iter().map(|name| name.value().as_str()))
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        params,
+        vec![
+            ("reading", vec!["site", "sensor"]),
+            ("state", vec!["device"])
+        ]
+    );
+    assert!(class.ports[0].doctype.is_some(), "the doctype follows them");
+    assert!(class.ports[1].doctype.is_none());
+
+    let echo = file
+        .components()
+        .find(|class| class.name.value() == "EchoStub")
+        .expect("EchoStub is declared");
+    assert!(echo.ports.iter().all(|port| port.params.is_none()));
+}
+
 /// A class body's statements and its attrs are separate fields; nothing a
 /// statement carries shows up in the attr map.
 #[test]

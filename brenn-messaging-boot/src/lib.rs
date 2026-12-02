@@ -28,6 +28,7 @@ use brenn_server::active_bridge::ActiveBridges;
 use brenn_server::messaging_router::WakeRouterImpl;
 
 pub(crate) mod auto;
+mod mqtt_bound;
 mod offline;
 mod plan;
 mod surfaces;
@@ -806,6 +807,9 @@ pub struct PlanCarried {
     /// executor's [`ToolCallerGrants`](brenn_tool_registry::ToolCallerGrants)
     /// is installed with, where the executor exists at all.
     pub tool_caller_grants: brenn_tool_registry::CallerGrantTable,
+    /// Every component `out` port bound to an MQTT topic: the egress hub's
+    /// record of each port channel it reads.
+    pub mqtt_bound_outputs: Vec<brenn_messaging::mqtt_outbound::MqttBoundOutput>,
 }
 
 /// Refuse to start when an operator-declared **static** subscription can never
@@ -1075,15 +1079,16 @@ pub(crate) fn derive_mqtt_ingress_channels(
 /// naming no registered async tool, or a `brenn:tool-results/` block naming no
 /// consumer that holds an async tool grant, a `brenn:app-tool-results/` block
 /// naming no app that holds one (checked only when `app_inbox_slugs` is
-/// given), a `brenn:egress/` block naming any channel but the egress channel
-/// `brenn:egress/mqtt/<client>` of a declared MQTT client, or a
+/// given), a `brenn:egress/` block naming a channel not among
+/// `mqtt_egress_channels` (every client channel and port channel this config
+/// mints), or a
 /// `brenn:device-location.` block whose remainder is not a username. Also
 /// on an exact key of any scheme but `mqtt:` reaching the fall-through, which
 /// is a host bug.
 pub(crate) fn validate_exact_tuning_blocks(
     tuning: &messaging::config::SystemChannelTuning,
     webhook_slugs: &[&str],
-    mqtt_client_slugs: &[&str],
+    mqtt_egress_channels: &[&str],
     async_tool_names: &[&'static str],
     inbox_slugs: &std::collections::HashSet<String>,
     app_inbox_slugs: Option<&std::collections::HashSet<String>>,
@@ -1132,16 +1137,17 @@ pub(crate) fn validate_exact_tuning_blocks(
                 inbox_slugs.contains(slug),
                 "a consumer holding an async tool grant with that slug",
             )
-        } else if let Some(name) = address
+        } else if address
             .strip_prefix("brenn:")
-            .filter(|n| brenn_envelope::addressing::in_the_egress_namespace(n))
+            .is_some_and(brenn_envelope::addressing::in_the_egress_namespace)
         {
-            // Every plan mints one egress channel per declared MQTT client.
+            // Every plan mints one egress channel per declared MQTT client,
+            // and one port channel per `out` port bound to a topic.
             (
-                brenn_envelope::addressing::mqtt_egress_client(name)
-                    .is_some_and(|client| mqtt_client_slugs.contains(&client)),
+                mqtt_egress_channels.contains(&address),
                 "`[[mqtt_client]]` with that slug; an egress channel is \
-                 `brenn:egress/mqtt/<client>`",
+                 `brenn:egress/mqtt/<client>`, or the port channel of an `out` port this \
+                 config binds to a topic on it",
             )
         } else if let Some(username) = brenn_envelope::addressing::device_location_user(address) {
             // Users register at runtime, so the population is open-ended like
@@ -1246,6 +1252,7 @@ pub async fn build_messaging(
         // Copy-on-write: shares Arc entries with the live directory, no clones.
         planned_directory: MessagingDirectory::from_arcs(plan.directory.list()),
         tool_caller_grants: std::mem::take(&mut plan.tool_caller_grants),
+        mqtt_bound_outputs: std::mem::take(&mut plan.mqtt_bound_outputs),
     };
     let result = commit_messaging(
         plan,
@@ -1303,6 +1310,8 @@ pub async fn commit_messaging(
         system_channel_tuning,
         surfaces: resolved_surfaces,
         remotes: remote_facts,
+        // The egress hub's, which commit does not build.
+        mqtt_bound_outputs: _,
         mqtt_ingress_channels,
         system_participants,
         registrations,

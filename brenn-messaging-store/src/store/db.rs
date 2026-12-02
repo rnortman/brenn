@@ -118,20 +118,23 @@ impl DbStore {
         let tx = conn.unchecked_transaction().expect("messaging: begin tx");
         let inserted = db::insert_message_in_tx(
             &tx,
-            None,
             self.channel_uuid,
-            &msg.source,
-            &msg.sender,
-            &msg.body,
-            msg.urgency,
-            msg.envelope_type,
-            msg.reply_to.as_ref().map(|r| r.uuid),
-            msg.delivery_deadline,
-            deliver_after,
-            msg.impetus,
-            msg.transport.as_ref(),
-            &msg.attachments,
-            msg.publish_ts_ns,
+            &db::MessageRow {
+                message_id: msg.message_id,
+                source: &msg.source,
+                sender: &msg.sender,
+                body: &msg.body,
+                urgency: msg.urgency,
+                envelope_type: msg.envelope_type,
+                reply_to_uuid: msg.reply_to.as_ref().map(|r| r.uuid),
+                delivery_deadline: msg.delivery_deadline,
+                deliver_after,
+                impetus: msg.impetus,
+                transport: msg.transport.as_ref(),
+                attachments: &msg.attachments,
+                parameters: &msg.parameters,
+                publish_ts_ns: msg.publish_ts_ns,
+            },
         );
         tx.commit().expect("messaging: commit tx");
         msg.attachments.confirm_adopted();

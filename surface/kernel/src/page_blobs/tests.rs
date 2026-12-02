@@ -74,10 +74,12 @@ fn envelope(id: u128, attachments: &[(&str, &BlobRef)]) -> MessageEnvelope {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: ChannelScheme::Local,
         transport: None,
+        parameters: Default::default(),
         attachments: Attachments::from_map(
             attachments
                 .iter()

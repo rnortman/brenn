@@ -185,6 +185,23 @@ struct PortName {
     /// annotates one with a plain string. An interpolated doctype names
     /// constants this pass has no scope to resolve, so it carries no note.
     doctype: Option<String>,
+    /// The parameters a publish on this port supplies, in declaration order.
+    /// Mapped only where the module writes a publish handle — an outbound port
+    /// of a processor class — and empty everywhere else.
+    params: Vec<ParamName>,
+    /// The struct carrying one value per parameter, `<Variant>Parameters`;
+    /// written only for a port with parameters.
+    parameters_struct: String,
+    /// The publish handle type of a port with parameters, `<Variant>OutPort`,
+    /// which stands where a parameterless port's `brenn_guest::OutPort<T>` does.
+    handle_type: String,
+}
+
+/// One declared parameter of a port, and the struct field it maps to.
+struct ParamName {
+    /// As the specification spells it, which is the name the host matches.
+    raw: String,
+    field: String,
 }
 
 impl PortName {
@@ -202,6 +219,12 @@ impl PortName {
 
     fn call(&self) -> bool {
         self.dir.call()
+    }
+
+    /// Whether the module writes this port the parameterized handle: an
+    /// outbound port of a processor class that declares parameters.
+    fn parameterized(&self) -> bool {
+        !self.params.is_empty()
     }
 }
 
@@ -320,6 +343,8 @@ impl PortNames {
 enum Spelling {
     Variant,
     PayloadTrait,
+    ParametersStruct,
+    HandleType,
     Handle,
     CallHandle,
     Constant,
@@ -330,6 +355,8 @@ impl Spelling {
         match self {
             Spelling::Variant => "enum variant",
             Spelling::PayloadTrait => "payload marker trait",
+            Spelling::ParametersStruct => "parameters struct",
+            Spelling::HandleType => "publish handle type",
             Spelling::Handle => "publish handle",
             Spelling::CallHandle => "call handle",
             Spelling::Constant => "port-name constant",
@@ -341,9 +368,10 @@ impl Spelling {
 ///
 /// A collision is a collision within one of them; they cannot collide with each
 /// other, because a type, a function and a constant are three different kinds of
-/// name. The type namespace holds two spellings — an inbound port's enum variant
-/// and an outbound port's payload marker trait — kept together so a reader is
-/// never asked to tell one `FooPayload` from another, and the handle namespace
+/// name. The type namespace holds an inbound port's enum variant, an outbound
+/// port's payload marker trait, and a parameterized port's parameters struct and
+/// handle type — kept together so a reader is never asked to tell one
+/// `FooPayload` from another, and the handle namespace
 /// holds two for the same reason: an outbound port's publish handle and a `call`
 /// port's call handle are both functions in one module.
 ///
@@ -383,8 +411,9 @@ impl Namespace {
 
     /// The identifiers a port takes here under this abi, each with its kind.
     /// Only an inbound port is a variant; only an outbound port of a processor
-    /// class is a publish handle and a payload trait, because those are the
-    /// only ones the emitter writes.
+    /// class is a publish handle and a payload trait, and only such a port that
+    /// declares parameters a parameters struct and a handle type, because those
+    /// are the only ones the emitter writes.
     fn spellings(self, port: &PortName, abi: Abi) -> Vec<(&str, Spelling)> {
         let publishes = port.outbound() && abi == Abi::Processor;
         match self {
@@ -395,6 +424,10 @@ impl Namespace {
                 }
                 if publishes {
                     out.push((port.payload_trait.as_str(), Spelling::PayloadTrait));
+                }
+                if publishes && port.parameterized() {
+                    out.push((port.parameters_struct.as_str(), Spelling::ParametersStruct));
+                    out.push((port.handle_type.as_str(), Spelling::HandleType));
                 }
                 out
             }
@@ -488,7 +521,14 @@ fn map_port(decl: &PortDecl, abi: Abi) -> Result<PortName, Diagnostic> {
             ));
         }
     }
+    let params = if dir.outbound() && abi == Abi::Processor {
+        map_params(decl)?
+    } else {
+        Vec::new()
+    };
     Ok(PortName {
+        parameters_struct: format!("{variant}Parameters"),
+        handle_type: format!("{variant}OutPort"),
         raw,
         variant,
         handle,
@@ -496,7 +536,65 @@ fn map_port(decl: &PortDecl, abi: Abi) -> Result<PortName, Diagnostic> {
         payload_trait,
         dir,
         doctype: doctype_note(decl)?,
+        params,
     })
+}
+
+/// A port's declared parameters, each mapped to its struct field as a port
+/// name maps to its handle, refused where one does not map, maps to a keyword,
+/// or maps to the field another parameter of the port already took.
+fn map_params(decl: &PortDecl) -> Result<Vec<ParamName>, Diagnostic> {
+    let port = decl.name.value();
+    let mut params: Vec<ParamName> = Vec::new();
+    let Some(declared) = decl.params.as_ref() else {
+        return Ok(params);
+    };
+    for name in &declared.names {
+        let raw = name.value().clone();
+        let Some(words) = split_words(&raw) else {
+            return Err(Diagnostic::at(
+                format!(
+                    "parameter `{raw}` of port `{port}` does not map to a Rust identifier: a \
+                     parameter name is punctuation-separated groups of letters and digits, \
+                     starting with a letter"
+                ),
+                name.span().clone(),
+            ));
+        };
+        let field = words.join("_");
+        if is_keyword(&field) {
+            return Err(Diagnostic::at(
+                format!(
+                    "parameter `{raw}` of port `{port}` maps to `{field}`, which is a Rust \
+                     keyword; rename the parameter — there is no raw-identifier escape here"
+                ),
+                name.span().clone(),
+            ));
+        }
+        if let Some(prior) = params.iter().find(|prior| prior.field == field) {
+            let mut error = Diagnostic::at(
+                format!(
+                    "parameters `{raw}` and `{}` of port `{port}` both map to the field \
+                     `{field}`; parameter names that differ only in punctuation are one name \
+                     in Rust",
+                    prior.raw
+                ),
+                name.span().clone(),
+            );
+            if let Some(prior_decl) = declared
+                .names
+                .iter()
+                .find(|other| *other.value() == prior.raw)
+            {
+                error
+                    .related
+                    .push(("it also maps here".to_string(), prior_decl.span().clone()));
+            }
+            return Err(error);
+        }
+        params.push(ParamName { raw, field });
+    }
+    Ok(params)
 }
 
 /// A port's doctype as a single line of prose, where it has one that is
@@ -1046,6 +1144,13 @@ fn write_call_handles(out: &mut String, ports: &PortNames) {
 /// type does not compile, wherever it is published through the handle. The
 /// string-taking SDK surface stays unchecked; there the generated module gives
 /// the name alone.
+///
+/// A port that declares parameters gets a handle of its own type, whose publish
+/// takes a struct with one field per parameter: a struct literal names every
+/// field once and no other, so the set the host checks is checked at compile
+/// time. The handle is not a `brenn_guest::OutPort`, so nothing that takes one —
+/// the retained-state helper among them — can publish on the port without its
+/// parameters.
 fn write_publish_handles(out: &mut String, ports: &PortNames) {
     for port in ports.outbound() {
         let _ = write!(
@@ -1056,6 +1161,10 @@ fn write_publish_handles(out: &mut String, ports: &PortNames) {
              {}pub trait {}: serde::Serialize {{}}\n",
             port.raw, port.payload_trait, GUEST_ONLY, port.payload_trait
         );
+        if port.parameterized() {
+            write_parameterized_handle(out, port);
+            continue;
+        }
         let _ = write!(
             out,
             "\n/// A typed publish handle for the `{}` port, over any payload bound to it\n\
@@ -1076,6 +1185,97 @@ fn write_publish_handles(out: &mut String, ports: &PortNames) {
             GUEST_ONLY, port.handle, port.payload_trait, port.raw
         );
     }
+}
+
+/// The values struct, the handle type, its accessor and its `publish`, for an
+/// outbound port that declares parameters.
+fn write_parameterized_handle(out: &mut String, port: &PortName) {
+    let values = &port.parameters_struct;
+    let handle_type = &port.handle_type;
+    let _ = write!(
+        out,
+        "\n/// The values of the `{}` port's parameters: one field per parameter the\n\
+         /// specification declares, so a literal of this struct names each exactly\n\
+         /// once.\n\
+         {GUEST_ONLY}pub struct {values}<'a> {{\n",
+        port.raw
+    );
+    for param in &port.params {
+        let _ = write!(
+            out,
+            "    /// The `{}` parameter.\n    pub {}: &'a str,\n",
+            param.raw, param.field
+        );
+    }
+    out.push_str("}\n");
+
+    let _ = write!(
+        out,
+        "\n/// A typed publish handle for the `{}` port, over any payload bound to it\n\
+         /// by `{}`. Its publish takes a value for each parameter the port declares.\n\
+         ///\n\
+         /// **Requires grants:** `ports` and `blobs`.\n\
+         {GUEST_ONLY}pub struct {handle_type}<T> {{\n\
+         \x20   _marker: ::core::marker::PhantomData<fn() -> T>,\n\
+         }}\n",
+        port.raw, port.payload_trait
+    );
+
+    let fields = port
+        .params
+        .iter()
+        .map(|param| param.field.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = write!(
+        out,
+        "\n/// The publish handle for the `{}` port, over any payload bound to it by\n\
+         /// `{}`. An owned payload binds through a `const`:\n\
+         /// `const {}: spec::{handle_type}<Body> = spec::{}();`\n\
+         /// A borrowed payload cannot be named in one, so publish it inline:\n\
+         /// `spec::{}().publish(&body, spec::{values} {{ {fields} }}, PublishOptions::default())?`.\n\
+         ///\n\
+         /// The port declares parameters, so the parameterless SDK publishes —\n\
+         /// `publish` and its kin, by the port's name — trap on it.\n\
+         ///\n\
+         /// **Requires grants:** `ports` and `blobs`.\n",
+        port.raw, port.payload_trait, port.constant, port.handle, port.handle
+    );
+    if let Some(doctype) = &port.doctype {
+        let _ = write!(out, "///\n/// Doctype: `{doctype}`.\n");
+    }
+    let _ = write!(
+        out,
+        "{GUEST_ONLY}pub const fn {}<T: {}>() -> {handle_type}<T> {{\n\
+         \x20   {handle_type} {{\n\
+         \x20       _marker: ::core::marker::PhantomData,\n\
+         \x20   }}\n\
+         }}\n",
+        port.handle, port.payload_trait
+    );
+
+    let pairs = port
+        .params
+        .iter()
+        .map(|param| format!("(\"{}\", parameters.{})", param.raw, param.field))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = write!(
+        out,
+        "\n{GUEST_ONLY}impl<T: {}> {handle_type}<T> {{\n\
+         \x20   /// Serialize `value` and publish it, untyped text, with `parameters` and\n\
+         \x20   /// `options`; returns the id the message is committed under.\n\
+         \x20   pub fn publish(\n\
+         \x20       &self,\n\
+         \x20       value: &T,\n\
+         \x20       parameters: {values}<'_>,\n\
+         \x20       options: brenn_guest::PublishOptions,\n\
+         \x20   ) -> Result<brenn_guest::uuid::Uuid, brenn_guest::PublishParameterizedJsonError> {{\n\
+         \x20       brenn_guest::publish_parameterized_json(\"{}\", value, &[{pairs}], options)\n\
+         \x20   }}\n\
+         }}\n",
+        port.payload_trait, port.raw
+    );
 }
 
 fn write_port_names(out: &mut String, ports: &PortNames) {

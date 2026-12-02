@@ -35,7 +35,7 @@ use super::api_keys::ApiKeyDelta;
 use super::dynamic::{
     DynamicSnapshot, dormant_rows_the_reload_cannot_follow, dynamic_ingress, folded_now,
 };
-use super::mqtt::{MqttClientsDelta, MqttDelta, MqttIngressSet, mqtt_delta};
+use super::mqtt::{MqttBoundDelta, MqttClientsDelta, MqttDelta, MqttIngressSet, mqtt_delta};
 use super::surfaces::{SurfaceClosure, SurfaceDelta, SurfacePlatform, surface_delta};
 use super::tools::ToolsDelta;
 use super::webhook::WebhookDelta;
@@ -128,6 +128,11 @@ pub(crate) struct PlanDelta {
     /// not from either plan: a `[[mqtt_client]]` is a document block and a
     /// runtime session, and the plan sees only the channels bound through it.
     pub mqtt_clients: MqttClientsDelta,
+    /// Which `out` ports bound to an MQTT topic the commit opens, closes or
+    /// retunes on their client's reader. Derived from the two plans' bound
+    /// outputs; a retune alone moves no channel and no consumer, so it is
+    /// here and nowhere else.
+    pub mqtt_bound: MqttBoundDelta,
     /// Which surfaces the commit retires, starts or replaces. Derived from the
     /// two plans' surface lists, from the channel delta above and from the two
     /// sides' kind fingerprints.
@@ -229,6 +234,7 @@ impl PlanDelta {
             && self.consumers_changed.is_empty()
             && self.mqtt.is_empty()
             && self.mqtt_clients.is_empty()
+            && self.mqtt_bound.is_empty()
             && self.surfaces.is_empty()
             && self.webhook.is_empty()
             && self.api_keys.is_empty()
@@ -1611,6 +1617,10 @@ mod tests {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
+            qos: None,
+            retain: None,
+            lifetime_secs: None,
+            outcomes: None,
         }];
         let mut reader = consumer("reader", &[]);
         reader.subscriptions = vec![WasmConsumerSubscriptionRaw {

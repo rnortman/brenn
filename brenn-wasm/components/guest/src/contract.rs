@@ -14,7 +14,7 @@
 use crate::bindings;
 use crate::{
     Activation, Body, BodyRef, DeferredEntry, DeferredWindow, Error, Message, PortWindow,
-    Processor, PublishAttachmentsError, PublishOptions, Urgency,
+    Processor, PublishAttachmentsError, PublishOptions, PublishParameterizedError, Urgency,
     blobs::{BlobLimits, CreateError, Gap, OpenError, ReadError, SealError, WriteError},
     calls::CallError,
     provides::{CompleteAttachmentsError, RequestAttachmentError},
@@ -364,7 +364,37 @@ pub(crate) fn publish_with_attachments(
         urgency: options.urgency.map(blobs_urgency),
         deliver_after: options.deliver_after,
     };
-    raw_blobs::publish(port, raw_body(body), attachments, options).map_err(|e| match e {
+    raw_blobs::publish(port, raw_body(body), attachments, options).map_err(publish_attachments)
+}
+
+pub(crate) fn publish_parameterized(
+    port: &str,
+    body: BodyRef<'_>,
+    attachments: &[(&str, &RawBlob)],
+    parameters: &[(&str, &str)],
+    options: PublishOptions,
+) -> Result<crate::uuid::Uuid, PublishParameterizedError> {
+    let options = raw_blobs::ParameterizedPublishOptions {
+        urgency: options.urgency.map(blobs_urgency),
+        deliver_after: options.deliver_after,
+        parameters,
+    };
+    match raw_blobs::publish_parameterized(port, raw_body(body), attachments, options) {
+        Ok(id) => Ok(crate::uuid::Uuid::parse_str(&id).unwrap_or_else(|e| {
+            panic!("the host returned a message id {id:?} that is not a UUID: {e}")
+        })),
+        Err(raw_blobs::ParameterizedPublishError::Plain(plain)) => {
+            Err(PublishParameterizedError::Plain(publish_attachments(plain)))
+        }
+        Err(raw_blobs::ParameterizedPublishError::InvalidParameter(why)) => {
+            Err(PublishParameterizedError::InvalidParameter(why))
+        }
+    }
+}
+
+/// The `blobs` interface's `publish-error` as the SDK's, exhaustively.
+fn publish_attachments(e: raw_blobs::PublishError) -> PublishAttachmentsError {
+    match e {
         raw_blobs::PublishError::Plain(plain) => match plain {
             ports::PublishError::NotPermitted => PublishAttachmentsError::NotPermitted,
             ports::PublishError::InvalidPayload(m) => PublishAttachmentsError::InvalidPayload(m),
@@ -379,7 +409,7 @@ pub(crate) fn publish_with_attachments(
             PublishAttachmentsError::DuplicateAttachmentName(m)
         }
         raw_blobs::PublishError::TooManyAttachments => PublishAttachmentsError::TooManyAttachments,
-    })
+    }
 }
 
 /// The `blobs` interface's `call-error` as the SDK's, exhaustively; the

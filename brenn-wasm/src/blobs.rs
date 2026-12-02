@@ -384,21 +384,42 @@ impl wit::Host for ProcessorData {
             }
             return Ok(Err(PublishRefusal::NotPermitted.into_blobs()));
         }
-        let urgency = options.urgency.map(|u| match u {
-            wit::Urgency::VeryLow => ProcessorUrgency::VeryLow,
-            wit::Urgency::Low => ProcessorUrgency::Low,
-            wit::Urgency::Normal => ProcessorUrgency::Normal,
-            wit::Urgency::High => ProcessorUrgency::High,
-        });
         Ok(self
             .do_publish(
-                port,
-                body.into(),
-                urgency,
+                crate::GuestPublishTo::port(port, body.into()),
+                options.urgency.map(processor_urgency),
                 options.deliver_after,
                 &attachments,
             )?
+            .map(drop)
             .map_err(PublishRefusal::into_blobs))
+    }
+
+    fn publish_parameterized(
+        &mut self,
+        port: String,
+        body: bus_v0_2::Body,
+        attachments: Vec<(String, Resource<BlobHandle>)>,
+        options: wit::ParameterizedPublishOptions,
+    ) -> wasmtime::Result<Result<String, wit::ParameterizedPublishError>> {
+        if !self.blob.ports_granted {
+            if let Err(refusal) = self.gate.charge_call() {
+                return Ok(Err(crate::publish_error(refusal).into_parameterized()));
+            }
+            return Ok(Err(PublishRefusal::NotPermitted.into_parameterized()));
+        }
+        Ok(self
+            .do_publish(
+                crate::GuestPublishTo::parameterized(port, body.into(), options.parameters),
+                options.urgency.map(processor_urgency),
+                options.deliver_after,
+                &attachments,
+            )?
+            .map(|id| {
+                id.expect("a parameterized publish is answered with the id it minted")
+                    .to_string()
+            })
+            .map_err(PublishRefusal::into_parameterized))
     }
 
     fn call_async(
@@ -654,7 +675,26 @@ impl ProcessorData {
     }
 }
 
+/// A `blobs` urgency as the host's.
+fn processor_urgency(urgency: wit::Urgency) -> ProcessorUrgency {
+    match urgency {
+        wit::Urgency::VeryLow => ProcessorUrgency::VeryLow,
+        wit::Urgency::Low => ProcessorUrgency::Low,
+        wit::Urgency::Normal => ProcessorUrgency::Normal,
+        wit::Urgency::High => ProcessorUrgency::High,
+    }
+}
+
 impl PublishRefusal {
+    /// The refusal as `publish-parameterized` reads it: a parameter fault in
+    /// its own case, anything else as `publish` spells it.
+    pub(crate) fn into_parameterized(self) -> wit::ParameterizedPublishError {
+        match self {
+            Self::InvalidParameter(why) => wit::ParameterizedPublishError::InvalidParameter(why),
+            plain => wit::ParameterizedPublishError::Plain(plain.into_blobs()),
+        }
+    }
+
     pub(crate) fn into_blobs(self) -> wit::PublishError {
         match self {
             Self::InvalidAttachmentName(why) => wit::PublishError::InvalidAttachmentName(why),
@@ -672,6 +712,28 @@ mod tests {
 
     fn io() -> BlobError {
         BlobError::Io(std::io::Error::other("disk full"))
+    }
+
+    /// `publish-parameterized` has its own case for a parameter fault and
+    /// spells every other refusal as `publish` does.
+    #[test]
+    fn a_parameterized_refusal_wraps_what_publish_answers() {
+        assert!(matches!(
+            PublishRefusal::InvalidParameter("parameter `device` is empty".into())
+                .into_parameterized(),
+            wit::ParameterizedPublishError::InvalidParameter(why)
+                if why == "parameter `device` is empty"
+        ));
+        assert!(matches!(
+            PublishRefusal::TooManyAttachments.into_parameterized(),
+            wit::ParameterizedPublishError::Plain(wit::PublishError::TooManyAttachments)
+        ));
+        assert!(matches!(
+            PublishRefusal::NotPermitted.into_parameterized(),
+            wit::ParameterizedPublishError::Plain(wit::PublishError::Plain(
+                crate::ports_v0_2::PublishError::NotPermitted
+            ))
+        ));
     }
 
     #[test]

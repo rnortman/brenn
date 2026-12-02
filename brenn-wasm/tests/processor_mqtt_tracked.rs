@@ -21,7 +21,7 @@ use brenn_envelope::mqtt_connection::{
 use brenn_wasm::{
     ComponentGrant, MqttAdmission, MqttPublishFn, MqttPublishLifetime, MqttPublishProps,
     MqttTarget, ProcessorComponent, ProcessorLoadSpec, ProcessorOutcome, ProcessorPublish,
-    StatusChannelRefusal,
+    SinkBudget, StatusChannelRefusal,
 };
 use uuid::Uuid;
 
@@ -69,7 +69,15 @@ fn load(publisher: &Arc<ScriptedPublisher>) -> ProcessorComponent {
         grants,
         alerter: common::noop_alerter(),
         output_acl: common::allow_all(),
-        mqtt_sinks: HashMap::new(),
+        // A bucket no test's activation spends, for the one client the
+        // fixture publishes to.
+        mqtt_sinks: HashMap::from([(
+            "home".to_string(),
+            SinkBudget {
+                fill_mt: 1_000_000_000,
+                capacity_mt: 0,
+            },
+        )]),
         mqtt_publish: Some(Arc::clone(publisher) as MqttPublishFn),
         ..ProcessorLoadSpec::minimal(&component_path(), "mqtt-tracked-test")
     })
@@ -221,7 +229,7 @@ fn a_tracked_publish_returns_the_id_its_entry_is_buffered_under() {
         status_to: Some(STATUS_CHANNEL.to_string()),
         reply_topic: Some("lights/replies".to_string()),
     };
-    assert_eq!(mqtt.message_id, id);
+    assert_eq!(entry.message_id, Some(id));
     assert_eq!(mqtt.props, props);
     assert_eq!(mqtt.response_topic.as_deref(), Some("lights/replies"));
     assert_eq!(entry.channel_address, mqtt_egress_address("home"));

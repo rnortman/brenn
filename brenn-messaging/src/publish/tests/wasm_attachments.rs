@@ -152,6 +152,8 @@ fn entry<'a>(
         reply_to: None,
         deliver_after,
         attachments,
+        message_id: None,
+        parameters: Default::default(),
         mqtt: None,
     }
 }

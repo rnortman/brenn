@@ -115,6 +115,23 @@ document does not name was not and could not be surveyed. It is one cut and
 licenses no other: a further behaviour change to a `brenn:processor` interface
 is a new version of that interface.
 
+A second behaviour-only change to the same interface is in force all the same,
+and contradicts the sentence above; whether it stands waits on the owner's
+answer about the first (`TODO.md`,
+`mqtt-component-publish-behaviour-cut-unconfirmed`). The three `mqtt`
+functions now run the one publish routine every `ports` and `blobs` publish
+runs, and an artifact built earlier observes:
+
+- a call the host refuses — the publish ACL, the reply topic, the status port,
+  the payload — spends none of the client's token bucket, where every call
+  past the call ceiling spent a token; the bucket pays only for a publish that
+  is buffered, as a port's does;
+- when a call has two faults at once, which one it is answered with follows
+  that routine's order: a malformed address, then the status port, then the
+  host's admission, then the body cap and the ceilings.
+
+No signature, variant or success behaviour changed.
+
 So a runtime-record bump is **withheld, not fatal, under a bundle mount**. A
 surface kind whose record names a version this host does not read is not served:
 it is left out of the served kind set, alerted once, named as `withheld` in the
@@ -196,7 +213,8 @@ same ordering rule as `calls`. The backend serves the whole interface. A
 surface serves everything but the tool-call forms and `open-request` —
 `limits`, `open`, a blob's `size`, `content-type` and `read`, `create`, the
 `writer` resource and `publish` — and a kind that imports `open-request`,
-`call-async`, `call-async-for` or `complete` is refused when its artifact is
+`call-async`, `call-async-for`, `complete` or `publish-parameterized` is
+refused when its artifact is
 checked at boot, naming the function. A kind placed on a surface with the `blobs` grant reads, makes and
 forwards blobs there. On a page `open` succeeds for any attachment of a message
 in the activation's windows, and `read` answers `unavailable` when the page
@@ -243,6 +261,55 @@ grant word, and no existing type or function changed. A component that does
 not call it imports nothing new, so a bundle built before it links as it did.
 One that calls it needs a brenn that serves it, by the same ordering rule as
 `calls`. `brenn-guest` reaches it through `provides::open_request_attachment`.
+
+An addition to `blobs@0.3.0` in force: **`publish-parameterized`**, `publish`
+with a value for each parameter the port's declaration names, answering the
+id the message is committed under. A class names a port's parameters in its
+specification, `out state(device);` (`docs/config-dsl.md`, "Component
+classes"), and every publish on that port gives exactly those names, each
+once. Any other set traps the activation, as a publish to an undeclared port
+does, and so does a parameterless publish — `ports.publish` and its siblings,
+or `blobs.publish` — on a port that declares parameters; no specification
+declared one before this addition, so no existing component meets the trap. A
+port that declares none takes the call with an empty list. A value is 1 to
+128 bytes of UTF-8 with no control character, none of `/`, `+` and `#`, and a
+first character that is not `$`; any other is `invalid-parameter`, a case of
+the function's own `parameterized-publish-error`, whose other case,
+`plain(publish-error)`, is every refusal `publish` gives. The rule is the same
+on every port, wired or not, so the answer never depends on the binding. The
+id is the canonical lowercase hyphenated UUID; on a declared, unwired port the
+message is dropped and the id names nothing. The message carries the
+parameters in its header's `parameters` key, so every subscriber of the
+channel sees them, and `defer-edit` leaves a parked message's parameters as
+they were. A deployer's binding may send a port's messages off the bus; where
+it names an outcome destination, the host reports there what became of each
+message in the delivery-status body, whose `message-id` is this id, and a
+component that wants the reports reads them on an `in` port its deployer binds
+to that channel. A report can be lost: a configuration reload that restarts
+the publishing component refuses every status reported between the old
+instance's retirement and its successor's start, and none is sent again
+(`TODO(mqtt-outcome-lost-across-consumer-restart)`; `docs/message-bus.md`,
+*Delivery status*). A component that matches reports by id therefore never
+waits without bound for one; with a lifetime of `forever` the bound is its
+own. A destination off the bus may be unable to carry a message
+the bus accepted — one with both a body and an attachment, with several
+attachments, or over the destination's size limit — and such a message is
+reported `rejected` and not sent. For MQTT the binding is an `out` port's
+`mqtt:` target (`docs/config-dsl.md`, "Instances and bindings"): the port's
+messages go to a channel the binding creates, and the client's reader sends
+each with the binding's QoS, retain flag and lifetime on the topic its
+template renders from the message's parameters. The function took `open-request`'s route: no
+package version bump and no new grant word; it needs `ports` and `blobs`, as
+`publish` does. A component that does not call it imports nothing new. The
+surface host does not serve it, and a surface cannot place a class that
+declares port parameters. `brenn-guest` reaches it through
+`publish_parameterized`, and through `publish_parameterized_json`, its JSON
+convenience, whose own error type `PublishParameterizedJsonError` keeps
+`invalid-parameter` matchable. The specification scaffold writes a
+parameterized port a handle of its own, whose `publish` takes a struct with one
+field per declared parameter and returns the id
+(`docs/guest-scaffolding.md`); a component that uses it requires `blobs` as
+well as `ports`.
 
 A fifth additive change in force: **`mqtt-publish-tracked`**, a new function
 in the existing `brenn:processor/mqtt@0.1.0` interface, beside
@@ -514,7 +581,11 @@ What a 0.2.0 author relies on:
   `{"webhook": {"headers", "key_id", "client_ip", "received_at",
   "endpoint_slug"}}`. Its presence is how a reader tells a raw ingress message,
   whose body is the payload, from a wrapped one, whose body is the wrapper
-  JSON.
+  JSON. The second is `deferred_until`, after `deliver_after`: on a message
+  that was parked and has been released, the release time it was parked for
+  (RFC 3339), absent on every other message. The third is `parameters`, after
+  `transport`: an object of the values a `publish-parameterized` gave, name to
+  value, absent on a message published without them.
 - **A body is validated where it enters the host.** A content type must be a
   well-formed media type; a text body (no content type, `text/*`,
   `application/json` or a `+json` subtype, with no charset other than UTF-8

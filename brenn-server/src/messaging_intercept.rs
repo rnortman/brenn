@@ -772,10 +772,11 @@ pub(crate) async fn publish_send(
             "BrennSend publish returned ImpetusUnauthorized: this entry point passes no \
              impetus"
         ),
-        // Only the MQTT entry runs the MQTT admission, and this is not it.
+        // This entry passes a channel destination, which the MQTT admission
+        // never decides.
         PublishResult::MqttRefused(refusal) => unreachable!(
-            "BrennSend publish returned MqttRefused({refusal:?}): only Messenger::publish_mqtt \
-             runs the MQTT admission"
+            "BrennSend publish returned MqttRefused({refusal:?}): this entry passes a channel \
+             destination"
         ),
     }
 }
@@ -3636,11 +3637,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Low,
             envelope_type: brenn_lib::messaging::ChannelScheme::Brenn,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         };
         let messages = vec![envelope];
         let resp = super::BrennPendingListResponse {
@@ -4786,11 +4789,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: brenn_lib::messaging::Urgency::Normal,
             envelope_type: brenn_lib::messaging::ChannelScheme::Brenn,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         }
     }
 

@@ -785,7 +785,13 @@ impl RingStore {
     /// the overflow the batch caused.
     pub fn release_due(&self, now: DateTime<Utc>) -> ReleasedBatch {
         let mut state = self.state();
-        let report = state.core.release_due(release_time_of(now));
+        let report = state
+            .core
+            .release_due_with(release_time_of(now), |mut held, release_at| {
+                // Copies the envelope only while a view still shares it.
+                Arc::make_mut(&mut held.envelope).deferred_until = Some(instant_of(release_at));
+                held
+            });
         let overflow = Self::overflow_events(&state, report.overflow);
         drop(state);
         let messages: Vec<RetainedMessage> = report
@@ -961,7 +967,7 @@ impl RingStore {
     fn envelope_of(&self, msg: NewMessage) -> (MessageEnvelope, BlobHolds) {
         let (attachments, holds) = msg.attachments.into_parts();
         let envelope = MessageEnvelope {
-            message_id: Uuid::new_v4(),
+            message_id: msg.message_id.unwrap_or_else(Uuid::new_v4),
             source: msg.source,
             channel: self.address.clone(),
             sender: msg.sender,
@@ -970,11 +976,13 @@ impl RingStore {
             reply_to: msg.reply_to.map(|target| target.address),
             delivery_deadline: msg.delivery_deadline,
             deliver_after: None,
+            deferred_until: None,
             impetus: msg.impetus,
             urgency: msg.urgency,
             envelope_type: msg.envelope_type,
             transport: msg.transport,
             attachments,
+            parameters: msg.parameters,
         };
         (envelope, holds)
     }
@@ -1286,11 +1294,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: ChannelScheme::Ephemeral,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         }
     }
 

@@ -33,8 +33,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use brenn_envelope::{
-    ChannelCapabilities, ChannelScheme, Impetus, MessageBody, MessageEnvelope, TransportMeta,
-    Urgency,
+    ChannelCapabilities, ChannelScheme, Impetus, MessageBody, MessageEnvelope, PublishParameters,
+    TransportMeta, Urgency,
 };
 use brenn_queue::{GapReason, ReplayDecision, Resume, Retained};
 
@@ -95,6 +95,12 @@ pub struct NewMessage {
     /// The blobs the message names, each held until the store has taken its
     /// own hold or durable reference.
     pub attachments: crate::blob::HeldAttachments,
+    /// The per-publish parameters, retained verbatim on the envelope; empty
+    /// for a publish that gave none.
+    pub parameters: PublishParameters,
+    /// The id the message is committed under when the publisher minted one
+    /// before the commit; `None` lets the store mint it.
+    pub message_id: Option<Uuid>,
 }
 
 /// A store-assigned position, ascending within the store's lifetime. Comparable

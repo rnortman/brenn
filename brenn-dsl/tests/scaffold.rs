@@ -514,6 +514,154 @@ fn a_class_with_no_inbound_port_yields_an_uninhabited_enum() {
     );
 }
 
+// ── port parameters ──────────────────────────────────────────────────────────
+
+/// A processor class with the `blobs` grant a parameterized handle needs.
+fn parameterized(body: &str) -> String {
+    processor(body).replace("requires = [ports]", "requires = [ports, blobs]")
+}
+
+/// A port with parameters gets its own handle type and no `OutPort` accessor,
+/// and the handle passes each parameter under the name the specification
+/// writes, whatever field it maps to.
+#[test]
+fn a_parameterized_port_gets_its_own_handle() {
+    let module = module(&parameterized("  out reading(site, sensor-id);\n"), None);
+    assert!(
+        !module.contains("brenn_guest::OutPort<T>"),
+        "a parameterized port kept the parameterless handle:\n{module}"
+    );
+    assert!(
+        module.contains("pub const fn reading<T: ReadingPayload>() -> ReadingOutPort<T> {"),
+        "{module}"
+    );
+    assert!(
+        module.contains("pub struct ReadingParameters<'a> {"),
+        "{module}"
+    );
+    assert!(module.contains("pub site: &'a str,"), "{module}");
+    assert!(module.contains("pub sensor_id: &'a str,"), "{module}");
+    assert!(module.contains("(\"site\", parameters.site)"), "{module}");
+    assert!(
+        module.contains("(\"sensor-id\", parameters.sensor_id)"),
+        "{module}"
+    );
+    assert!(
+        module.contains("brenn_guest::publish_parameterized_json(\"reading\""),
+        "{module}"
+    );
+}
+
+/// A parameterless port beside a parameterized one is emitted as it always was.
+#[test]
+fn a_parameterless_port_keeps_the_sdk_handle() {
+    let module = module(&parameterized("  out reading(site);\n  out beats;\n"), None);
+    assert!(
+        module.contains("pub const fn beats<T: BeatsPayload>() -> brenn_guest::OutPort<T> {"),
+        "{module}"
+    );
+    assert!(!module.contains("BeatsOutPort"), "{module}");
+    assert!(!module.contains("BeatsParameters"), "{module}");
+}
+
+/// Both the handle type and its accessor name the two grants the handle's
+/// publish needs: `publish-parameterized` is a `blobs` function.
+#[test]
+fn a_parameterized_handle_names_both_grants() {
+    let module = module(&parameterized("  out reading(site);\n"), None);
+    let grant_line = "/// **Requires grants:** `ports` and `blobs`.";
+    let (before_type, after_type) = module
+        .split_once("pub struct ReadingOutPort<T> {")
+        .expect("the handle type is emitted");
+    let type_doc = before_type
+        .rsplit_once("\n\n")
+        .expect("the handle type has a doc block")
+        .1;
+    assert!(type_doc.contains(grant_line), "{module}");
+    let accessor_doc = after_type
+        .split_once("pub const fn reading<")
+        .expect("the accessor is emitted")
+        .0
+        .rsplit_once("\n\n")
+        .expect("the accessor has a doc block")
+        .1;
+    assert!(accessor_doc.contains(grant_line), "{module}");
+    assert!(accessor_doc.contains("trap on it"), "{module}");
+}
+
+#[test]
+fn a_parameter_spelling_a_keyword_is_refused() {
+    let error = refusal(&parameterized("  out reading(site, type);\n"), None);
+    assert!(
+        error
+            .message
+            .contains("parameter `type` of port `reading` maps to `type`, which is a Rust keyword"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_parameter_that_is_no_identifier_is_refused() {
+    let error = refusal(&parameterized("  out reading(site, _leading);\n"), None);
+    assert!(
+        error
+            .message
+            .contains("parameter `_leading` of port `reading` does not map to a Rust identifier"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn two_parameters_mapping_to_one_field_are_refused() {
+    let error = refusal(
+        &parameterized("  out reading(sensor-id, sensor_id);\n"),
+        None,
+    );
+    assert!(
+        error.message.contains(
+            "parameters `sensor_id` and `sensor-id` of port `reading` both map to the field \
+             `sensor_id`"
+        ),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.related.len(), 1, "{}", error.render());
+}
+
+/// The values struct and the handle type are type names, checked against every
+/// variant and payload trait of the class.
+#[test]
+fn a_parameters_struct_colliding_with_a_variant_is_refused() {
+    let error = refusal(
+        &parameterized("  in reading-parameters;\n  out reading(site);\n"),
+        None,
+    );
+    assert!(
+        error
+            .message
+            .contains("both map to the type name `ReadingParameters`"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_handle_type_colliding_with_a_variant_is_refused() {
+    let error = refusal(
+        &parameterized("  in reading-out-port;\n  out reading(site);\n"),
+        None,
+    );
+    assert!(
+        error
+            .message
+            .contains("both map to the type name `ReadingOutPort`"),
+        "{}",
+        error.message
+    );
+}
+
 // ── the host/guest split ─────────────────────────────────────────────────────
 
 /// Every item naming the guest SDK carries the wasm32 gate, and nothing else
@@ -674,6 +822,7 @@ fn every_golden_fixture_generates() {
         "no-outbound",
         "no-ports",
         "provider",
+        "parameterized",
     ] {
         let source = support::corpus_text(&format!("scaffold/{name}.brenn"));
         let file = parse_str(&source, name).unwrap_or_else(|error| panic!("{}", error.render()));

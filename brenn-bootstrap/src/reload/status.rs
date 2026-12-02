@@ -241,6 +241,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            mqtt_bound: Default::default(),
             surfaces: super::super::surfaces::SurfaceDelta {
                 added: vec![surface("wall")],
                 removed: vec![surface("kiosk")],

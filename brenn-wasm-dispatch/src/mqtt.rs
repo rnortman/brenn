@@ -1,8 +1,8 @@
 //! The `mqtt` interface's admission seam over the bus.
 //!
 //! A component's MQTT publish is decided at the call by
-//! [`Messenger::admit_mqtt_from_wasm`] — the same answer an agent's publish
-//! gets — and committed with the activation's other publishes by
+//! [`Messenger::admit_mqtt`] — the same answer an agent's publish gets — and
+//! committed with the activation's other publishes by
 //! [`Messenger::publish_from_wasm`]. Here rather than beside the host's other
 //! seams so this crate's suites drive the production body instead of a copy.
 
@@ -102,15 +102,16 @@ impl brenn_wasm::MqttPublisher for BusMqttPublisher {
         props: &MqttPublishProps,
     ) -> MqttAdmission {
         let len = u64::try_from(payload_len).expect("a payload length fits in u64");
-        let answer = self.messenger.admit_mqtt_from_wasm(
+        let answer = self.messenger.admit_mqtt(
             &self.policy,
-            &target.client,
-            &target.topic,
+            &format!("mqtt:{}:{}", target.client, target.topic),
             &mqtt_options(target, props),
-            len,
+            Some(len),
         );
         match answer {
-            Ok(response_topic) => MqttAdmission::Admitted { response_topic },
+            Ok(admitted) => MqttAdmission::Admitted {
+                response_topic: admitted.response_topic().map(str::to_owned),
+            },
             Err(PublishResult::AclDenied(address)) => {
                 // `address` is guest-derived; `signal_publish_denial` sanitizes it.
                 signal_publish_denial(

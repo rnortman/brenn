@@ -13,8 +13,8 @@ use brenn_lib::token_bucket::TokenBucketOutcome;
 pub use super::config::{SURFACE_SEND_BURST, SURFACE_SEND_REFILL};
 
 use super::db::{
-    self, BudgetDecrement, InsertedMessage, decrement_send_budget, insert_ingress_message,
-    insert_message_in_tx, refund_send_budget,
+    self, BudgetDecrement, InsertedMessage, MessageRow, decrement_send_budget,
+    insert_ingress_message, insert_message_in_tx, refund_send_budget,
 };
 use brenn_lib::mqtt::{MqttPublishOptions, parse_topic_name};
 
@@ -28,8 +28,8 @@ use super::{
     PrepaidDestination, PrepaidEntry, SubscriberEntryKind, Urgency, store,
 };
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
-use brenn_envelope::Attachments;
 use brenn_envelope::grants::AppCapability;
+use brenn_envelope::{Attachments, PublishParameters};
 use brenn_messaging_store::blob::HeldAttachments;
 
 use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_event};
@@ -37,7 +37,9 @@ use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_
 mod delivery_status;
 mod mqtt;
 pub use delivery_status::{DeliveryStatusPublish, DeliveryStatusRefusal};
-pub use mqtt::{MqttCommitted, MqttPayload, MqttRefusal, ReplyToRefusal, StatusToRefusal};
+pub use mqtt::{
+    MqttAdmitted, MqttRefusal, ReplyToRefusal, StatusToRefusal, mqtt_payload_len, mqtt_transport,
+};
 
 /// Per-channel memoized resolution for a batch flush: the channel entry and its
 /// live attacher-feed targets.
@@ -52,6 +54,91 @@ enum PublishTarget<'a> {
         channel: Arc<ChannelEntry>,
     },
     Mqtt(&'a MqttPublishOptions),
+}
+
+/// Where a publish goes.
+#[derive(Debug, Clone, Copy)]
+pub enum PublishTo<'a> {
+    /// A pub/sub channel address. An `mqtt:` address here is
+    /// `MalformedAddress`.
+    Channel(&'a str),
+    /// A topic on a declared client, `mqtt:<client>:<topic>`, with the
+    /// options its publisher states. Decided by [`Messenger::admit_mqtt`] and
+    /// committed to the client's egress channel.
+    Mqtt {
+        address: &'a str,
+        options: &'a MqttPublishOptions,
+    },
+}
+
+impl<'a> PublishTo<'a> {
+    /// The address as the publisher stated it.
+    #[must_use]
+    pub fn address(&self) -> &'a str {
+        match *self {
+            Self::Channel(address) | Self::Mqtt { address, .. } => address,
+        }
+    }
+}
+
+/// What a publish carries in its body.
+#[derive(Debug)]
+pub enum PublishPayload {
+    /// The message body.
+    Body(super::MessageBody),
+    /// Bytes over the body cap, carried as one blob attachment named `payload`
+    /// beside an empty body, typed `content_type` or
+    /// `application/octet-stream`. The blob is written after every gate has
+    /// passed, so a refused publish writes none. Carries no other attachment.
+    ///
+    /// Only a [`PublishTo::Mqtt`] destination carries it: its refusals are
+    /// [`PublishResult::MqttRefused`] and its content type is checked by the
+    /// MQTT admission. A request pairing it with a channel destination panics.
+    Oversize {
+        bytes: Vec<u8>,
+        content_type: Option<String>,
+    },
+}
+
+impl From<super::MessageBody> for PublishPayload {
+    fn from(body: super::MessageBody) -> Self {
+        Self::Body(body)
+    }
+}
+
+/// One publish, described whole: its destination, its payload, and every
+/// option a publish can state.
+#[derive(Debug)]
+pub struct PublishRequest<'a> {
+    pub to: PublishTo<'a>,
+    pub payload: PublishPayload,
+    pub urgency: super::Urgency,
+    /// A `brenn:` channel the reader may reply on. None on an MQTT
+    /// destination, whose reply address is in its options.
+    pub reply_to: Option<&'a str>,
+    pub deliver_after: Option<DateTime<Utc>>,
+    pub delivery_deadline: Option<DateTime<Utc>>,
+    /// Blobs the message names, beside a [`PublishPayload::Body`].
+    pub attachments: HeldAttachments,
+}
+
+impl<'a> PublishRequest<'a> {
+    /// A publish of `payload` to `to` at `urgency`, stating nothing else.
+    pub fn new(
+        to: PublishTo<'a>,
+        payload: impl Into<PublishPayload>,
+        urgency: super::Urgency,
+    ) -> Self {
+        Self {
+            to,
+            payload: payload.into(),
+            urgency,
+            reply_to: None,
+            deliver_after: None,
+            delivery_deadline: None,
+            attachments: HeldAttachments::none(),
+        }
+    }
 }
 
 /// Outcome of a publish, on any pub/sub scheme. Maps directly to the success /
@@ -374,9 +461,10 @@ impl Messenger {
     }
 
     /// [`Messenger::publish`] for a message naming the blobs `attachments`
-    /// holds. Thin wrapper over `publish_core` with the app-sender authority
-    /// source: every gate, the send budget included, applies unchanged, and a
-    /// parked message carries its attachments into the deferred set.
+    /// holds. Thin constructor over [`Messenger::publish_request`] for a
+    /// channel destination: every gate, the send budget included, applies
+    /// unchanged, and a parked message carries its attachments into the
+    /// deferred set.
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_with_attachments(
         &self,
@@ -390,28 +478,76 @@ impl Messenger {
         delivery_deadline: Option<DateTime<Utc>>,
         attachments: HeldAttachments,
     ) -> PublishResult {
+        self.publish_request(
+            origin,
+            sender_app_slug,
+            PublishRequest {
+                reply_to,
+                deliver_after,
+                delivery_deadline,
+                attachments,
+                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+            },
+        )
+        .await
+    }
+
+    /// The app entry: publish `request` on behalf of an app's conversation or
+    /// automation job, under the app-sender authority source.
+    ///
+    /// A channel destination runs the ladder as every scheme does. An MQTT
+    /// destination is decided by [`Messenger::admit_mqtt`] at layer 2 and
+    /// committed to its client's egress channel with the stated options as
+    /// `MqttPublish` transport metadata; its lifetime counts from when it may
+    /// first be sent, its `deliver_after` when parked and its commit
+    /// otherwise. A commit or park that finds no egress reader's position on
+    /// that channel — the client's channel was closed by a reload — writes
+    /// nothing, refunds the send budget and is answered `UnknownChannel`, as
+    /// for an unknown client. A `delivery_deadline` on an MQTT destination is
+    /// `MqttRefused(DeliveryDeadline)`, after the admission.
+    ///
+    /// # Panics
+    ///
+    /// On a `System` origin: a system publish goes through
+    /// `publish_from_system` under a code-built policy.
+    pub async fn publish_request(
+        &self,
+        origin: PublishOrigin,
+        sender_app_slug: &str,
+        request: PublishRequest<'_>,
+    ) -> PublishResult {
         assert!(
             !matches!(origin, PublishOrigin::System),
-            "Messenger::publish called with PublishOrigin::System — a system publish must go \
-             through publish_from_system under a code-built policy, not the App arm. The \
-             reserved-app pattern is deleted; this guards against its silent return."
+            "Messenger::publish_request called with PublishOrigin::System — a system publish \
+             must go through publish_from_system under a code-built policy, not the App arm. \
+             The reserved-app pattern is deleted; this guards against its silent return."
         );
         self.publish_core(
             origin,
             PublishPrincipal::App {
                 slug: sender_app_slug,
             },
-            addr,
-            body,
-            urgency,
-            reply_to,
-            deliver_after,
-            delivery_deadline,
-            None,
-            attachments,
+            request,
             None,
         )
         .await
+    }
+
+    /// `bytes` as a payload stated to be of `content_type`: within the body
+    /// cap, a body typed `content_type` when the bytes are valid for it and
+    /// `application/octet-stream` otherwise, so text reads as text to an
+    /// observer and other bytes are still carried exactly; over the body cap,
+    /// [`PublishPayload::Oversize`].
+    #[must_use]
+    pub fn payload_of_bytes(&self, bytes: Vec<u8>, content_type: Option<&str>) -> PublishPayload {
+        if bytes.len() > self.max_body_bytes() {
+            PublishPayload::Oversize {
+                bytes,
+                content_type: content_type.map(str::to_owned),
+            }
+        } else {
+            PublishPayload::Body(super::MessageBody::carrying(content_type, &bytes))
+        }
     }
 
     /// Publish a message on behalf of an attacher — a browser surface's component
@@ -462,14 +598,10 @@ impl Messenger {
                 attribution,
                 platform: false,
             },
-            addr,
-            body,
-            urgency,
-            None,
-            None,
-            None,
-            None,
-            attachments,
+            PublishRequest {
+                attachments,
+                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+            },
             None,
         )
         .await
@@ -505,15 +637,8 @@ impl Messenger {
                 attribution: None,
                 platform: true,
             },
-            addr,
-            body,
-            urgency,
-            None,
-            None,
-            None,
+            PublishRequest::new(PublishTo::Channel(addr), body, urgency),
             // Server-constructed telemetry: no user gesture behind it.
-            None,
-            HeldAttachments::none(),
             None,
         )
         .await
@@ -543,15 +668,11 @@ impl Messenger {
         self.publish_core(
             PublishOrigin::System,
             PublishPrincipal::System { component },
-            addr,
-            body,
-            urgency,
-            reply_to,
-            None,
-            None,
+            PublishRequest {
+                reply_to,
+                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+            },
             // In-process substrate output; nothing here descends from a gesture.
-            None,
-            HeldAttachments::none(),
             None,
         )
         .await
@@ -578,14 +699,12 @@ impl Messenger {
         self.publish_core(
             PublishOrigin::System,
             PublishPrincipal::System { component },
-            addr,
-            body,
-            urgency,
-            reply_to,
-            deliver_after,
-            None,
-            None,
-            attachments,
+            PublishRequest {
+                reply_to,
+                deliver_after,
+                attachments,
+                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+            },
             None,
         )
         .await
@@ -619,17 +738,10 @@ impl Messenger {
                 id: conversation_id,
                 app_slug,
             },
-            addr,
-            body,
-            urgency,
-            None,
-            None,
-            None,
+            PublishRequest::new(PublishTo::Channel(addr), body, urgency),
             // The conversation's own record and stream. Impetus does not
             // propagate outward through the machinery's republish legs: an
             // attended turn's record must not re-arm every observer downstream.
-            None,
-            HeldAttachments::none(),
             None,
         )
         .await
@@ -748,37 +860,16 @@ impl Messenger {
     /// an attack from a server bug, and the same arms are "impossible, panic"
     /// for the attach caller. A caller passing an attacker-influenceable
     /// address owns boundary-appropriate security signaling.
-    #[allow(clippy::too_many_arguments)]
     async fn publish_core(
         &self,
         origin: PublishOrigin,
         principal: PublishPrincipal<'_>,
-        addr: &str,
-        body: super::MessageBody,
-        urgency: super::Urgency,
-        reply_to: Option<&str>,
-        deliver_after: Option<DateTime<Utc>>,
-        delivery_deadline: Option<DateTime<Utc>>,
+        request: PublishRequest<'_>,
         impetus: Option<Impetus>,
-        attachments: HeldAttachments,
-        mqtt: Option<mqtt::MqttTarget<'_>>,
     ) -> PublishResult {
         let sender = self.principal_identity(principal);
         let result = self
-            .publish_gated(
-                origin,
-                principal,
-                &sender,
-                addr,
-                body,
-                urgency,
-                reply_to,
-                deliver_after,
-                delivery_deadline,
-                impetus,
-                attachments,
-                mqtt,
-            )
+            .publish_gated(origin, principal, &sender, request, impetus)
             .await;
         self.record_publish_denial(&sender, &result);
         result
@@ -866,22 +957,44 @@ impl Messenger {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn publish_gated(
         &self,
         origin: PublishOrigin,
         principal: PublishPrincipal<'_>,
         sender: &str,
-        addr: &str,
-        body: super::MessageBody,
-        urgency: super::Urgency,
-        reply_to: Option<&str>,
-        deliver_after: Option<DateTime<Utc>>,
-        delivery_deadline: Option<DateTime<Utc>>,
+        request: PublishRequest<'_>,
         impetus: Option<Impetus>,
-        attachments: HeldAttachments,
-        mqtt: Option<mqtt::MqttTarget<'_>>,
     ) -> PublishResult {
+        let PublishRequest {
+            to,
+            payload,
+            urgency,
+            reply_to,
+            deliver_after,
+            delivery_deadline,
+            attachments,
+        } = request;
+        let addr = to.address();
+        let (body, oversize) = match payload {
+            PublishPayload::Body(body) => (body, None),
+            PublishPayload::Oversize {
+                bytes,
+                content_type,
+            } => {
+                assert!(
+                    matches!(to, PublishTo::Mqtt { .. }),
+                    "an oversize payload to {addr} names a channel destination; only an MQTT \
+                     destination carries one (its refusals are MQTT refusals and its content \
+                     type is checked by the MQTT admission)"
+                );
+                assert!(
+                    attachments.is_empty(),
+                    "an oversize payload to {addr} rides as the one attachment; the request \
+                     carries others"
+                );
+                (super::MessageBody::text(""), Some((bytes, content_type)))
+            }
+        };
         // 1. Validate address shape, then resolve. Shape errors return
         //    `MalformedAddress`; well-formed
         //    addresses that don't resolve return `UnknownChannel`. The bare
@@ -902,16 +1015,16 @@ impl Messenger {
         //    pub/sub scheme, and the scheme is what the shape gate and the
         //    layer-2 ACL are asked about.
         //
-        //    `mqtt` selects the MQTT admission, not the address's scheme. With
-        //    `None` an `mqtt:` address is refused at the shape gate, as every
-        //    general entry refuses it. With `Some` the address must be an `mqtt:`
-        //    topic name, refused here so a malformed address is `MalformedAddress`
-        //    ahead of the layer-1 grant, in the admission's order; the channel it
-        //    commits to is the client's egress channel, which the admission
-        //    names at layer 2.
-        let (mqtt, over_cap) = match mqtt {
-            Some(target) => (Some(target.options), target.over_cap),
-            None => (None, None),
+        //    The destination's kind selects the MQTT admission, not the
+        //    address's scheme. A channel destination naming `mqtt:` is refused
+        //    at the shape gate, as every general entry refuses it. An MQTT
+        //    destination must be an `mqtt:` topic name, refused here so a
+        //    malformed address is `MalformedAddress` ahead of the layer-1
+        //    grant, in the admission's order; the channel it commits to is the
+        //    client's egress channel, which the admission names at layer 2.
+        let mqtt = match to {
+            PublishTo::Mqtt { options, .. } => Some(options),
+            PublishTo::Channel(_) => None,
         };
         let scheme = if mqtt.is_some() {
             ChannelScheme::Mqtt
@@ -1081,6 +1194,10 @@ impl Messenger {
                     .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
+                    // TODO(mqtt-outcome-lost-across-consumer-restart): a
+                    // component a reload is restarting has no live registration
+                    // here until its successor starts, so a status reported
+                    // about its messages meanwhile is refused.
                     None => return PublishResult::MissingSender,
                 };
                 (
@@ -1113,26 +1230,25 @@ impl Messenger {
                 (channel, None)
             }
             PublishTarget::Mqtt(options) => {
-                let payload_len = match &over_cap {
-                    Some(bytes) => {
-                        assert!(
-                            body.as_bytes().is_empty() && attachments.is_empty(),
-                            "an MQTT payload over the body cap comes with an empty body and \
-                             no attachments"
-                        );
-                        Some(bytes.len() as u64)
-                    }
-                    None => mqtt::mqtt_payload_len(&body, &attachments),
+                let payload_len = match &oversize {
+                    Some((bytes, _)) => Some(bytes.len() as u64),
+                    None => mqtt::mqtt_payload_len(&body, attachments.refs()),
                 };
                 assert!(
                     reply_to.is_none(),
                     "an MQTT publish to {addr} carries an envelope reply_to; its reply address \
                      travels in its MQTT options"
                 );
-                match self.admit_mqtt(policy, addr, options, payload_len, delivery_deadline) {
-                    Ok(admitted) => (Arc::clone(&admitted.channel), Some(admitted)),
+                let admitted = match self.admit_mqtt(policy, addr, options, payload_len) {
+                    Ok(admitted) => admitted,
                     Err(refusal) => return refusal,
+                };
+                // A stated option the broker cannot carry is refused, never
+                // silently dropped.
+                if delivery_deadline.is_some() {
+                    return PublishResult::MqttRefused(MqttRefusal::DeliveryDeadline);
                 }
+                (Arc::clone(&admitted.channel), Some(admitted))
             }
         };
         let capabilities = channel.capabilities();
@@ -1179,12 +1295,12 @@ impl Messenger {
             };
         }
 
-        //    An MQTT payload over the body cap rides as a blob, so a messenger
-        //    with no blob store cannot carry it. Validate-only: refused here,
-        //    ahead of both spending gates.
-        let over_cap = match over_cap {
-            Some(bytes) => match self.blob_store() {
-                Some(store) => Some((bytes, Arc::clone(store))),
+        //    An oversize payload rides as a blob, so a messenger with no blob
+        //    store cannot carry it. Validate-only: refused here, ahead of both
+        //    spending gates.
+        let oversize = match oversize {
+            Some((bytes, content_type)) => match self.blob_store() {
+                Some(store) => Some((bytes, content_type, Arc::clone(store))),
                 None => {
                     return PublishResult::MqttRefused(MqttRefusal::NeedsBlobStore {
                         len: bytes.len() as u64,
@@ -1327,14 +1443,13 @@ impl Messenger {
             PublishOrigin::AutomationFire | PublishOrigin::System => None,
         };
 
-        // 5a. An MQTT payload over the body cap is written to the blob store
-        //     here, after every gate that can refuse the publish, so a refused
-        //     publish writes nothing. A blob the store refuses lands no message,
-        //     so the budget drawn in step 5 is refunded.
-        let attachments = match over_cap {
-            Some((bytes, store)) => {
-                let options = mqtt.expect("an over-cap payload is an MQTT publish's");
-                match mqtt::write_payload_blob(store, bytes, options).await {
+        // 5a. An oversize payload is written to the blob store here, after
+        //     every gate that can refuse the publish, so a refused publish
+        //     writes nothing. A blob the store refuses lands no message, so the
+        //     budget drawn in step 5 is refunded.
+        let attachments = match oversize {
+            Some((bytes, content_type, store)) => {
+                match mqtt::write_payload_blob(store, bytes, content_type).await {
                     Ok(held) => held,
                     Err(refused) => {
                         self.refund_draw(origin, conversation_send_budget).await;
@@ -1374,6 +1489,8 @@ impl Messenger {
             delivery_deadline,
             impetus,
             publish_ts_ns,
+            parameters: Default::default(),
+            message_id: None,
             attachments,
         };
         let (message_id, retained_seq) = match deliver_after {
@@ -1471,6 +1588,7 @@ impl Messenger {
                     envelope_type,
                     transport,
                     attachment_refs,
+                    PublishParameters::new(),
                 ));
                 self.fan_out_attach_feed(
                     &feed_targets,
@@ -1621,6 +1739,7 @@ fn surface_feed_envelope(
     scheme: ChannelScheme,
     transport: Option<super::TransportMeta>,
     attachments: Attachments,
+    parameters: PublishParameters,
 ) -> super::MessageEnvelope {
     super::MessageEnvelope {
         message_id,
@@ -1632,11 +1751,13 @@ fn surface_feed_envelope(
         reply_to,
         delivery_deadline,
         deliver_after,
+        deferred_until: None,
         impetus,
         urgency,
         envelope_type: scheme,
         transport,
         attachments,
+        parameters,
     }
 }
 
@@ -1650,49 +1771,21 @@ impl Messenger {
     /// The caller holds the DB lock (`conn` / the transaction) and commits it
     /// after all `insert_message` calls for the batch.
     ///
-    /// Always inserts with no impetus. `transport` is the transport metadata
-    /// of a message a transport adaptor published with the payload as the
-    /// body, `None` from every other path.
+    /// `row.transport` is the transport metadata of a message a transport
+    /// adaptor published with the payload as the body, `None` from every other
+    /// path.
     ///
-    /// `attachments` are adopted in `tx`: the caller has called
+    /// `row.attachments` are adopted in `tx`: the caller has called
     /// [`HeldAttachments::make_durable`] on them before taking the lock, and
     /// calls [`HeldAttachments::confirm_adopted`] once `tx` commits.
-    #[allow(clippy::too_many_arguments)]
     fn insert_message(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        message_id: Option<Uuid>,
         channel: &Arc<super::ChannelEntry>,
-        envelope_type: ChannelScheme,
-        source: &str,
-        sender: &str,
-        body: &super::MessageBody,
-        urgency: super::Urgency,
-        publish_ts_ns: i64,
-        reply_to_uuid: Option<Uuid>,
-        deliver_after: Option<DateTime<Utc>>,
-        delivery_deadline: Option<DateTime<Utc>>,
-        transport: Option<&super::TransportMeta>,
-        attachments: &HeldAttachments,
+        row: &MessageRow<'_>,
     ) -> InsertedMessage {
-        channel.assert_may_hold(body);
-        insert_message_in_tx(
-            tx,
-            message_id,
-            channel.uuid,
-            source,
-            sender,
-            body,
-            urgency,
-            envelope_type,
-            reply_to_uuid,
-            delivery_deadline,
-            deliver_after,
-            None,
-            transport,
-            attachments,
-            publish_ts_ns,
-        )
+        channel.assert_may_hold(row.body);
+        insert_message_in_tx(tx, channel.uuid, row)
     }
 }
 
@@ -1947,19 +2040,23 @@ impl Messenger {
             }
             self.insert_message(
                 &tx,
-                None,
                 &channel,
-                scheme,
-                source,
-                sender,
-                &body,
-                urgency,
-                publish_ts_ns,
-                None, // no reply_to
-                None, // no deliver_after — transport ingress is always immediate
-                None, // no delivery_deadline
-                transport.as_ref(),
-                &HeldAttachments::none(),
+                &MessageRow {
+                    message_id: None,
+                    source,
+                    sender,
+                    body: &body,
+                    urgency,
+                    envelope_type: scheme,
+                    reply_to_uuid: None,
+                    delivery_deadline: None,
+                    deliver_after: None, // transport ingress is always immediate
+                    impetus: None,
+                    transport: transport.as_ref(),
+                    attachments: &HeldAttachments::none(),
+                    parameters: &PublishParameters::new(),
+                    publish_ts_ns,
+                },
             );
             tx.commit().expect("messaging: commit transport ingress tx");
         }
@@ -2044,6 +2141,12 @@ pub struct WasmPublish<'a> {
     /// The channel's store takes its own holder: a durable row adopts them, a
     /// ring entry keeps a clone of the holds.
     pub attachments: &'a HeldAttachments,
+    /// The id to commit the message under, minted at the call where the
+    /// component was answered one; `None` lets the store mint it.
+    pub message_id: Option<Uuid>,
+    /// The per-publish parameters, carried on the envelope; empty for a
+    /// publish that gave none.
+    pub parameters: PublishParameters,
     /// `Some` for an MQTT publish; `channel_address` is then the client's
     /// egress channel, and the committed row carries this as its
     /// `MqttPublish` transport.
@@ -2051,10 +2154,8 @@ pub struct WasmPublish<'a> {
 }
 
 /// Where a component's MQTT publish goes and how, as admitted at the call by
-/// [`Messenger::admit_mqtt_from_wasm`].
+/// [`Messenger::admit_mqtt`].
 pub struct WasmMqttPublish<'a> {
-    /// The id the row is committed under, minted at the call.
-    pub message_id: Uuid,
     pub client: &'a str,
     pub topic: &'a str,
     pub options: MqttPublishOptions,
@@ -2063,11 +2164,11 @@ pub struct WasmMqttPublish<'a> {
 }
 
 /// Panic unless `publish` is a well-formed entry for the egress namespace: an
-/// MQTT entry is aimed at its own client's egress channel, carries no
-/// envelope `reply_to`, release time or attachment, states a response topic
-/// exactly when it states an MQTT `reply_to`, and names a `brenn:` channel as
-/// any `status_to`; an entry aimed anywhere in the egress namespace is an
-/// MQTT entry.
+/// MQTT entry is aimed at its own client's egress channel, names the message
+/// id the component was answered, carries no envelope `reply_to`, release
+/// time or attachment, states a response topic exactly when it states an MQTT
+/// `reply_to`, and names a `brenn:` channel as any `status_to`; an entry with
+/// no MQTT member aims at no egress channel but a port channel.
 fn assert_wasm_egress_entry(consumer_slug: &str, publish: &WasmPublish<'_>) {
     let addr = publish.channel_address;
     match &publish.mqtt {
@@ -2078,6 +2179,11 @@ fn assert_wasm_egress_entry(consumer_slug: &str, publish: &WasmPublish<'_>) {
                 "publish_from_wasm: MQTT entry for client {:?} aimed at {addr:?}, not \
                  {expected:?} (slug={consumer_slug})",
                 mqtt.client
+            );
+            assert!(
+                publish.message_id.is_some(),
+                "publish_from_wasm: MQTT entry for {addr:?} carries no message id; the \
+                 component was answered one at the call (slug={consumer_slug})"
             );
             assert!(
                 publish.reply_to.is_none()
@@ -2102,14 +2208,16 @@ fn assert_wasm_egress_entry(consumer_slug: &str, publish: &WasmPublish<'_>) {
             }
         }
         None => {
-            let in_egress = matches!(
+            let off_limits = matches!(
                 ChannelScheme::split(addr),
-                Some((ChannelScheme::Brenn, name)) if super::in_the_egress_namespace(name)
+                Some((ChannelScheme::Brenn, name))
+                    if super::in_the_egress_namespace(name)
+                        && super::mqtt_port_channel(name).is_none()
             );
             assert!(
-                !in_egress,
-                "publish_from_wasm: a non-MQTT entry aimed at the egress channel {addr:?} \
-                 (slug={consumer_slug})"
+                !off_limits,
+                "publish_from_wasm: a non-MQTT entry aimed at the egress channel {addr:?}, \
+                 which is no port channel (slug={consumer_slug})"
             );
         }
     }
@@ -2130,6 +2238,9 @@ impl Messenger {
     /// Each publish carries its own urgency: port-configured default (for `publish`)
     /// or guest-supplied (for `publish-with-urgency`).
     ///
+    /// An entry naming a `message_id` commits under it, on either substrate;
+    /// its `parameters` ride on the committed envelope.
+    ///
     /// An MQTT entry (`mqtt` set) was admitted at the call and draws no send
     /// rate here: it commits to its client's egress channel with `MqttPublish`
     /// transport metadata whose expiry counts from the row's own timestamp,
@@ -2138,8 +2249,10 @@ impl Messenger {
     /// other durable entries. Panics on an MQTT entry not aimed at its
     /// client's egress channel, carrying an envelope `reply_to`, a release
     /// time or an attachment, stating a response topic without an MQTT
-    /// `reply_to` or the reverse, or naming a `status_to` outside `brenn:`, and
-    /// on a non-MQTT entry aimed into the egress namespace.
+    /// `reply_to` or the reverse, or naming a `status_to` outside `brenn:`, on
+    /// a non-MQTT entry aimed at an egress channel that is no port channel,
+    /// and on any entry committed to an egress channel whose reader holds no
+    /// position on it.
     ///
     /// Attachments of a durable entry are synced before the database lock is
     /// taken, adopted with the entry's row, and confirmed after the commit; an
@@ -2295,6 +2408,8 @@ impl Messenger {
                         delivery_deadline: None,
                         impetus: None,
                         publish_ts_ns: db::utc_to_ns(Utc::now()),
+                        parameters: publish.parameters.clone(),
+                        message_id: publish.message_id,
                         attachments: publish.attachments.clone(),
                     };
                     nondurable_pending.push((entry, message, release));
@@ -2313,15 +2428,21 @@ impl Messenger {
                 // An egress row is read and reported only from the reader's
                 // position; one written with no position on the channel would
                 // be answered committed and never handed or reported. A
-                // consumer naming a client is retired before the client's
-                // channel is closed, so reaching this without one is a host bug.
-                if publish.mqtt.is_some() && egress_in_service.insert(channel_addr) {
+                // consumer publishing into an egress channel is retired before
+                // that channel's reader gives up its position, so reaching this
+                // without one is a host bug.
+                let into_egress = matches!(
+                    ChannelScheme::split(channel_addr),
+                    Some((ChannelScheme::Brenn, name)) if super::in_the_egress_namespace(name)
+                );
+                if into_egress && egress_in_service.insert(channel_addr) {
                     let reader = mqtt_outbound_participant();
                     assert!(
                         db::load_subscriber_cursor(&tx, channel.uuid, &reader).is_some(),
-                        "publish_from_wasm: MQTT entry for {channel_addr:?}, whose egress reader \
-                         holds no position on it; a consumer naming a client is retired before \
-                         the client is removed (slug={consumer_slug})"
+                        "publish_from_wasm: entry for {channel_addr:?}, whose egress reader \
+                         holds no position on it; a consumer publishing into an egress channel \
+                         is retired before its reader gives the position up \
+                         (slug={consumer_slug})"
                     );
                 }
 
@@ -2356,19 +2477,23 @@ impl Messenger {
                 });
                 let inserted = self.insert_message(
                     &tx,
-                    publish.mqtt.as_ref().map(|m| m.message_id),
                     channel,
-                    ChannelScheme::Brenn,
-                    source,
-                    &sender,
-                    &publish.body,
-                    publish.urgency,
-                    publish_ts_ns,
-                    reply_to_target.as_ref().map(|target| target.uuid),
-                    release,
-                    None, // no delivery_deadline
-                    transport.as_ref(),
-                    publish.attachments,
+                    &MessageRow {
+                        message_id: publish.message_id,
+                        source,
+                        sender: &sender,
+                        body: &publish.body,
+                        urgency: publish.urgency,
+                        envelope_type: ChannelScheme::Brenn,
+                        reply_to_uuid: reply_to_target.as_ref().map(|target| target.uuid),
+                        delivery_deadline: None,
+                        deliver_after: release,
+                        impetus: None,
+                        transport: transport.as_ref(),
+                        attachments: publish.attachments,
+                        parameters: &publish.parameters,
+                        publish_ts_ns,
+                    },
                 );
                 adopted.push(publish.attachments);
                 // A parked message is not observable before release, so it must
@@ -2395,6 +2520,7 @@ impl Messenger {
                             ChannelScheme::Brenn,
                             transport,
                             publish.attachments.refs().clone(),
+                            publish.parameters.clone(),
                         )),
                         inserted.retained_seq.expect(
                             "publish: an unparked durable message holds a retention position",
@@ -2451,6 +2577,7 @@ impl Messenger {
                         .as_ref()
                         .map(|target| target.address.clone());
                     let attachment_refs = message.attachments.refs().clone();
+                    let parameters = message.parameters.clone();
                     let outcome = store.append(message).await;
                     self.enact_overflow_events(&entry, &outcome.overflow);
                     let feed_targets = self.attached_feed_targets(&entry);
@@ -2470,6 +2597,7 @@ impl Messenger {
                             scheme,
                             None,
                             attachment_refs,
+                            parameters,
                         ));
                         self.fan_out_attach_feed(
                             &feed_targets,
@@ -2796,19 +2924,23 @@ impl Messenger {
                     }
                     self.insert_message(
                         &tx,
-                        None,
                         channel,
-                        ChannelScheme::Brenn,
-                        source,
-                        &sender,
-                        &publish.body,
-                        publish.urgency,
-                        publish.publish_ts_ns,
-                        None, // no reply_to — not exposed to attachers
-                        Some(release_at),
-                        None, // no delivery_deadline
-                        None, // no transport metadata
-                        publish.attachments,
+                        &MessageRow {
+                            message_id: None,
+                            source,
+                            sender: &sender,
+                            body: &publish.body,
+                            urgency: publish.urgency,
+                            envelope_type: ChannelScheme::Brenn,
+                            reply_to_uuid: None, // not exposed to attachers
+                            delivery_deadline: None,
+                            deliver_after: Some(release_at),
+                            impetus: None,
+                            transport: None,
+                            attachments: publish.attachments,
+                            parameters: &PublishParameters::new(),
+                            publish_ts_ns: publish.publish_ts_ns,
+                        },
                     );
                     adopted.push(publish.attachments);
                     // Not fed now: a parked message is not observable before
@@ -2818,19 +2950,23 @@ impl Messenger {
 
                 let inserted = self.insert_message(
                     &tx,
-                    None,
                     channel,
-                    ChannelScheme::Brenn,
-                    source,
-                    &sender,
-                    &publish.body,
-                    publish.urgency,
-                    publish.publish_ts_ns,
-                    None, // no reply_to — not exposed to attachers
-                    None,
-                    None, // no delivery_deadline
-                    None, // no transport metadata
-                    publish.attachments,
+                    &MessageRow {
+                        message_id: None,
+                        source,
+                        sender: &sender,
+                        body: &publish.body,
+                        urgency: publish.urgency,
+                        envelope_type: ChannelScheme::Brenn,
+                        reply_to_uuid: None, // not exposed to attachers
+                        delivery_deadline: None,
+                        deliver_after: None,
+                        impetus: None,
+                        transport: None,
+                        attachments: publish.attachments,
+                        parameters: &PublishParameters::new(),
+                        publish_ts_ns: publish.publish_ts_ns,
+                    },
                 );
                 adopted.push(publish.attachments);
                 if !feed_targets.is_empty()
@@ -2854,6 +2990,7 @@ impl Messenger {
                             ChannelScheme::Brenn,
                             None,
                             publish.attachments.refs().clone(),
+                            PublishParameters::new(),
                         )),
                         inserted.retained_seq.expect(
                             "publish: an unparked durable message holds a retention position",

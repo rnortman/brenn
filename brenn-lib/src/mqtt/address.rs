@@ -5,6 +5,8 @@
 //! - `parse_topic_filter` — adds MQTT wildcard validation (`+`, `#`).
 //! - `parse_topic_name`   — rejects any `+` or `#` (publish context).
 
+use brenn_envelope::topic_template::{MAX_TOPIC_BYTES, topic_name_has_wildcard};
+
 use crate::mqtt::config::is_valid_client_slug;
 use crate::mqtt::error::MqttError;
 
@@ -82,10 +84,10 @@ pub fn parse_mqtt_address(addr: &str) -> Result<MqttAddress, MqttError> {
         });
     }
     let topic_bytes = topic.len();
-    if topic_bytes > 65535 {
+    if topic_bytes > MAX_TOPIC_BYTES {
         return Err(MqttError::AddressInvalid {
             address: addr.to_string(),
-            detail: format!("topic is {topic_bytes} bytes; max is 65535"),
+            detail: format!("topic is {topic_bytes} bytes; max is {MAX_TOPIC_BYTES}"),
         });
     }
     if topic.contains('\0') {
@@ -123,13 +125,6 @@ pub fn parse_topic_name(addr: &str) -> Result<MqttAddress, MqttError> {
         });
     }
     Ok(parsed)
-}
-
-/// Whether `topic` contains `+` or `#` anywhere. MQTT forbids both characters
-/// in a topic name, so a topic for which this is `true` is not a valid name.
-/// The publish side and inbound routing both decide wildcard-freedom here.
-pub fn topic_name_has_wildcard(topic: &str) -> bool {
-    topic.contains('+') || topic.contains('#')
 }
 
 /// Validate MQTT wildcard rules in a bare topic filter string (no `mqtt:` prefix).
@@ -360,17 +355,5 @@ mod tests {
     fn topic_name_hash_wildcard_rejected() {
         let err = parse_topic_name("mqtt:ha:home/#").unwrap_err();
         assert!(matches!(err, MqttError::WildcardNotAllowed { .. }));
-    }
-
-    // --- topic_name_has_wildcard ---
-
-    #[test]
-    fn topic_name_has_wildcard_detects_either_character_anywhere() {
-        assert!(topic_name_has_wildcard("a/+"));
-        assert!(topic_name_has_wildcard("a/#"));
-        assert!(topic_name_has_wildcard("a#b"));
-        assert!(topic_name_has_wildcard("+"));
-        assert!(!topic_name_has_wildcard("a/b"));
-        assert!(!topic_name_has_wildcard("$SYS/x"));
     }
 }

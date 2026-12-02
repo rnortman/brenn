@@ -80,6 +80,21 @@ fn load_mqtt_test(
     })
 }
 
+/// A bucket no test's activation spends, for each client the fixture
+/// publishes to.
+fn generous_buckets() -> HashMap<String, SinkBudget> {
+    ["home", "office", "test-client"]
+        .into_iter()
+        .map(|client| {
+            let budget = SinkBudget {
+                fill_mt: 1_000_000_000,
+                capacity_mt: 0,
+            };
+            (client.to_string(), budget)
+        })
+        .collect()
+}
+
 /// A `PUBLISH_TO` body: the sentinel, then client, topic, QoS, retain, expiry,
 /// content type and payload, one per line.
 fn publish_to(
@@ -114,7 +129,7 @@ fn only_mqtt_entry(publishes: &[ProcessorPublish]) -> (&ProcessorPublish, &Proce
 #[test]
 fn each_function_buffers_one_mqtt_entry() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let outcome = comp.handle(common::host_activation(activation_with_body(&publish_to(
         "home",
@@ -181,7 +196,7 @@ fn each_function_buffers_one_mqtt_entry() {
 #[test]
 fn an_empty_payload_buffers_an_empty_body() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
     let outcome = comp.handle(common::host_activation(activation_with_body(&publish_to(
         "home",
         "retained/t",
@@ -201,7 +216,7 @@ fn an_empty_payload_buffers_an_empty_body() {
 #[test]
 fn mqtt_entries_keep_call_order_with_port_publishes() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
     let publishes =
         ok_publishes(comp.handle(common::host_activation(activation_with_body("INTERLEAVE"))));
 
@@ -231,7 +246,7 @@ const INTERLEAVE_CALLS: usize = 20;
 #[test]
 fn a_failed_activation_discards_its_mqtt_publishes() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let msg = failure(comp.handle(common::host_activation(activation_with_body(
         "ERR_AFTER_PUBLISH",
@@ -255,7 +270,7 @@ fn a_failed_activation_discards_its_mqtt_publishes() {
 #[test]
 fn admission_refusals_reach_the_guest() {
     let publisher = ScriptedPublisher::new(MqttAdmission::NotPermitted);
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
     let body = publish_to("home", "t", 0, false, None, None, "x");
 
     let msg = failure(comp.handle(common::host_activation(activation_with_body(&body))));
@@ -276,7 +291,7 @@ fn admission_refusals_reach_the_guest() {
 #[test]
 fn publish_expiring_with_zero_expiry_is_invalid_payload() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let msg = failure(comp.handle(common::host_activation(activation_with_body(
         "PUBLISH_ZERO_EXPIRY",
@@ -299,7 +314,7 @@ fn the_bounded_loop_ends_at_the_buffered_publish_ceiling() {
         )
     };
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let msg = failure(comp.handle(common::host_activation(activation_with_body("ping"))));
     assert!(msg.contains("QuotaExceeded:"), "{msg:?}");
@@ -355,7 +370,7 @@ fn spellings_of_one_client_share_one_bucket() {
 #[test]
 fn publish_json_sends_json_under_the_json_content_type() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let publishes = ok_publishes(comp.handle(common::host_activation(activation_with_body(
         "PUBLISH_JSON",
@@ -385,7 +400,7 @@ fn publish_json_sends_json_under_the_json_content_type() {
 #[test]
 fn publish_text_sends_the_body_under_the_text_content_type() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let publishes = ok_publishes(comp.handle(common::host_activation(activation_with_body(
         "PUBLISH_TEXT",
@@ -406,7 +421,7 @@ fn publish_text_sends_the_body_under_the_text_content_type() {
 #[test]
 fn publish_text_expiring_sends_the_expiry() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     let publishes = ok_publishes(comp.handle(common::host_activation(activation_with_body(
         "PUBLISH_TEXT_EXPIRING",
@@ -432,7 +447,7 @@ fn publish_text_expiring_sends_the_expiry() {
 #[test]
 fn the_sdk_classifies_and_renders_every_refusal() {
     let publisher = ScriptedPublisher::new(admitted());
-    let comp = load_mqtt_test(&publisher, HashMap::new());
+    let comp = load_mqtt_test(&publisher, generous_buckets());
 
     for (admission, expected) in [
         (

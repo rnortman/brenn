@@ -85,10 +85,12 @@ fn env(id: u128, attachments: &[(&str, u64)]) -> MessageEnvelope {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: ChannelScheme::Brenn,
         transport: None,
+        parameters: Default::default(),
         attachments: brenn_envelope::Attachments::from_map(
             attachments
                 .iter()

@@ -33,12 +33,12 @@ rust_library(
 # messaging store. The suite timed out at `small` (60s) with 17 of 40 done, then
 # at `medium` (300s) with 37 of 48 done on the CI runner. `large` (900s).
 #
-# `data` is the nine components these suites open, one fixture target each.
+# `data` is the ten components these suites open, one fixture target each.
 # Runfiles are inputs to the test action, so every component named here is an
 # edge from a guest crate to this binary; the ones that are not named cost
 # nothing when they change.
 #
-# TODO(bazel-fixture-list-guard): which nine those are was derived by reading
+# TODO(bazel-fixture-list-guard): which ten those are was derived by reading
 # this crate's artifact-stem call sites, and nothing holds the list to them. A
 # component dropped from the tests keeps its edge here silently; one added
 # without its fixture fails loudly on a missing runfile.
@@ -57,6 +57,7 @@ rust_test(
         "//brenn-wasm:fixture_processor_mqtt_tracked_test",
         "//brenn-wasm:fixture_processor_multiport",
         "//brenn-wasm:fixture_processor_page_test",
+        "//brenn-wasm:fixture_processor_params_test",
     ],
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),

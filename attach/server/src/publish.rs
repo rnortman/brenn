@@ -299,11 +299,11 @@ pub async fn handle_publish(
                 max: max as u64,
             }
         }
-        // Only the MQTT entry runs the MQTT admission; an attacher's publish
-        // never reaches it, whatever address the frame names.
+        // This entry passes a channel destination, whatever address the
+        // frame names, and the MQTT admission never decides one.
         PublishResult::MqttRefused(refusal) => unreachable!(
-            "attacher publish returned MqttRefused({refusal:?}): only Messenger::publish_mqtt \
-             runs the MQTT admission"
+            "attacher publish returned MqttRefused({refusal:?}): this entry passes a channel \
+             destination"
         ),
         // The channel's existence, its publish ACL coverage, and this sender's
         // authority over it are all boot-resolved and boot-static, so a denial

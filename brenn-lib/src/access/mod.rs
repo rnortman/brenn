@@ -254,12 +254,23 @@ impl AppPolicy {
     /// `ChannelMatcher::matches`). `channel` is the `brenn:`-stripped channel name,
     /// matching how `allows_brenn_delivery` treats it.
     ///
-    /// Never for a name in the egress namespace, whatever the matchers say:
-    /// only the host's admission of an `mqtt:` publish writes a channel there.
+    /// In the egress namespace, only a port channel, and only by an `Exact`
+    /// matcher equal to it: a client's egress channel is written by the host's
+    /// admission of an `mqtt:` publish alone, a `Prefix` matcher never reaches
+    /// the namespace, and the one exact entry naming a port channel is the one
+    /// boot writes for the consumer whose binding created it (the resolver
+    /// refuses every operator-written matcher in the namespace).
     pub fn allows_brenn_publish(&self, channel: &str) -> bool {
-        self.grants.has(AppCapability::MessagingPublish)
-            && !crate::messaging::in_the_egress_namespace(channel)
-            && Self::acl_covers(&self.acls.brenn_publish, channel)
+        if !self.grants.has(AppCapability::MessagingPublish) {
+            return false;
+        }
+        if crate::messaging::in_the_egress_namespace(channel) {
+            return crate::messaging::mqtt_port_channel(channel).is_some()
+                && self.acls.brenn_publish.iter().any(
+                    |m| matches!(m, crate::access::acl::ChannelMatcher::Exact(e) if e == channel),
+                );
+        }
+        Self::acl_covers(&self.acls.brenn_publish, channel)
     }
 
     /// May this app publish to `ephemeral:` `channel`? Requires the
@@ -915,6 +926,41 @@ mod tests {
             assert!(!p.allows_brenn_publish("egress/mqtt"));
             assert!(p.allows_brenn_publish("alerts"));
         }
+    }
+
+    #[test]
+    fn a_port_channel_is_published_to_only_by_its_exact_entry() {
+        let port = "egress/mqtt/home/port/etl/out";
+        let exact = |name: &str| ChannelMatcher::Exact(name.to_string());
+        let with = |grants: &[AppCapability], brenn_publish: Vec<ChannelMatcher>| {
+            policy(
+                grants,
+                AclSet {
+                    brenn_publish,
+                    ..AclSet::default()
+                },
+            )
+        };
+        let p = with(&[AppCapability::MessagingPublish], vec![exact(port)]);
+        assert!(p.allows_brenn_publish(port));
+        assert!(!p.allows_brenn_publish("egress/mqtt/home/port/etl/other"));
+        assert!(!p.allows_brenn_publish("egress/mqtt/home"));
+        // The grant is still required.
+        assert!(!with(&[], vec![exact(port)]).allows_brenn_publish(port));
+        // A prefix entry never reaches the namespace, however it is spelled.
+        for prefix in ["egress/", "egress/mqtt/home/", "egress/mqtt/home/port/etl/"] {
+            let p = with(
+                &[AppCapability::MessagingPublish],
+                vec![ChannelMatcher::Prefix(prefix.to_string())],
+            );
+            assert!(!p.allows_brenn_publish(port), "{prefix}");
+        }
+        // An exact entry naming a client's own egress channel admits nothing.
+        let client = with(
+            &[AppCapability::MessagingPublish],
+            vec![exact("egress/mqtt/home")],
+        );
+        assert!(!client.allows_brenn_publish("egress/mqtt/home"));
     }
 
     #[test]

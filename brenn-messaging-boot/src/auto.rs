@@ -506,6 +506,10 @@ pub(crate) fn wasm_io_bindings(
             publish_per_activation: io.publish_per_activation,
             publish_capacity: io.publish_capacity,
             non_text: io.non_text,
+            qos: None,
+            retain: None,
+            lifetime_secs: None,
+            outcomes: None,
         })
         .collect();
     (subscriptions, outputs)
@@ -613,6 +617,30 @@ fn inject(principal: &str, grants: &[AutoGrant], policy: &mut AppPolicy) {
             );
         }
     }
+}
+
+/// Inject the exact publish grant on the `brenn:` channel `address` into the
+/// policy of the consumer `slug`, logged as [`inject`] logs every injected
+/// grant: for an `out` port bound to an MQTT topic, whose binding authorizes
+/// its port channel as a link authorizes an auto channel.
+///
+/// # Panics
+///
+/// If `address` is not a `brenn:` address.
+pub(crate) fn inject_wasm_publish_grant(slug: &str, address: &str, policy: &mut AppPolicy) {
+    let bare = address
+        .strip_prefix(ChannelScheme::Brenn.prefix())
+        .unwrap_or_else(|| panic!("an injected publish grant on {address:?}, not brenn:"));
+    inject(
+        &format!("wasm:{slug}"),
+        &[AutoGrant {
+            scheme: ChannelScheme::Brenn,
+            bare: bare.to_string(),
+            publishes: true,
+            subscribes: false,
+        }],
+        policy,
+    );
 }
 
 /// Lower every `link` declaration and every io_port declaration into channels,

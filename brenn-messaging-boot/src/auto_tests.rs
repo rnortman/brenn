@@ -1964,3 +1964,15 @@ fn a_backend_local_channels_non_text_does_not_reach_a_page_ring() {
         .expect("the surface binding declares its own page ring");
     assert!(!page_ring.non_text);
 }
+
+/// A port channel's injected grant is on a `brenn:` address; any other is a
+/// host bug.
+#[test]
+#[should_panic(expected = "not brenn:")]
+fn an_injected_publish_grant_on_a_non_brenn_address_panics() {
+    super::auto::inject_wasm_publish_grant(
+        "sensor",
+        "ephemeral:egress/mqtt/home/port/sensor/state",
+        &mut brenn_lib::access::AppPolicy::default(),
+    );
+}

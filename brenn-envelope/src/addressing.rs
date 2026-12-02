@@ -280,14 +280,17 @@ pub fn is_reserved_channel_name(name: &str) -> bool {
 // Egress channels
 // ---------------------------------------------------------------------------
 
-/// Channel-name segment owned by the host's outbound transports: the host's
-/// admission commits a message bound for a transport off the bus to
-/// `brenn:egress/<transport>`. Nothing reads such a channel.
+/// Channel-name segment owned by the host's outbound transports: a message
+/// bound for a transport off the bus is committed under
+/// `brenn:egress/<transport>/`, where that transport's adapter reads it.
 pub const EGRESS_SEGMENT: &str = "egress";
 
-/// The namespace the host mints its outbound channels into. Only the host's
-/// admission writes a channel in it; no access policy, component output or
-/// surface output may name one as a publish target.
+/// The namespace the host mints its outbound channels into; a channel here
+/// holds messages bound off the bus. A client's egress channel is written only
+/// by the host's admission; a port channel ([`mqtt_port_channel_address`]) only
+/// by the consumer whose binding created it, through the ordinary port
+/// publish. No operator-written access policy, component output or surface
+/// output may name either as a publish target.
 pub const EGRESS_NAMESPACE: &str = "egress/";
 
 /// Bare-name prefix of the MQTT egress channels: each configured MQTT client
@@ -302,10 +305,47 @@ pub fn mqtt_egress_address(client: &str) -> String {
 }
 
 /// The client slug of a bare MQTT egress channel name (`egress/mqtt/<client>`),
-/// `None` for any other name, including the prefix with nothing after it.
+/// `None` for any other name, including the prefix with nothing after it and
+/// a port channel ([`mqtt_port_channel`]).
 pub fn mqtt_egress_client(bare: &str) -> Option<&str> {
     bare.strip_prefix(MQTT_EGRESS_PREFIX)
-        .filter(|client| !client.is_empty())
+        .filter(|client| !client.is_empty() && !client.contains('/'))
+}
+
+/// The segment between a client and a consumer in a port channel's name.
+const MQTT_PORT_SEGMENT: &str = "port";
+
+/// Canonical address of the port channel an `out` port bound to MQTT
+/// publishes into: `brenn:egress/mqtt/<client>/port/<consumer>/<port>`.
+///
+/// The client's reader reads it beside the client's own egress channel; its
+/// one publisher is `consumer`. Panics when a part is empty or contains `/`:
+/// the three are slugs and a port name, none of which can, and the address is
+/// injective in them only because of that.
+pub fn mqtt_port_channel_address(client: &str, consumer: &str, port: &str) -> String {
+    for (what, part) in [("client", client), ("consumer", consumer), ("port", port)] {
+        assert!(
+            !part.is_empty() && !part.contains('/'),
+            "MQTT port channel: {what} {part:?} is empty or contains `/`"
+        );
+    }
+    canonical_address(&format!(
+        "{MQTT_EGRESS_PREFIX}{client}/{MQTT_PORT_SEGMENT}/{consumer}/{port}"
+    ))
+}
+
+/// The `(client, consumer, port)` of a bare port channel name
+/// (`egress/mqtt/<client>/port/<consumer>/<port>`), `None` for any other name,
+/// a client's own egress channel included.
+pub fn mqtt_port_channel(bare: &str) -> Option<(&str, &str, &str)> {
+    let rest = bare.strip_prefix(MQTT_EGRESS_PREFIX)?;
+    let mut parts = rest.split('/');
+    let (client, segment, consumer, port) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (parts.next().is_none()
+        && segment == MQTT_PORT_SEGMENT
+        && [client, consumer, port].iter().all(|p| !p.is_empty()))
+    .then_some((client, consumer, port))
 }
 
 /// Why no tuning of a system-minted family other than ingress takes
@@ -711,10 +751,46 @@ mod tests {
             "egress/mqtt",
             "egress/other/home",
             "mqtt/home",
+            "egress/mqtt/home/port/etl/out",
+            "egress/mqtt/home/",
             "",
         ] {
             assert_eq!(mqtt_egress_client(bare), None, "{bare:?}");
         }
+    }
+
+    #[test]
+    fn mqtt_port_channel_names_round_trip() {
+        assert_eq!(
+            mqtt_port_channel_address("home", "etl", "out"),
+            "brenn:egress/mqtt/home/port/etl/out"
+        );
+        for (client, consumer, port) in [("home", "etl", "out"), ("a.b_c~d-1", "x-y", "p_q")] {
+            let address = mqtt_port_channel_address(client, consumer, port);
+            let bare = address.strip_prefix(BRENN_ADDRESS_PREFIX).unwrap();
+            assert_eq!(mqtt_port_channel(bare), Some((client, consumer, port)));
+            assert!(in_the_egress_namespace(bare));
+            assert_eq!(mqtt_egress_client(bare), None);
+        }
+        for bare in [
+            "egress/mqtt/home",
+            "egress/mqtt/home/port/etl",
+            "egress/mqtt/home/port/etl/out/more",
+            "egress/mqtt/home/other/etl/out",
+            "egress/mqtt//port/etl/out",
+            "egress/mqtt/home/port//out",
+            "egress/mqtt/home/port/etl/",
+            "egress/other/home/port/etl/out",
+            "",
+        ] {
+            assert_eq!(mqtt_port_channel(bare), None, "{bare:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "contains `/`")]
+    fn a_port_channel_part_with_a_slash_panics() {
+        mqtt_port_channel_address("home", "a/b", "out");
     }
 
     #[test]

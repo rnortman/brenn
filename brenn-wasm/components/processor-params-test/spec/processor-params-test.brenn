@@ -1,0 +1,12 @@
+/// The `publish-parameterized` test fixture. Every new text message on `in` is
+/// a script whose commands publish on `state`, the one port that declares a
+/// parameter, and on `plain`, which declares none; each activation reports
+/// what its commands returned on `report`.
+component ProcessorParamsTest {
+  abi = processor;
+  requires = [ports, log, blobs];
+  in in;
+  out report;
+  out state(device);
+  out plain;
+}

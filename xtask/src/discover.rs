@@ -194,6 +194,7 @@ mod tests {
             ("processor-mqtt-tracked-test", Family::Guest),
             ("processor-multiport", Family::Guest),
             ("processor-page-blobs-test", Family::Guest),
+            ("processor-params-test", Family::Guest),
             ("processor-provider-test", Family::Guest),
             ("processor-sdk-bytes-test", Family::Guest),
             ("processor-store-rt", Family::Guest),

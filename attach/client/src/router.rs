@@ -405,6 +405,7 @@ impl<P: PlanePolicy> LocalRouter<P> {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             // A confined publish carries no user-interaction authority: the
             // publisher named a destination, and nothing inside an attacher is in
             // a position to assert a gesture on the operator's behalf.
@@ -413,6 +414,7 @@ impl<P: PlanePolicy> LocalRouter<P> {
             envelope_type: ChannelScheme::Local,
             transport: None,
             attachments,
+            parameters: Default::default(),
         };
         if let Some(release_at) = deliver_after.filter(|at| *at > epoch_ms(stamp.publish_ts)) {
             let sender = envelope.sender.clone();

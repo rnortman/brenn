@@ -1298,6 +1298,65 @@ fn an_unbound_port_cannot_be_optional() {
     );
 }
 
+/// A port's parameters are what a publish on it supplies, so a port the
+/// component does not publish on takes none.
+#[test]
+fn only_a_port_published_on_declares_parameters() {
+    for (dir, port) in [("in", "messages"), ("sync", "press"), ("call", "lookup")] {
+        assert_eq!(
+            refusal(&format!(
+                "component Lone {{ abi = processor; requires = [ports]; {dir} {port}(site); }}\n"
+            )),
+            format!(
+                "port `{port}` is `{dir}` and declares parameters; only an `out` or `io` port \
+                 takes them, because they are what a publish on the port supplies"
+            ),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn a_port_parameter_declared_twice_cites_the_first() {
+    let errors = compile(
+        "component Lone { abi = processor; requires = [ports]; out state(device, device); }\n",
+    )
+    .expect_err("one name, two parameters");
+    assert_eq!(
+        errors[0].message,
+        "parameter `device` of port `state` is declared twice"
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn a_port_declares_at_most_eight_parameters() {
+    let eight = "component Lone { abi = processor; requires = [ports]; \
+                 io state(a, b, c, d, e, f, g, h); }\n";
+    compile(eight).expect("eight parameters are legal");
+    assert_eq!(
+        refusal(
+            "component Lone { abi = processor; requires = [ports]; \
+             out state(a, b, c, d, e, f, g, h, i); }\n"
+        ),
+        "port `state` declares 9 parameters; a port declares at most 8"
+    );
+}
+
+/// A page host does not serve the publish that supplies port parameters, so a
+/// class that declares any is refused where a surface places it.
+#[test]
+fn a_surface_cannot_place_a_class_with_port_parameters() {
+    assert_eq!(
+        refusal(&surface_doc(
+            "    abi = processor; requires = [ports];\n    out reading(site);\n",
+            "",
+        )),
+        "a surface cannot place `Panel`: it declares port parameters, and a page does not \
+         serve the publish that supplies them"
+    );
+}
+
 /// One name, one port, whatever the two classes are: a sync port sharing a name
 /// with a bound input would put two windows with one name in an activation, and
 /// the duplicate-declaration rule is what refuses it.

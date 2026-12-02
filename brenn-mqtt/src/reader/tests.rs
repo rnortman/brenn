@@ -4,6 +4,7 @@
 
 use super::*;
 
+use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
@@ -20,14 +21,33 @@ use crate::connection::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     Unhanded(usize),
-    Advance(u64),
+    Advance(EgressKey),
+}
+
+/// The source every case reads unless it names another.
+const CHANNEL: &str = "brenn:egress/mqtt/home";
+
+fn key_on(channel: &str, seq: u64) -> EgressKey {
+    EgressKey {
+        channel: channel.to_string(),
+        seq: MessageSeq(seq),
+    }
+}
+
+fn key(seq: u64) -> EgressKey {
+    key_on(CHANNEL, seq)
 }
 
 #[derive(Default)]
 struct BusState {
+    /// Every source's messages, in the order the head read serves them.
     entries: Vec<EgressItem>,
-    /// The first sequence number the position still owes.
-    next_owed: u64,
+    /// Per source, the first sequence number the position still owes; 1 for
+    /// a source not named here.
+    next_owed: BTreeMap<String, u64>,
+    /// Sources closed after the read: their items are still served, and an
+    /// advance over one answers [`Advanced::Closed`].
+    closed: BTreeSet<String>,
     calls: Vec<Call>,
     reports: Vec<EgressReport>,
     /// Calls and reports, and the in-process broker reading a DISCONNECT, in
@@ -38,34 +58,35 @@ struct BusState {
 struct ScriptBus {
     state: StdMutex<BusState>,
     wake: watch::Sender<u64>,
-    depth: Option<usize>,
+    depth: StdMutex<Option<usize>>,
     /// An advance over this sequence number waits for the receiver.
     gate: tokio::sync::Mutex<Option<(u64, oneshot::Receiver<()>)>>,
 }
 
-fn item_seq(item: &EgressItem) -> u64 {
+fn item_key(item: &EgressItem) -> &EgressKey {
     match item {
-        EgressItem::Message(message) => message.seq.0,
-        EgressItem::PayloadGone { seq, .. } => seq.0,
+        EgressItem::Message(message) => &message.key,
+        EgressItem::PayloadGone { key, .. } | EgressItem::Unsendable { key, .. } => key,
     }
+}
+
+fn item_seq(item: &EgressItem) -> u64 {
+    item_key(item).seq.0
 }
 
 fn item_meta(item: &EgressItem) -> EgressMeta {
     match item {
         EgressItem::Message(message) => EgressMeta::of(message),
-        EgressItem::PayloadGone { meta, .. } => meta.clone(),
+        EgressItem::PayloadGone { meta, .. } | EgressItem::Unsendable { meta, .. } => meta.clone(),
     }
 }
 
 impl ScriptBus {
     fn new(depth: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
-            state: StdMutex::new(BusState {
-                next_owed: 1,
-                ..BusState::default()
-            }),
+            state: StdMutex::new(BusState::default()),
             wake: watch::channel(0).0,
-            depth,
+            depth: StdMutex::new(depth),
             gate: tokio::sync::Mutex::new(None),
         })
     }
@@ -73,10 +94,33 @@ impl ScriptBus {
     /// Commit `item` without waking anyone.
     fn commit_quietly(&self, item: EgressItem) {
         let mut state = self.state.lock().unwrap();
-        if let Some(last) = state.entries.last() {
-            assert!(item_seq(last) < item_seq(&item), "commits ascend");
+        let key = item_key(&item);
+        if let Some(last) = state
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| item_key(entry).channel == key.channel)
+        {
+            assert!(
+                item_key(last).seq < key.seq,
+                "commits ascend within a source"
+            );
         }
         state.entries.push(item);
+    }
+
+    /// Close `channel` as if after the reader's read: advances over its
+    /// items answer closed.
+    fn close(&self, channel: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .closed
+            .insert(channel.to_string());
+    }
+
+    fn set_depth(&self, depth: Option<usize>) {
+        *self.depth.lock().unwrap() = depth;
     }
 
     /// Commit `item` and wake the reader.
@@ -96,12 +140,17 @@ impl ScriptBus {
             .count()
     }
 
+    /// The sequence numbers of every advance, whatever its source.
     fn advances(&self) -> Vec<u64> {
+        self.advanced_keys().iter().map(|key| key.seq.0).collect()
+    }
+
+    fn advanced_keys(&self) -> Vec<EgressKey> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
-                Call::Advance(seq) => Some(seq),
-                _ => None,
+                Call::Advance(key) => Some(key),
+                Call::Unhanded(_) => None,
             })
             .collect()
     }
@@ -159,21 +208,23 @@ impl EgressBus for ScriptBus {
     async fn unhanded(&self, limit: usize) -> Vec<EgressItem> {
         let mut state = self.state.lock().unwrap();
         state.calls.push(Call::Unhanded(limit));
-        let next_owed = state.next_owed;
         state
             .entries
             .iter()
-            .filter(|item| item_seq(item) >= next_owed)
+            .filter(|item| {
+                let key = item_key(item);
+                key.seq.0 >= state.next_owed.get(&key.channel).copied().unwrap_or(1)
+            })
             .take(limit)
             .cloned()
             .collect()
     }
 
-    async fn advance(&self, seq: MessageSeq) {
+    async fn advance(&self, key: &EgressKey) -> Advanced {
         let gate = {
             let mut gate = self.gate.lock().await;
             match gate.take() {
-                Some((gated, rx)) if gated == seq.0 => Some(rx),
+                Some((gated, rx)) if gated == key.seq.0 => Some(rx),
                 other => {
                     *gate = other;
                     None
@@ -184,9 +235,23 @@ impl EgressBus for ScriptBus {
             rx.await.unwrap();
         }
         let mut state = self.state.lock().unwrap();
-        state.calls.push(Call::Advance(seq.0));
-        state.timeline.push(format!("advance {}", seq.0));
-        state.next_owed = seq.0 + 1;
+        state.calls.push(Call::Advance(key.clone()));
+        let source = if key.channel == CHANNEL {
+            String::new()
+        } else {
+            format!("{} ", key.channel)
+        };
+        if state.closed.contains(&key.channel) {
+            state
+                .timeline
+                .push(format!("advance {source}{} closed", key.seq.0));
+            return Advanced::Closed;
+        }
+        state
+            .timeline
+            .push(format!("advance {source}{}", key.seq.0));
+        state.next_owed.insert(key.channel.clone(), key.seq.0 + 1);
+        Advanced::Moved
     }
 
     fn wakes(&self) -> watch::Receiver<u64> {
@@ -194,7 +259,7 @@ impl EgressBus for ScriptBus {
     }
 
     fn window_depth(&self) -> Option<usize> {
-        self.depth
+        *self.depth.lock().unwrap()
     }
 
     async fn report(&self, report: EgressReport) {
@@ -210,7 +275,7 @@ impl EgressBus for ScriptBus {
 
 fn message(seq: u64, qos: u8, expires: MqttExpiry) -> EgressMessage {
     EgressMessage {
-        seq: MessageSeq(seq),
+        key: key(seq),
         id: Uuid::from_u128(u128::from(seq)),
         sender: "app:alice".to_string(),
         publish: MqttPublishTransport {
@@ -989,8 +1054,7 @@ async fn a_connection_installed_mid_pass_takes_nothing_from_it() {
 /// passes unless the case makes it.
 fn driven(handle: &Arc<MqttClientHandle>, bus: &Arc<ScriptBus>) -> Reader {
     let bus: Arc<dyn EgressBus> = bus.clone();
-    let window = bus.window_depth();
-    Reader::new(Arc::clone(handle), bus, window)
+    Reader::new(Arc::clone(handle), bus)
 }
 
 /// Fail every notice `eventloop` holds the way a CONNACK reporting no session
@@ -1031,7 +1095,11 @@ async fn a_session_reset_is_settled_before_the_first_hand_off() {
     );
     assert!(reader.held.is_empty());
     assert_eq!(
-        reader.in_flight.keys().map(|seq| seq.0).collect::<Vec<_>>(),
+        reader
+            .in_flight
+            .keys()
+            .map(|key| key.seq.0)
+            .collect::<Vec<_>>(),
         [1, 3]
     );
     until("two publishes", || broker.received().len() == 2).await;
@@ -1293,11 +1361,11 @@ async fn a_gone_payload_is_reported_only_when_it_names_a_status_to() {
     let mut eventloop = install_unpolled(&handle, 64, None, None).await;
     let bus = ScriptBus::new(Some(256));
     bus.commit_quietly(EgressItem::PayloadGone {
-        seq: MessageSeq(1),
+        key: key(1),
         meta: meta(1, 1),
     });
     bus.commit_quietly(EgressItem::PayloadGone {
-        seq: MessageSeq(2),
+        key: key(2),
         meta: named_meta(2, 1),
     });
     bus.commit_quietly(item(3, 1));
@@ -2312,7 +2380,7 @@ async fn the_stop_summary_counts_the_wait() {
     bus.commit_quietly(item(1, 1));
     bus.commit_quietly(item(2, 1));
     bus.commit_quietly(item(3, 2));
-    let mut reader = Reader::new(Arc::clone(&handle), bus.clone(), bus.window_depth());
+    let mut reader = driven(&handle, &bus);
     reader.pass().await;
     until("three publishes reach the broker", || {
         broker.received().len() == 3
@@ -2346,7 +2414,7 @@ async fn the_stop_summary_counts_a_lost_connection_unknown() {
     let bus = ScriptBus::new(Some(256));
     bus.commit_quietly(item(1, 1));
     bus.commit_quietly(item(2, 2));
-    let mut reader = Reader::new(Arc::clone(&handle), bus.clone(), bus.window_depth());
+    let mut reader = driven(&handle, &bus);
     reader.pass().await;
     until("two publishes reach the broker", || {
         broker.received().len() == 2
@@ -2518,4 +2586,226 @@ async fn stop_and_join_is_shared_and_idempotent() {
     start_egress_reader(&handle, ScriptBus::new(Some(256)));
     tokio::join!(handle.stop_and_join(), handle.stop_and_join());
     handle.stop_and_join().await;
+}
+
+/// A second source of the same client, for the cases that read several.
+const PORT_CHANNEL: &str = "brenn:egress/mqtt/home/port/lamp/state";
+
+/// [`message`] on `channel`, its id offset by 1000 on the port channel so the
+/// two sources' messages stay distinguishable.
+fn message_on(channel: &str, seq: u64, qos: u8) -> EgressMessage {
+    let mut message = message(seq, qos, MqttExpiry::Never);
+    message.key = key_on(channel, seq);
+    if channel == PORT_CHANNEL {
+        message.id = Uuid::from_u128(1000 + u128::from(seq));
+        message.publish.topic = format!("lamp/{seq}");
+    }
+    message
+}
+
+/// Two sources whose messages share sequence numbers are two sets of
+/// messages: each is advanced on its own source and each is in flight under
+/// its own key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_from_two_channels_with_equal_sequence_numbers_do_not_collide() {
+    let handle = make_handle();
+    let mut eventloop = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(256));
+    bus.commit_quietly(EgressItem::Message(message_on(CHANNEL, 1, 1)));
+    bus.commit_quietly(EgressItem::Message(message_on(PORT_CHANNEL, 1, 1)));
+    bus.commit_quietly(EgressItem::Message(message_on(PORT_CHANNEL, 2, 1)));
+    bus.commit_quietly(EgressItem::Message(message_on(CHANNEL, 2, 1)));
+    let mut reader = driven(&handle, &bus);
+    reader.pass().await;
+
+    assert_eq!(
+        bus.advanced_keys(),
+        [
+            key_on(CHANNEL, 1),
+            key_on(PORT_CHANNEL, 1),
+            key_on(PORT_CHANNEL, 2),
+            key_on(CHANNEL, 2),
+        ],
+        "handed in the read's order, each source in its own"
+    );
+    assert_eq!(
+        reader.in_flight.keys().cloned().collect::<Vec<_>>(),
+        [
+            key_on(CHANNEL, 1),
+            key_on(CHANNEL, 2),
+            key_on(PORT_CHANNEL, 1),
+            key_on(PORT_CHANNEL, 2),
+        ]
+    );
+    assert_eq!(queued(&mut eventloop), 4);
+
+    // A second pass reads nothing more: each source's position moved.
+    reader.unread = true;
+    reader.pass().await;
+    assert_eq!(bus.advanced_keys().len(), 4);
+    assert_eq!(queued(&mut eventloop), 4);
+}
+
+/// QoS 1 messages of two sources lost with their session are handed again
+/// on the next connection, each ahead of the newer message of its own
+/// source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_messages_go_out_ahead_of_newer_ones_of_their_source() {
+    let handle = make_handle();
+    let mut old = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(256));
+    bus.commit_quietly(EgressItem::Message(message_on(PORT_CHANNEL, 1, 1)));
+    bus.commit_quietly(EgressItem::Message(message_on(CHANNEL, 1, 1)));
+    let mut reader = driven(&handle, &bus);
+    reader.pass().await;
+    assert_eq!(reader.in_flight.len(), 2);
+
+    *handle.client.lock().await = None;
+    reset_session(&mut old);
+    bus.commit_quietly(EgressItem::Message(message_on(CHANNEL, 2, 1)));
+    bus.commit_quietly(EgressItem::Message(message_on(PORT_CHANNEL, 2, 1)));
+    reader.unread = true;
+    let broker = connect_fake(&handle, None, Answer::Success).await;
+    reader.pass().await;
+
+    until("four publishes", || broker.received().len() == 4).await;
+    let topics = broker.topics();
+    assert_eq!(
+        topics[..2],
+        ["lights/1", "lamp/1"],
+        "the held, in key order"
+    );
+    assert_eq!(topics[2..], ["lights/2", "lamp/2"], "then the read");
+    assert!(bus.reports().is_empty(), "{:?}", bus.reports());
+}
+
+/// An unsendable message is advanced over and reported rejected with no
+/// reason code and never sent, whether or not it names a `status_to`; what
+/// follows it goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsendable_message_is_advanced_over_and_rejected_unsent() {
+    let handle = make_handle();
+    let mut eventloop = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(256));
+    bus.commit_quietly(EgressItem::Unsendable {
+        key: key(1),
+        meta: named_meta(1, 1),
+        reason: "the message carries a body and an attachment".to_string(),
+    });
+    bus.commit_quietly(EgressItem::Unsendable {
+        key: key(2),
+        meta: meta(2, 0),
+        reason: "the message carries 2 attachments".to_string(),
+    });
+    bus.commit_quietly(item(3, 1));
+    start_egress_reader(&handle, bus.clone());
+    until("three advances", || bus.advances().len() == 3).await;
+    settle().await;
+
+    assert_eq!(
+        bus.reports(),
+        vec![
+            EgressReport::Rejected {
+                message: named_meta(1, 1),
+                reason: "the message carries a body and an attachment".to_string(),
+                code: None,
+                earlier: Sent::Never,
+            },
+            EgressReport::Rejected {
+                message: meta(2, 0),
+                reason: "the message carries 2 attachments".to_string(),
+                code: None,
+                earlier: Sent::Never,
+            },
+        ]
+    );
+    assert_eq!(
+        bus.timeline()[..4],
+        [
+            "advance 1",
+            "report rejected 1",
+            "advance 2",
+            "report rejected 2"
+        ],
+        "each is reported after its advance"
+    );
+    assert_eq!(queued(&mut eventloop), 1, "only the third is sent");
+}
+
+/// An advance that answers closed drops the item unsent and reports nothing
+/// more about it: the close reported it. A message naming a `status_to` has
+/// already been reported handed. The other source is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_advance_sends_and_reports_nothing() {
+    let handle = make_handle();
+    let mut eventloop = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(256));
+    let mut handed = message_on(PORT_CHANNEL, 1, 1);
+    handed.publish.status_to = Some(STATUS_TO.to_string());
+    let handed_meta = EgressMeta::of(&handed);
+    bus.commit_quietly(EgressItem::Message(handed));
+    bus.commit_quietly(EgressItem::PayloadGone {
+        key: key_on(PORT_CHANNEL, 2),
+        meta: handed_meta.clone(),
+    });
+    bus.commit_quietly(EgressItem::Unsendable {
+        key: key_on(PORT_CHANNEL, 3),
+        meta: handed_meta.clone(),
+        reason: "the message carries 2 attachments".to_string(),
+    });
+    bus.commit_quietly(EgressItem::Message(message_on(PORT_CHANNEL, 4, 1)));
+    bus.commit_quietly(item(1, 1));
+    bus.close(PORT_CHANNEL);
+    start_egress_reader(&handle, bus.clone());
+    until("five advances", || bus.advances().len() == 5).await;
+    settle().await;
+
+    assert_eq!(bus.reports(), vec![EgressReport::Handed(handed_meta)]);
+    assert_eq!(queued(&mut eventloop), 1, "only the open source's message");
+    assert_eq!(
+        bus.timeline()
+            .iter()
+            .filter(|entry| entry.ends_with("closed"))
+            .count(),
+        4
+    );
+}
+
+/// The in-flight limit follows the window depth the bus answers at each
+/// pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_limit_follows_a_changed_window_depth() {
+    let handle = make_handle();
+    let mut eventloop = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(2));
+    for seq in 1..=6 {
+        bus.commit_quietly(item(seq, 1));
+    }
+    let mut reader = driven(&handle, &bus);
+    reader.pass().await;
+    assert_eq!(reader.in_flight.len(), 2);
+
+    bus.set_depth(Some(4));
+    reader.pass().await;
+    assert_eq!(reader.in_flight.len(), 4, "a deeper window makes room");
+    assert_eq!(bus.calls().last(), Some(&Call::Advance(key(4))));
+
+    bus.set_depth(Some(1));
+    let reads = bus.reads();
+    reader.unread = true;
+    reader.pass().await;
+    assert_eq!(bus.reads(), reads, "a shallower window reads nothing");
+    assert_eq!(queued(&mut eventloop), 4);
+}
+
+/// A pass that finds the window depth fallen to zero panics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "has a window depth of 0")]
+async fn a_window_depth_of_zero_at_a_pass_panics() {
+    let handle = make_handle();
+    let _eventloop = install_unpolled(&handle, 64, None, None).await;
+    let bus = ScriptBus::new(Some(2));
+    let mut reader = driven(&handle, &bus);
+    bus.set_depth(Some(0));
+    reader.pass().await;
 }

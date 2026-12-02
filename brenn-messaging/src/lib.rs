@@ -84,8 +84,9 @@ pub use ingress::{
 pub use live::{GapReason, PrepaidDestination, PrepaidEntry, Replay};
 pub use publish::{
     AttachBatchPublish, AttachSendDraw, AttachSendVerdict, IngressAppend, IngressMessage,
-    MissingChannelPosture, MqttCommitted, MqttPayload, MqttRefusal, PublishOrigin, PublishResult,
-    ReplyToRefusal, StatusToRefusal, WasmMqttPublish, WasmPublish, is_well_formed_address,
+    MissingChannelPosture, MqttAdmitted, MqttRefusal, PublishOrigin, PublishPayload,
+    PublishRequest, PublishResult, PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish,
+    WasmPublish, is_well_formed_address,
 };
 pub use query::{MessageQuery, QueryError};
 pub use retained_part::{AdmittedPart, NamedPart, PartRefusal, ToolChannelAttachments};
@@ -4560,6 +4561,8 @@ mod tests {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
             };
             async move {
@@ -4703,6 +4706,8 @@ mod tests {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
             };
             async move {
@@ -4784,6 +4789,8 @@ mod tests {
                         delivery_deadline: None,
                         impetus: None,
                         publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+                        parameters: Default::default(),
+                        message_id: None,
                         attachments: brenn_messaging_store::blob::HeldAttachments::none(),
                     },
                     now + Duration::seconds(offset),
@@ -4846,6 +4853,8 @@ mod tests {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: now.timestamp_nanos_opt().unwrap(),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
             };
             async move {
@@ -5277,6 +5286,8 @@ mod tests {
                     delivery_deadline: None,
                     impetus: None,
                     publish_ts_ns: park_ts,
+                    parameters: Default::default(),
+                    message_id: None,
                     attachments: brenn_messaging_store::blob::HeldAttachments::none(),
                 },
                 release_at,
@@ -6419,6 +6430,8 @@ mod tests {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: crate::db::utc_to_ns(Utc::now()),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
             })
             .await;
@@ -6448,6 +6461,8 @@ mod tests {
                 delivery_deadline: Some(deadline),
                 impetus: None,
                 publish_ts_ns: crate::db::utc_to_ns(Utc::now()),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
             })
             .await;
@@ -6719,6 +6734,8 @@ mod tests {
                     delivery_deadline: Some(deadline),
                     impetus: None,
                     publish_ts_ns: crate::db::utc_to_ns(now),
+                    parameters: Default::default(),
+                    message_id: None,
                     attachments: brenn_messaging_store::blob::HeldAttachments::none(),
                 },
                 now - chrono::Duration::seconds(30),
@@ -7212,11 +7229,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: scheme,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         }
     }
 
@@ -7704,6 +7723,8 @@ mod tests {
             delivery_deadline: None,
             impetus: None,
             publish_ts_ns: db::utc_to_ns(Utc::now()),
+            parameters: Default::default(),
+            message_id: None,
             attachments: brenn_messaging_store::blob::HeldAttachments::none(),
         }
     }

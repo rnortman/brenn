@@ -104,6 +104,8 @@ async fn commit_as(
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: utc_to_ns(Utc::now()),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: HeldAttachments::none(),
             })
             .await;
@@ -1052,5 +1054,318 @@ async fn a_runtime_subscription_on_a_removed_clients_state_needs_a_restart() {
         newest_state(&booted.messenger, "spare").await.connection,
         Connection::Stopped
     );
+    booted.stop_mqtt();
+}
+
+/// `lamp`'s `state` port bound to a topic template on `client`, QoS `qos`,
+/// statuses to [`STATUS`].
+fn lamp_binding(client: &str, qos: u8) -> String {
+    format!(
+        "    out state -> \"mqtt:{client}:devices/{{device}}/state\" {{ qos = {qos}; \
+         lifetime_secs = 60; outcomes = status; }}\n"
+    )
+}
+
+/// [`status_document`] over `clients` with the `Lamp` component, whose `state`
+/// port takes a `device` parameter, bound as `binding` states, or unbound.
+fn lamp_document(clients: &[(&str, u16, Option<&std::path::Path>)], binding: &str) -> String {
+    use brenn_lib::config::PACKAGED;
+    let mut document = status_document(clients);
+    document.push_str(&format!(
+        r#"{PACKAGED}component Lamp {{
+    abi = processor;
+    requires = [ports];
+    in work;
+    out digest;
+    optional out state(device);
+}}
+{PACKAGED}
+new lamp: Lamp {{
+    grants = [ports];
+    in work <- work {{ push_depth = 1; retain_depth = 1; }}
+    out digest -> sink;
+{binding}}}
+"#
+    ));
+    document
+}
+
+/// The address of `lamp`'s `state` port channel on `client`.
+fn lamp_channel(client: &str) -> String {
+    brenn_lib::messaging::mqtt_port_channel_address(client, "lamp", "state")
+}
+
+/// The uuid of the channel at `address` in the live directory, if it is there.
+fn channel_uuid(messenger: &Messenger, address: &str) -> Option<Uuid> {
+    messenger
+        .directory()
+        .resolve(address)
+        .map(|entry| entry.uuid)
+}
+
+/// Commit `n` messages to `lamp`'s port channel on `client` as the component
+/// flush would — sent by `wasm:lamp`, the channel's one publisher, with no
+/// transport metadata and a `device` parameter — and return their ids in
+/// order.
+async fn commit_lamp(messenger: &Messenger, client: &str, n: usize) -> Vec<Uuid> {
+    let sender = ParticipantId::for_wasm("lamp");
+    let store = messenger.store_for_address(&lamp_channel(client));
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let appended = store
+            .append(NewMessage {
+                source: "test".to_string(),
+                sender: sender.as_str().to_string(),
+                body: MessageBody::text(format!("m{i}")),
+                urgency: Urgency::Normal,
+                envelope_type: ChannelScheme::Brenn,
+                transport: None,
+                reply_to: None,
+                delivery_deadline: None,
+                impetus: None,
+                publish_ts_ns: utc_to_ns(Utc::now()),
+                parameters: [("device".to_string(), "porch".to_string())].into(),
+                message_id: None,
+                attachments: HeldAttachments::none(),
+            })
+            .await;
+        ids.push(appended.committed.message_uuid);
+    }
+    ids
+}
+
+/// Whether the participant is a subscriber of the channel at `address`.
+fn read_by_the_participant(messenger: &Messenger, address: &str) -> bool {
+    messenger.directory().resolve(address).is_some_and(|entry| {
+        entry.subscribers.iter().any(|sub| {
+            sub.kind
+                == brenn_lib::messaging::SubscriberEntryKind::System(
+                    brenn_messaging::mqtt_outbound::MQTT_OUTBOUND_COMPONENT.to_string(),
+                )
+        })
+    })
+}
+
+/// A binding added on a client whose reader runs: the port channel arrives
+/// with the participant's position and subscriber entry, and the client keeps
+/// its session and reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_added_on_a_running_client_gets_a_position_and_an_entry() {
+    let one = [("ha", 8883u16, None)];
+    let tree = Tree::holding(&lamp_document(&one, ""));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let before = booted.mqtt.0.get_client("ha").expect("a declared client");
+    assert!(channel_uuid(&booted.messenger, &lamp_channel("ha")).is_none());
+
+    tree.write(&lamp_document(&one, &lamp_binding("ha", 1)));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+    assert_eq!(status.delta.channels_added, vec![lamp_channel("ha")]);
+    assert!(status.delta.mqtt_clients_changed.is_empty());
+    let uuid = channel_uuid(&booted.messenger, &lamp_channel("ha")).expect("the port channel");
+    assert!(egress_cursor(&booted.messenger, uuid).await.is_some());
+    assert!(read_by_the_participant(
+        &booted.messenger,
+        &lamp_channel("ha")
+    ));
+    let after = booted.mqtt.0.get_client("ha").expect("the client stays");
+    assert!(Arc::ptr_eq(&before, &after), "the client was restarted");
+    assert!(after.egress_reader_running());
+    booted.stop_mqtt();
+}
+
+/// A binding removed from a client that stays: what its channel held is told
+/// `dropped`, `removed` to the binding's outcomes, its position and the
+/// channel go, and the client's reader keeps reading its egress channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_removed_from_a_running_client_reports_what_its_channel_held() {
+    let one = [("ha", 8883u16, None)];
+    let tree = Tree::holding(&lamp_document(&one, &lamp_binding("ha", 1)));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let before = booted.mqtt.0.get_client("ha").expect("a declared client");
+    let uuid = channel_uuid(&booted.messenger, &lamp_channel("ha")).expect("the port channel");
+    let ids = commit_lamp(&booted.messenger, "ha", 2).await;
+    commit(&booted.messenger, "ha", 1).await;
+    let egress = egress_uuid(&booted.messenger, "ha");
+    let owed = egress_cursor(&booted.messenger, egress)
+        .await
+        .expect("boot's position")
+        .next_owed_seq;
+
+    tree.write(&lamp_document(&one, ""));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+    assert_eq!(status.delta.channels_removed, vec![lamp_channel("ha")]);
+    assert_all_removed(&statuses(&booted.messenger).await, &ids);
+    assert!(egress_cursor(&booted.messenger, uuid).await.is_none());
+    assert!(channel_uuid(&booted.messenger, &lamp_channel("ha")).is_none());
+    let after = booted.mqtt.0.get_client("ha").expect("the client stays");
+    assert!(Arc::ptr_eq(&before, &after), "the client was restarted");
+    assert!(after.egress_reader_running());
+    assert_eq!(
+        egress_cursor(&booted.messenger, egress)
+            .await
+            .expect("the egress position stays")
+            .next_owed_seq,
+        owed,
+        "the egress channel's unread message is untouched"
+    );
+    booted.stop_mqtt();
+}
+
+/// A binding moved to another client is one port channel closed, its messages
+/// reported, and another opened on the other client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_moved_to_another_client_closes_one_channel_and_opens_another() {
+    let two = [("ha", 8883u16, None), ("spare", 8884u16, None)];
+    let tree = Tree::holding(&lamp_document(&two, &lamp_binding("ha", 1)));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let ids = commit_lamp(&booted.messenger, "ha", 1).await;
+
+    tree.write(&lamp_document(&two, &lamp_binding("spare", 1)));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+    assert_eq!(status.delta.channels_removed, vec![lamp_channel("ha")]);
+    assert_eq!(status.delta.channels_added, vec![lamp_channel("spare")]);
+    assert_all_removed(&statuses(&booted.messenger).await, &ids);
+    let uuid = channel_uuid(&booted.messenger, &lamp_channel("spare")).expect("the new channel");
+    assert!(egress_cursor(&booted.messenger, uuid).await.is_some());
+    assert!(read_by_the_participant(
+        &booted.messenger,
+        &lamp_channel("spare")
+    ));
+    booted.stop_mqtt();
+}
+
+/// A binding moved off a client the same reload removes: what its port
+/// channel held is told `dropped`, `removed` on its consumer's authority, as
+/// for a client that stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_moved_off_a_removed_client_reports_what_its_channel_held() {
+    let two = [("ha", 8883u16, None), ("spare", 8884u16, None)];
+    let tree = Tree::holding(&lamp_document(&two, &lamp_binding("spare", 1)));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let ids = commit_lamp(&booted.messenger, "spare", 2).await;
+
+    tree.write(&lamp_document(
+        &[("ha", 8883u16, None)],
+        &lamp_binding("ha", 1),
+    ));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+    assert_eq!(status.delta.mqtt_clients_removed, vec!["spare".to_string()]);
+    assert_all_removed(&statuses(&booted.messenger).await, &ids);
+    assert!(channel_uuid(&booted.messenger, &lamp_channel("spare")).is_none());
+    booted.stop_mqtt();
+}
+
+/// A binding whose options alone moved is a change the reload applies with no
+/// channel, consumer or client moving: the reader's next read sends under the
+/// new options.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retuned_binding_moves_no_channel_consumer_or_client() {
+    let one = [("ha", 8883u16, None)];
+    let tree = Tree::holding(&lamp_document(&one, &lamp_binding("ha", 1)));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let before = booted.mqtt.0.get_client("ha").expect("a declared client");
+    let uuid = channel_uuid(&booted.messenger, &lamp_channel("ha")).expect("the port channel");
+    commit_lamp(&booted.messenger, "ha", 1).await;
+    let owed = egress_cursor(&booted.messenger, uuid)
+        .await
+        .expect("boot's position")
+        .next_owed_seq;
+
+    tree.write(&lamp_document(&one, &lamp_binding("ha", 2)));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(
+        status.outcome,
+        Outcome::Applied,
+        "a retune is a change: {:?}",
+        status.refusals
+    );
+    assert!(status.delta.channels_added.is_empty());
+    assert!(status.delta.channels_removed.is_empty());
+    assert!(status.delta.channels_changed.is_empty());
+    assert!(status.delta.consumers_changed.is_empty());
+    assert!(status.delta.mqtt_clients_changed.is_empty());
+    let after = booted.mqtt.0.get_client("ha").expect("the client stays");
+    assert!(Arc::ptr_eq(&before, &after), "the client was restarted");
+    assert_eq!(
+        egress_cursor(&booted.messenger, uuid)
+            .await
+            .expect("the position stays")
+            .next_owed_seq,
+        owed,
+    );
+    booted.stop_mqtt();
+}
+
+/// A changed client's successor resumes its position on every source, its
+/// port channel's as well as its egress channel's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_clients_successor_resumes_every_source() {
+    let tree = Tree::holding(&lamp_document(
+        &[("ha", 8883u16, None)],
+        &lamp_binding("ha", 1),
+    ));
+    let components = tempfile::tempdir().expect("a components root");
+    install_package(components.path(), &staged_module(&tree));
+    let mut booted = boot_over(&tree, components.path(), None).await;
+    let port = channel_uuid(&booted.messenger, &lamp_channel("ha")).expect("the port channel");
+    commit_lamp(&booted.messenger, "ha", 2).await;
+    let owed = egress_cursor(&booted.messenger, port)
+        .await
+        .expect("boot's position")
+        .next_owed_seq;
+
+    tree.write(&lamp_document(
+        &[("ha", 8885u16, None)],
+        &lamp_binding("ha", 1),
+    ));
+    install_package(components.path(), &staged_module(&tree));
+    booted.driver.reload(TriggerSource::Signal).await;
+
+    let status = booted.last_status().await;
+    assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+    assert_eq!(status.delta.mqtt_clients_changed, vec!["ha".to_string()]);
+    let after = booted
+        .mqtt
+        .0
+        .get_client("ha")
+        .expect("the slug is never absent");
+    assert!(after.egress_reader_running());
+    assert_eq!(
+        egress_cursor(&booted.messenger, port)
+            .await
+            .expect("the port channel's position survives")
+            .next_owed_seq,
+        owed,
+    );
+    assert!(statuses(&booted.messenger).await.is_empty());
     booted.stop_mqtt();
 }

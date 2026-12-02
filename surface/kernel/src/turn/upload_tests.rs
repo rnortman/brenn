@@ -784,11 +784,13 @@ fn envelope(
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: scheme,
         transport: None,
         attachments: Attachments::from_map(BTreeMap::from([(attachment_name(name), blob.clone())])),
+        parameters: Default::default(),
     }
 }
 

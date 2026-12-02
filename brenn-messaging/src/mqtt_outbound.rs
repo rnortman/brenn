@@ -4,7 +4,10 @@
 //!
 //! Every admitted publish to an `mqtt:<client>:<topic>` address is committed
 //! to `<client>`'s durable egress channel, with its MQTT options as the
-//! envelope's `MqttPublish` transport metadata.
+//! envelope's `MqttPublish` transport metadata. A port channel,
+//! `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, holds the publishes of
+//! one component port bound to a topic on `<client>`, with no transport
+//! metadata.
 //!
 //! The participant is derived in every plan, with no client too, and its
 //! policy is one prefix matcher over the whole family, so it is the same for
@@ -19,10 +22,12 @@ use crate::config::{
 use crate::system::SystemParticipantSpec;
 use crate::{
     ChannelEntry, ChannelScheme, MQTT_EGRESS_PREFIX, ParticipantId, egress_channel_uuid,
-    mqtt_egress_address,
+    mqtt_egress_address, mqtt_port_channel_address,
 };
 use brenn_envelope::grants::AppCapability;
+use brenn_envelope::topic_template::TopicTemplate;
 use brenn_lib::access::AppPolicy;
+use brenn_lib::mqtt::outbound::MqttLifetime;
 
 /// System-participant component name; the identity is `system:mqtt-outbound`.
 pub const MQTT_OUTBOUND_COMPONENT: &str = "mqtt-outbound";
@@ -47,15 +52,51 @@ pub fn mqtt_egress_entry(
     tuning: &SystemChannelTuning,
     defaults: &MessagingGlobalConfig,
 ) -> ChannelEntry {
-    let address = mqtt_egress_address(client);
+    egress_family_entry(
+        mqtt_egress_address(client),
+        format!(
+            "MQTT publishes admitted for delivery through the client `{client}`, each bound for \
+             the topic in its transport metadata"
+        ),
+        tuning,
+        defaults,
+    )
+}
+
+/// The directory entry for the port channel of `consumer`'s `out` port
+/// `port` bound to an MQTT topic on `client`,
+/// `brenn:egress/mqtt/<client>/port/<consumer>/<port>`: an egress-family
+/// channel exactly as [`mqtt_egress_entry`]'s, its messages carrying no
+/// transport metadata.
+pub fn mqtt_port_channel_entry(
+    client: &str,
+    consumer: &str,
+    port: &str,
+    tuning: &SystemChannelTuning,
+    defaults: &MessagingGlobalConfig,
+) -> ChannelEntry {
+    egress_family_entry(
+        mqtt_port_channel_address(client, consumer, port),
+        format!(
+            "Publishes of `{consumer}`'s port `{port}`, sent through the MQTT client `{client}` \
+             with its binding's options"
+        ),
+        tuning,
+        defaults,
+    )
+}
+
+fn egress_family_entry(
+    address: String,
+    description: String,
+    tuning: &SystemChannelTuning,
+    defaults: &MessagingGlobalConfig,
+) -> ChannelEntry {
     let resolved_channel = resolve_system_channel(&address, tuning, defaults);
     ChannelEntry {
         uuid: egress_channel_uuid(&address),
         resolved_channel,
-        description: Some(format!(
-            "MQTT publishes admitted for delivery through the client `{client}`, each bound for \
-             the topic in its transport metadata"
-        )),
+        description: Some(description),
         address,
         subscribers: vec![],
         transport_type: ChannelScheme::Brenn,
@@ -63,12 +104,44 @@ pub fn mqtt_egress_entry(
     }
 }
 
+/// One component `out` port bound to a topic template on an MQTT client: what
+/// the binding states, and the port channel it creates.
+///
+/// The port's messages carry no transport metadata; the client's egress reader
+/// sends each with these options, read when the message is handed to the
+/// broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MqttBoundOutput {
+    /// The `[[mqtt_client]]` slug the binding names.
+    pub client: String,
+    /// The consumer's slug.
+    pub consumer: String,
+    /// The bound port's name.
+    pub port: String,
+    /// The port channel, `brenn:egress/mqtt/<client>/port/<consumer>/<port>`.
+    pub address: String,
+    /// The topic each message is sent to, its placeholders filled from the
+    /// message's parameters.
+    pub template: TopicTemplate,
+    /// 0, 1 or 2.
+    pub qos: u8,
+    pub retain: bool,
+    /// Counted from when a message may first be sent.
+    pub lifetime: MqttLifetime,
+    /// The `brenn:` channel each message's delivery statuses go to; `None`
+    /// reports a failure to the operator instead.
+    pub outcomes: Option<String>,
+}
+
 /// The `system:mqtt-outbound` participant: subscribed to the egress channel of
-/// each of `clients`, in the order given, publishing nothing. Its policy is
-/// `MessagingSubscribe` and one `brenn_subscribe` prefix matcher over the
-/// egress family, whatever the clients. Its overflow rung is
-/// [`MQTT_OUTBOUND_NOISE`].
-pub fn mqtt_outbound_spec<'a>(clients: impl IntoIterator<Item = &'a str>) -> SystemParticipantSpec {
+/// each of `clients`, in the order given, then to the port channel of each of
+/// `bound`, publishing nothing. Its policy is `MessagingSubscribe` and one
+/// `brenn_subscribe` prefix matcher over the egress family, whatever the
+/// clients. Its overflow rung is [`MQTT_OUTBOUND_NOISE`].
+pub fn mqtt_outbound_spec<'a>(
+    clients: impl IntoIterator<Item = &'a str>,
+    bound: &[MqttBoundOutput],
+) -> SystemParticipantSpec {
     let mut policy = AppPolicy::default();
     policy.grants.insert(AppCapability::MessagingSubscribe);
     policy
@@ -78,7 +151,11 @@ pub fn mqtt_outbound_spec<'a>(clients: impl IntoIterator<Item = &'a str>) -> Sys
     SystemParticipantSpec {
         component: MQTT_OUTBOUND_COMPONENT,
         policy,
-        subscriptions: clients.into_iter().map(mqtt_egress_address).collect(),
+        subscriptions: clients
+            .into_iter()
+            .map(mqtt_egress_address)
+            .chain(bound.iter().map(|output| output.address.clone()))
+            .collect(),
         noise: MQTT_OUTBOUND_NOISE,
     }
 }
@@ -110,8 +187,35 @@ mod tests {
     }
 
     #[test]
+    fn a_port_channel_entry_is_an_egress_channel_at_its_address() {
+        let entry = mqtt_port_channel_entry(
+            "home",
+            "etl",
+            "out",
+            &SystemChannelTuning::default(),
+            &MessagingGlobalConfig::default(),
+        );
+        let address = "brenn:egress/mqtt/home/port/etl/out";
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.transport_type, ChannelScheme::Brenn);
+        assert!(entry.capabilities().durable);
+        assert_eq!(entry.uuid, egress_channel_uuid(address));
+        assert_eq!(
+            entry.resolved_channel.retain_depth,
+            EGRESS_DEFAULT_RETAIN_DEPTH
+        );
+        assert!(entry.resolved_channel.non_text);
+        assert!(entry.subscribers.is_empty());
+        let spec = mqtt_outbound_spec([], &[]);
+        assert!(
+            spec.policy
+                .allows_brenn_delivery("egress/mqtt/home/port/etl/out")
+        );
+    }
+
+    #[test]
     fn the_spec_subscribes_to_each_client_channel_under_one_prefix_policy() {
-        let spec = mqtt_outbound_spec(["home", "away"]);
+        let spec = mqtt_outbound_spec(["home", "away"], &[]);
         assert_eq!(spec.component, "mqtt-outbound");
         assert_eq!(
             spec.subscriptions,
@@ -133,9 +237,9 @@ mod tests {
 
     #[test]
     fn the_policy_is_the_same_for_every_client_set() {
-        let none = mqtt_outbound_spec([]);
+        let none = mqtt_outbound_spec([], &[]);
         assert!(none.subscriptions.is_empty());
-        assert_eq!(none.policy, mqtt_outbound_spec(["home"]).policy);
+        assert_eq!(none.policy, mqtt_outbound_spec(["home"], &[]).policy);
         assert_eq!(none.noise, NoiseLevel::Alarm);
     }
 }

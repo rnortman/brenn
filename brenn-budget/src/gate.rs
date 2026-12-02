@@ -33,22 +33,9 @@
 //! no sink, and takes [`ActivationGate::admit_publish_without_sink`] at step 3
 //! instead: the same checks in the same order, minus the bucket.
 //!
-//! # MQTT publish order
-//!
-//! A component's MQTT publish is buffered and flushed with the activation's
-//! bus publishes. Its checks differ from a port publish's in two ways: the
-//! sink bucket is charged on attempt, before the host decides whether the
-//! publish is permitted, so the denials one activation can raise on a client
-//! are bounded; and the host's admission comes between the bucket and the
-//! arithmetic ceilings.
-//!
-//! 1. [`ActivationGate::charge_call`] — the shared call ceiling.
-//! 2. **Host:** argument checks, the body cap from
-//!    [`ActivationGate::max_body_bytes`], and resolving the client.
-//! 3. [`ActivationGate::charge_sink_on_attempt`] — the client's bucket.
-//! 4. **Host:** the admission — publish authority and the client's own limits.
-//! 5. [`ActivationGate::admit_buffered`] — the buffered-entry ceiling, then the
-//!    byte aggregate.
+//! A component's publish to an MQTT topic it names itself takes the same order,
+//! with the client as the sink: at step 2 the host resolves the topic and asks
+//! its MQTT admission, so a publish the admission refuses has spent nothing.
 //!
 //! # Control-op order
 //!
@@ -284,11 +271,7 @@ impl<K: Eq + Hash + Clone + Debug> ActivationGate<K> {
     /// Order: the buffered-entry ceiling (counting `entry_addend` host-held
     /// entries beside the gate's own), then the byte aggregate. A refusal
     /// charges nothing. Nothing is counted as dropped.
-    pub fn admit_buffered(
-        &mut self,
-        body_len: usize,
-        entry_addend: usize,
-    ) -> Result<(), GateRefusal> {
+    fn admit_buffered(&mut self, body_len: usize, entry_addend: usize) -> Result<(), GateRefusal> {
         if self.entries_at_ceiling(entry_addend) {
             return Err(GateRefusal::EntryCap {
                 cap: MAX_PUBLISHES_PER_ACTIVATION,
@@ -340,22 +323,6 @@ impl<K: Eq + Hash + Clone + Debug> ActivationGate<K> {
             self.bytes += len;
         }
         self.ops += 1;
-        Ok(())
-    }
-
-    /// Charge one sink on attempt rather than on acceptance: the token is spent
-    /// whether or not a later check refuses the call.
-    ///
-    /// A sink with no bucket is unmetered here, unlike [`Self::admit_publish`]:
-    /// the caller's own ACL handling governs unbudgeted sinks.
-    pub fn charge_sink_on_attempt(&mut self, sink: &K) -> Result<(), GateRefusal> {
-        let Some(remaining) = self.sinks.get_mut(sink) else {
-            return Ok(());
-        };
-        if *remaining < MILLITOKENS_PER_PUBLISH {
-            return Err(GateRefusal::SinkExhausted);
-        }
-        *remaining -= MILLITOKENS_PER_PUBLISH;
         Ok(())
     }
 
@@ -731,21 +698,6 @@ mod tests {
         g.admit_op(None)
             .expect("a spent entry ceiling leaves the op path answering on its own terms");
         assert_eq!(g.ops(), 1);
-    }
-
-    #[test]
-    fn the_attempt_charge_spends_and_tolerates_an_unbudgeted_sink() {
-        let mut g = gate(1024, MILLITOKENS_PER_PUBLISH);
-        g.charge_sink_on_attempt(&PORT)
-            .expect("the bucket pays once");
-        assert_eq!(g.sinks()[PORT], 0);
-        assert_eq!(
-            g.charge_sink_on_attempt(&PORT),
-            Err(GateRefusal::SinkExhausted)
-        );
-        // A sink with no bucket is outside the metering, not refused by it.
-        g.charge_sink_on_attempt(&"unbudgeted")
-            .expect("an unmetered sink is not refused by the gate");
     }
 
     /// Carryover is what the buckets have left, whatever the activation's

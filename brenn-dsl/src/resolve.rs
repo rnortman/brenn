@@ -22,6 +22,7 @@ use brenn_envelope::addressing::{
     is_unreserved_name,
 };
 use brenn_envelope::grants::ComponentGrant;
+use brenn_envelope::port_parameters::MAX_PORT_PARAMETERS;
 use brenn_envelope::tool_schema::{
     ATTACHMENTS_ARGUMENT, INPUT_SCHEMA_SHAPE_REFUSAL, check_input_schema,
     declares_attachments_argument,
@@ -4582,11 +4583,14 @@ fn class_ref(
             },
             None => None,
         };
+        let dir = port_dir(decl.dir.value());
+        let params = port_params(decl, dir, errors);
         ports.push(RPort {
             name: decl.name.clone(),
-            dir: port_dir(decl.dir.value()),
+            dir,
             optional: decl.optional,
             doctype,
+            params,
         });
     }
     for inbox in RESERVED_INBOXES {
@@ -4605,6 +4609,67 @@ fn class_ref(
         package: package.clone(),
         provides,
     })
+}
+
+/// The parameters `decl` declares, or none with the refusal recorded.
+///
+/// Only a port a component publishes on takes parameters: an `out` or `io`
+/// port. Each name is declared once, and a port declares at most
+/// [`MAX_PORT_PARAMETERS`], which bounds what one publish adds to its message.
+fn port_params(
+    decl: &crate::model::PortDecl,
+    dir: PortDir,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Spanned<String>> {
+    let Some(params) = &decl.params else {
+        return Vec::new();
+    };
+    let first = params
+        .names
+        .first()
+        .expect("the grammar requires one name inside a port's parentheses");
+    if !dir.outbound() {
+        errors.push(Diagnostic::at(
+            format!(
+                "port `{}` is `{}` and declares parameters; only an `out` or `io` port \
+                 takes them, because they are what a publish on the port supplies",
+                decl.name.value(),
+                dir.as_str()
+            ),
+            first.span().clone(),
+        ));
+        return Vec::new();
+    }
+    let mut declared: Vec<Spanned<String>> = Vec::new();
+    for name in &params.names {
+        if let Some(prior) = declared.iter().find(|prior| prior.value() == name.value()) {
+            errors.push(two_site(
+                format!(
+                    "parameter `{}` of port `{}` is declared twice",
+                    name.value(),
+                    decl.name.value()
+                ),
+                name.span().clone(),
+                "first declared here",
+                prior.span().clone(),
+            ));
+            return Vec::new();
+        }
+        declared.push(name.clone());
+    }
+    if declared.len() > MAX_PORT_PARAMETERS {
+        errors.push(Diagnostic::at(
+            format!(
+                "port `{}` declares {} parameters; a port declares at most \
+                 {MAX_PORT_PARAMETERS}",
+                decl.name.value(),
+                declared.len()
+            ),
+            declared[MAX_PORT_PARAMETERS].span().clone(),
+        ));
+        return Vec::new();
+    }
+    declared
 }
 
 /// The `provide` statements a class body holds, resolved in declaration order.
@@ -5704,6 +5769,22 @@ fn resolve_class(
         ));
         return None;
     }
+    // A page host does not serve the publish that supplies a port's
+    // parameters, so a class declaring any cannot run there.
+    if place == Placement::Surface
+        && let Some(param) = class.ports.iter().find_map(|port| port.params.first())
+    {
+        errors.push(two_site(
+            format!(
+                "a surface cannot place `{name}`: it declares port parameters, and a page does \
+                 not serve the publish that supplies them"
+            ),
+            span,
+            "declared here",
+            param.span().clone(),
+        ));
+        return None;
+    }
     Some(class.clone())
 }
 
@@ -5952,7 +6033,27 @@ fn resolve_binding(
         BindStmt::Outof(bound) => {
             check_port(class, &bound.port, PortDir::Out, errors)?;
             let chan = bound_chan(Some(&bound.chan), scope, errors)?;
-            let (tail, refused) = typed_tail(bound.tail, OutTail::empty, scope, errors);
+            // `outcomes` names a channel, so it is resolved as a binding
+            // target is and not as a value.
+            let mut written = bound.tail;
+            let outcomes = written
+                .as_mut()
+                .and_then(|block| block.attrs.outcomes.take());
+            let (mut tail, mut refused) = typed_tail(written, OutTail::empty, scope, errors);
+            if let Some(attr) = outcomes {
+                match outcomes_chan(&attr.value, scope) {
+                    Ok(chan) => {
+                        let span = attr.value.span().clone();
+                        tail.outcomes = Some(Attr {
+                            value: Spanned::new(RValue::Chan(chan), span),
+                        });
+                    }
+                    Err(error) => {
+                        errors.push(error);
+                        refused.drop_part();
+                    }
+                }
+            }
             bound_binding(bound.port, chan, RTail::Out(Box::new(tail)), &refused)
                 .map(|binding| Bound::Chan(Box::new(binding)))
         }
@@ -6188,6 +6289,36 @@ fn resolve_chan_ref(chan: &ChanRef, scope: &impl ValueScope) -> Result<RChanRef,
             Ok(RChanRef::Addr(Spanned::new(address, span)))
         }
     }
+}
+
+/// The channel an `out` tail's `outcomes` names: a handle or a literal
+/// address, as a binding target is written. A link is no destination: it has
+/// no address a status can be published to.
+fn outcomes_chan(value: &Spanned<Value>, scope: &impl ValueScope) -> Result<RChanRef, Diagnostic> {
+    let span = value.span().clone();
+    let resolved = match value.value() {
+        Value::Ref(path) => scope.lookup_chan_target(path, &span)?,
+        Value::Str(_) | Value::Fstr(_) | Value::Raw(_) => {
+            let RValue::Str(address) = resolve_value(value, scope)?.into_value() else {
+                unreachable!("a string literal resolves to a string");
+            };
+            check_scheme(&address, &span)?;
+            RChanRef::Addr(Spanned::new(address, span.clone()))
+        }
+        _ => {
+            return Err(Diagnostic::at(
+                "`outcomes` names a channel: a handle or a literal address",
+                span,
+            ));
+        }
+    };
+    if matches!(resolved, RChanRef::Link(_)) {
+        return Err(Diagnostic::at(
+            "`outcomes` names a link; an outcome destination is a declared `brenn:` channel",
+            span,
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Where a channel reference was written.
@@ -9624,6 +9755,16 @@ fn binding_literals(
     for binding in bindings {
         if let Some(chan) = &mut binding.chan {
             chan_ref_literal(chan, root, declared, errors);
+        }
+        if let RTail::Out(tail) = &mut binding.tail
+            && let Some(attr) = &mut tail.outcomes
+        {
+            let span = attr.value.span().clone();
+            let RValue::Chan(mut chan) = attr.value.value().clone() else {
+                unreachable!("a resolved `outcomes` is a channel");
+            };
+            chan_ref_literal(&mut chan, root, declared, errors);
+            attr.value = Spanned::new(RValue::Chan(chan), span);
         }
     }
 }

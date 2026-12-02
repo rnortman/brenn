@@ -932,6 +932,7 @@ fn validate_wasm_consumer_slug_colliding_with_app_panics() {
         package: "colliding".to_string(),
         spec_sha256: String::new(),
         declared_out_ports: vec![],
+        port_parameters: Default::default(),
         sync_ports: vec![],
         call_ports: vec![],
         provides: vec![],

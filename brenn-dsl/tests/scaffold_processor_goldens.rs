@@ -25,6 +25,9 @@ pub mod no_ports;
 #[path = "corpus/scaffold/provider.rs"]
 pub mod provider;
 
+#[path = "corpus/scaffold/parameterized.rs"]
+pub mod parameterized;
+
 /// The payload binding the generated publish handles exist for, exercised in
 /// both shapes a guest writes.
 ///
@@ -64,5 +67,58 @@ pub mod payload_binding {
         processor_full::tick().publish(&Body { text })?;
         processor_full::results().publish(&Body { text })?;
         no_inbound::beats().publish(&Body { text })
+    }
+}
+
+/// The handle a port with parameters gets, exercised in both idioms with a
+/// values-struct literal, beside a parameterless port of the same module that
+/// still yields the SDK's `OutPort`.
+pub mod parameterized_binding {
+    use super::parameterized;
+
+    #[derive(brenn_guest::serde::Serialize)]
+    #[serde(crate = "brenn_guest::serde")]
+    pub struct Owned {
+        pub celsius: i32,
+    }
+
+    #[derive(brenn_guest::serde::Serialize)]
+    #[serde(crate = "brenn_guest::serde")]
+    pub struct Body<'a> {
+        pub text: &'a str,
+    }
+
+    impl parameterized::ReadingPayload for Owned {}
+    impl parameterized::RelayPayload for Body<'_> {}
+    impl parameterized::BeatsPayload for Body<'_> {}
+
+    pub const READING: parameterized::ReadingOutPort<Owned> = parameterized::reading();
+
+    pub fn owned(site: &str) -> Result<brenn_guest::uuid::Uuid, brenn_guest::Error> {
+        Ok(READING.publish(
+            &Owned { celsius: 21 },
+            parameterized::ReadingParameters {
+                site,
+                sensor_id: "t1",
+            },
+            brenn_guest::PublishOptions::default(),
+        )?)
+    }
+
+    pub fn borrowed(
+        text: &str,
+        device: &str,
+    ) -> Result<brenn_guest::uuid::Uuid, brenn_guest::Error> {
+        Ok(parameterized::relay().publish(
+            &Body { text },
+            parameterized::RelayParameters { device },
+            brenn_guest::PublishOptions::default(),
+        )?)
+    }
+
+    pub const BEATS: brenn_guest::OutPort<Body<'static>> = parameterized::beats();
+
+    pub fn parameterless(text: &str) -> Result<(), brenn_guest::Error> {
+        parameterized::beats().publish(&Body { text })
     }
 }

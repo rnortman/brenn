@@ -11,8 +11,8 @@
 //! # Module layout
 //!
 //! - `config`  — raw + resolved config types; `resolve_clients`.
-//! - `address` — `MqttAddress` + `parse_mqtt_address` / `parse_topic_filter` / `parse_topic_name`
-//!   / `topic_name_has_wildcard`.
+//! - `address` — `MqttAddress` + `parse_mqtt_address` / `parse_topic_filter` / `parse_topic_name`,
+//!   over the topic-name rules of `brenn_envelope::topic_template`.
 //! - `error`   — `MqttError` with LLM-facing `Display` strings; shared by both halves.
 //! - `outbound` — `MqttPublishOptions`, `MqttLifetime` and `MqttClientDirectory`, what a bus
 //!   publish to an MQTT topic is admitted against.

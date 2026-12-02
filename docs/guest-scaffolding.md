@@ -85,14 +85,41 @@ The abi is read from the class's `abi` attribute, not passed as a flag.
   `publish_deferred` — takes any payload and is deliberately left that way,
   which is the idiom for a raw-string body. There the generated module is
   name-only, through the `port` constant.
+- **A port that declares parameters** (`out reading(site, sensor-id);`) gets,
+  beside its payload marker trait, a values struct with one `&str` field per
+  declared parameter in declaration order, and a handle type of its own in
+  place of `OutPort<T>`:
+
+  ```rust
+  pub struct ReadingParameters<'a> { pub site: &'a str, pub sensor_id: &'a str }
+  pub const fn reading<T: ReadingPayload>() -> ReadingOutPort<T>
+  ```
+
+  `ReadingOutPort::publish(&value, parameters, options)` serializes the value
+  as `brenn_guest::publish_parameterized_json` does, passes each parameter
+  under the name the specification writes, and returns the id the message is
+  committed under. Both idioms hold: `const READING:
+  spec::ReadingOutPort<Body> = spec::reading();`, and inline,
+  `spec::reading().publish(&body, spec::ReadingParameters { site, sensor_id },
+  PublishOptions::default())?`. A struct literal names every field once and no
+  other, so a missing, extra or repeated parameter — which the host traps on —
+  is a compile error here. Values are not checked: one outside the grammar is
+  the `InvalidParameter` refusal, wrapped in `PublishParameterizedJsonError`.
+  The handle takes no attachments; a publish with both goes through
+  `publish_parameterized` with the `port` constant. The handle is not an
+  `OutPort`, so the retained-state helper, which stores through the
+  parameterless publish, cannot be handed it: a retained-state port declares
+  no parameters.
 - **One capability re-export per declared grant word that names an SDK
   module** — `store`, `log`, `alert`, `config`, `tools`, `mqtt`. Reaching a
   capability through `spec::` means deleting the word from the specification
   breaks the guest compile. It is a nudge and not a wall: a guest can still
   `use brenn_guest::store` directly, and what actually enforces the
   specification against the artifact is the grant-parity check below. `ports`
-  is embodied by the handles themselves; `takeover` names no SDK module, being
-  consent to a binding the page gates.
+  is embodied by the handles themselves; a parameterized port's handle also
+  calls a `blobs` function, so a class declaring one must list `blobs` under
+  `requires`, and nothing but the grant-parity check catches its absence.
+  `takeover` names no SDK module, being consent to a binding the page gates.
 
 ## Identifier mapping
 
@@ -104,11 +131,16 @@ Port names are kebab-case on the wire. They map to:
 | payload marker trait | `CamelCase` + `Payload` | `spec::SelfTickPayload` |
 | publish handle | `snake_case` | `spec::self_tick()` |
 | `port` constant | `SCREAMING_SNAKE_CASE` | `spec::port::SELF_TICK` |
+| parameters struct (parameterized port) | `CamelCase` + `Parameters` | `spec::SelfTickParameters` |
+| handle type (parameterized port) | `CamelCase` + `OutPort` | `spec::SelfTickOutPort` |
+
+A parameter maps to its struct field as a port maps to its handle:
+`sensor-id` becomes the field `sensor_id`.
 
 The three namespaces — type name, publish handle, constant — cannot collide
-with each other, only within themselves. The variant and the payload trait
-share the type namespace, so no reader is asked to tell one `SelfTickPayload`
-from another.
+with each other, only within themselves. The variant, the payload trait, the
+parameters struct and the handle type share the type namespace, so no reader is
+asked to tell one `SelfTickPayload` from another.
 
 ## What the generator refuses
 
@@ -126,6 +158,9 @@ Each refusal is a diagnostic with a span into the specification.
   `in` emits `InPort::In` and `port::IN` and no function, so the keyword its
   handle would have been is never written. There is no raw-identifier escape
   hatch — refusal keeps names boring.
+- On a port that gets a publish handle, a parameter name that does not map to
+  a legal Rust field, that maps to a Rust keyword, or that maps to the field
+  another parameter of the same port took.
 
 The generator's validation stops there, deliberately. The compiler — class
 resolution, the grant lists, the spec fit check — remains the sole authority on

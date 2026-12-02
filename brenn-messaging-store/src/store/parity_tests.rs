@@ -140,6 +140,8 @@ fn message(sender: &str, body: &str) -> NewMessage {
         delivery_deadline: None,
         impetus: None,
         publish_ts_ns: utc_to_ns(Utc::now()),
+        parameters: Default::default(),
+        message_id: None,
         attachments: crate::blob::HeldAttachments::none(),
     }
 }
@@ -361,6 +363,127 @@ async fn released_messages_enter_retention_and_are_reported() {
         );
         assert_eq!(store.deferred_len().await, 0, "{}", store.address());
         assert!(store.next_release().await.is_none(), "{}", store.address());
+    }
+}
+
+/// A released message records the release time it was parked for, both on
+/// the envelope the release reports and on the one retention holds; a message
+/// appended, or still parked, records none.
+#[tokio::test]
+async fn a_release_records_the_time_the_message_was_parked_for() {
+    for store in stores(DEPTH).await {
+        store.append(message_for(&*store, "alice", "now")).await;
+        let release_at = soon();
+        store
+            .park(message_for(&*store, "alice", "later"), release_at)
+            .await
+            .expect("within cap");
+        let parked = store.deferred_for_sender("alice").await;
+        assert_eq!(
+            parked[0].envelope.deferred_until,
+            None,
+            "{}",
+            store.address()
+        );
+
+        let released = store
+            .release_due(release_at + Duration::seconds(10))
+            .await
+            .released;
+        assert_eq!(
+            released[0].envelope.deferred_until,
+            Some(release_at),
+            "{}",
+            store.address()
+        );
+        assert_eq!(
+            released[0].envelope.deliver_after,
+            None,
+            "{}",
+            store.address()
+        );
+        let tail = store.retained_tail(Depth::Unbounded).await;
+        assert_eq!(
+            tail.iter().map(|e| e.deferred_until).collect::<Vec<_>>(),
+            vec![None, Some(release_at)],
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// A release-time edit moves what the release records with it.
+#[tokio::test]
+async fn a_release_after_a_release_time_edit_records_the_edited_time() {
+    for store in stores(DEPTH).await {
+        let parked = store
+            .park(message_for(&*store, "alice", "later"), soon())
+            .await
+            .expect("within cap");
+        let moved_to = soon() + Duration::seconds(30);
+        assert_eq!(
+            store
+                .edit_deferred("alice", parked.message_uuid, None, Some(moved_to), now())
+                .await,
+            DeferralOutcome::Applied,
+            "{}",
+            store.address()
+        );
+        let released = store.release_due(moved_to).await.released;
+        assert_eq!(
+            released[0].envelope.deferred_until,
+            Some(moved_to),
+            "{}",
+            store.address()
+        );
+    }
+}
+
+/// A message's parameters come back on the envelope as they went in, appended
+/// or parked and released, and a message given an id is committed under it.
+#[tokio::test]
+async fn parameters_and_a_given_id_are_retained() {
+    let parameters = brenn_envelope::PublishParameters::from([
+        ("device".to_string(), "pump-1".to_string()),
+        ("site".to_string(), "north".to_string()),
+    ]);
+    for store in stores(DEPTH).await {
+        let appended_id = Uuid::new_v4();
+        let mut appended = message_for(&*store, "alice", "now");
+        appended.parameters = parameters.clone();
+        appended.message_id = Some(appended_id);
+        let committed = store.append(appended).await.committed;
+        assert_eq!(committed.message_uuid, appended_id, "{}", store.address());
+
+        let parked_id = Uuid::new_v4();
+        let mut parked = message_for(&*store, "alice", "later");
+        parked.parameters = parameters.clone();
+        parked.message_id = Some(parked_id);
+        let outcome = store.park(parked, soon()).await.expect("within cap");
+        assert_eq!(outcome.message_uuid, parked_id, "{}", store.address());
+        let view = store.deferred_for_sender("alice").await;
+        assert_eq!(
+            view[0].envelope.parameters,
+            parameters,
+            "{}",
+            store.address()
+        );
+
+        store.append(message_for(&*store, "alice", "plain")).await;
+        store.release_due(soon()).await;
+        let tail = store.retained_tail(Depth::Unbounded).await;
+        assert_eq!(
+            tail.iter()
+                .map(|e| (e.message_id, e.parameters.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (appended_id, parameters.clone()),
+                (tail[1].message_id, Default::default()),
+                (parked_id, parameters.clone()),
+            ],
+            "{}",
+            store.address()
+        );
     }
 }
 

@@ -1,0 +1,11 @@
+/// A component whose ports declare the parameters a publish on them supplies:
+/// two on an `out` port with a doctype, one on an `io` port, and none on a
+/// plain `out` port beside them. A parameterized port's handle publishes
+/// through the `blobs` interface, so the class requires it.
+component ScaffoldParameterized {
+  abi = processor;
+  requires = [ports, blobs];
+  out reading(site, sensor-id): "brenn.scaffold.reading@1";
+  io relay(device);
+  out beats;
+}

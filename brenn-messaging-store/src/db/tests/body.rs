@@ -561,11 +561,21 @@ fn a_database_from_before_byte_bodies_migrates_and_serves_its_rows_unchanged() {
             .unwrap();
         assert_eq!(envelope.body, MessageBody::text(text), "old row unchanged");
         assert_eq!(envelope.transport, None, "an old row carries no transport");
+        assert!(
+            envelope.parameters.is_empty(),
+            "an old row has no parameters"
+        );
+        assert_eq!(
+            envelope.deferred_until, None,
+            "an old row records no release"
+        );
     }
-    assert!(
-        brenn_db::column_exists(&conn, "messaging_messages", "transport"),
-        "the transport column is added"
-    );
+    for column in ["transport", "parameters", "deferred_until"] {
+        assert!(
+            brenn_db::column_exists(&conn, "messaging_messages", column),
+            "the {column} column is added"
+        );
+    }
     assert!(
         !brenn_db::column_exists(&conn, "messaging_dynamic_subscriptions", "qos"),
         "the stored dynamic-subscription qos is dropped"

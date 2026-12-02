@@ -211,6 +211,7 @@ pub fn minimal_wasm_consumer() -> WasmConsumerConfigRaw {
         package: "probe".to_string(),
         spec_sha256: String::new(),
         declared_out_ports: vec![],
+        port_parameters: Default::default(),
         sync_ports: vec![],
         call_ports: vec![],
         provides: vec![],
@@ -440,6 +441,10 @@ pub(super) fn out_raw(port: &str, channel: &str) -> WasmConsumerOutputRaw {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        qos: None,
+        retain: None,
+        lifetime_secs: None,
+        outcomes: None,
     }
 }
 
@@ -585,5 +590,5 @@ pub(super) fn resolve_with_auto(
         .cloned()
         .map(WasmConsumerConfigRaw::implying_its_vocabulary)
         .collect();
-    resolve_wasm_consumers(&raw, dir, "64MiB", &IndexMap::new(), auto)
+    resolve_wasm_consumers(&raw, dir, "64MiB", &IndexMap::new(), &[], auto)
 }

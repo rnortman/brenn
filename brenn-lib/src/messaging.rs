@@ -37,8 +37,9 @@ pub use brenn_envelope::addressing::{
     is_mqtt_connection_prefix, is_reserved_channel, is_reserved_channel_name, is_unreserved_char,
     is_unreserved_name, local_channel_uuid_from_name, matcher_boundary_list,
     mqtt_channel_uuid_from_address, mqtt_connection_address, mqtt_connection_channel_uuid,
-    mqtt_connection_client, mqtt_egress_address, mqtt_egress_client, nondurable_channel_uuid,
-    tool_channel_uuid_from_address, tuning_boundary_list, webhook_channel_uuid_from_slug,
+    mqtt_connection_client, mqtt_egress_address, mqtt_egress_client, mqtt_port_channel,
+    mqtt_port_channel_address, nondurable_channel_uuid, tool_channel_uuid_from_address,
+    tuning_boundary_list, webhook_channel_uuid_from_slug,
 };
 pub use brenn_envelope::channel_model::ChannelBlockRole;
 
@@ -72,8 +73,8 @@ pub use brenn_envelope::{
     AttachmentName, Attachments, BRENN_ADDRESS_PREFIX, BlobId, BlobRef, BodyError, ChannelScheme,
     EPHEMERAL_ADDRESS_PREFIX, EnvelopeShape, Impetus, LOCAL_ADDRESS_PREFIX, MQTT_ADDRESS_PREFIX,
     MessageBody, MessageEnvelope, MqttEnvelope, MqttExpiry, MqttPayloadBody, MqttPublishTransport,
-    MqttTransport, PWA_PUSH_ADDRESS_PREFIX, ShapedEnvelope, TextShape, TransportMeta, Urgency,
-    WEBHOOK_ADDRESS_PREFIX, WebhookEnvelope, WebhookTransport, check_content_type,
-    is_text_content_type, serialize_text_shape, utc_from_epoch_ms, write_attachment_metadata,
-    write_attachment_refs,
+    MqttTransport, PWA_PUSH_ADDRESS_PREFIX, PublishParameters, ShapedEnvelope, TextShape,
+    TransportMeta, Urgency, WEBHOOK_ADDRESS_PREFIX, WebhookEnvelope, WebhookTransport,
+    check_content_type, is_text_content_type, serialize_text_shape, utc_from_epoch_ms,
+    write_attachment_metadata, write_attachment_refs,
 };

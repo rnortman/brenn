@@ -1062,8 +1062,9 @@ async fn drain(
                             .expect("deliver_after was range-validated at buffer time")
                         }),
                         attachments: &p.attachments,
+                        message_id: p.message_id,
+                        parameters: p.parameters.clone(),
                         mqtt: p.mqtt.as_ref().map(|m| WasmMqttPublish {
-                            message_id: m.message_id,
                             client: &m.target.client,
                             topic: &m.target.topic,
                             options: mqtt::mqtt_options(&m.target, &m.props),

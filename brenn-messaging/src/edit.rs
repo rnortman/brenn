@@ -689,6 +689,8 @@ mod tests {
                     delivery_deadline: None,
                     impetus: None,
                     publish_ts_ns: db::utc_to_ns(Utc::now()),
+                    parameters: Default::default(),
+                    message_id: None,
                     attachments: brenn_messaging_store::blob::HeldAttachments::new([(
                         crate::AttachmentName::new("photo").unwrap(),
                         photo,

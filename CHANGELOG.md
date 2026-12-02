@@ -4,6 +4,51 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New for operators: a component's `out` port can be bound to MQTT.** A
+  component's output port can now send straight to an MQTT broker, with the
+  component's code unchanged:
+  `out state -> "mqtt:ha:devices/{device}/state" { qos = 1; retain = true;
+  lifetime_secs = 3600; outcomes = device_outcomes; }`. The topic is a
+  template whose `{name}` parts are filled in per publish from the port's
+  parameters (below). `qos` and `lifetime_secs` (seconds, or `forever`) are
+  required; `retain` and `outcomes` are optional; these keys are refused on
+  any non-MQTT target. The binding is its own authorization — no `mqtt` grant
+  or `acl publish` entry is needed. Messages queue on a durable channel,
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, so they survive a
+  restart; ordering is per binding, and a config reload that changes the
+  binding's options applies to messages still queued. If `outcomes` names a
+  channel, the host reports each message's delivery status there (`handed`,
+  then a final outcome); these reports can occasionally be lost, as
+  `docs/message-bus.md` (*Delivery status*) describes. A message MQTT cannot
+  carry (a body plus an attachment, several attachments, or over the client's
+  payload cap) is accepted and then reported `rejected`, never sent. `io`
+  ports, and ports of surfaces or components placed on one, cannot be bound
+  to `mqtt:`.
+- **New for component authors: port parameters.** An `out` or `io` port may
+  declare named parameters that every publish on it must supply, e.g.
+  `out reading(site, sensor);` (at most eight). They are given through the new
+  `publish-parameterized` function in `brenn:processor/blobs@0.3.0`, which
+  returns the published message's id, and are visible to subscribers in the
+  envelope's `parameters`. Supplying the wrong set of names traps the
+  activation; a value that is empty, over 128 bytes, or contains a control
+  character, `/`, `+`, `#`, or a leading `$` is refused as
+  `invalid-parameter`. `brenn-guest` adds `publish_parameterized` and
+  `publish_parameterized_json`, and the scaffold generates a typed handle per
+  parameterized port, so a wrong name is a compile error (that handle needs
+  the `blobs` capability). Surfaces do not support port parameters. Components
+  that do not use them are unaffected.
+- **Released deferred messages say when they were due.** A message published
+  with `deliver_after` now carries `deferred_until` (its scheduled release
+  time, or the edited time if it was changed) in every envelope shape once
+  released. Messages that were never deferred are unchanged. Durable databases
+  gain two nullable columns on `messaging_messages` at boot; no action needed.
+- **Changed: a refused MQTT publish from a component no longer uses up the
+  client's rate-limit token.** The component `mqtt-publish*` functions now go
+  through the same publish routine as every other publish, so only a publish
+  that is actually queued spends a token. When a call has several faults, the
+  error reported follows that routine's order. Signatures and success
+  behaviour of `brenn:processor/mqtt@0.1.0` are unchanged.
+
 ## [0.39.0] — 2026-11-24
 
 - **New for component authors: a component can state a lifetime, ask for

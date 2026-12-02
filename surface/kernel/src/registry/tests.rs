@@ -156,11 +156,13 @@ fn env(channel: &str, body: &str) -> MessageEnvelope {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: ChannelScheme::Brenn,
         transport: None,
         attachments: Default::default(),
+        parameters: Default::default(),
     }
 }
 

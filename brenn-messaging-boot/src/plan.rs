@@ -91,6 +91,10 @@ pub struct MessagingPlan {
     pub surfaces: Vec<ResolvedSurface>,
     /// Gates 1–5 of every `[[remote]]`. The bearer token is gate 6 and commit's.
     pub remotes: Vec<RemoteFacts>,
+    /// One record per consumer `out` port bound to an MQTT topic, in
+    /// declaration order: what its binding states and the port channel it
+    /// creates. What the egress hub sends a port channel's messages with.
+    pub mqtt_bound_outputs: Vec<brenn_messaging::mqtt_outbound::MqttBoundOutput>,
     /// The distinct `mqtt:<client>:<topic>` ingress channels this document
     /// mints — the set the broker SUBSCRIBE union and the router's
     /// `IngressRoute` table are built from.
@@ -362,10 +366,29 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         )
     });
 
+    // One port channel per consumer `out` port bound to an MQTT topic, minted
+    // beside the client channels so the output resolves to it against
+    // `pre_directory`.
+    let mqtt_bound_outputs = crate::mqtt_bound::mqtt_bound_outputs(
+        &config.wasm_consumers,
+        mqtt_clients,
+        global_defaults.max_body_bytes,
+    );
+    let mqtt_port_channel_entries = mqtt_bound_outputs.iter().map(|bound| {
+        brenn_messaging::mqtt_outbound::mqtt_port_channel_entry(
+            &bound.client,
+            &bound.consumer,
+            &bound.port,
+            &system_channel_tuning,
+            global_defaults,
+        )
+    });
+
     let mut environment_entries = webhook_channel_entries;
     environment_entries.extend(mqtt_channel_entries);
     environment_entries.extend(device_location_entries);
     environment_entries.extend(mqtt_egress_entries);
+    environment_entries.extend(mqtt_port_channel_entries);
     environment_entries.extend(mqtt_connection_entries);
     let topology = lower_channel_topology(config, environment_entries);
 
@@ -373,6 +396,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
     // the directory is built from these same entries, so the wasm_consumers
     // vec must be ready when finalize_directory_with_subscribers runs.
     let pre_directory = topology.pre_directory();
+    crate::mqtt_bound::assert_outcomes_channels_exist(&mqtt_bound_outputs, &pre_directory);
     let ChannelTopology {
         durable_entries: mut all_entries,
         nondurable_entries: nondurable_channels,
@@ -383,6 +407,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         &pre_directory,
         &config.wasm.store_size_limit,
         mqtt_clients,
+        &mqtt_bound_outputs,
         &auto_wiring,
     );
     // No two stores may name one file. The `OPEN_PATHS` guard in `KvStore::open`
@@ -620,11 +645,23 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         .iter()
         .map(|raw| raw.slug.as_str())
         .collect();
-    let mqtt_client_slugs: Vec<&str> = mqtt_clients.keys().map(String::as_str).collect();
+    let mqtt_client_channels: Vec<String> = mqtt_clients
+        .keys()
+        .map(|client| brenn_lib::messaging::mqtt_egress_address(client))
+        .collect();
+    let mqtt_egress_channels: Vec<&str> = mqtt_client_channels
+        .iter()
+        .map(String::as_str)
+        .chain(
+            mqtt_bound_outputs
+                .iter()
+                .map(|bound| bound.address.as_str()),
+        )
+        .collect();
     validate_exact_tuning_blocks(
         &system_channel_tuning,
         &webhook_slugs,
-        &mqtt_client_slugs,
+        &mqtt_egress_channels,
         &async_tool_names,
         &tuned_inbox_slugs,
         // An app's inbox needs both the registry and the resolved apps to
@@ -675,11 +712,12 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
     // The location channels' writer exists whenever messaging does: the
     // grant that feeds it lives on an app, and an app means messaging.
     system_participants.push(brenn_messaging::device_location::device_location_spec());
-    // The declared subscriber of every MQTT egress channel, present in every
-    // plan, with no client too, so a reload that adds the first client finds
-    // it registered.
+    // The declared subscriber of every MQTT egress channel, client and port
+    // channels alike, present in every plan, with no client too, so a reload
+    // that adds the first client finds it registered.
     system_participants.push(brenn_messaging::mqtt_outbound::mqtt_outbound_spec(
         inputs.mqtt_clients.keys().map(String::as_str),
+        &mqtt_bound_outputs,
     ));
     system_participants.push(brenn_messaging::mqtt_connection::mqtt_connection_spec());
     // One roster channel per configured app, and the single identity that
@@ -930,6 +968,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         system_channel_tuning,
         surfaces: resolved_surfaces,
         remotes: remote_facts,
+        mqtt_bound_outputs,
         mqtt_ingress_channels,
         system_participants,
         registrations,

@@ -659,8 +659,10 @@ backend_scenario!(due_tick_is_shown_at_mount, [
 /// The scheme list is the adapter's claim about what it drives, and this is what
 /// ties it to the table the host itself is gated on: a top-level component may
 /// bind a scheme here only if it may bind it on *both* planes, since the varied
-/// port is an input and an output at once. Widening or narrowing the pub/sub
-/// part of either row moves the intersection and trips this.
+/// port is an input and an output at once. `mqtt:` is on both rows and is not
+/// one channel: a topic published to is not the filter subscribed from, so no
+/// port is bound to it both ways. Widening or narrowing the pub/sub part of
+/// either row moves the intersection and trips this.
 #[test]
 fn schemes_are_the_both_planes_intersection_of_the_consumer_row() {
     let kind = EntityKind::Component(ComponentHost::TopLevel);
@@ -669,7 +671,7 @@ fn schemes_are_the_both_planes_intersection_of_the_consumer_row() {
     let both: Vec<ChannelScheme> = subscribe
         .iter()
         .copied()
-        .filter(|scheme| publish.contains(scheme))
+        .filter(|scheme| publish.contains(scheme) && *scheme != ChannelScheme::Mqtt)
         .collect();
     assert_eq!(
         Backend::schemes(),

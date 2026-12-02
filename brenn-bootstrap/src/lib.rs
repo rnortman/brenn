@@ -759,6 +759,7 @@ pub async fn run_server(
         surface_error_advisory,
         planned_directory,
         tool_caller_grants: planned_tool_caller_grants,
+        mqtt_bound_outputs,
     } = plan_carried;
 
     // What a fresh boot of this document derives, before the durable dynamic
@@ -1245,6 +1246,7 @@ pub async fn run_server(
                 "the MQTT egress spec is derived in every plan and always gets a parked-notify \
                  binding",
             ),
+            &mqtt_bound_outputs,
         )
         .await;
         mqtt_connection = Some(hubs.connection.clone());
@@ -1406,11 +1408,14 @@ pub async fn run_server(
             let baseline = reload::driver::Baseline::from_parts(
                 document,
                 mounts,
-                planned_directory,
-                messaging_result.wasm_consumers.clone(),
-                planned_mqtt_ingress_channels,
-                messaging_result.system_participants.clone(),
-                planned_surfaces,
+                reload::driver::Planned {
+                    directory: planned_directory,
+                    consumers: messaging_result.wasm_consumers.clone(),
+                    mqtt_ingress: planned_mqtt_ingress_channels,
+                    system_participants: messaging_result.system_participants.clone(),
+                    surfaces: planned_surfaces,
+                    mqtt_bound: mqtt_bound_outputs,
+                },
             );
             let requests = reload::doors::spawn_driver(reload::driver::ReloadDriver::new(
                 env,
@@ -1712,10 +1717,10 @@ mod tests {
         use brenn_messaging::mqtt_outbound::mqtt_outbound_spec;
         use brenn_messaging::system::SystemParticipantSpec;
 
-        let no_clients = mqtt_outbound_spec(std::iter::empty());
+        let no_clients = mqtt_outbound_spec(std::iter::empty(), &[]);
         assert!(no_clients.subscriptions.is_empty());
         assert!(binds_delivery(&no_clients));
-        assert!(binds_delivery(&mqtt_outbound_spec(["home"])));
+        assert!(binds_delivery(&mqtt_outbound_spec(["home"], &[])));
         assert!(!binds_delivery(&SystemParticipantSpec::publish_only(
             "publisher",
             ChannelScheme::Brenn,

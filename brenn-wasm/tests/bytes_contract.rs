@@ -656,6 +656,18 @@ fn the_surface_check_passes_the_backend_blobs_fixture() {
         .unwrap_or_else(|refusal| panic!("a blobs producer is a surface kind: {refusal}"));
 }
 
+/// `publish-parameterized` is not among the `blobs` members a surface serves:
+/// a kind that imports it is refused at the member stage, by name.
+#[test]
+fn the_surface_check_refuses_the_parameterized_publish_fixture_by_member() {
+    let bytes = artifact_bytes("brenn_processor_params_test");
+    refused_on_member(
+        &bytes,
+        "brenn:processor/blobs@0.3.0",
+        "publish-parameterized",
+    );
+}
+
 /// The blob-carrying tool fixtures import `tools`, which a surface does not
 /// link, so they are refused by name before their `call-async`,
 /// `call-async-for` and `complete` reach the member stage.

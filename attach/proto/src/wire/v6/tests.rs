@@ -357,11 +357,13 @@ fn v5_shaped_frames() -> (Vec<ClientFrame>, Vec<ServerFrame>) {
         reply_to: None,
         delivery_deadline: None,
         deliver_after: None,
+        deferred_until: None,
         impetus: None,
         urgency: Urgency::Normal,
         envelope_type: brenn_envelope::ChannelScheme::Ephemeral,
         transport: None,
         attachments: Default::default(),
+        parameters: Default::default(),
     };
     let cursor: Cursor = serde_json::from_value(serde_json::json!("c1")).unwrap();
     let client = vec![

@@ -67,11 +67,13 @@ pub fn row(channel: &str, body: &str, seq: u64, id: u128) -> DeliverRow {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: ChannelScheme::Ephemeral,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         },
         seq,
         cursor: serde_json::from_value(serde_json::Value::String(format!("c{seq}")))

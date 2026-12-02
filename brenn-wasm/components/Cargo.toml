@@ -49,6 +49,7 @@ members = [
     "processor-page-blobs-test",
     "processor-page-bytes-test",
     "processor-page-test",
+    "processor-params-test",
     "processor-multiport",
     "processor-provider-test",
     "processor-sdk-bytes-test",

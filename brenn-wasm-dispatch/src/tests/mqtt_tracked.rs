@@ -137,6 +137,15 @@ async fn rig(slug: &str) -> Rig {
             .collect(),
         alerter: noop_proc_alerter(),
         output_acl: allow_all(),
+        // Boot seeds a bucket for every client the publish ACL names; one no
+        // test's activation spends.
+        mqtt_sinks: HashMap::from([(
+            CLIENT.to_string(),
+            brenn_wasm::SinkBudget {
+                fill_mt: 1_000_000_000,
+                capacity_mt: 0,
+            },
+        )]),
         mqtt_publish: Some(crate::mqtt_publisher_over(
             &messenger,
             policy,

@@ -575,8 +575,9 @@ impl EntityKind {
 ///
 /// - a surface may bind a `local:` channel although it holds no local family —
 ///   the page it is served to authorizes those frames, out of band;
-/// - a wasm consumer holds an `mqtt_publish` family but names no `mqtt:` output —
-///   its egress to a broker is its own block;
+/// - a top-level component's `mqtt:` output is authorized by the binding itself
+///   and derives no `mqtt_publish` entry: the binding names the client and the
+///   topic template, and boot mints the channel the port publishes into;
 /// - an agent holds publish families but states no outbound position at all — it
 ///   publishes through the tools its grants admit.
 ///
@@ -595,10 +596,15 @@ pub fn bindable_schemes(kind: EntityKind, plane: Plane) -> &'static [ChannelSche
             ChannelScheme::Webhook,
             ChannelScheme::Mqtt,
         ],
+        (EntityKind::Component(ComponentHost::TopLevel), Plane::Publish) => &[
+            ChannelScheme::Brenn,
+            ChannelScheme::Ephemeral,
+            ChannelScheme::Local,
+            ChannelScheme::Mqtt,
+        ],
         // A surface-placed instance attaches through the page, which reaches no
         // broker and no endpoint.
-        (EntityKind::Component(ComponentHost::Surface), _)
-        | (EntityKind::Component(ComponentHost::TopLevel), Plane::Publish) => &[
+        (EntityKind::Component(ComponentHost::Surface), _) => &[
             ChannelScheme::Brenn,
             ChannelScheme::Ephemeral,
             ChannelScheme::Local,
@@ -1445,7 +1451,7 @@ mod tests {
                 EntityKind::Component(ComponentHost::TopLevel),
                 Plane::Publish
             ),
-            pubsub,
+            &[Brenn, Ephemeral, Local, Mqtt],
         );
         assert_eq!(
             bindable_schemes(EntityKind::Agent, Plane::Subscribe),
@@ -1459,7 +1465,7 @@ mod tests {
 
     /// The three deviations the table's doc names, asserted rather than
     /// described: a surface binds `local:` with no local family; a top-level
-    /// consumer names no `mqtt:` output although it may publish to a broker; an
+    /// consumer names an `mqtt:` output and a surface-placed one does not; an
     /// agent binds nothing outbound at all.
     #[test]
     fn the_three_deviations_from_the_family_table_hold() {
@@ -1467,8 +1473,15 @@ mod tests {
             bindable_schemes(EntityKind::Surface, Plane::Subscribe).contains(&ChannelScheme::Local)
         );
         assert!(
-            !bindable_schemes(
+            bindable_schemes(
                 EntityKind::Component(ComponentHost::TopLevel),
+                Plane::Publish
+            )
+            .contains(&ChannelScheme::Mqtt)
+        );
+        assert!(
+            !bindable_schemes(
+                EntityKind::Component(ComponentHost::Surface),
                 Plane::Publish
             )
             .contains(&ChannelScheme::Mqtt)

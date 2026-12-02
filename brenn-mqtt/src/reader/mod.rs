@@ -1,12 +1,14 @@
 //! The egress reader: one task per client that hands the client's egress
-//! channel to its session.
+//! channels — its sources — to its session.
 //!
-//! The reader is one subscriber with one cursor on the channel. It moves the
-//! cursor past a message before it gives the message to the client library,
-//! so a crash loses what was handed and never publishes anything twice. It
-//! keeps at most `min(Receive Maximum, window depth)` messages outstanding —
-//! in flight with the library or held for a resubmit — and learns each
-//! outcome from the library's publish notice.
+//! The reader is one subscriber with one cursor on each source; a message is
+//! named by an [`EgressKey`], its source and its sequence number there. It
+//! moves the cursor past a message before it gives the message to the client
+//! library, so a crash loses what was handed and never publishes anything
+//! twice. It keeps at most `min(Receive Maximum, window depth)` messages
+//! outstanding — in flight with the library or held for a resubmit — and
+//! learns each outcome from the library's publish notice. Order is kept
+//! within a source; across sources it is whatever the bus's head read gives.
 //!
 //! A message in flight belongs to the client's MQTT session, not to the
 //! connection it went out on: its notice stays live across a lost connection
@@ -15,8 +17,8 @@
 //! broker kept no session, or the client was dropped — a QoS 1 message is
 //! held and handed again ahead of anything newer, and a QoS 0 or QoS 2 message
 //! is reported unknown. A pass settles every notice that has already resolved
-//! before it hands anything, which is what keeps channel order across a
-//! session that did not survive.
+//! before it hands anything, which is what keeps each source's order across
+//! a session that did not survive.
 //!
 //! It reaches the bus only through [`EgressBus`], so this crate does not
 //! depend on the messaging crate; the implementation lives above both. A
@@ -32,8 +34,8 @@
 //! reader waits up to the client's `stop_wait_secs` for the notices of what
 //! is in flight, reports each as what it resolved to and the rest unknown,
 //! and exits; the handle's reader-live watch goes `false` after its last
-//! report has committed. A retired reader leaves the channel as it is; what it
-//! never read is reported when the client's channel is closed. A reader
+//! report has committed. A retired reader leaves its sources as they are; what
+//! it never read is reported when the client's sources are closed. A reader
 //! started on a handle whose stop is already set hands nothing: it skips its
 //! first pass and its first wake is the stop.
 
@@ -60,10 +62,19 @@ use crate::state::{EGRESS_READER_POISONED, MqttClientHandle, NoticeOutcome, noti
 #[cfg(test)]
 mod tests;
 
-/// One message the channel holds for this client, as the reader hands it.
+/// Where a message is: the source channel that holds it and its sequence
+/// number in that channel. Keys order by channel, then by sequence number, so
+/// a source's messages are in channel order among themselves.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EgressKey {
+    pub channel: String,
+    pub seq: MessageSeq,
+}
+
+/// One message a source holds for this client, as the reader hands it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressMessage {
-    pub seq: MessageSeq,
+    pub key: EgressKey,
     pub id: Uuid,
     pub sender: String,
     pub publish: MqttPublishTransport,
@@ -77,9 +88,27 @@ pub enum EgressItem {
     /// The row was read and its blob was no longer held: the message left
     /// retention between the two reads.
     PayloadGone {
-        seq: MessageSeq,
+        key: EgressKey,
         meta: EgressMeta,
     },
+    /// The message is one the session cannot carry, for `reason`. The reader
+    /// advances over it and reports it rejected, never sent.
+    Unsendable {
+        key: EgressKey,
+        meta: EgressMeta,
+        reason: String,
+    },
+}
+
+/// What an [`EgressBus::advance`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Advanced {
+    /// The position moved past the message.
+    Moved,
+    /// The message's source was closed after the read that served it. The
+    /// close took the message and reported it; the reader drops it unsent.
+    Closed,
 }
 
 /// What a report says about the message it concerns.
@@ -145,10 +174,10 @@ pub enum EgressReport {
     Handed(EgressMeta),
     Delivered(EgressMeta),
     /// The broker refused it, and `code` is its reason code; or the host
-    /// refused a packet over the broker's Maximum Packet Size, and `code` is
-    /// `None`. `code` is `Some` exactly when the broker answered. `earlier`
-    /// says whether the library had accepted it on a submission before the
-    /// one this report answers, on a connection that ended before the broker
+    /// refused it unsent — a packet over the broker's Maximum Packet Size, or
+    /// an [`EgressItem::Unsendable`] — and `code` is `None`. `earlier` says
+    /// whether the library had accepted it on a submission before the one
+    /// this report answers, on a connection that ended before the broker
     /// answered.
     Rejected {
         message: EgressMeta,
@@ -179,20 +208,24 @@ pub enum EgressReport {
     },
     /// A message naming a `status_to` left retention before it was read.
     PayloadGone(EgressMeta),
-    /// Nothing is outstanding and the channel holds nothing unhanded.
+    /// Nothing is outstanding and no source holds anything unhanded.
     Drained,
 }
 
-/// The reader's view of its client's egress channel: one subscriber position.
+/// The reader's view of its client's sources: one subscriber position on
+/// each.
 #[async_trait]
 pub trait EgressBus: Send + Sync + 'static {
-    /// The oldest `limit` unhanded messages, oldest first. Moves nothing.
+    /// At most `limit` of the oldest unhanded messages across the sources,
+    /// each source's in its channel order. Moves nothing.
     async fn unhanded(&self, limit: usize) -> Vec<EgressItem>;
-    /// Move the position past `seq`.
-    async fn advance(&self, seq: MessageSeq);
-    /// Changes whenever the channel may hold a message this reader has not read.
+    /// Move the position on `key`'s source past `key`; [`Advanced::Closed`]
+    /// when that source was closed since the read that served `key`.
+    async fn advance(&self, key: &EgressKey) -> Advanced;
+    /// Changes whenever a source may hold a message this reader has not read.
     fn wakes(&self) -> watch::Receiver<u64>;
-    /// The channel's retain depth, `None` when unbounded.
+    /// The smallest retain depth among the sources, `None` when every one is
+    /// unbounded. Read at every pass: the set of sources can change.
     fn window_depth(&self) -> Option<usize>;
     /// Log, count, alert and, for a message naming a `status_to`, publish
     /// its status. Returns once the status, if any, is committed or refused.
@@ -214,23 +247,19 @@ pub(crate) enum ReaderSlot {
 ///
 /// # Panics
 ///
-/// If a reader was ever started on this handle, or the channel's window depth
-/// is zero (the reader could never hand anything off).
+/// If a reader was ever started on this handle, or the sources' window depth
+/// is zero (the reader could never hand anything off). A pass panics the same
+/// way when the window depth it reads is zero.
 pub fn start_egress_reader(handle: &Arc<MqttClientHandle>, bus: Arc<dyn EgressBus>) {
     let slug = handle.config.identity.slug.clone();
-    let window = bus.window_depth();
-    assert!(
-        window != Some(0),
-        "egress channel of MQTT client {slug:?} has a window depth of 0: its reader could never \
-         hand off a message",
-    );
+    assert_window(&slug, bus.window_depth());
     let mut slot = handle.egress_reader.lock().expect(EGRESS_READER_POISONED);
     assert!(
         matches!(*slot, ReaderSlot::Never),
         "start_egress_reader called twice for MQTT client {slug:?}",
     );
     let (retire_tx, retire_rx) = oneshot::channel();
-    let reader = Reader::new(Arc::clone(handle), bus, window);
+    let reader = Reader::new(Arc::clone(handle), bus);
     let stop = handle.stop_tx.subscribe();
     handle.egress_reader_live.send_replace(true);
     let live = Arc::clone(handle);
@@ -246,6 +275,16 @@ pub fn start_egress_reader(handle: &Arc<MqttClientHandle>, bus: Arc<dyn EgressBu
         },
     )));
     *slot = ReaderSlot::Running { retire: retire_tx };
+}
+
+/// Panic when `window` is zero: a reader over it could never hand anything
+/// off.
+fn assert_window(slug: &str, window: Option<usize>) {
+    assert!(
+        window != Some(0),
+        "an egress source of MQTT client {slug:?} has a window depth of 0: its reader could \
+         never hand off a message",
+    );
 }
 
 type NoticeResult = Result<rumqttc::PublishResult, rumqttc::PublishNoticeError>;
@@ -296,18 +335,17 @@ enum Wake {
     Retire,
     Channel,
     Room,
-    Notice(MessageSeq, NoticeResult),
+    Notice(EgressKey, NoticeResult),
     Again,
 }
 
 struct Reader {
     handle: Arc<MqttClientHandle>,
     bus: Arc<dyn EgressBus>,
-    window: Option<usize>,
-    /// Handed messages the library does not have, by channel order.
-    held: BTreeMap<MessageSeq, Held>,
-    /// Handed messages whose notice is unresolved, by channel order.
-    in_flight: BTreeMap<MessageSeq, InFlight>,
+    /// Handed messages the library does not have, by key.
+    held: BTreeMap<EgressKey, Held>,
+    /// Handed messages whose notice is unresolved, by key.
+    in_flight: BTreeMap<EgressKey, InFlight>,
     /// A channel wake arrived since the last read.
     unread: bool,
     /// The last read left, or may have left, unhanded messages behind.
@@ -318,11 +356,10 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(handle: Arc<MqttClientHandle>, bus: Arc<dyn EgressBus>, window: Option<usize>) -> Self {
+    fn new(handle: Arc<MqttClientHandle>, bus: Arc<dyn EgressBus>) -> Self {
         Self {
             handle,
             bus,
-            window,
             held: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             unread: true,
@@ -355,7 +392,7 @@ impl Reader {
                     Wake::Channel
                 }
                 () = handle.egress_wake.notified() => Wake::Room,
-                (seq, result) = next_notice(&mut self.in_flight) => Wake::Notice(seq, result),
+                (key, result) = next_notice(&mut self.in_flight) => Wake::Notice(key, result),
                 () = std::future::ready(()), if again => Wake::Again,
             };
             match wake {
@@ -363,8 +400,8 @@ impl Reader {
                 Wake::Retire => return self.end(Ending::Retire).await,
                 Wake::Channel => self.unread = true,
                 Wake::Room | Wake::Again => {}
-                Wake::Notice(seq, result) => {
-                    self.resolve(seq, result).await;
+                Wake::Notice(key, result) => {
+                    self.resolve(key, result).await;
                 }
             }
             self.pass().await;
@@ -381,10 +418,10 @@ impl Reader {
     }
 
     /// The most messages outstanding at once: the broker's Receive Maximum,
-    /// and the window depth when the window is bounded. Each outstanding
-    /// message holds its payload in memory. A payload within the bus's body
-    /// cap is a body. A larger one is a blob, and the blob store's budget
-    /// already bounds those bytes across every client.
+    /// and the window depth the bus answers now when it is bounded. Each
+    /// outstanding message holds its payload in memory. A payload within the
+    /// bus's body cap is a body. A larger one is a blob, and the blob store's
+    /// budget already bounds those bytes across every client.
     ///
     /// What is in flight counts whatever connection it went out on, so a
     /// connection whose Receive Maximum is below what a resumed session
@@ -392,7 +429,9 @@ impl Reader {
     // TODO(mqtt-replay-over-smaller-receive-maximum-unverified): observe what
     // the client library does with replays beyond a smaller Receive Maximum.
     fn limit(&self, receive_max: u16) -> usize {
-        let limit = match self.window {
+        let window = self.bus.window_depth();
+        assert_window(&self.handle.config.identity.slug, window);
+        let limit = match window {
             Some(depth) => depth.min(usize::from(receive_max)),
             None => usize::from(receive_max),
         };
@@ -417,8 +456,8 @@ impl Reader {
     ///   request off it, which emits an outgoing event;
     /// - a submit that found a newer connection than the pass began on: that
     ///   connection's install;
-    /// - a full read that left room (its messages expired, gone or rejected
-    ///   as oversize): `again`.
+    /// - a full read that left room (its messages expired, gone, unsendable,
+    ///   taken by a source's close or rejected as oversize): `again`.
     ///
     /// A pass checks the session's stop before it hands each message, held or
     /// read, and returns at a stop with the rest unhanded.
@@ -427,8 +466,12 @@ impl Reader {
     /// already resolved, oldest first. A session that did not survive a loss
     /// has failed every notice it held before the next connection is
     /// installed, so the first pass on that connection holds every QoS 1
-    /// message among them and hands them, in channel order, ahead of anything
-    /// newer.
+    /// message among them and hands them, in key order, ahead of anything
+    /// newer in their sources.
+    ///
+    /// A read message whose advance answers [`Advanced::Closed`] is dropped
+    /// unsent: its source's close took it and reported it. One naming a
+    /// `status_to` may already have been reported handed.
     async fn pass(&mut self) {
         self.again = false;
         if self.stopping() {
@@ -446,9 +489,9 @@ impl Reader {
             return;
         }
 
-        while let Some((seq, Held { message, sent })) = self.held.pop_first() {
+        while let Some((key, Held { message, sent })) = self.held.pop_first() {
             if self.stopping() {
-                self.held.insert(seq, Held { message, sent });
+                self.held.insert(key, Held { message, sent });
                 return;
             }
             let Some(expiry) = expiry_interval(&message.publish.expires, Utc::now()) else {
@@ -461,7 +504,7 @@ impl Reader {
                 continue;
             };
             if let Err(message) = self.submit(message, expiry, connection.epoch, sent).await {
-                self.held.insert(seq, Held { message, sent });
+                self.held.insert(key, Held { message, sent });
                 return;
             }
         }
@@ -484,23 +527,39 @@ impl Reader {
                     return;
                 }
                 let message = match item {
-                    EgressItem::PayloadGone { seq, meta } => {
-                        self.bus.advance(seq).await;
-                        if meta.status_to.is_some() {
+                    EgressItem::PayloadGone { key, meta } => {
+                        if self.bus.advance(&key).await == Advanced::Moved
+                            && meta.status_to.is_some()
+                        {
                             self.bus.report(EgressReport::PayloadGone(meta)).await;
+                        }
+                        continue;
+                    }
+                    EgressItem::Unsendable { key, meta, reason } => {
+                        if self.bus.advance(&key).await == Advanced::Moved {
+                            self.bus
+                                .report(EgressReport::Rejected {
+                                    message: meta,
+                                    reason,
+                                    code: None,
+                                    earlier: Sent::Never,
+                                })
+                                .await;
                         }
                         continue;
                     }
                     EgressItem::Message(message) => message,
                 };
-                let seq = message.seq;
+                let key = message.key.clone();
                 let expiry = expiry_interval(&message.publish.expires, Utc::now());
                 if expiry.is_some() && message.publish.status_to.is_some() {
                     self.bus
                         .report(EgressReport::Handed(EgressMeta::of(&message)))
                         .await;
                 }
-                self.bus.advance(seq).await;
+                if self.bus.advance(&key).await == Advanced::Closed {
+                    continue;
+                }
                 let Some(expiry) = expiry else {
                     self.bus
                         .report(EgressReport::Expired {
@@ -515,7 +574,7 @@ impl Reader {
                     .await
                 {
                     self.held.insert(
-                        seq,
+                        key,
                         Held {
                             message,
                             sent: Sent::Never,
@@ -624,7 +683,7 @@ impl Reader {
         match submitted {
             Ok(notice) => {
                 self.in_flight.insert(
-                    message.seq,
+                    message.key.clone(),
                     InFlight {
                         message,
                         earlier,
@@ -649,22 +708,22 @@ impl Reader {
                 &mut self.in_flight,
                 &mut std::task::Context::from_waker(std::task::Waker::noop()),
             );
-            let Poll::Ready((seq, result)) = ready else {
+            let Poll::Ready((key, result)) = ready else {
                 break;
             };
-            self.resolve(seq, result).await;
+            self.resolve(key, result).await;
         }
     }
 
-    /// Settle the in-flight message at `seq` by its notice's result. Returns
+    /// Settle the in-flight message at `key` by its notice's result. Returns
     /// whether the broker answered it; `false` when its session ended first.
-    async fn resolve(&mut self, seq: MessageSeq, result: NoticeResult) -> bool {
+    async fn resolve(&mut self, key: EgressKey, result: NoticeResult) -> bool {
         let InFlight {
             message, earlier, ..
         } = self
             .in_flight
-            .remove(&seq)
-            .unwrap_or_else(|| panic!("a notice resolved for {seq:?}, which is not in flight"));
+            .remove(&key)
+            .unwrap_or_else(|| panic!("a notice resolved for {key:?}, which is not in flight"));
         let (report, answered) = match notice_outcome(result) {
             NoticeOutcome::Delivered => (EgressReport::Delivered(EgressMeta::of(&message)), true),
             NoticeOutcome::Rejected { reason, code } => (
@@ -678,7 +737,7 @@ impl Reader {
             ),
             NoticeOutcome::SessionEnded if message.publish.qos == 1 => {
                 self.held.insert(
-                    seq,
+                    key,
                     Held {
                         message,
                         sent: Sent::Possibly,
@@ -749,8 +808,8 @@ impl Reader {
         while !self.in_flight.is_empty() {
             tokio::select! {
                 biased;
-                (seq, result) = next_notice(&mut self.in_flight) => {
-                    if self.resolve(seq, result).await {
+                (key, result) = next_notice(&mut self.in_flight) => {
+                    if self.resolve(key, result).await {
                         answered += 1;
                     } else {
                         session_ended += 1;
@@ -874,7 +933,7 @@ async fn connection(handle: &MqttClientHandle) -> Option<Connection> {
 
 /// The first in-flight notice to resolve, oldest first among those ready.
 /// Pending for as long as none has, and forever when nothing is in flight.
-async fn next_notice(in_flight: &mut BTreeMap<MessageSeq, InFlight>) -> (MessageSeq, NoticeResult) {
+async fn next_notice(in_flight: &mut BTreeMap<EgressKey, InFlight>) -> (EgressKey, NoticeResult) {
     std::future::poll_fn(|cx| poll_first_ready(in_flight, cx)).await
 }
 
@@ -882,12 +941,12 @@ async fn next_notice(in_flight: &mut BTreeMap<MessageSeq, InFlight>) -> (Message
 /// resolved; `Pending` when none has. The caller removes the returned entry
 /// from `in_flight` before polling again.
 fn poll_first_ready(
-    in_flight: &mut BTreeMap<MessageSeq, InFlight>,
+    in_flight: &mut BTreeMap<EgressKey, InFlight>,
     cx: &mut std::task::Context<'_>,
-) -> Poll<(MessageSeq, NoticeResult)> {
-    for (seq, flight) in in_flight.iter_mut() {
+) -> Poll<(EgressKey, NoticeResult)> {
+    for (key, flight) in in_flight.iter_mut() {
         if let Poll::Ready(result) = flight.notice.as_mut().poll(cx) {
-            return Poll::Ready((*seq, result));
+            return Poll::Ready((key.clone(), result));
         }
     }
     Poll::Pending

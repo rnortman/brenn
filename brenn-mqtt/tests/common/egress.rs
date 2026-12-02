@@ -7,7 +7,9 @@ use std::time::Duration;
 use brenn_envelope::{MqttExpiry, MqttPublishTransport};
 use brenn_messaging_store::store::MessageSeq;
 use brenn_mqtt::MqttClientHandle;
-use brenn_mqtt::reader::{EgressBus, EgressItem, EgressMessage, EgressReport, start_egress_reader};
+use brenn_mqtt::reader::{
+    Advanced, EgressBus, EgressItem, EgressKey, EgressMessage, EgressReport, start_egress_reader,
+};
 
 /// An in-memory egress channel with one position, forwarding every report but
 /// `Drained` to the test.
@@ -151,17 +153,21 @@ impl EgressBus for MemBus {
         let (items, next_owed) = &*entries;
         items
             .iter()
-            .filter(|item| match item {
-                EgressItem::Message(message) => message.seq.0 >= *next_owed,
-                EgressItem::PayloadGone { seq, .. } => seq.0 >= *next_owed,
+            .filter(|item| {
+                let key = match item {
+                    EgressItem::Message(message) => &message.key,
+                    EgressItem::PayloadGone { key, .. } | EgressItem::Unsendable { key, .. } => key,
+                };
+                key.seq.0 >= *next_owed
             })
             .take(limit)
             .cloned()
             .collect()
     }
 
-    async fn advance(&self, seq: MessageSeq) {
-        self.entries.lock().unwrap().1 = seq.0 + 1;
+    async fn advance(&self, key: &EgressKey) -> Advanced {
+        self.entries.lock().unwrap().1 = key.seq.0 + 1;
+        Advanced::Moved
     }
 
     fn wakes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -187,7 +193,10 @@ pub fn egress_message(
     payload: &[u8],
 ) -> EgressMessage {
     EgressMessage {
-        seq: MessageSeq(seq),
+        key: EgressKey {
+            channel: format!("brenn:egress/mqtt/{client}"),
+            seq: MessageSeq(seq),
+        },
         id: uuid::Uuid::from_u128(u128::from(seq)),
         sender: "app:alice".to_string(),
         publish: MqttPublishTransport {

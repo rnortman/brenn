@@ -255,7 +255,7 @@ impl AutomationEngine {
 
         // Action validation. ACL scope is checked BEFORE resolution so an
         // out-of-scope address discloses no channel-existence bit.
-        if let Err(e) = self.validate_action(caller_app_slug, &req.action, &app_config.policy) {
+        if let Err(e) = self.validate_action(&req.action, &app_config.policy) {
             return e.into_create();
         }
 
@@ -441,7 +441,7 @@ impl AutomationEngine {
         }
 
         if req.action.is_some()
-            && let Err(e) = self.validate_action(caller_app_slug, &new_action, &app_config.policy)
+            && let Err(e) = self.validate_action(&new_action, &app_config.policy)
         {
             return e.into_edit();
         }
@@ -552,15 +552,14 @@ impl AutomationEngine {
         db::get_due_jobs(&conn, Utc::now())
     }
 
-    /// Validate an action for a job owned by `owner_app_slug`, whose policy is
-    /// `policy`. A `send_message` action is checked here against `brenn:`
-    /// policy and the directory. An `mqtt_publish` action is first put to the
-    /// MQTT admission, so a caller without authority learns nothing else, and
+    /// Validate an action for a job whose owner app's policy is `policy`. A
+    /// `send_message` action is checked here against `brenn:` policy and the
+    /// directory. An `mqtt_publish` action is first put to the MQTT admission
+    /// under `policy`, so a caller without authority learns nothing else, and
     /// its payload is then held to the bus's body cap, which bounds what a job
     /// row stores.
     fn validate_action(
         &self,
-        owner_app_slug: &str,
         action: &Action,
         policy: &brenn_lib::access::AppPolicy,
     ) -> Result<(), ActionValidationError> {
@@ -571,11 +570,11 @@ impl AutomationEngine {
             }
             Action::MqttPublish(mpa) => {
                 self.messenger
-                    .admit_mqtt_for_app(
-                        owner_app_slug,
+                    .admit_mqtt(
+                        policy,
                         &mpa.to,
                         &mpa.options(),
-                        mpa.payload.len() as u64,
+                        Some(mpa.payload.len() as u64),
                     )
                     .map_err(|refused| ActionValidationError::MqttRefused {
                         to: mpa.to.clone(),

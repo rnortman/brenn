@@ -84,6 +84,7 @@ fn consumer_keys_account_for_every_field() {
         package,
         spec_sha256,
         declared_out_ports,
+        port_parameters,
         sync_ports,
         call_ports,
         calls,
@@ -137,6 +138,10 @@ fn consumer_keys_account_for_every_field() {
         (
             "declared_out_ports",
             "is the class's declared port vocabulary, carried through lowering",
+        ),
+        (
+            "port_parameters",
+            "is the class's declared port parameters, carried through lowering",
         ),
         (
             "sync_ports",

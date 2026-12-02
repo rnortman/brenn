@@ -129,14 +129,17 @@ for any other attribute.
 
 The two component placements — a top-level WASM consumer on the backend, and a
 page-placed instance on a surface — bind the same three pub/sub schemes. A
-component's specification says nothing about schemes, and both hosts honour that:
+backend consumer can also bind an `out` port to an MQTT topic, which a page
+cannot. A component's specification says nothing about schemes, and both hosts
+honour that:
 
 | Scheme | Backend consumer | Surface instance |
 |---|---|---|
 | `brenn:` | subscribe + publish, durable store | subscribe + publish, over the wire — the server is the authority |
 | `ephemeral:` | subscribe + publish, server-side ring | subscribe + publish, over the wire onto that same ring |
 | `local:` | subscribe + publish, server-side ring in the **server** realm | subscribe + publish, the page's own store in the **page** realm |
-| `webhook:`, `mqtt:` | subscribe only — they are ingress | not bindable: a page reaches no broker and no endpoint |
+| `webhook:` | subscribe only — it is ingress | not bindable: a page reaches no endpoint |
+| `mqtt:` | subscribe on an `in` port; publish on an `out` port, into a channel the binding creates that the client's reader sends from (§2.7.3); not on an `io` port | not bindable: a page reaches no broker |
 | `pwa_push:` | an egress adapter, not a channel | not bindable, same reason |
 
 `local:` is two disjoint namespaces sharing one scheme, and that is deliberate:
@@ -217,6 +220,19 @@ The last column is the one envelope key a message a transport adaptor
 published in the raw ingress shape (§2.7.1) carries beyond the others: an
 object with one member named for the transport, `{"mqtt": {…}}` or
 `{"webhook": {…}}`. Every other message has no `transport` key.
+
+Two more envelope keys name no transport and are written by the same
+serializer to every reader above, each omitted when it has nothing to say:
+
+- `deferred_until`, after `deliver_after`: on a message that was parked and
+  has been released, the release time it was parked for. A message never
+  parked, and one still parked (whose release time is `deliver_after`), has
+  none. Both stores set it at release, the durable one also when boot releases
+  what came due while the process was down; a release-time edit moves it with
+  the release.
+- `parameters`, after `transport`: the per-publish parameters a publisher
+  supplied, an object of name to string value in name order. A message
+  published with none has no key.
 
 The two string carriers lose a typed text body's *type*, never its content.
 They cannot carry a non-text body at all, so they are kept off every channel
@@ -1959,12 +1975,32 @@ bound (`docs/security-posture.md` §7.7).
 
 ### 2.7.3 MQTT egress
 
-Every `[[mqtt_client]]` has one egress channel, `brenn:egress/mqtt/<client>`,
-minted with the client at boot and by a reload that adds it. It is a durable,
-`non_text` channel the host alone writes: `MqttSend`, a component's
-`mqtt-publish` and an automation's `mqtt_publish` fire commit to it, and no publish ACL, component output or surface
-output may name it. A component's
-`in` port may read a declared client's channel. Each message carries the
+A channel in the egress namespace, `brenn:egress/mqtt/`, holds messages bound
+off the bus, and is one of two kinds. No document can declare one or name one
+in an ACL, and the general publish entry refuses both by their address.
+
+- A **client channel**: every `[[mqtt_client]]` has one,
+  `brenn:egress/mqtt/<client>`, minted with the client at boot and by a reload
+  that adds it. The host's admission alone writes it: `MqttSend`, a
+  component's `mqtt` functions and an automation's `mqtt_publish` fire commit
+  to it, each with the options its publisher stated, and no publish ACL,
+  component output or surface output may name it. A component's `in` port may
+  read a declared client's channel.
+- A **port channel**: every consumer `out` port bound to an MQTT topic
+  (`docs/config-dsl.md`, *Instances and bindings*) has one,
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, minted by the plan with
+  the binding and by a reload that adds the binding. Its one publisher is that
+  consumer, through the ordinary port publish, on the one `exact` entry boot
+  writes into its policy for it; its messages carry no transport metadata.
+  The client is in the address, so a binding moved to another client is
+  another channel and nothing queued for one broker is read for another. *A
+  port bound to MQTT*, below, says how its messages are sent.
+
+Both kinds are durable and `non_text`, and both are read by the client's one
+reader. What follows describes the client channel's messages, and holds for a
+port channel's where *A port bound to MQTT* says nothing else.
+
+A client channel's message carries the
 publish in the envelope's `transport` key — `{"mqtt_publish": {"client_slug",
 "topic", "qos", "retain", "content_type", "expires", "status_to",
 "response_topic"}}`, where `expires` is
@@ -2036,7 +2072,7 @@ the message's `status_to` and was not a broker's rejection:
 | Outcome | When |
 |---|---|
 | delivered | the broker acknowledged it (QoS 1, 2), or it was written (QoS 0); logged at `debug` and counted, no alert |
-| rejected | the broker refused it with a reason code, or its packet is over the broker's Maximum Packet Size |
+| rejected | the broker refused it with a reason code, or its packet is over the broker's Maximum Packet Size, or it is a port channel's message the session cannot carry (*A port bound to MQTT*, below) |
 | expired | its lifetime passed before the reader handed it over, or before it handed over again a message it held for resubmission |
 | unknown | its session ended before the broker answered (QoS 0, 2): the broker kept no session across a lost connection, or the client stopped or failed while disconnected; or the session stopped and the broker did not answer within the client's `stop_wait_secs` |
 | dropped | the session stopped, or its client was removed, with messages the reader held or still owed; reported as a count, and one by one for those naming a `status_to`. Nothing is handed or resent once a stop begins |
@@ -2189,6 +2225,46 @@ configuration reload is adding, changing or removing at that moment gets its
 `stopped` from the reload instead — which is how the next process knows the
 stop finished.
 
+**A port bound to MQTT.** The client's reader reads its client channel and
+every port channel bound to the client: its **sources**. It keeps one task,
+one in-flight limit and one stop for all of them. Each source is read in its
+own order, and the sources are interleaved by the time each one's next message
+became sendable — its release time when it was parked, its commit otherwise —
+the earlier source first on a tie. That interleave is fair and promises
+nothing more: order is per binding, and two ports of one component, or a port
+and the `mqtt` functions, reach the broker in either interleaving. The
+in-flight limit's window is the smallest retain depth among the sources.
+
+A port channel's message is sent with the options of the binding as it stands
+when the reader reaches the message, not when it was published: its client,
+QoS and retain flag; its topic, the binding's template rendered with the
+message's `parameters`; its lifetime, counted from when the message became
+sendable, or none for `forever`; its content type, the payload's; no Response
+Topic; and the binding's `outcomes` as its `status_to`, when it names one. A
+reload that changes a binding's options therefore sends what is still queued
+or parked on its channel under the new ones. The payload is the message's body
+when it has no attachment, or its one attachment when the body is empty.
+
+A message the session cannot carry is accepted at the call and never sent in
+part: a non-empty body beside an attachment; more than one attachment; a
+payload over the client's `outbound_payload_cap_bytes`, an attachment judged
+by its recorded size before it is read; or a template placeholder its
+parameters do not name, which only a message published before a reload changed
+the template can lack (its report names the template as written for the
+topic). The reader steps over it and reports it `rejected` with that reason
+and no reason code, with no `handed` before it, as it reports a packet over the
+broker's Maximum Packet Size; the operator hears of it as of any `rejected`
+(*Outcomes and who hears of them*, above). A parameter value cannot be
+unsendable: the grammar a publish's values are held to (`docs/component-packages.md`,
+`publish-parameterized`) makes every rendered topic a legal topic name, never
+a wildcard, and never a `$` topic the template did not spell.
+
+A component's publish on a bound port, its deferral, cancel and edit are a
+port's: the deferred window is the port channel's, so it holds that port's
+parked messages and no others, the deferred cap is that channel's, and an edit
+of a parked message is what is sent at its release. The reader does not see a
+parked message until its release.
+
 **Overflow.** The egress channel is a window like any other: an outage longer
 than the window drops the oldest. Window overflow is the bus's to report, not
 the reader's: the participant's subscriber entry on each egress channel
@@ -2208,7 +2284,29 @@ publishes at once, so a window smaller than one activation's publishes to the
 client drops the oldest of them even while the client is connected. A retune
 needs a restart:
 a reload that changes an egress channel's tuning is refused. The channel is
-durable and the cursor survives, so the restart loses nothing.
+durable and the cursor survives, so the restart loses nothing. A port channel
+is sized the same way: the prefix block covers it, and an exact block
+`channel at "brenn:egress/mqtt/<client>/port/<consumer>/<port>" { … }` must name
+a binding the document states. Its window is the outage to survive in that
+port's publishes, and every source's window bounds the client's in-flight
+limit.
+
+**A binding added, removed or changed by reload.** A reload that adds a
+binding mints its port channel, gives the reader a position on it and folds
+the reader's subscriber entry onto it before its consumer starts; a client
+added with it opens it with its other sources. One that removes a binding, or
+moves it to another client, closes its port channel while its consumer is
+being retired — after the consumer has stopped and before its registration
+goes — in one step with respect to commits, parks and releases: the position
+is dropped, and everything the channel held unread or parked is taken and
+reported `dropped`, `removed` to the binding's `outcomes`, on the consumer's
+authority, or by count to the operator. A reader pass that had read one of
+those messages and not yet handed it does not send it; when it named
+`outcomes`, a `handed` may precede the `dropped`. The client's reader and its
+other sources are untouched. A reload that changes only a binding's options
+moves no channel, consumer or client, and the reader's next read sends under
+the new ones. A changed client's successor resumes its position on every
+source.
 
 **Reload.** A reload that adds a client mints its channel, gives the reader a
 position on it and starts the reader before any policy can name the client.
@@ -2235,7 +2333,14 @@ next start, and what its channel holds, retained or parked, is told nothing
 released, since its channel is not in the directory. The removed
 channel's stored row and retained messages stay in the database
 (`TODO(mqtt-egress-removed-client-rows)`). One that changes a client keeps the
-channel and the cursor and starts a reader on the successor session.
+channel and the cursor and starts a reader on the successor session. A client
+cannot be removed while a binding names it, so a reload that removes it changes
+every consumer bound to it, and their port channels are closed as those
+consumers are retired (*A binding added, removed or changed by reload*,
+above), before the client's reader is; the client's own close then settles
+its client channel. A binding removed or moved while the server is down leaves
+its port channel as a client deleted then leaves its channel: unreported, its
+row and messages in the database (`TODO(mqtt-egress-removed-client-rows)`).
 
 The client's connection-state channel follows the same steps. A reload that
 adds a client mints it and writes the client's first state before the reader
@@ -2333,13 +2438,20 @@ subsumes the old ones for every reader.
 
 A sender learns what became of its publish by naming a `status_to`: a `brenn:`
 channel it could publish to itself. The host publishes there `handed`, then
-one outcome. It is the bus's own idiom — an outcome is a fact, a fact is a
+one outcome — except where a status is lost (*When a status is not published*,
+below). It is the bus's own idiom — an outcome is a fact, a fact is a
 message on a channel, the sender reads it with an ordinary subscription — and
 there is nothing to wait on or poll. `MqttSend` takes a `status_to`; a
 component names a status port on `mqtt-publish-tracked`, one of its own `out`
 or `io` ports, and the host names the channel the operator wired to it. To
 both name the channel and read what arrives on it, the operator binds the port
-`io` to a declared `brenn:` channel the component's publish ACL covers.
+`io` to a declared `brenn:` channel the component's publish ACL covers. A
+component's `out` port bound to MQTT names no status port: its binding's
+`outcomes` is the `status_to` of every message on its port channel (§2.7.3),
+and the component reads the statuses on an `in` port bound to that channel,
+matching them by the id `publish-parameterized` returned. Such a message
+carries no `handed` and no outcome on its own; its statuses are this section's
+in every respect, with the losses the paragraphs below name.
 
 **Admission.** A named `status_to` is checked after the publish's target and
 before its QoS and payload, and each refusal commits nothing and spends
@@ -2358,6 +2470,12 @@ security events; the malformed and over-cap refusals are argument errors.
 {"v":1,"message_id":"<uuid>","kind":"rejected","reason":"Not authorized",
  "mqtt":{"client":"ha","topic":"lights/k/set","qos":1,"reason_code":135}}
 ```
+
+This body is the outcome format for every transport: a transport-neutral
+`kind` and its cause, about the message `message_id` names, and a member named
+for the transport carrying that transport's own detail. A publisher that does
+not know which transport its port is bound to reads `kind` and ignores the
+transport's member.
 
 The top level is general: `v`, `message_id` (the id the publish answered),
 `kind`, and `reason` (`rejected`) or `cause` (`unknown`, `dropped`). `mqtt` is
@@ -2395,7 +2513,7 @@ which need not be the reader's own app — and it concerns every unanswered
 |---|---|---|
 | `handed` | | the message went to the MQTT library |
 | `delivered` | | the broker acknowledged it (QoS 1, 2), or it was written to the connection (QoS 0: a broker cannot refuse a QoS 0 message, and one that will not take it drops it unannounced) |
-| `rejected` | | the broker refused it, `reason` its reason string or its reason code's name; or its packet was over the broker's Maximum Packet Size, with no `reason_code`; no earlier copy of it had been accepted |
+| `rejected` | | the broker refused it, `reason` its reason string or its reason code's name; or its packet was over the broker's Maximum Packet Size, or it was a bound port's message one MQTT payload cannot carry (§2.7.3), each with no `reason_code` and the reason in `reason`; no earlier copy of it had been accepted |
 | `expired` | | never sent: its lifetime passed before the MQTT library accepted it |
 | `unknown` | `connection_lost` | may have been sent: its session ended before the broker answered (QoS 0, 2), and it is not sent again. The broker kept no session across a lost connection, the client stopped or failed while disconnected (the broker may still hold the session, and the exchange with it), or a QoS 0 write failed |
 | `unknown` | `lifetime_ended` | may have been sent: the library accepted it, its session ended before the broker answered (QoS 1), and its lifetime passed while it waited to be sent again |
@@ -2454,12 +2572,16 @@ counted and alerted as *status not published*, naming the marker.
 - `handed` with no outcome and no `restarted`: either it is still in flight,
   or a restart the marker missed (the message had left the egress window, the
   marker was refused, or the restart was the first boot of a version that has
-  the marker). The client's connection-state channel settles which by one
-  comparison: **a `handed` whose envelope `publish_ts` is earlier than the
-  newest state message's `previous_session.found_at_ms`, and that has no
-  outcome, will never have one — nobody knows whether the message arrived —
-  whatever `end` says**; a `handed` later than `found_at_ms` is still in
-  flight. Only the session that handed a message reports its outcome, and
+  the marker), or its outcome's status was refused — for instance because a
+  configuration reload was restarting the publishing component when the
+  outcome came (*When a status is not published*, below;
+  `TODO(mqtt-outcome-lost-across-consumer-restart)`). The client's
+  connection-state channel settles the restart by one comparison: **a
+  `handed` whose envelope `publish_ts` is earlier than the newest state
+  message's `previous_session.found_at_ms`, and that has no outcome, will
+  never have one — nobody knows whether the message arrived — whatever `end`
+  says**; a `handed` later than `found_at_ms` is in flight or its outcome's
+  status was refused, and the connection state cannot tell which. Only the session that handed a message reports its outcome, and
   `found_at_ms` is when this process opened the client, so every session that
   handed anything earlier has ended — cleanly, having committed every outcome
   it could, or not. `end` is not part of the rule: it describes only the
@@ -2467,7 +2589,9 @@ counted and alerted as *status not published*, naming the marker.
   restart it reads `clean` while the crash's `handed` is still unanswered. The
   rule holds where `end` is `none` too, and a reload that replaces a session
   does not disturb it: the replaced session reports what it had in flight and
-  `found_at_ms` is unchanged. A sender relying on `status_to` therefore needs
+  `found_at_ms` is unchanged — and a reload that restarts the publishing
+  component moves nothing a sender can compare, so the statuses it loses
+  leave no trace on this channel. A sender relying on `status_to` therefore needs
   a read grant on `brenn:mqtt-connection.<client>`: `acl subscribe [exact
   "brenn:mqtt-connection.<client>"]` for an agent, an `in` port bound to the
   address for a component (§2.7). Nothing is granted by default.
@@ -2494,7 +2618,23 @@ counted and alerted as *status not published*, naming the marker.
   unread or parked is told nothing when the client is deleted from the configuration
   while the server is down (Reload, above;
   `TODO(mqtt-egress-removed-client-rows)`); a message sent with `lifetime_s`
-  `"forever"` then has no end of lifetime to infer from. A clean shutdown is not a silence for what a session's reader
+  `"forever"` then has no end of lifetime to infer from. A configuration
+  reload that restarts a component — changes it, removes it, removes a client
+  it publishes through, or removes its binding or moves it to another
+  client — loses every status reported, from
+  the component's retirement to its successor's start, about that component's
+  messages (`TODO(mqtt-outcome-lost-across-consumer-restart)`): the `handed`
+  and the outcome of a message the reader reaches meanwhile, on a client
+  channel through the `mqtt` functions or on a port channel whose binding
+  stays; the outcome of a message already handed whose broker answer, expiry
+  or rejection is reported meanwhile; and what a session the same reload stops
+  reports about the component's messages, `unknown`, `stopped` for those in
+  flight on a changed or removed client and `dropped`, `removed` for the rows a
+  removed client's channel still held. The operator is told of each refusal
+  (*status not published*, above); the sender is told nothing. A reload that
+  only changes a client in place, or only retunes a binding's options,
+  restarts no component and refuses none of its statuses; a changed client's
+  session still reports `unknown`, `stopped` for what it had in flight. A clean shutdown is not a silence for what a session's reader
   had taken: it waits for every session's reader and commits every status the
   readers owe before the process exits.
 
@@ -2506,7 +2646,19 @@ refused; the channel must still exist; the channel's send rate
 and body cap apply. A status refused for any of these is never retried and
 never holds a message back: the operator is told (*status not published*,
 above), and the outcome of a failure whose status was refused is alerted as
-though no `status_to` had been named.
+though no `status_to` had been named. A configuration reload that changes a
+component retires it at the start of the commit and starts its successor at
+the end, so every status reported between the two about that component's
+messages is refused, as a removed component's are
+(`TODO(mqtt-outcome-lost-across-consumer-restart)`); the losses are listed
+under *Silences*, above. An app's statuses are not affected: its table is
+swapped in one step.
+
+A sender that matches statuses to its publishes by `message_id` therefore
+never waits without bound for one. The end of a message's lifetime bounds the
+wait for a message that was never handed (*What a sender may infer*, above);
+a message sent with lifetime `forever` gives it no end to infer from, and its
+bound is the sender's own.
 
 **Sizing.** The status channel's window is the sender's to size; a status
 that falls out of it before it is read is gone. Its `send_rate` is drawn

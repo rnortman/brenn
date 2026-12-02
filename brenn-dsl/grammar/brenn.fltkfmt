@@ -220,6 +220,12 @@ rule port_decl
     after "optional" { nbsp; }
 }
 
+rule port_params
+{
+    group;
+    nest from after "(" to before ")";
+}
+
 rule new_stmt
 {
     group;

@@ -916,11 +916,13 @@ mod tests {
                 reply_to: None,
                 delivery_deadline: None,
                 deliver_after: Some(release_at),
+                deferred_until: None,
                 impetus: None,
                 urgency: Urgency::Normal,
                 envelope_type: ChannelScheme::Brenn,
                 transport: None,
                 attachments: Default::default(),
+                parameters: Default::default(),
             }),
         }];
         router
@@ -1416,11 +1418,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: brenn_lib::messaging::ChannelScheme::Brenn,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         };
         let _ = router.deliver(&key, &Arc::new(env), 1).await;
     }
@@ -1685,11 +1689,13 @@ mod tests {
             reply_to: None,
             delivery_deadline: None,
             deliver_after: None,
+            deferred_until: None,
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type: brenn_lib::messaging::ChannelScheme::Brenn,
             transport: None,
             attachments: Default::default(),
+            parameters: Default::default(),
         }
     }
 

@@ -560,11 +560,11 @@ impl AsyncTool for ProvidedTool {
                 )));
             }
             PublishResult::RateLimited => return Err(ToolError::RateLimited),
-            // Only the MQTT entry runs the MQTT admission, and a system
-            // publish does not go through it.
+            // This entry passes a channel destination, which the MQTT
+            // admission never decides.
             PublishResult::MqttRefused(refusal) => unreachable!(
                 "provided tool {name:?}: publishing its request returned \
-                 MqttRefused({refusal:?}) — only Messenger::publish_mqtt runs the MQTT admission"
+                 MqttRefused({refusal:?}) — this entry passes a channel destination"
             ),
             other @ (PublishResult::UnknownChannel(_)
             | PublishResult::MalformedAddress(_)

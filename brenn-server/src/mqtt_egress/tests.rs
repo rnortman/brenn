@@ -20,9 +20,13 @@ use brenn_lib::messaging::config::{
 };
 use brenn_lib::messaging::test_support::{test_app_config, test_channel_entry};
 use brenn_lib::messaging::{MessagingDirectory, SubscriberEntryKind};
-use brenn_messaging::mqtt_outbound::{mqtt_egress_entry, mqtt_outbound_spec};
+use brenn_messaging::mqtt_outbound::{
+    mqtt_egress_entry, mqtt_outbound_spec, mqtt_port_channel_entry,
+};
 use brenn_messaging::system::fold_spec_subscriptions;
-use brenn_messaging::testutils::{TempBlobDir, held, install_blob_store_at, seal_blob};
+use brenn_messaging::testutils::{
+    StubMqttClients, TempBlobDir, held, install_blob_store_at, seal_blob,
+};
 use brenn_messaging::{DeliveryShape, Messenger, WakeRouter, default_delivery_shape};
 use brenn_messaging_store::blob::HeldAttachments;
 use brenn_messaging_store::db::{
@@ -48,6 +52,8 @@ const CAROL_STATUS: &str = "brenn:carol-status";
 /// A second app with a declared status channel of its own.
 const DAVE: &str = "pa-dave";
 const DAVE_STATUS: &str = "brenn:dave-status";
+/// The client's outbound payload cap.
+const PAYLOAD_CAP: u32 = 64;
 
 /// An app with `MessagingPublish` and a `brenn:` publish ACL covering
 /// exactly `status`.
@@ -135,6 +141,27 @@ impl Fixture {
 
     /// The fixture, with `send_rate` on Bob's status channel.
     async fn with_status_rate(send_rate: SendRate) -> Self {
+        Self::build(send_rate, &[], &[]).await
+    }
+
+    /// The fixture with `bound`'s port channels beside the client's egress
+    /// channel, each with the same window, and the client's outbound payload
+    /// cap at [`PAYLOAD_CAP`].
+    async fn with_bound(bound: &[MqttBoundOutput]) -> Self {
+        Self::build(SendRate::default(), bound, bound).await
+    }
+
+    /// A port channel in the directory, read by the participant, for each of
+    /// `channels`; the hub built knowing only `bound`.
+    async fn with_channels(channels: &[MqttBoundOutput], bound: &[MqttBoundOutput]) -> Self {
+        Self::build(SendRate::default(), channels, bound).await
+    }
+
+    async fn build(
+        send_rate: SendRate,
+        channels: &[MqttBoundOutput],
+        bound: &[MqttBoundOutput],
+    ) -> Self {
         let mut entry = mqtt_egress_entry(
             CLIENT,
             &SystemChannelTuning::default(),
@@ -146,7 +173,19 @@ impl Fixture {
         status.resolved_channel.send_rate = send_rate;
         let dave_status = test_channel_entry(DAVE_STATUS.strip_prefix("brenn:").unwrap(), vec![]);
         let mut entries = vec![entry, status, dave_status];
-        fold_spec_subscriptions(&mut entries, &[mqtt_outbound_spec([CLIENT])]);
+        for output in channels {
+            let mut port = mqtt_port_channel_entry(
+                &output.client,
+                &output.consumer,
+                &output.port,
+                &SystemChannelTuning::default(),
+                &MessagingGlobalConfig::default(),
+            );
+            port.resolved_channel.retain_depth = Depth::Bounded(WINDOW);
+            port.resolved_channel.standing_retain_depth = Depth::Bounded(WINDOW);
+            entries.push(port);
+        }
+        fold_spec_subscriptions(&mut entries, &[mqtt_outbound_spec([CLIENT], channels)]);
         let mut apps = indexmap::IndexMap::new();
         apps.insert(BOB.to_string(), status_sender(BOB, BOB_STATUS));
         apps.insert(CAROL.to_string(), status_sender(CAROL, CAROL_STATUS));
@@ -164,8 +203,11 @@ impl Fixture {
         );
         let blobs = TempBlobDir::new();
         let messenger = install_blob_store_at(messenger, blobs.path()).await;
+        messenger.install_mqtt_clients(Arc::new(StubMqttClients(
+            [(CLIENT.to_string(), PAYLOAD_CAP)].into(),
+        )));
         let (alerts, captured, _drainer) = make_capturing_alerter();
-        let hub = MqttEgressHub::new(Arc::clone(&messenger), alerts.clone());
+        let hub = MqttEgressHub::new(Arc::clone(&messenger), alerts.clone(), bound);
         Self {
             messenger,
             router,
@@ -220,6 +262,8 @@ impl Fixture {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: utc_to_ns(Utc::now()),
+                parameters: Default::default(),
+                message_id: None,
                 attachments,
             })
             .await;
@@ -319,12 +363,33 @@ fn transport(topic: &str) -> MqttPublishTransport {
     }
 }
 
+/// The reader's item for an entry of the client's egress channel.
+async fn client_item(
+    hub: &Arc<MqttEgressHub>,
+    seq: MessageSeq,
+    envelope: &MessageEnvelope,
+) -> EgressItem {
+    let sources = hub.sources_of(CLIENT);
+    let channels: Vec<SourceChannel> = sources.iter().map(Source::channel).collect();
+    let egress = ClientEgress {
+        hub: Arc::clone(hub),
+        client: CLIENT.to_string(),
+        window: std::sync::Mutex::new(window_depth(&channels)),
+        reading: tokio::sync::Mutex::new(Reading {
+            channels,
+            taken: Default::default(),
+            served: Default::default(),
+        }),
+    };
+    egress.item(&sources[0], seq, envelope).await
+}
+
 fn ids(items: &[EgressItem]) -> Vec<Uuid> {
     items
         .iter()
         .map(|item| match item {
             EgressItem::Message(message) => message.id,
-            EgressItem::PayloadGone { meta, .. } => meta.id,
+            EgressItem::PayloadGone { meta, .. } | EgressItem::Unsendable { meta, .. } => meta.id,
         })
         .collect()
 }
@@ -403,9 +468,9 @@ async fn an_existing_position_resumes_where_it_was() {
     let committed = f.commit_n(3).await;
     let head = bus.unhanded(1).await;
     assert_eq!(ids(&head), committed[..1]);
-    bus.advance(message(&head[0]).seq).await;
+    assert_eq!(bus.advance(&message(&head[0]).key).await, Advanced::Moved);
 
-    let restarted = MqttEgressHub::new(Arc::clone(&f.messenger), f.alerts.clone());
+    let restarted = MqttEgressHub::new(Arc::clone(&f.messenger), f.alerts.clone(), &[]);
     let opened = restarted.open(CLIENT).await;
     assert!(opened.resumed, "a later open resumes it");
     let bus = opened.bus;
@@ -464,16 +529,13 @@ async fn a_message_whose_blob_nothing_holds_is_payload_gone() {
     envelope.attachments = held(&[("payload", &gone)]).refs().clone();
     drop(gone);
 
-    let egress = ClientEgress {
-        hub: Arc::clone(&f.hub),
-        client: CLIENT.to_string(),
-        address: ADDRESS.to_string(),
-        push_depth: Depth::Bounded(WINDOW),
-    };
     assert_eq!(
-        egress.item(*seq, &envelope).await,
+        client_item(&f.hub, *seq, &envelope).await,
         EgressItem::PayloadGone {
-            seq: *seq,
+            key: EgressKey {
+                channel: ADDRESS.to_string(),
+                seq: *seq,
+            },
             meta: EgressMeta::new(
                 envelope.message_id,
                 &envelope.sender,
@@ -498,13 +560,7 @@ async fn a_message_without_publish_metadata_is_a_panic() {
         .unwrap();
     let mut envelope = MessageEnvelope::clone(&head[0].1);
     envelope.transport = None;
-    let egress = ClientEgress {
-        hub: Arc::clone(&f.hub),
-        client: CLIENT.to_string(),
-        address: ADDRESS.to_string(),
-        push_depth: Depth::Bounded(WINDOW),
-    };
-    egress.item(head[0].0, &envelope).await;
+    client_item(&f.hub, head[0].0, &envelope).await;
     drop(bus);
 }
 
@@ -526,13 +582,7 @@ async fn a_message_with_two_attachments_is_a_panic() {
     envelope.attachments = held(&[("payload", &first), ("extra", &second)])
         .refs()
         .clone();
-    let egress = ClientEgress {
-        hub: Arc::clone(&f.hub),
-        client: CLIENT.to_string(),
-        address: ADDRESS.to_string(),
-        push_depth: Depth::Bounded(WINDOW),
-    };
-    egress.item(head[0].0, &envelope).await;
+    client_item(&f.hub, head[0].0, &envelope).await;
     drop((bus, first, second));
 }
 
@@ -551,7 +601,7 @@ async fn an_advance_past_an_outrun_window_raises_the_overflow() {
         committed[2..3],
         "the oldest the window still serves"
     );
-    bus.advance(message(&head[0]).seq).await;
+    assert_eq!(bus.advance(&message(&head[0]).key).await, Advanced::Moved);
 
     assert_eq!(
         f.router.alarms(),
@@ -559,7 +609,7 @@ async fn an_advance_past_an_outrun_window_raises_the_overflow() {
     );
     assert_eq!(f.hub.counts(CLIENT).overflow, 2);
     let next = bus.unhanded(1).await;
-    bus.advance(message(&next[0]).seq).await;
+    assert_eq!(bus.advance(&message(&next[0]).key).await, Advanced::Moved);
     assert_eq!(f.router.alarms().len(), 1, "the next advance lost nothing");
 }
 
@@ -579,14 +629,14 @@ async fn an_eviction_raises_the_overflow_once() {
     assert_eq!(f.hub.counts(CLIENT).overflow, 3);
 
     let head = bus.unhanded(1).await;
-    bus.advance(message(&head[0]).seq).await;
+    assert_eq!(bus.advance(&message(&head[0]).key).await, Advanced::Moved);
     assert_eq!(f.router.alarms().len(), 1, "no span is raised twice");
     assert_eq!(f.hub.counts(CLIENT).overflow, 3);
 
     f.commit_n(WINDOW as usize + 1).await;
     f.evict().await;
     let head = bus.unhanded(1).await;
-    bus.advance(message(&head[0]).seq).await;
+    assert_eq!(bus.advance(&message(&head[0]).key).await, Advanced::Moved);
     let alarms = f.router.alarms();
     assert_eq!(
         alarms.len(),
@@ -725,6 +775,54 @@ async fn every_failure_kind_is_logged_counted_and_alerted() {
     assert!(alerts[3].1.contains("5 message(s)"), "{}", alerts[3].1);
     assert!(logs_contain("MQTT egress: message not delivered"));
     assert!(logs_contain("MQTT egress: messages dropped unsent"));
+}
+
+/// A rejection with a reason code is the broker's and is alerted as such; one
+/// without is Brenn's own refusal, made before any broker saw the message,
+/// and is not attributed to the broker.
+#[tokio::test]
+async fn a_rejection_without_a_reason_code_is_not_called_the_brokers() {
+    let f = Fixture::new().await;
+    let bus = f.hub.open(CLIENT).await.bus;
+    bus.report(EgressReport::Rejected {
+        message: meta("lights/a"),
+        reason: "the PUBLISH packet is 300 bytes and the broker's Maximum Packet Size is 200 \
+                 bytes"
+            .to_string(),
+        code: None,
+        earlier: Sent::Never,
+    })
+    .await;
+    let alerts = f.alerts().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(
+        alerts[0]
+            .1
+            .contains("Brenn could not send it: the PUBLISH packet is 300 bytes"),
+        "{}",
+        alerts[0].1
+    );
+    assert!(
+        !alerts[0].1.contains("the broker rejected it"),
+        "{}",
+        alerts[0].1
+    );
+
+    bus.report(EgressReport::Drained).await;
+    bus.report(EgressReport::Rejected {
+        message: meta("lights/b"),
+        reason: "not authorized".to_string(),
+        code: Some(135),
+        earlier: Sent::Never,
+    })
+    .await;
+    let alerts = f.alerts().await;
+    assert!(
+        alerts
+            .last()
+            .is_some_and(|(_, body)| body.contains("the broker rejected it: not authorized")),
+        "{alerts:?}"
+    );
 }
 
 /// The first failure of a kind alerts and opens its episode; repeats are
@@ -933,7 +1031,7 @@ async fn each_report_lands_its_status_by_the_mapping() {
         .map(|(report, kind, code)| (HubReport::Reader(report), kind, code))
         .collect();
     reports.push((
-        HubReport::RemovedMessage(message.clone()),
+        HubReport::RemovedMessage(message.clone(), Removal::Client),
         K::Dropped { cause: D::Removed },
         None,
     ));
@@ -952,7 +1050,15 @@ async fn each_report_lands_its_status_by_the_mapping() {
         });
     }
     bus.report(EgressReport::Dropped { count: 2 }).await;
-    f.hub.record(CLIENT, HubReport::Removed { count: 2 }).await;
+    f.hub
+        .record(
+            CLIENT,
+            HubReport::Removed {
+                count: 2,
+                removal: Removal::Client,
+            },
+        )
+        .await;
     bus.report(EgressReport::Drained).await;
     bus.report(expired_never(meta("lights/kitchen/set"))).await;
     assert_eq!(f.statuses().await, expected);
@@ -995,8 +1101,11 @@ fn every_report(message: &EgressMeta) -> Vec<HubReport> {
     }
     reports.push(EgressReport::Dropped { count: 2 });
     let mut reports: Vec<HubReport> = reports.into_iter().map(HubReport::Reader).collect();
-    reports.push(HubReport::RemovedMessage(message.clone()));
-    reports.push(HubReport::Removed { count: 2 });
+    reports.push(HubReport::RemovedMessage(message.clone(), Removal::Client));
+    reports.push(HubReport::Removed {
+        count: 2,
+        removal: Removal::Client,
+    });
     reports
 }
 
@@ -1006,7 +1115,7 @@ fn every_report(message: &EgressMeta) -> Vec<HubReport> {
 fn unanswered(report: &HubReport) -> bool {
     let report = match report {
         HubReport::Reader(report) => report,
-        HubReport::Removed { .. } | HubReport::RemovedMessage(_) => return false,
+        HubReport::Removed { .. } | HubReport::RemovedMessage(..) => return false,
     };
     match report {
         EgressReport::Handed(_)
@@ -1411,14 +1520,20 @@ async fn a_dropped_message_alerts_only_when_its_status_is_refused() {
     let f = Fixture::new().await;
     let bus = f.hub.open(CLIENT).await.bus;
     f.hub
-        .record(CLIENT, HubReport::RemovedMessage(bob("lights/a")))
+        .record(
+            CLIENT,
+            HubReport::RemovedMessage(bob("lights/a"), Removal::Client),
+        )
         .await;
     assert!(f.alerts().await.is_empty());
     assert_eq!(f.hub.counts(CLIENT).dropped, 1);
     logs_assert(|lines| assert_dropped_told(lines, &["told=true"]));
 
     f.hub
-        .record(CLIENT, HubReport::RemovedMessage(carol("lights/b")))
+        .record(
+            CLIENT,
+            HubReport::RemovedMessage(carol("lights/b"), Removal::Client),
+        )
         .await;
     let alerts = f.alerts().await;
     assert_eq!(
@@ -1545,7 +1660,7 @@ async fn close_tells_each_named_message_removed_and_refuses_later_commits() {
     // The reader handed the first before the removal.
     let first = bus.unhanded(1).await;
     assert_eq!(ids(&first), head);
-    bus.advance(message(&first[0]).seq).await;
+    assert_eq!(bus.advance(&message(&first[0]).key).await, Advanced::Moved);
 
     f.hub.close(CLIENT).await;
     assert_eq!(
@@ -1581,6 +1696,8 @@ async fn close_tells_each_named_message_removed_and_refuses_later_commits() {
                 delivery_deadline: None,
                 impetus: None,
                 publish_ts_ns: utc_to_ns(Utc::now()),
+                parameters: Default::default(),
+                message_id: None,
                 attachments: HeldAttachments::none(),
             },
             &f.hub.participant,
@@ -1742,6 +1859,8 @@ impl Fixture {
                     delivery_deadline: None,
                     impetus: None,
                     publish_ts_ns: utc_to_ns(Utc::now()),
+                    parameters: Default::default(),
+                    message_id: None,
                     attachments: HeldAttachments::none(),
                 },
                 release_at,
@@ -1973,7 +2092,10 @@ impl Fixture {
     async fn hand(&self, bus: &Arc<dyn EgressBus>, n: usize) {
         let head = bus.unhanded(n).await;
         assert_eq!(head.len(), n);
-        bus.advance(message(head.last().unwrap()).seq).await;
+        assert_eq!(
+            bus.advance(&message(head.last().unwrap()).key).await,
+            Advanced::Moved
+        );
     }
 }
 
@@ -2115,3 +2237,5 @@ async fn a_refused_restart_marker_is_counted_and_alerted_without_a_message_id() 
     assert!(logs_contain("status=\"restarted\""));
     assert!(!logs_contain(&id.to_string()));
 }
+
+mod sources;

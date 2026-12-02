@@ -218,9 +218,11 @@ pub(crate) async fn prepare_client(
     opened.bus
 }
 
-/// Put every registered client's egress channel into service: build the
-/// hubs, prepare each client and start its reader, and spawn the relay that
-/// turns the participant's one delivery wake into a wake for every reader.
+/// Put every registered client's sources into service: build the hubs, the
+/// egress hub reading the port channel of each of `bound` beside its client's
+/// egress channel, prepare each client and start its reader, and spawn the
+/// relay that turns the participant's one delivery wake into a wake for every
+/// reader.
 ///
 /// Must run before anything can publish to an egress channel, so a fresh
 /// position's skip covers only what an earlier client of the slug left, and
@@ -232,25 +234,27 @@ pub(crate) async fn prepare_client(
 ///
 /// # Panics
 ///
-/// If a registered client's egress channel is not in the directory (the plan
-/// mints one per declared client), or a reader was already started on a
-/// client's handle.
+/// If a registered client's egress channel or a port channel of `bound` is
+/// not in the directory (the plan mints one per declared client and one per
+/// bound output), or a reader was already started on a client's handle.
 pub(crate) async fn start_mqtt_egress(
     service: &MqttService,
     messenger: Arc<brenn_messaging::Messenger>,
     alerts: brenn_obs::alerting::AlertDispatcher,
     notify: Arc<tokio::sync::Notify>,
+    bound: &[brenn_messaging::mqtt_outbound::MqttBoundOutput],
 ) -> MqttHubs {
     let hubs = MqttHubs {
-        egress: MqttEgressHub::new(Arc::clone(&messenger), alerts.clone()),
+        egress: MqttEgressHub::new(Arc::clone(&messenger), alerts.clone(), bound),
         connection: MqttConnectionHub::new(messenger, alerts),
     };
     let found_at_ms = chrono::Utc::now().timestamp_millis();
     // TODO(mqtt-egress-removed-client-rows): a client deleted from the
-    // configuration while the server was down is not in this list, so no
-    // reader is started for its channel; the messages it holds unread are
-    // never reported `dropped`, `removed`, and the boot cursor reconcile
-    // deletes the position that says which they are.
+    // configuration while the server was down is not in this list, and a
+    // binding deleted then is not among `bound`, so no reader reads their
+    // channels; the messages they hold unread are never reported `dropped`,
+    // `removed`, and the boot cursor reconcile deletes the position that says
+    // which they are.
     for slug in service.client_slugs() {
         let handle = service
             .get_client(&slug)

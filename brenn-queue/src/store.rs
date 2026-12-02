@@ -375,14 +375,26 @@ impl<M: Clone, Ep: Copy + PartialEq, S: Eq + Hash + Clone> RingCore<M, Ep, S> {
     /// same fresh seq at the tail, same eviction charges — because from every
     /// subscriber's point of view it is simply a message that just arrived.
     pub fn release_due(&mut self, now: ReleaseTime) -> ReleaseReport<M, S> {
+        self.release_due_with(now, |message, _| message)
+    }
+
+    /// [`Self::release_due`], with each message replaced by what `on_release`
+    /// makes of it and the release time it was parked for before it enters
+    /// retention: the message retained and reported is the one returned.
+    pub fn release_due_with(
+        &mut self,
+        now: ReleaseTime,
+        mut on_release: impl FnMut(M, ReleaseTime) -> M,
+    ) -> ReleaseReport<M, S> {
         let due = self.deferred.release_due(now);
         let mut released = Vec::with_capacity(due.len());
         let mut overflow: Vec<CursorOverflow<S>> = Vec::new();
         for entry in due {
-            let report = self.append(entry.message.clone());
+            let message = on_release(entry.message, entry.release_at);
+            let report = self.append(message.clone());
             released.push(Retained {
                 seq: report.seq,
-                message: entry.message,
+                message,
             });
             merge_overflow(&mut overflow, report.overflow);
         }
@@ -866,6 +878,28 @@ mod tests {
         assert!(c.has_deliverable(&"proc"));
         assert_eq!(serve(&mut c, "proc", 4).0, vec!["later"]);
         assert_eq!(c.deferred_len(), 0);
+    }
+
+    /// What `release_due_with` makes of a message is what retention holds and
+    /// the report names, and it is handed the release time the entry held.
+    #[test]
+    fn release_due_with_retains_the_transformed_message() {
+        let mut c = core(8);
+        c.attach("proc", 4);
+        c.park("alice", "later", 100).expect("under the cap");
+        let report = c.release_due_with(150, |message, at| {
+            assert_eq!((message, at), ("later", 100));
+            "released"
+        });
+        assert_eq!(
+            report
+                .released
+                .iter()
+                .map(|r| r.message)
+                .collect::<Vec<_>>(),
+            vec!["released"]
+        );
+        assert_eq!(serve(&mut c, "proc", 4).0, vec!["released"]);
     }
 
     /// A release pass is release-ordered, and its charges are merged per

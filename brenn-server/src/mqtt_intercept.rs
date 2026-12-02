@@ -3,7 +3,8 @@
 //! - `MqttSend` — PreToolUse Allow; PostToolUse commits a text or JSON
 //!   `body`, the bytes of `body_base64`, or an attachment of a message the
 //!   conversation was shown, to the MQTT client's egress channel through
-//!   [`brenn_messaging::Messenger::publish_mqtt`], and answers at commit.
+//!   [`brenn_messaging::Messenger::publish_request`] with an MQTT
+//!   destination, and answers at commit.
 //!   Counts against the messaging send budget.
 //!
 //! `execute_mqtt_tool` is the execution, independent of the hook.
@@ -18,8 +19,8 @@ use brenn_envelope::AttachmentName;
 use brenn_lib::mqtt::MqttPublishOptions;
 use brenn_lib::mqtt::address::{MqttAddress, parse_topic_name};
 use brenn_messaging::{
-    MqttCommitted, MqttPayload, MqttRefusal, PublishOrigin, PublishResult, ReplyToRefusal,
-    StatusToRefusal,
+    MessageBody, MqttRefusal, PublishOrigin, PublishPayload, PublishRequest, PublishResult,
+    PublishTo, ReplyToRefusal, StatusToRefusal,
 };
 use brenn_messaging_store::blob::HeldAttachments;
 use brenn_mqtt::ConnectorHealthLabel;
@@ -95,7 +96,9 @@ pub(crate) async fn execute_mqtt_tool(
 struct PreparedPublish {
     to: String,
     address: MqttAddress,
-    payload: MqttPayload,
+    payload: PublishPayload,
+    /// The one attachment that is the payload, beside an empty body.
+    attachments: HeldAttachments,
     options: MqttPublishOptions,
     deliver_after: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -122,6 +125,7 @@ async fn execute_send(
         to,
         address,
         payload,
+        attachments,
         options,
         deliver_after,
     } = match prepare(bridge, tool_name, input).await {
@@ -129,27 +133,45 @@ async fn execute_send(
         Err(answer) => return answer,
     };
     let messenger = messenger(bridge);
+    let request = PublishRequest {
+        deliver_after,
+        attachments,
+        ..PublishRequest::new(
+            PublishTo::Mqtt {
+                address: &to,
+                options: &options,
+            },
+            payload,
+            brenn_lib::messaging::Urgency::Normal,
+        )
+    };
     let result = messenger
-        .publish_mqtt(
+        .publish_request(
             PublishOrigin::Conversation {
                 id: bridge.conversation_id,
             },
             &bridge.app_slug,
-            &to,
-            payload,
-            &options,
-            deliver_after,
+            request,
         )
         .await;
     match result {
-        Ok(committed) => answer_committed(bridge, &address.client, committed),
-        Err(refused) => answer_refused(bridge, REJECTION_CONTEXT, tool_name, &to, refused),
+        PublishResult::Ok {
+            message_id,
+            remaining_budget,
+            ..
+        } => answer_committed(bridge, &address.client, message_id, remaining_budget),
+        refused => answer_refused(bridge, REJECTION_CONTEXT, tool_name, &to, refused),
     }
 }
 
 /// The answer to a committed publish, with whether its client is connected
 /// now. A client the registry no longer holds reads as not connected.
-fn answer_committed(bridge: &ActiveBridge, client: &str, committed: MqttCommitted) -> ToolOutcome {
+fn answer_committed(
+    bridge: &ActiveBridge,
+    client: &str,
+    message_id: uuid::Uuid,
+    remaining_budget: Option<u32>,
+) -> ToolOutcome {
     let health = bridge
         .mqtt_service()
         .get_client(client)
@@ -164,11 +186,10 @@ fn answer_committed(bridge: &ActiveBridge, client: &str, committed: MqttCommitte
     });
     outcome_ok(&MqttSendOk {
         client_connected,
-        message_id: committed.message_id.to_string(),
+        message_id: message_id.to_string(),
         note,
         ok: true,
-        remaining_budget: committed
-            .remaining_budget
+        remaining_budget: remaining_budget
             .expect("a Conversation-origin publish returns Some(remaining_budget)"),
     })
 }
@@ -441,10 +462,12 @@ async fn prepare(
     } = mqtt_publish_args::parse(input).map_err(|e| reject(tool_name, &e))?;
 
     let messenger = messenger(bridge);
-    let (payload, content_type) = match payload {
-        ArgPayload::Inline(outbound) => {
-            (MqttPayload::Inline(outbound.bytes), outbound.content_type)
-        }
+    let (payload, attachments, content_type) = match payload {
+        ArgPayload::Inline(outbound) => (
+            messenger.payload_of_bytes(outbound.bytes, outbound.content_type.as_deref()),
+            HeldAttachments::none(),
+            outbound.content_type,
+        ),
         ArgPayload::Attachment { message_id, name } => {
             let hold = messaging_intercept::admit_attachment_reference(
                 bridge,
@@ -459,7 +482,11 @@ async fn prepare(
                 AttachmentName::new(name).expect("an admitted attachment name is well formed");
             let held =
                 HeldAttachments::new([(name, hold)]).expect("one attachment is within every bound");
-            (MqttPayload::Attached(held), Some(content_type))
+            (
+                PublishPayload::Body(MessageBody::text("")),
+                held,
+                Some(content_type),
+            )
         }
     };
 
@@ -467,6 +494,7 @@ async fn prepare(
         to: to.to_string(),
         address,
         payload,
+        attachments,
         options: MqttPublishOptions {
             qos,
             retain,
