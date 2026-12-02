@@ -471,7 +471,7 @@ pub(in crate::active_bridge) async fn create_test_device_for_user(
 /// well-formed response and don't emit spurious warnings.
 ///
 /// Shared by `device.rs`, `export_usage.rs`, `messaging_intercept`,
-/// `pwa_push_intercept`, `automation_intercept`, and `mqtt_intercept` test modules.
+/// `pwa_push_intercept`, `automation_intercept`, and `send` test modules.
 pub(crate) fn post_tool_use_req(tool_name: &str, tool_input: serde_json::Value) -> ApprovalRequest {
     let (tx, _rx) = oneshot::channel();
     ApprovalRequest {
@@ -491,7 +491,7 @@ pub(crate) fn post_tool_use_req(tool_name: &str, tool_input: serde_json::Value) 
 ///
 /// Fixture IDs: `req1` / `cb1` / `use1`. `tool_input` is `{}`.
 ///
-/// Shared by `mqtt_intercept`, `automation_intercept`, and `pwa_push_intercept`
+/// Shared by `send`, `automation_intercept`, and `pwa_push_intercept`
 /// test modules.
 pub(crate) fn pre_tool_use_req(tool_name: &str) -> ApprovalRequest {
     let (tx, _rx) = oneshot::channel();

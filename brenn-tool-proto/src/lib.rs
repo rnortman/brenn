@@ -26,12 +26,12 @@
 //! {"v":2,"ok":true,"result":{"size":482113,"content_type":"application/pdf"}}
 //! ```
 //!
-//! `send_files` carries bytes after its request line. The request is a
-//! `BrennSend` input and the files to attach, each with its declared size.
-//! The server answers with the go-ahead line, or an error line and a close;
-//! after the go-ahead the client writes each file's bytes in the order
-//! declared, exactly `size` each, and the server's next line is the
-//! `BrennSend` answer or an error.
+//! `send_files` carries bytes after its request line. The request is a send's
+//! input (`BrennSend`'s for a channel, `MqttSend`'s for an `mqtt:` topic) and
+//! its files, each with its declared size. The server answers with the
+//! go-ahead line, or an error line and a close; after the go-ahead the client
+//! writes each file's bytes in the order declared, exactly `size` each, and
+//! the server's next line is that tool's answer or an error.
 //!
 //! ```jsonc
 //! {"v":2,"op":"send_files","input":{…},"files":[{"name":"scan.pdf","content_type":"application/pdf","size":482113}]}
@@ -73,8 +73,9 @@ pub enum Request {
     /// Stream the bytes of one part of a message the conversation was shown.
     /// `message_id` is passed as given; the server judges it.
     Save { message_id: String, part: SavePart },
-    /// Publish a `BrennSend` whose message carries `files` as attachments;
-    /// their bytes follow the go-ahead line.
+    /// Publish a send carrying `files`: a `BrennSend` with them as
+    /// attachments, or an `MqttSend` whose one file is the payload. Their
+    /// bytes follow the go-ahead line.
     SendFiles { input: Value, files: Vec<FileDecl> },
 }
 

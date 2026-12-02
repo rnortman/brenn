@@ -467,6 +467,7 @@ class OutsideGrantTest(ServerTestCase):
             _wait_for(lambda: isinstance(alice.status(), brenn_bus.Attached), 15.0),
             f"status is {alice.status()!r}",
         )
+        # TODO(python-bus-server-test-not-attached-after-reattach): once failed here under full `make check`, NotAttached.
         self.publish_ok(alice, TEXT, brenn_bus.Body.text("after the refusal"))
 
 

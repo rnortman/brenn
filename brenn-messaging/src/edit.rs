@@ -3,14 +3,17 @@
 //! Authorship is keyed on `messaging_messages.sender` (the derived
 //! `ParticipantId::for_app` identity).
 
+use std::num::NonZeroU32;
+
 use brenn_envelope::grants::AppCapability;
+use brenn_lib::mqtt::{MqttLifetime, MqttPublishOptions};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::db::{self, EditFieldsApplied};
-use super::gates::{reply_to_visible, well_formed_name};
 use super::identity::ParticipantId;
-use super::{ChannelScheme, MessageEnvelope, Messenger, Urgency};
+use super::publish::{ChannelPublishOptions, MqttRefusal, PublishCheck, PublishResult, PublishTo};
+use super::{MessageEnvelope, Messenger, MqttExpiry, MqttPublishTransport, TransportMeta, Urgency};
 
 // ---------------------------------------------------------------------------
 // Public result types
@@ -62,26 +65,18 @@ pub enum EditResult {
     /// The message has entered retention and is past editing, on the same rule
     /// [`CancelResult::AlreadyDelivered`] states.
     AlreadyDelivered,
-    /// The message is a parked MQTT publish. Its transport was built and
-    /// admitted at commit, so it is not edited in place: the sender cancels it
-    /// and sends it again.
-    MqttPublish,
     /// No mutable fields were specified.
     NoFieldsProvided,
-    /// `body` exceeds `max_body_bytes`.
-    BodyTooLarge { len: usize, max: usize },
-    /// `reply_to` address is well-formed but not registered in the directory.
-    UnknownChannel(String),
-    /// `reply_to` address is outside the sender's visibility scope (neither in
-    /// its publish allowlist nor its delivery scope). Surfaced identically to
-    /// `UnknownChannel` at the intercept so the reply_to gate reveals no
-    /// channel-existence bit.
-    AclDenied(String),
-    /// `reply_to` address failed shape validation.
-    MalformedAddress(String),
-    /// The calling app holds none of the grants `resolve_sender` requires, or
-    /// the message is a bus message and the app holds neither
-    /// `MessagingPublish` nor `MessagingSubscribe`.
+    /// The message is a parked MQTT publish and the edit states `field`, an
+    /// option a publish to an MQTT topic does not have (`urgency`,
+    /// `delivery_deadline`).
+    NotOnMqtt { field: &'static str },
+    /// A publish by the sender to the message's destination `to`, carrying
+    /// the payload as it stands after the edit and the reply address the edit
+    /// states, would be refused now with `refused`. `to` is the channel
+    /// address, or `mqtt:<client>:<topic>` for an MQTT publish.
+    Refused { to: String, refused: PublishResult },
+    /// The calling app holds none of the grants `resolve_sender` requires.
     MissingSender,
 }
 
@@ -153,6 +148,14 @@ impl Messenger {
 
     /// Edit a still-parked message in-place.
     ///
+    /// Admitted when, now and under the sender's policy as it stands, a new
+    /// publish by the same sender to the row's destination would be admitted
+    /// that carries the payload as it stands after the edit and the reply
+    /// address the edit states, if it states one. An address the row already
+    /// holds and the edit does not state — a stored reply address, an MQTT
+    /// publish's stored `status_to` — is not judged again: it was admitted at
+    /// the park and the edit does not change it. Spends nothing.
+    ///
     /// Fails with `AlreadyDelivered` once the message has entered retention.
     /// Releases immediately if `deliver_after` is cleared.
     /// Kicks background timers for touched scheduling fields.
@@ -180,85 +183,97 @@ impl Messenger {
 
         // 3. Auth + status check — before field validation so unauthorized callers
         //    receive NotAuthorized rather than field-specific errors that could
-        //    leak server state.
-        let lookup = {
-            let conn = self.db.lock().await;
-            match db::lookup_message_for_authorship(&conn, message_uuid) {
-                None => return EditResult::UnknownMessage,
-                Some(lk) => lk,
-            }
+        //    leak server state. Everything from this lookup to the write and the
+        //    read-back runs under this one lock acquisition, so the row the edit
+        //    judges and rewrites is the row as it stands at the write. Anything
+        //    that releases, cancels or withdraws a parked row must hold the same
+        //    lock for this to hold.
+        let conn = self.db.lock().await;
+        let Some(lookup) = db::lookup_message_for_authorship(&conn, message_uuid) else {
+            return EditResult::UnknownMessage;
         };
         if lookup.sender != sender {
             return EditResult::NotAuthorized;
         }
+        let row = db::load_envelope_by_uuid(&conn, message_uuid).unwrap_or_else(|| {
+            panic!("messaging: message {message_uuid} vanished under one lock acquisition")
+        });
         // A parked message is the only editable one: a retained message is past
         // recall, on the same rule cancel applies.
-        if !lookup.parked {
+        let Some(release_at) = row.deliver_after else {
             return EditResult::AlreadyDelivered;
-        }
-        // A parked MQTT publish carries a transport admitted at commit (target,
-        // reply topic, lifetime counted from its release time); no field here
-        // re-admits it.
-        if lookup.mqtt_publish {
-            return EditResult::MqttPublish;
-        }
-        // Rewriting a bus message takes a messaging grant. `resolve_sender`
-        // also admits an app holding only `MqttPublish`, so it can list and
-        // cancel what it parked; that grant does not let it rewrite a message
-        // it parked while it held one.
-        //
-        // TODO(message-edit-skips-publish-authority): holding either messaging
-        // grant is all that is asked. The row's channel is not checked against
-        // the sender's publish grant and ACL as they stand now, so a sender
-        // that lost either since the park can still rewrite the message and
-        // release it.
-        if !self
-            .apps
-            .load()
-            .get(sender_app_slug)
-            .expect("edit: sender app resolved at step 2 must be present")
-            .messaging_enabled()
-        {
-            return EditResult::MissingSender;
-        }
+        };
 
-        // 4. Body size check.
-        let max_body = self.defaults.max_body_bytes;
-        if let Some(body) = &fields.body
-            && body.len() > max_body
-        {
-            return EditResult::BodyTooLarge {
-                len: body.len(),
-                max: max_body,
-            };
-        }
-
-        // 5. Resolve reply_to (if Some(Some(addr))): shape → visibility → resolve.
-        //    The visibility gate runs BEFORE resolution so an out-of-visibility
-        //    reply_to fails identically whether or not the channel exists —
-        //    the same success/failure existence oracle `Messenger::publish`
-        //    closes on its own reply_to. Visibility is the union of the sender's
-        //    publish allowlist and its delivery scope.
-        let reply_to_resolved: Option<Option<Uuid>> = match &fields.reply_to {
-            None => None,
-            Some(None) => Some(None), // clear
-            Some(Some(addr)) => {
-                let name = match well_formed_name(addr, ChannelScheme::Brenn) {
-                    Some(n) => n,
-                    None => return EditResult::MalformedAddress(addr.clone()),
+        // 4. The row's destination, with the edit's fields laid over it. An
+        //    MQTT publish is asked with the options read back from its stored
+        //    transport, stating no `status_to` and only a reply topic the edit
+        //    states.
+        let stated_reply_to = match &fields.reply_to {
+            Some(Some(addr)) => Some(addr.as_str()),
+            _ => None,
+        };
+        let mqtt = match &row.transport {
+            Some(TransportMeta::MqttPublish(stored)) => {
+                if fields.urgency.is_some() {
+                    return EditResult::NotOnMqtt { field: "urgency" };
+                }
+                if fields.delivery_deadline.is_some() {
+                    return EditResult::NotOnMqtt {
+                        field: "delivery_deadline",
+                    };
+                }
+                let address = format!("mqtt:{}:{}", stored.client_slug, stored.topic);
+                // A payload carried as an attachment is not replaceable, and any
+                // stated body, the empty one included, would replace the
+                // Content Type it is published under.
+                if fields.body.is_some() && !row.attachments.is_empty() {
+                    return EditResult::Refused {
+                        to: address,
+                        refused: PublishResult::MqttRefused(MqttRefusal::PayloadShape),
+                    };
+                }
+                let options = MqttPublishOptions {
+                    qos: stored.qos,
+                    retain: stored.retain,
+                    lifetime: stored_lifetime(stored, release_at, message_uuid),
+                    content_type: match &fields.body {
+                        Some(body) => body.content_type().map(str::to_owned),
+                        None => stored.content_type.clone(),
+                    },
+                    status_to: None,
+                    reply_to: stated_reply_to.map(str::to_owned),
                 };
-                let apps = self.apps.load();
-                let policy = &apps
-                    .get(sender_app_slug)
-                    .expect("edit: sender app resolved at step 2 must be present")
-                    .policy;
-                if !reply_to_visible(policy, ChannelScheme::Brenn, name, addr) {
-                    return EditResult::AclDenied(addr.clone());
-                }
-                match self.directory.resolve(addr) {
-                    Some(ch) => Some(Some(ch.uuid)),
-                    None => return EditResult::UnknownChannel(addr.clone()),
-                }
+                Some((stored, address, options))
+            }
+            _ => None,
+        };
+        let to = match &mqtt {
+            Some((_, address, options)) => PublishTo::Mqtt { address, options },
+            None => PublishTo::Channel {
+                address: &row.channel,
+                options: ChannelPublishOptions {
+                    urgency: fields.urgency.unwrap_or(row.urgency),
+                    reply_to: stated_reply_to,
+                    delivery_deadline: fields.delivery_deadline.unwrap_or(row.delivery_deadline),
+                },
+            },
+        };
+
+        // 5. The admission a publish of the edited message would pass now.
+        let attachment_sizes: Vec<u64> = row.attachments.iter().map(|(_, b)| b.size).collect();
+        let check = PublishCheck {
+            to,
+            body: fields.body.as_ref().unwrap_or(&row.body),
+            attachment_sizes: &attachment_sizes,
+            oversize_len: None,
+        };
+        let admission = match self.admit_app(sender_app_slug, &check) {
+            Ok(admission) => admission,
+            Err(refused) => {
+                return EditResult::Refused {
+                    to: to.address().to_owned(),
+                    refused,
+                };
             }
         };
 
@@ -283,46 +298,78 @@ impl Messenger {
             normalized_deliver_after
         };
 
-        // 7. Apply to DB (inside a transaction with A3 re-check).
+        // 7. What the write changes. A channel row's reply channel is the
+        //    admitted one. An MQTT row's transport is the stored one with the
+        //    Content Type of a new body, the admitted Response Topic of a stated
+        //    reply address (none when cleared), and the expiry counted from a
+        //    new release time; everything else, `status_to` included, as stored.
+        let (reply_to_uuid, transport) = match &mqtt {
+            None => {
+                let reply_to_uuid = fields.reply_to.as_ref().map(|reply| {
+                    reply.as_ref().map(|_| {
+                        admission
+                            .reply_to
+                            .as_ref()
+                            .expect("an admitted reply_to resolves")
+                            .uuid
+                    })
+                });
+                (reply_to_uuid, None)
+            }
+            Some((stored, _, options)) => {
+                let mut transport = (*stored).clone();
+                if fields.body.is_some() {
+                    transport.content_type = options.content_type.clone();
+                }
+                match &fields.reply_to {
+                    None => {}
+                    Some(None) => transport.response_topic = None,
+                    Some(Some(_)) => {
+                        transport.response_topic = admission
+                            .mqtt
+                            .as_ref()
+                            .and_then(|admitted| admitted.response_topic())
+                            .map(str::to_owned);
+                        assert!(
+                            transport.response_topic.is_some(),
+                            "an admitted MQTT reply_to has a response topic"
+                        );
+                    }
+                }
+                if let Some(Some(good_from)) = applied_deliver_after {
+                    transport.expires = super::publish::expiry_from(options.lifetime, good_from);
+                }
+                (None, Some(TransportMeta::MqttPublish(transport)))
+            }
+        };
+
+        // 8. Apply to DB, and read back the updated envelope.
         let applied = EditFieldsApplied {
             body: fields.body.as_ref(),
-            reply_to_uuid: reply_to_resolved,
+            reply_to_uuid,
             deliver_after: applied_deliver_after,
             delivery_deadline: fields.delivery_deadline,
             urgency: fields.urgency,
+            transport: transport.as_ref(),
         };
+        // The lookup above found the row parked under this lock acquisition,
+        // so the scoped write finds it.
+        assert!(
+            db::update_parked_message(&conn, lookup.message_id, &sender, &applied),
+            "messaging: parked message {message_uuid} left its park under one lock acquisition"
+        );
+        let envelope = db::load_envelope_by_uuid(&conn, message_uuid)
+            .unwrap_or_else(|| panic!("messaging: edited message {message_uuid} vanished"));
+        drop(conn);
 
-        {
-            let conn = self.db.lock().await;
-            db::update_parked_message(&conn, lookup.message_id, &sender, &applied);
-        }
-
-        // 8. Nothing per-subscriber to recompute: the wake decision is made at
+        // 9. Nothing per-subscriber to recompute: the wake decision is made at
         //    wake time, from the message row this edit just rewrote.
 
-        // 9. Kick the dispatcher for touched scheduling fields.
-        // Only kick deliver_after when scheduling forward (Some(Some(future))); clearing
-        // deliver_after (Some(None)) dispatches immediately via step 10 — no kick needed.
-        if matches!(normalized_deliver_after, Some(Some(_))) {
+        // 10. Kick the dispatcher for touched scheduling fields: a release time
+        //     moved forward or cleared, or a deadline changed.
+        if applied.deliver_after.is_some() || applied.delivery_deadline.is_some() {
             self.dispatch_kick();
         }
-        if applied.delivery_deadline.is_some() {
-            self.dispatch_kick();
-        }
-
-        // 10. If deliver_after was cleared, signal the dispatcher (R1).
-        if deliver_after_cleared {
-            self.dispatch_kick();
-        }
-
-        // 11. Re-read the envelope to return the updated state.
-        // Use a point lookup by UUID — cheaper than listing all sender's pending messages and
-        // unambiguous whether or not the message was immediately dispatched by step 10.
-        let envelope = {
-            let conn = self.db.lock().await;
-            db::load_envelope_by_uuid(&conn, message_uuid)
-                .unwrap_or_else(|| panic!("messaging: edited message {message_uuid} vanished"))
-        };
 
         EditResult::Ok {
             envelope: Box::new(envelope),
@@ -377,6 +424,40 @@ impl Messenger {
                 .as_str()
                 .to_owned(),
         )
+    }
+}
+
+/// The lifetime a parked MQTT publish was admitted with, read back from its
+/// stored transport: the whole seconds from its stored release time to its
+/// stored expiry. The expiry was counted from the release time as stated, and
+/// the row keeps that time cut to the second, so the difference is the
+/// lifetime plus less than a second.
+///
+/// # Panics
+///
+/// On a difference under one second or past `u32`: no admitted lifetime gives
+/// either, so the row is corrupt.
+fn stored_lifetime(
+    stored: &MqttPublishTransport,
+    release_at: DateTime<Utc>,
+    message_uuid: Uuid,
+) -> MqttLifetime {
+    match stored.expires {
+        MqttExpiry::Never => MqttLifetime::Forever,
+        MqttExpiry::At(expires) => {
+            let secs = (expires - release_at).num_seconds();
+            let secs = u32::try_from(secs)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "messaging: parked MQTT publish {message_uuid} expires at {expires}, \
+                         {secs}s from its release time {release_at}; no admitted lifetime \
+                         gives that"
+                    )
+                });
+            MqttLifetime::Seconds(secs)
+        }
     }
 }
 
@@ -888,7 +969,16 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(result, EditResult::BodyTooLarge { .. }));
+        assert!(
+            matches!(
+                result,
+                EditResult::Refused {
+                    refused: PublishResult::BodyTooLarge { len: 7, max: 5 },
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -906,7 +996,16 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(result, EditResult::MalformedAddress(_)));
+        assert!(
+            matches!(
+                &result,
+                EditResult::Refused {
+                    refused: PublishResult::MalformedAddress(a),
+                    ..
+                } if a == "not-a-brenn-address"
+            ),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -924,7 +1023,16 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(result, EditResult::UnknownChannel(_)));
+        assert!(
+            matches!(
+                result,
+                EditResult::Refused {
+                    refused: PublishResult::UnknownChannel(_),
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
     }
 
     /// Build a messenger whose publisher `pa-bob` has a NARROW visibility scope
@@ -1070,14 +1178,18 @@ mod tests {
             )
             .await;
         // Both are the SAME variant — the existence bit does not leak.
-        assert!(
-            matches!(existing, EditResult::AclDenied(_)),
-            "existing out-of-scope reply_to must be AclDenied, got {existing:?}"
-        );
-        assert!(
-            matches!(absent, EditResult::AclDenied(_)),
-            "absent out-of-scope reply_to must be AclDenied, got {absent:?}"
-        );
+        for result in [&existing, &absent] {
+            assert!(
+                matches!(
+                    result,
+                    EditResult::Refused {
+                        refused: PublishResult::AclDenied(_),
+                        ..
+                    }
+                ),
+                "an out-of-scope reply_to must be AclDenied, got {result:?}"
+            );
+        }
 
         // In-visibility, existing channel still resolves.
         let ok = m
@@ -1307,6 +1419,211 @@ mod tests {
         let envelope = edit_to(crate::MessageBody::text("plain")).await;
         assert_eq!(envelope.body.content_type(), None);
         assert_eq!(envelope.body.as_text(), Some("plain"));
+    }
+
+    /// The `pa-bob` policy of [`build_messenger`] after `f`, stored live.
+    fn change_bob_policy(m: &Messenger, f: impl FnOnce(&mut brenn_lib::access::AppPolicy)) {
+        let mut apps = (*m.apps.load()).clone();
+        f(apps.get_mut("pa-bob").unwrap().policy_mut());
+        m.apps.store(Arc::new(apps));
+    }
+
+    /// An edit of each kind a channel row takes.
+    fn every_channel_edit() -> [EditFields; 4] {
+        [
+            EditFields {
+                body: Some(crate::MessageBody::text("rewritten")),
+                ..Default::default()
+            },
+            EditFields {
+                deliver_after: Some(None),
+                ..Default::default()
+            },
+            EditFields {
+                urgency: Some(Urgency::High),
+                ..Default::default()
+            },
+            EditFields {
+                reply_to: Some(None),
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// Every edit of a parked message answers `Refused` with `expected`, and
+    /// the row is as it was parked.
+    async fn assert_every_edit_refused(
+        m: &Messenger,
+        mid: Uuid,
+        release_at: DateTime<Utc>,
+        expected: fn(&PublishResult) -> bool,
+    ) {
+        for fields in every_channel_edit() {
+            let result = m.edit("pa-bob", mid, fields).await;
+            assert!(
+                matches!(&result, EditResult::Refused { to, refused }
+                    if to == &canonical_address("pa-alice") && expected(refused)),
+                "{result:?}"
+            );
+        }
+        let listed = m.list_pending("pa-bob", None).await;
+        let [envelope] = listed.as_slice() else {
+            panic!("one pending message, got {}", listed.len());
+        };
+        assert_eq!(envelope.body.as_text(), Some("orig"), "body unchanged");
+        assert_eq!(
+            envelope.deliver_after,
+            Some(release_at),
+            "schedule unchanged"
+        );
+        assert_eq!(envelope.urgency, Urgency::Normal, "urgency unchanged");
+    }
+
+    fn whole_seconds_from_now(secs: i64) -> DateTime<Utc> {
+        let at = Utc::now() + chrono::Duration::seconds(secs);
+        DateTime::from_timestamp(at.timestamp(), 0).expect("representable")
+    }
+
+    /// A sender whose publish grant was revoked since the park, keeping its
+    /// subscribe grant, can no longer rewrite what it parked; it can still
+    /// cancel it.
+    #[tokio::test]
+    async fn an_edit_after_the_publish_grant_was_revoked_is_refused() {
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let release_at = whole_seconds_from_now(3600);
+        let mid = publish_one(&m, "orig", Some(release_at)).await;
+        change_bob_policy(&m, |p| {
+            p.grants = brenn_lib::access::GrantSet::default();
+            p.grants.insert(AppCapability::MessagingSubscribe);
+        });
+        assert_every_edit_refused(&m, mid, release_at, |r| {
+            matches!(r, PublishResult::MissingSender)
+        })
+        .await;
+        assert!(matches!(
+            m.cancel("pa-bob", mid).await,
+            CancelResult::Ok { .. }
+        ));
+    }
+
+    /// A sender whose publish ACL was narrowed to exclude the row's channel
+    /// since the park can no longer rewrite what it parked.
+    #[tokio::test]
+    async fn an_edit_after_the_publish_acl_was_narrowed_is_refused() {
+        use brenn_lib::access::acl::ChannelMatcher;
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let release_at = whole_seconds_from_now(3600);
+        let mid = publish_one(&m, "orig", Some(release_at)).await;
+        change_bob_policy(&m, |p| {
+            p.acls.brenn_publish = vec![ChannelMatcher::Exact("elsewhere".to_string())];
+        });
+        assert_every_edit_refused(&m, mid, release_at, |r| {
+            matches!(r, PublishResult::AclDenied(_))
+        })
+        .await;
+    }
+
+    /// A refused edit counts in the denied-publish counter as the publish it
+    /// stands for would.
+    #[tokio::test]
+    async fn a_refused_edit_counts_a_denied_publish() {
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let mid = publish_one(&m, "orig", Some(whole_seconds_from_now(3600))).await;
+        change_bob_policy(&m, |p| {
+            p.grants = brenn_lib::access::GrantSet::default();
+            p.grants.insert(AppCapability::MessagingSubscribe);
+        });
+        let result = m
+            .edit(
+                "pa-bob",
+                mid,
+                EditFields {
+                    deliver_after: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, EditResult::Refused { .. }), "{result:?}");
+        assert_eq!(
+            m.publish_denied_count(
+                "app:pa-bob@test-source",
+                brenn_obs::security::DenialKind::MissingSender.as_str()
+            ),
+            1
+        );
+    }
+
+    /// A stored reply channel that has since left the directory is not judged
+    /// again by an edit that does not state it: the edit succeeds and the row
+    /// keeps the address. An edit that states it anew is refused.
+    #[tokio::test]
+    async fn a_stored_reply_channel_that_is_gone_does_not_refuse_an_edit() {
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let replies = crate::testutils::test_channel_entry("replies", vec![]);
+        {
+            let conn = m.db.lock().await;
+            upsert_channels(&conn, std::slice::from_ref(&replies));
+        }
+        m.directory.add_channel(replies.clone());
+        let release_at = whole_seconds_from_now(3600);
+        let mid = match m
+            .publish(
+                crate::PublishOrigin::Conversation { id: 1 },
+                "pa-bob",
+                &canonical_address("pa-alice"),
+                "orig".into(),
+                Urgency::Normal,
+                Some(&canonical_address("replies")),
+                Some(release_at),
+                None,
+            )
+            .await
+        {
+            crate::PublishResult::Ok { message_id, .. } => message_id,
+            other => panic!("publish failed: {other:?}"),
+        };
+        assert!(m.directory.remove_channel(&replies.uuid));
+
+        for fields in [
+            EditFields {
+                body: Some(crate::MessageBody::text("rewritten")),
+                ..Default::default()
+            },
+            EditFields {
+                deliver_after: Some(Some(release_at + chrono::Duration::seconds(60))),
+                ..Default::default()
+            },
+        ] {
+            let result = m.edit("pa-bob", mid, fields).await;
+            match result {
+                EditResult::Ok { envelope } => assert_eq!(
+                    envelope.reply_to.as_deref(),
+                    Some(canonical_address("replies").as_str()),
+                    "the stored reply channel is kept"
+                ),
+                other => panic!("expected Ok, got {other:?}"),
+            }
+        }
+        let restated = m
+            .edit(
+                "pa-bob",
+                mid,
+                EditFields {
+                    reply_to: Some(Some(canonical_address("replies"))),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                restated,
+                EditResult::Refused {
+                    refused: PublishResult::UnknownChannel(_),
+                    ..
+                }
+            ),
+            "{restated:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

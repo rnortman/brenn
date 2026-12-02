@@ -31,8 +31,6 @@ pub enum MqttRefusal {
         address: String,
         why: ReplyToRefusal,
     },
-    /// A `delivery_deadline` was stated, which a broker cannot honour.
-    DeliveryDeadline,
     /// The stated `status_to` is not a channel the publisher may name for its
     /// delivery statuses. `address` is the address as stated.
     StatusTo {
@@ -130,12 +128,7 @@ pub fn mqtt_transport(
     response_topic: Option<&str>,
     good_from: DateTime<Utc>,
 ) -> MqttPublishTransport {
-    let expires = match options.lifetime {
-        MqttLifetime::Seconds(s) => {
-            MqttExpiry::At(good_from + chrono::Duration::seconds(i64::from(s.get())))
-        }
-        MqttLifetime::Forever => MqttExpiry::Never,
-    };
+    let expires = expiry_from(options.lifetime, good_from);
     MqttPublishTransport {
         client_slug: client.to_owned(),
         topic: topic.to_owned(),
@@ -148,15 +141,30 @@ pub fn mqtt_transport(
     }
 }
 
+/// The end of a lifetime counted from `good_from`, when the message may
+/// first be sent.
+pub(crate) fn expiry_from(lifetime: MqttLifetime, good_from: DateTime<Utc>) -> MqttExpiry {
+    match lifetime {
+        MqttLifetime::Seconds(s) => {
+            MqttExpiry::At(good_from + chrono::Duration::seconds(i64::from(s.get())))
+        }
+        MqttLifetime::Forever => MqttExpiry::Never,
+    }
+}
+
 /// The length of an MQTT publish's payload as it is about to be committed:
 /// the body's, or its one attachment's beside an empty body. `None` for any
 /// other shape.
 pub fn mqtt_payload_len(body: &MessageBody, attachments: &Attachments) -> Option<u64> {
-    if attachments.is_empty() {
-        return Some(body.as_bytes().len() as u64);
-    }
-    match attachments.iter().next() {
-        Some((_, blob)) if attachments.len() == 1 && body.as_bytes().is_empty() => Some(blob.size),
+    let sizes: Vec<u64> = attachments.iter().map(|(_, blob)| blob.size).collect();
+    payload_len_of_sizes(body, &sizes)
+}
+
+/// [`mqtt_payload_len`] over the sizes of the blobs the message names.
+pub(crate) fn payload_len_of_sizes(body: &MessageBody, attachment_sizes: &[u64]) -> Option<u64> {
+    match attachment_sizes {
+        [] => Some(body.as_bytes().len() as u64),
+        [size] if body.as_bytes().is_empty() => Some(*size),
         _ => None,
     }
 }
@@ -223,8 +231,7 @@ impl Messenger {
     /// 9. the payload's length is within the client's outbound cap.
     ///
     /// A release time needs no admission: whether to park is the commit's
-    /// decision, as for every scheme. A `delivery_deadline` is the ladder's
-    /// to refuse, after this admission, since the options here carry none.
+    /// decision, as for every scheme.
     ///
     /// A commit needs a third thing besides the client and its channel: the
     /// egress reader's position on the channel. That is not checked here but

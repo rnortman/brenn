@@ -1,7 +1,9 @@
 //! Bytes across the tool socket. `save` streams one part of a message the
 //! conversation was shown — an attachment, or the body — after its header
-//! line. `send_files` takes the bytes of the files a `BrennSend` attaches
-//! after its go-ahead line, makes a blob of each, and publishes the send.
+//! line. `send_files` takes the bytes of the files a send carries after its
+//! go-ahead line, makes a blob of each, and publishes the send: a send to a
+//! channel, admitted as `BrennSend`, attaches them; a send to an MQTT topic,
+//! admitted as `MqttSend`, publishes its one file as the payload.
 //!
 //! The server opens no path a conversation names: `brenn-tool`, in the
 //! conversation's own environment, reads and writes the files. A save is
@@ -17,10 +19,8 @@ use std::time::{Duration, Instant};
 
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
 use brenn_envelope::{BodyError, MAX_ATTACHMENTS_PER_MESSAGE, MessageBody, check_content_type};
-use brenn_lib::mcp_tool_names::MCP_BRENN_PREFIX;
 use brenn_messaging::{AdmittedPart, AttachmentName, Messenger, NamedPart};
 use brenn_messaging_store::blob::{BlobError, BlobHold, BlobWriter};
-use brenn_render::tools::messaging::MCP_MESSAGE_SEND_TOOL;
 use brenn_tool_proto::{
     FileDecl, Response, SaveHeader, SavePart, TRANSFER_PIECE_BYTES, WireError, go_ahead_line,
 };
@@ -30,17 +30,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use super::brenn_tools::{CallOrigin, admit_tool_call};
 use super::tool_socket::response_line;
 use super::{ActiveBridge, ToolOutcome};
+use crate::intercept_helpers::outcome_rejection;
 use crate::messaging_intercept::{
-    MESSAGING_TOOL, SendArgs, attachment_name, held_attachments, message_uuid, missing_messenger,
-    parse_send, publish_send, refusal, resolve_forwarded,
+    attachment_name, held_attachments, message_uuid, missing_messenger, refusal,
 };
-
-/// The tool a `send_files` publishes through, as the catalog names it.
-fn send_tool() -> &'static str {
-    MCP_MESSAGE_SEND_TOOL
-        .strip_prefix(MCP_BRENN_PREFIX)
-        .expect("the BrennSend MCP name carries the brenn prefix")
-}
+use crate::send::args::{Door, Tool};
+use crate::send::{self, Outgoing};
 
 /// How long the byte phase of a transfer may take, from its header line to
 /// its last byte: the CLI's default `--timeout`.
@@ -265,18 +260,18 @@ struct Incoming {
     writer: BlobWriter,
 }
 
-/// A `send_files` admitted up to its go-ahead: the publish's arguments, the
+/// A `send_files` admitted up to its go-ahead: the prepared send, the
 /// forwarded attachments' holds, and a reserved writer per file.
 struct Prepared<'a> {
     messenger: &'a Arc<Messenger>,
-    args: SendArgs<'a>,
+    outgoing: Outgoing<'a>,
     forwarded: Vec<(AttachmentName, BlobHold)>,
     files: Vec<Incoming>,
 }
 
 /// Serve one `send_files`: every refusal the server can make before a byte
 /// crosses, as one error line; then the go-ahead, the files' bytes, and the
-/// `BrennSend` answer. The bridge is held until the publish, as a `call`
+/// answer of the tool the send is admitted as. The bridge is held until the publish, as a `call`
 /// holds it while it runs.
 pub(super) async fn serve_send_files(
     bridge: Arc<ActiveBridge>,
@@ -305,7 +300,7 @@ pub(super) async fn serve_send_files(
     let mut received = 0u64;
     let Prepared {
         messenger,
-        args,
+        outgoing,
         forwarded,
         files,
     } = prepared;
@@ -328,7 +323,7 @@ pub(super) async fn serve_send_files(
     };
     let response = match held_attachments(forwarded.into_iter().chain(sealed).collect()) {
         Err(refused) => tool_error(refused),
-        Ok(attachments) => match publish_send(&bridge, messenger, args, attachments).await {
+        Ok(attachments) => match send::publish(&bridge, messenger, outgoing, attachments).await {
             ToolOutcome::Ok(result) => Response::Ok(result),
             refused @ ToolOutcome::Err(_) => tool_error(refused),
         },
@@ -362,27 +357,44 @@ fn tool_error(outcome: ToolOutcome) -> Response {
     })
 }
 
-/// Every check of a `send_files` before its go-ahead: admission as a
-/// `BrennSend` call, its arguments and forwarded attachments, the file
-/// declarations, and a reserved blob per file.
+/// Every check of a `send_files` before its go-ahead: admission as the tool
+/// the scheme of `to` picks (`MqttSend` for `mqtt:`, `BrennSend` otherwise),
+/// its arguments and forwarded attachments, the file declarations, the
+/// path's admission of the send with the declared sizes, and a reserved blob
+/// per file.
 async fn prepare_send<'a>(
     bridge: &'a ActiveBridge,
     input: &'a serde_json::Value,
     files: &[FileDecl],
 ) -> Result<Prepared<'a>, Response> {
-    admit_tool_call(bridge, CallOrigin::Socket, send_tool(), input)
-        .map_err(|e| Response::Err(e.to_wire(send_tool())))?;
-    let (messenger, args) = parse_send(bridge, MCP_MESSAGE_SEND_TOOL, input).map_err(tool_error)?;
-    let forwarded = resolve_forwarded(
-        bridge,
-        messenger,
-        MESSAGING_TOOL,
-        MCP_MESSAGE_SEND_TOOL,
-        input,
-    )
-    .await
-    .map_err(tool_error)?;
-    let declared = check_declarations(&forwarded, files).map_err(tool_error)?;
+    let tool = Door::SendFiles.tool(input.get("to").and_then(|v| v.as_str()));
+    admit_tool_call(bridge, CallOrigin::Socket, tool.short_name(), input)
+        .map_err(|e| Response::Err(e.to_wire(tool.short_name())))?;
+    let (messenger, args) = send::parse(bridge, Door::SendFiles, input).map_err(tool_error)?;
+    let (mut outgoing, forwarded) = send::prepare(bridge, messenger, input, args)
+        .await
+        .map_err(tool_error)?;
+    let declared = check_declarations(tool, &forwarded, files).map_err(tool_error)?;
+    if outgoing.is_mqtt() {
+        let [(_, file)] = declared.as_slice() else {
+            return Err(tool_error(outcome_rejection(
+                tool.rejection_context(),
+                tool.tool_name(),
+                &format!(
+                    "a send to an MQTT topic publishes exactly one file, as the payload; {} \
+                     are declared",
+                    declared.len()
+                ),
+            )));
+        };
+        outgoing.declare_file(&file.content_type);
+    }
+    let sizes: Vec<u64> = forwarded
+        .iter()
+        .map(|(_, hold)| hold.reference().size)
+        .chain(declared.iter().map(|(_, decl)| decl.size))
+        .collect();
+    send::check(bridge, messenger, &outgoing, &sizes).map_err(tool_error)?;
     let Some(blobs) = messenger.blob_store() else {
         return Err(tool_error(refusal(
             "blobs_unavailable",
@@ -448,7 +460,7 @@ async fn prepare_send<'a>(
     }
     Ok(Prepared {
         messenger,
-        args,
+        outgoing,
         forwarded,
         files: incoming,
     })
@@ -458,14 +470,17 @@ async fn prepare_send<'a>(
 /// none declared, more attachments than a message carries, a malformed name
 /// or content type, or a name given twice.
 fn check_declarations<'f>(
+    tool: Tool,
     forwarded: &[(AttachmentName, BlobHold)],
     files: &'f [FileDecl],
 ) -> Result<Vec<(AttachmentName, &'f FileDecl)>, ToolOutcome> {
     if files.is_empty() {
         return Err(refusal(
             "no_files",
-            "send_files declares no file; a send without files is `brenn-tool call BrennSend`"
-                .into(),
+            format!(
+                "send_files declares no file; a send without files is `brenn-tool call {}`",
+                tool.short_name()
+            ),
         ));
     }
     let count = forwarded.len() + files.len();

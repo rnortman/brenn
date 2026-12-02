@@ -1126,9 +1126,6 @@ pub struct MessageLookup {
     /// past recall: every subscriber reads it from its own position, and no
     /// server-side record of who has read it exists to revoke.
     pub parked: bool,
-    /// The row's stored transport is an outbound MQTT publish: a message on a
-    /// client's egress channel, which the reader hands to the broker.
-    pub mqtt_publish: bool,
 }
 
 /// Look up a message by UUID for authorship / status checks.
@@ -1136,17 +1133,15 @@ pub struct MessageLookup {
 pub fn lookup_message_for_authorship(conn: &Connection, uuid: Uuid) -> Option<MessageLookup> {
     let uuid_bytes = uuid.as_bytes().to_vec();
     conn.query_row(
-        "SELECT id, sender, deliver_after IS NOT NULL, transport
+        "SELECT id, sender, deliver_after IS NOT NULL
          FROM messaging_messages
          WHERE uuid = ?1",
         rusqlite::params![uuid_bytes],
         |row| {
-            let transport = super::read_transport(row, 3, uuid)?;
             Ok(MessageLookup {
                 message_id: row.get(0)?,
                 sender: row.get(1)?,
                 parked: row.get(2)?,
-                mqtt_publish: matches!(transport, Some(TransportMeta::MqttPublish(_))),
             })
         },
     )
@@ -1186,34 +1181,35 @@ pub struct EditFieldsApplied<'a> {
     pub deliver_after: Option<Option<DateTime<Utc>>>,
     pub delivery_deadline: Option<Option<DateTime<Utc>>>,
     pub urgency: Option<Urgency>,
+    /// Replaces the stored transport whole: an outbound MQTT publish's, with
+    /// what the edit changed in it.
+    pub transport: Option<&'a TransportMeta>,
 }
 
-/// Atomically update a parked message's row.
+/// Update a parked message's row, in one transaction. Answers `false`, and
+/// writes nothing, when no parked row with `message_id` exists: the row is
+/// gone, or has been released into retention.
 ///
-/// Opens its own transaction. The FTS trigger fires automatically when `body`
-/// changes.
+/// The FTS trigger fires automatically when `body` changes.
 ///
-/// `caller_sender` is pre-validated by the caller (`edit.rs`) before reaching
-/// this function. This function re-reads the sender inside its own transaction
-/// and asserts the invariant, so the check and the UPDATE share one lock scope;
-/// a mismatch or a missing row is a programmer bug and panics.
+/// `caller_sender` is pre-validated by the caller (`edit.rs`). The row's
+/// sender is re-read inside the transaction, so the check and the UPDATE
+/// share one lock scope; a row that names another sender is a programmer bug
+/// and panics.
+///
+/// # Panics
+///
+/// On a sender mismatch, and on an edit that sets no column.
 pub fn update_parked_message(
     conn: &Connection,
     message_id: i64,
     caller_sender: &str,
     fields: &EditFieldsApplied,
-) {
+) -> bool {
     let tx = conn
         .unchecked_transaction()
         .expect("messaging: begin edit tx");
 
-    // Invariant: the caller has already validated that caller_sender owns this
-    // message. Assert once at the top; a mismatch or missing row is a programmer
-    // bug — panic rather than silently no-op.
-    // Defence-in-depth: re-read sender inside the edit transaction so the assert
-    // fires under the same lock scope as the UPDATE. The caller's prior
-    // lookup_message_for_authorship runs outside this transaction, so a
-    // concurrent mutation (however unlikely) would be caught here.
     let stored: Option<String> = tx
         .query_row(
             "SELECT sender FROM messaging_messages WHERE id = ?1",
@@ -1223,7 +1219,7 @@ pub fn update_parked_message(
         .optional()
         .expect("messaging: sender fetch failed");
     match stored {
-        None => panic!("messaging: edit row missing — message_id={message_id}"),
+        None => return false,
         Some(ref stored) if stored != caller_sender => panic!(
             "messaging: edit sender mismatch — caller_sender={caller_sender:?} \
              stored={stored:?} message_id={message_id}"
@@ -1258,28 +1254,36 @@ pub fn update_parked_message(
         set_clauses.push("urgency = ?");
         params.push(Box::new(urgency.as_str().to_string()));
     }
-
-    if !set_clauses.is_empty() {
-        // Bind message_id after SET params.
-        params.push(Box::new(message_id));
-        let sql = format!(
-            "UPDATE messaging_messages SET {} WHERE id = ?",
-            set_clauses.join(", ")
-        );
-        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| &**p as _).collect();
-        let updated = tx
-            .execute(&sql, rusqlite::params_from_iter(param_refs))
-            .expect("messaging: update message row");
-        // Belt-and-suspenders: the top-of-function assert confirmed the row exists.
-        // Zero rows updated would mean the row vanished mid-transaction — an
-        // impossible event (single-writer Tokio mutex) and thus an invariant violation.
-        assert_eq!(
-            updated, 1,
-            "messaging: edit message row vanished mid-transaction — message_id={message_id}"
-        );
+    if let Some(transport) = fields.transport {
+        set_clauses.push("transport = ?");
+        params.push(Box::new(super::transport_column(transport)));
     }
+    assert!(
+        !set_clauses.is_empty(),
+        "messaging: an edit of message_id={message_id} sets no column"
+    );
+
+    // Scoped to a row still parked: one a release pass has moved into
+    // retention may already be read, or handed to a broker, as it was.
+    params.push(Box::new(message_id));
+    let sql = format!(
+        "UPDATE messaging_messages SET {} WHERE id = ? AND deliver_after IS NOT NULL",
+        set_clauses.join(", ")
+    );
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| &**p as _).collect();
+    let updated = tx
+        .execute(&sql, rusqlite::params_from_iter(param_refs))
+        .expect("messaging: update message row");
+    if updated == 0 {
+        return false;
+    }
+    assert_eq!(
+        updated, 1,
+        "messaging: an edit by row id updated {updated} rows — message_id={message_id}"
+    );
 
     tx.commit().expect("messaging: commit edit tx");
+    true
 }
 
 /// Deserialize a `MessageEnvelope` from a row with columns:

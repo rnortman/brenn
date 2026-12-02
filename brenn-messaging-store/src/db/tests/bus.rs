@@ -199,10 +199,6 @@ fn lookup_message_for_authorship_reports_whether_the_message_is_still_parked() {
     assert_eq!(parked.message_id, parked_id);
     assert_eq!(parked.sender, "alice");
     assert!(parked.parked, "a scheduled message is still the sender's");
-    assert!(
-        !parked.mqtt_publish,
-        "a row with no transport is no MQTT publish"
-    );
 
     let live = lookup_message_for_authorship(&conn, live_uuid).unwrap();
     assert_eq!(live.message_id, live_id);
@@ -299,8 +295,9 @@ fn update_parked_message_propagates_body_to_fts() {
         deliver_after: None,
         delivery_deadline: None,
         urgency: None,
+        transport: None,
     };
-    update_parked_message(&conn, msg_id, "sender", &fields);
+    assert!(update_parked_message(&conn, msg_id, "sender", &fields));
 
     // Old word should no longer match.
     let old_count: i64 = conn
@@ -353,8 +350,9 @@ fn update_parked_message_reschedule_only_does_not_touch_fts() {
         deliver_after: Some(Some(new_future)),
         delivery_deadline: None,
         urgency: None,
+        transport: None,
     };
-    update_parked_message(&conn, msg_id, "sender", &fields);
+    assert!(update_parked_message(&conn, msg_id, "sender", &fields));
 
     // FTS for original body keyword must still match.
     let count: i64 = conn
@@ -704,6 +702,7 @@ fn update_parked_message_panics_on_sender_mismatch() {
         deliver_after: None,
         delivery_deadline: None,
         urgency: None,
+        transport: None,
     };
     // "mallory" is not the sender — must panic. The sender check fires at the
     // top of the function before COUNT or set_clauses, so this covers push-only
@@ -712,9 +711,10 @@ fn update_parked_message_panics_on_sender_mismatch() {
     update_parked_message(&conn, msg_id, "mallory", &fields);
 }
 
+/// A row no longer there — withdrawn after the caller's lookup — is not
+/// edited, and the edit answers so.
 #[test]
-#[should_panic(expected = "edit row missing")]
-fn update_parked_message_panics_on_missing_row() {
+fn update_parked_message_answers_false_on_a_missing_row() {
     let db = init_db_memory();
     let conn = db.blocking_lock();
     let fields = EditFieldsApplied {
@@ -723,9 +723,49 @@ fn update_parked_message_panics_on_missing_row() {
         deliver_after: None,
         delivery_deadline: None,
         urgency: None,
+        transport: None,
     };
-    // message_id 99999 does not exist — must panic.
-    update_parked_message(&conn, 99999, "alice", &fields);
+    assert!(!update_parked_message(&conn, 99999, "alice", &fields));
+}
+
+/// A row a release pass has moved into retention since the caller's lookup
+/// is not rewritten: the edit answers `false` and the row keeps its body.
+#[test]
+fn update_parked_message_leaves_a_released_row_alone() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    ensure_user_and_conv(&conn, 1);
+    let (_, channel_uuid) = make_directory();
+    upsert_channels(
+        &conn,
+        &[ChannelEntry {
+            uuid: channel_uuid,
+            address: canonical_address("test"),
+            description: None,
+            resolved_channel: default_resolved_channel(),
+            subscribers: vec![],
+            transport_type: ChannelScheme::Brenn,
+            mount: None,
+        }],
+    );
+    let (msg_id, _) = insert_msg(&conn, channel_uuid, "alice", "as released", None);
+    let fields = EditFieldsApplied {
+        body: Some(&"rewritten".into()),
+        reply_to_uuid: None,
+        deliver_after: None,
+        delivery_deadline: None,
+        urgency: None,
+        transport: None,
+    };
+    assert!(!update_parked_message(&conn, msg_id, "alice", &fields));
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM messaging_messages WHERE id = ?1",
+            rusqlite::params![msg_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(body, "as released");
 }
 
 // -----------------------------------------------------------------------

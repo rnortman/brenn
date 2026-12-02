@@ -1,7 +1,7 @@
 //! `send_files` over a real tool socket: files attached byte-identical beside
-//! forwarded attachments, every refusal before the go-ahead, and a send that
-//! leaves no blob when its publish is refused, its connection drops or its
-//! deadline passes.
+//! forwarded attachments, a file published as an MQTT payload, every refusal
+//! before the go-ahead, and a send that leaves no blob when its publish is
+//! refused, its connection drops or its deadline passes.
 
 use std::path::Path;
 use std::time::Duration;
@@ -20,8 +20,12 @@ use super::tests::{LARGE, Socket, large_bytes, serve};
 use crate::active_bridge::test_fixtures::swap_single_app;
 use crate::active_bridge::tool_socket::MAX_IN_FLIGHT;
 use crate::messaging_intercept::blob_fixture::{
-    DST, Fixture, HIDDEN, SRC, fixture, fixture_with_limits,
+    DST, Fixture, HIDDEN, MQTT_CLIENT, SRC, UNSERVED_MQTT_CLIENT, fixture, fixture_with_limits,
+    fixture_with_mqtt_only,
 };
+use brenn_lib::messaging::config::Depth;
+use brenn_lib::messaging::{egress_channel_uuid, mqtt_egress_address};
+use brenn_render::tools::messaging::MCP_MESSAGE_PENDING_LIST_TOOL;
 
 /// A fixture whose agent is offered `BrennSend`, which a `send_files` is
 /// admitted as, served on a socket with `deadline`.
@@ -236,24 +240,53 @@ async fn a_send_carries_forwarded_and_file_attachments_together() {
     );
 }
 
-/// The ACL refuses the publish after the bytes crossed: the answer is the
-/// send's own refusal and the blob is gone.
+/// The publish after the bytes crossed is refused (the send budget ran out
+/// meanwhile): the answer is the send's own refusal and the blob is gone.
 #[tokio::test]
-async fn a_refused_publish_leaves_no_blob() {
+async fn a_publish_refused_after_the_upload_leaves_no_blob() {
     let (f, s) = sending(LARGE, TRANSFER_DEADLINE).await;
     let before = usage(&f);
-    let response = send_files(
+    let bytes = b"never published";
+    let (reply, mut reader) = open(
         &s.path(),
-        to(HIDDEN),
-        &[("scan.pdf", "application/pdf", b"never published")],
+        to(DST),
+        vec![decl("scan.pdf", "application/pdf", bytes.len())],
     )
     .await;
+    assert_eq!(reply, SendFilesReply::GoAhead);
+    {
+        let conn = f.m.db().lock().await;
+        brenn_messaging_store::db::reset_send_budget(&conn, f.bridge.conversation_id, 0);
+    }
+    reader.get_mut().write_all(bytes).await.unwrap();
+    let response = Response::parse(&read_line(&mut reader).await).unwrap();
     let Response::Err(WireError::ToolError { output }) = response else {
         panic!("expected the publish's refusal, got {response:?}");
     };
     assert_eq!(output["ok"], json!(false), "{output}");
     assert!(output.get("reason").is_none(), "{output}");
     usage_returns_to(&f, before).await;
+    assert!(f.retained(DST).await.is_empty(), "nothing was published");
+}
+
+/// A channel the app may not publish to is refused before the go-ahead, with
+/// the answer the publish gives, and no blob is reserved.
+#[tokio::test]
+async fn a_channel_send_outside_the_acl_is_refused_before_the_go_ahead() {
+    let (f, s) = sending(LARGE, TRANSFER_DEADLINE).await;
+    let before = usage(&f);
+    let answer = f.send(json!({ "to": HIDDEN, "body": "no files" })).await;
+    let refused = refused_early(
+        &s.path(),
+        to(HIDDEN),
+        vec![decl("scan.pdf", "application/pdf", 3)],
+    )
+    .await;
+    let WireError::ToolError { output } = refused else {
+        panic!("expected the publish's refusal, got {refused:?}");
+    };
+    assert_eq!(output, answer, "the same answer as the publish's");
+    assert_eq!(usage(&f), before);
 }
 
 /// A client that goes away mid-upload leaves no blob, and its short upload
@@ -450,7 +483,7 @@ async fn a_send_over_the_budget_is_refused_before_the_go_ahead() {
 }
 
 /// Admission as `BrennSend` answers as `call BrennSend` does: an input that
-/// fails the schema is `invalid_args`, an argument `parse_send` rejects is a
+/// fails the schema is `invalid_args`, an argument `send::args` rejects is a
 /// reason-less tool error, and an agent without the tool hears
 /// `unknown_tool`.
 #[tokio::test]
@@ -479,6 +512,252 @@ async fn admission_answers_as_a_brenn_send_call() {
     let s = serve(&plain, TRANSFER_DEADLINE);
     assert!(matches!(
         refused_early(&s.path(), to(DST), files()).await,
+        WireError::UnknownTool { .. }
+    ));
+}
+
+// ── To an MQTT topic ────────────────────────────────────────────────────
+
+const TOPIC: &str = "mqtt:home:cam/snapshot";
+
+/// A fixture whose agent holds, of the publish grants, only `MqttPublish`,
+/// and so is offered `MqttSend` and not `BrennSend`, whose client `home`
+/// publishes at most `bound` bytes, served on a socket.
+async fn mqtt_sending(bound: u32) -> (Fixture, Socket) {
+    let f = fixture_with_mqtt_only(bound, LARGE).await;
+    swap_single_app(&f.bridge.apps, "testapp", |app| {
+        app.policy_mut().grants.insert(AppCapability::MqttPublish);
+    });
+    let s = serve(&f, TRANSFER_DEADLINE);
+    (f, s)
+}
+
+/// `MqttSend` arguments to `address` with a lifetime of 60 s and `fields`.
+fn topic(address: &str, fields: serde_json::Value) -> serde_json::Value {
+    let mut input = json!({ "to": address, "lifetime_s": 60 });
+    for (key, value) in fields.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    input
+}
+
+/// The rows committed to `home`'s egress channel, oldest first.
+async fn egress(f: &Fixture) -> Vec<brenn_envelope::MessageEnvelope> {
+    let conn = f.m.db().lock().await;
+    brenn_messaging_store::db::load_channel_retained_tail(
+        &conn,
+        egress_channel_uuid(&mqtt_egress_address(MQTT_CLIENT)),
+        Depth::Unbounded,
+    )
+    .into_iter()
+    .map(|(_, envelope)| envelope)
+    .collect()
+}
+
+/// A file sent to a topic is committed on the client's egress channel as the
+/// one attachment beside an empty body, typed as declared, with the stated
+/// options, by an app that holds only the MQTT publish grant; the answer is
+/// `MqttSend`'s, and the conversation has read what it sent.
+#[tokio::test]
+async fn a_file_sent_to_a_topic_is_its_payload() {
+    let (f, s) = mqtt_sending(1024).await;
+    let bytes = b"\x89PNG snapshot";
+    let before = chrono::Utc::now();
+    let response = send_files(
+        &s.path(),
+        topic(TOPIC, json!({ "qos": 0, "retain": true })),
+        &[("snap.png", "image/png", bytes)],
+    )
+    .await;
+    let after = chrono::Utc::now();
+    let Response::Ok(result) = &response else {
+        panic!("send refused: {response:?}");
+    };
+    assert!(result.get("client_connected").is_some(), "{result}");
+    let id = message_id(&response);
+    let rows = egress(&f).await;
+    let [row] = rows.as_slice() else {
+        panic!("one committed row, got {}", rows.len());
+    };
+    assert_eq!(row.message_id, id);
+    assert!(row.body.as_bytes().is_empty());
+    let name = AttachmentName::new("snap.png").unwrap();
+    let reference = row.attachments.get(&name).expect("the file is attached");
+    assert_eq!(row.attachments.len(), 1);
+    assert_eq!(reference.content_type, "image/png");
+    let hold =
+        f.m.retain_blob(&reference.id)
+            .await
+            .expect("the blob is held");
+    assert_eq!(hold.read(0, bytes.len()).unwrap(), bytes);
+    let Some(brenn_envelope::TransportMeta::MqttPublish(t)) = row.transport.as_ref() else {
+        panic!("expected MqttPublish metadata, got {:?}", row.transport);
+    };
+    assert_eq!(t.content_type.as_deref(), Some("image/png"));
+    assert_eq!((t.qos, t.retain), (0, true));
+    let brenn_envelope::MqttExpiry::At(expires) = t.expires else {
+        panic!("a 60 s lifetime expires, got {:?}", t.expires);
+    };
+    let lifetime = chrono::Duration::seconds(60);
+    assert!(
+        before + lifetime <= expires && expires <= after + lifetime,
+        "expires {expires}, 60 s from a commit between {before} and {after}"
+    );
+    assert!(f.has_read(id), "the send is recorded for the conversation");
+}
+
+/// Every argument and declaration refusal of a send to a topic comes before
+/// the go-ahead, reserves no blob and publishes nothing.
+#[tokio::test]
+async fn each_argument_refusal_of_a_file_to_a_topic_comes_before_the_go_ahead() {
+    let (f, s) = mqtt_sending(1024).await;
+    let path = s.path();
+    let before = usage(&f);
+    let png = |name: &str| decl(name, "image/png", 3);
+    let rejected = |error: WireError| match error {
+        WireError::ToolError { output } => {
+            assert_eq!(output["ok"], json!(false), "{output}");
+            assert!(output.get("reason").is_none(), "{output}");
+            output["error"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected an argument rejection, got {other:?}"),
+    };
+
+    let text = rejected(
+        refused_early(
+            &path,
+            topic(TOPIC, json!({})),
+            vec![png("a.png"), png("b.png")],
+        )
+        .await,
+    );
+    assert_eq!(
+        text,
+        "a send to an MQTT topic publishes exactly one file, as the payload; 2 are declared"
+    );
+    let text = rejected(
+        refused_early(
+            &path,
+            topic(TOPIC, json!({ "body": "x" })),
+            vec![png("a.png")],
+        )
+        .await,
+    );
+    assert_eq!(
+        text,
+        "`body` is given with a file: a file sent to an MQTT topic is the whole payload; drop \
+         `body`"
+    );
+    let text = rejected(
+        refused_early(
+            &path,
+            topic(TOPIC, json!({ "content_type": "image/png" })),
+            vec![png("a.png")],
+        )
+        .await,
+    );
+    assert_eq!(
+        text,
+        "`content_type` is given with a file: a file publishes the content type it is declared \
+         with (`--file-type`); drop `content_type`"
+    );
+    let text = refused_with(&path, topic(TOPIC, json!({})), vec![], "no_files").await;
+    assert!(text.ends_with("`brenn-tool call MqttSend`"), "{text}");
+    assert!(matches!(
+        refused_early(&path, json!({ "to": TOPIC }), vec![png("a.png")]).await,
+        WireError::InvalidArgs { .. }
+    ));
+    assert_eq!(usage(&f), before, "no refused send reserved a blob");
+    assert!(egress(&f).await.is_empty(), "nothing was published");
+}
+
+/// What the path would refuse — a file over the client's cap, a topic outside
+/// the ACL, a client no session serves — is refused before the go-ahead with
+/// the publish's answer, and reserves no blob.
+#[tokio::test]
+async fn a_send_the_path_refuses_is_refused_before_the_go_ahead() {
+    let (f, s) = mqtt_sending(100).await;
+    let path = s.path();
+    let before = usage(&f);
+
+    let text = refused_with(
+        &path,
+        topic(TOPIC, json!({})),
+        vec![decl("big.bin", "application/octet-stream", 101)],
+        "payload_too_large",
+    )
+    .await;
+    assert!(text.contains("101 bytes"), "{text}");
+    for to in ["mqtt:away:cam/snapshot", "mqtt:gone:cam/snapshot"] {
+        let refused = refused_early(
+            &path,
+            topic(to, json!({})),
+            vec![decl("a.bin", "application/octet-stream", 3)],
+        )
+        .await;
+        let WireError::ToolError { output } = refused else {
+            panic!("{to}: expected the publish's refusal, got {refused:?}");
+        };
+        assert_eq!(output["ok"], json!(false), "{to}: {output}");
+        let error = output["error"].as_str().unwrap();
+        let expected = if to.contains(UNSERVED_MQTT_CLIENT) {
+            "MQTT client `gone` is not configured on this server"
+        } else {
+            "MQTT publish to `mqtt:away:cam/snapshot` is not allowed for this app"
+        };
+        assert!(error.contains(expected), "{to}: {error}");
+    }
+    assert_eq!(usage(&f), before, "no refused send reserved a blob");
+    assert!(egress(&f).await.is_empty(), "nothing was published");
+}
+
+/// A file sent to a topic with a future `deliver_after` parks, and
+/// BrennPendingList lists it with its topic and an expiry counted from the
+/// release.
+#[tokio::test]
+async fn a_deferred_file_to_a_topic_parks_and_is_listed() {
+    let (f, s) = mqtt_sending(1024).await;
+    let release = chrono::Utc::now() + chrono::Duration::hours(1);
+    let response = send_files(
+        &s.path(),
+        topic(TOPIC, json!({ "deliver_after": release.to_rfc3339() })),
+        &[("snap.png", "image/png", b"later")],
+    )
+    .await;
+    let id = message_id(&response);
+    assert!(egress(&f).await.is_empty(), "nothing is released yet");
+    let listed = f.call(MCP_MESSAGE_PENDING_LIST_TOOL, json!({})).await;
+    let messages = listed["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1, "{listed}");
+    assert_eq!(messages[0]["message_id"], json!(id.to_string()), "{listed}");
+    let t = &messages[0]["transport"]["mqtt_publish"];
+    assert_eq!(t["topic"], json!("cam/snapshot"), "{listed}");
+    let expires = t["expires"]["at"].as_str().expect("an expiry instant");
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(expires).unwrap(),
+        release + chrono::Duration::seconds(60),
+        "the 60 s lifetime counts from the release: {listed}"
+    );
+}
+
+/// The tool a send is admitted as follows its `to`: a conversation offered
+/// only `MqttSend` cannot send files to a channel, and one offered only
+/// `BrennSend` cannot send one to a topic.
+#[tokio::test]
+async fn a_send_needs_the_tool_its_destination_takes() {
+    let (_f, s) = mqtt_sending(1024).await;
+    assert!(matches!(
+        refused_early(&s.path(), to(DST), vec![decl("a.txt", "text/plain", 1)]).await,
+        WireError::UnknownTool { .. }
+    ));
+    let (_f, s) = sending(LARGE, TRANSFER_DEADLINE).await;
+    assert!(matches!(
+        refused_early(
+            &s.path(),
+            topic(TOPIC, json!({})),
+            vec![decl("a.txt", "text/plain", 1)]
+        )
+        .await,
         WireError::UnknownTool { .. }
     ));
 }

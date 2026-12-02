@@ -20,10 +20,12 @@
 //! `save` and `send` are commands, not tools: they move bytes no tool call
 //! can. `save` writes the bytes of an attachment or a message body to a file,
 //! streamed after the server's response line, and never puts them on stdout;
-//! the target is replaced only once every byte has arrived. `send` is
-//! `BrennSend` with files attached: it declares each file's size, waits for
-//! the server's go-ahead, and streams the files' bytes; a file that changes
-//! size while it is sent ends the connection, and nothing is published.
+//! the target is replaced only once every byte has arrived. `send` publishes
+//! with files: to a channel as `BrennSend` with the files attached, to an
+//! `mqtt:` topic as `MqttSend` with its one file as the payload. It declares
+//! each file's size, waits for the server's go-ahead, and streams the files'
+//! bytes; a file that changes size while it is sent ends the connection, and
+//! nothing is published.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -89,9 +91,13 @@ enum Command {
     /// attachment by its name in that message. Prints {"path","size",
     /// "content_type"}.
     Save(SaveArgs),
-    /// Publish a message, as `call BrennSend`, with files of this environment
-    /// attached. Every `--file NAME=PATH` needs a `--file-type NAME=TYPE`;
-    /// nothing is guessed from the file. Prints the `BrennSend` answer.
+    /// Publish a message with files of this environment. To a channel, as
+    /// `call BrennSend`, with the files attached; to an `mqtt:` topic, as
+    /// `call MqttSend` without `body`, `body_base64`, `attachment` or
+    /// `content_type`, with exactly one file as the payload and its type as
+    /// the MQTT Content Type. Every `--file NAME=PATH` needs a
+    /// `--file-type NAME=TYPE`; nothing is guessed from the file. Prints the
+    /// answer of the tool it publishes as.
     Send(SendArgs),
 }
 
@@ -520,8 +526,8 @@ struct OutgoingFile {
     decl: FileDecl,
 }
 
-/// `send`: the `BrennSend` input and the files, declared, then the files'
-/// bytes after the server's go-ahead, then the `BrennSend` answer.
+/// `send`: the send's input and the files, declared, then the files' bytes
+/// after the server's go-ahead, then the answer of the tool it publishes as.
 fn send_files(args: &SendArgs, stdin: impl FnOnce() -> std::io::Result<String>) -> Outcome {
     let input = match build_input(&args.input, stdin) {
         Ok(input) => input,

@@ -9,7 +9,7 @@
 
 use brenn_envelope::delivery::{self, StatusBody};
 
-use super::{PublishOrigin, PublishPrincipal, PublishRequest, PublishResult, PublishTo};
+use super::{PublishOrigin, PublishPrincipal, PublishRequest, PublishResult};
 use crate::{ChannelScheme, MessageBody, Messenger, Urgency};
 
 /// What became of a status publish.
@@ -71,8 +71,8 @@ impl Messenger {
                 PublishPrincipal::DeliveryStatus {
                     sender: concerning_sender,
                 },
-                PublishRequest::new(
-                    PublishTo::Channel(status_to),
+                PublishRequest::channel(
+                    status_to,
                     MessageBody::text(delivery::encode(status)),
                     Urgency::Normal,
                 ),

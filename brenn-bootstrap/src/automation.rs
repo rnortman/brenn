@@ -35,7 +35,6 @@ pub(crate) fn build_automation(
             db,
             m.clone(),
             apps.clone(),
-            m.directory().clone(),
             ingress_router.clone() as Arc<dyn brenn_automation::IngressRouter>,
             config.automation.clone(),
             alert_dispatcher,

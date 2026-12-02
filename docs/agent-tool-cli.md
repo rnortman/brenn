@@ -88,8 +88,8 @@ brenn-tool send [BASE] [--set K=<json>]... [--str K=<text>]...
   `send`, the whole exchange, bytes included. It does **not** cancel the call:
   see below.
 - The whole request is assembled before the connection opens, and is capped at
-  1 MiB. For `send` that cap bounds the request line (the `BrennSend` input
-  and the file declarations), not the files, which stream after it.
+  1 MiB. For `send` that cap bounds the request line (the send's input and
+  the file declarations), not the files, which stream after it.
 
 ## Output and exit codes
 
@@ -203,9 +203,9 @@ brenn-tool call MqttSend --str to=mqtt:home:cam/snapshot --set lifetime_s=300 \
 ```
 
 A call gives exactly one of `body`, `body_base64` and `attachment`, and no
-`content_type` beside an attachment. To publish a file of
-your own, `send` it to a channel first and name the attachment from that
-send's answer. `docs/message-bus.md` §2.7.2 has the whole contract.
+`content_type` beside an attachment. A file of your own is published with
+`send` (below), straight to the topic. `docs/message-bus.md` §2.7.2 has the
+whole contract.
 
 **`save`** writes an attachment's bytes, or a body's, to `--out`:
 
@@ -222,25 +222,39 @@ mid-transfer the temporary file (`.<name>.<random>.part`) may be left beside
 the target. Once the server has admitted the name the save completes from its
 own hold on the bytes, even if the message is evicted meanwhile.
 
-**`send`** is `call BrennSend` with files attached. `BASE` and the field
-options build the `BrennSend` input exactly as `call` does; forwarded
-attachments ride in its `attachments` field.
+**`send`** publishes with files, to either destination. `BASE` and the field
+options build the input exactly as `call` does, and the scheme of `to` picks
+the tool the send is made as:
+
+- To a channel, it is `call BrennSend` with files attached; forwarded
+  attachments ride in its `attachments` field.
+- To an `mqtt:` topic, it is `call MqttSend` with exactly one file, which is
+  the payload: the input gives none of `body`, `body_base64`, `attachment` and
+  `content_type`, and the file's `--file-type` is sent as the MQTT Content
+  Type. Every other `MqttSend` argument (`lifetime_s`, `qos`, `retain`,
+  `status_to`, `reply_to`, `deliver_after`) is given as for `call`.
 
 ```bash
 brenn-tool send --str to=brenn:inbox.out --str body="Scanned receipt." \
     --file receipt.pdf=/tmp/scan.pdf --file-type receipt.pdf=application/pdf
+brenn-tool send --str to=mqtt:home:cam/snapshot --set lifetime_s=300 \
+    --file snap.png=/tmp/snap.png --file-type snap.png=image/png
 ```
 
+- The conversation must be offered the tool the send is made as; otherwise
+  the answer is exit 2 `unknown_tool`, as for `call`.
 - Each `--file NAME=PATH` needs a `--file-type NAME=TYPE`; nothing is guessed
   from an extension. At least one `--file` is required; a send without files
-  is `call BrennSend`.
+  is `call BrennSend` or `call MqttSend`.
 - Each file must be a regular file. Its size is declared before any byte is
   sent; the server refuses the whole send before a byte crosses if a name,
-  type, count or size is wrong. A file that grows or shrinks while it is sent
-  ends the connection, exit 2 `file`, and nothing is published.
-- It prints the `BrennSend` answer. Every refusal `BrennSend` makes (the ACL,
-  the send budget, the rate) applies, after the files have crossed; a refused
-  send leaves no blob behind.
+  type, count or size is wrong, if an argument is, or if the publish would be
+  refused on its address, grant, ACL, MQTT client or the client's payload cap,
+  with the answer that publish would give. A file that grows or shrinks while
+  it is sent ends the connection, exit 2 `file`, and nothing is published.
+- It prints the answer of the tool it is made as. The publish after the files
+  have crossed decides again, and every refusal of that tool (the ACL, the
+  send budget, the rate) applies there; a refused send leaves no blob behind.
 
 **Bounds.** A file is at most the host's largest blob; one send's files
 together are at most that same size; a message carries at most 32
@@ -268,8 +282,9 @@ sizes and content types only. Its body can still be saved.
 
 **Without a shell tool there is no `save` or `send`.** Both run through your
 shell. A conversation of an app that lists `Bash` in `disabled_tools` can
-still forward an attachment by reference with `BrennSend`'s `attachments`, and
-can neither save one nor attach a file.
+still forward an attachment by reference with `BrennSend`'s `attachments`
+(or publish one with `MqttSend`'s `attachment`), and can neither save one nor
+send a file.
 
 ## Worked example: play a reward and wait for its receipt
 

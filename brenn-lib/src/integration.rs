@@ -302,11 +302,21 @@ pub const CANCEL_ALREADY_PUBLISHED_ERR: &str =
 pub const EDIT_ALREADY_PUBLISHED_ERR: &str =
     "this message is already published; only a scheduled message can be edited";
 
-/// What `BrennMessageEdit` returns for a scheduled `MqttSend` publish, which
-/// is cancelled and sent again rather than edited. Quoted by the description
-/// as the two constants above are.
-pub const EDIT_MQTT_PUBLISH_ERR: &str = "a scheduled MQTT publish cannot be edited: cancel it with \
-     BrennMessageCancel and send it again with MqttSend";
+/// What `BrennMessageEdit`'s description says of a scheduled `MqttSend`
+/// publish, to an app offered `MqttSend`.
+const EDIT_MQTT_PUBLISH: &str = concat!(
+    "A scheduled MqttSend publish is edited by the `message_id` MqttSend returned: `body` ",
+    "(with `content_type`, or none) replaces its payload and its MQTT Content Type, ",
+    "`deliver_after` moves its release and counts its lifetime from the new time, and ",
+    "`reply_to` sets or clears its Response Topic. `urgency` and `delivery_deadline` are not ",
+    "options of an MQTT publish and are refused. Its other options are kept as sent. A ",
+    "publish whose payload is an attachment takes no `body`: cancel it and send it again.\n\n",
+);
+
+/// The form `BrennMessageEdit`'s `reply_to` takes on a scheduled `MqttSend`
+/// publish, to an app offered `MqttSend`.
+const EDIT_MQTT_REPLY_TO: &str =
+    "; on a scheduled MqttSend publish, an mqtt:<client>:<topic> on the publish's own client";
 
 /// The lead-in of the second-cancel error, which appends the message UUID. The
 /// description quotes it as `"unknown message <uuid>"`.
@@ -344,6 +354,16 @@ const BLOB_SAVE_WITH_SHELL: &str = concat!(
     " (see `brenn-tool --help`). It does not put the bytes in your context."
 );
 
+/// How a conversation with a shell tool and `MqttSend` publishes a file of its
+/// own to an MQTT topic.
+const MQTT_FILE_WITH_SHELL: &str = concat!(
+    " To publish a file of your own to an MQTT topic, run `brenn-tool send` with one ",
+    "`--file <name>=<path> --file-type <name>=<content type>` and the MqttSend arguments ",
+    "without `body`, `body_base64`, `attachment` or `content_type`: the file's bytes are the ",
+    "payload and its `--file-type` is the MQTT Content Type (see `brenn-tool --help`). Its ",
+    "bytes do not enter your context."
+);
+
 /// The same, for a conversation with `BrennSend` but without a shell tool,
 /// which has neither command.
 const BLOB_FILES_WITHOUT_SHELL: &str = concat!(
@@ -355,16 +375,23 @@ const BLOB_FILES_WITHOUT_SHELL: &str = concat!(
 /// The sentence ending the descriptions of the tools a conversation reaches
 /// bytes through: what it can do with an attachment or a non-text body, given
 /// whether it has the shell tool the `brenn-tool` commands need and whether it
-/// is offered `BrennSend`. Empty when it has neither, since it can do nothing
-/// with them beyond seeing their metadata.
+/// is offered `BrennSend` and `MqttSend`. Empty when it has neither a shell
+/// nor `BrennSend`, since it can do nothing with them beyond seeing their
+/// metadata.
 // TODO(conversation-blob-files-without-shell)
-fn blob_files_sentence(has_shell: bool, can_send: bool) -> &'static str {
-    match (has_shell, can_send) {
+fn blob_files_sentence(has_shell: bool, can_send: bool, mqtt: bool) -> String {
+    let files = match (has_shell, can_send) {
         (true, true) => BLOB_FILES_WITH_SHELL,
         (true, false) => BLOB_SAVE_WITH_SHELL,
         (false, true) => BLOB_FILES_WITHOUT_SHELL,
         (false, false) => "",
-    }
+    };
+    let mqtt_files = if has_shell && mqtt {
+        MQTT_FILE_WITH_SHELL
+    } else {
+        ""
+    };
+    format!("{files}{mqtt_files}")
 }
 
 /// Core virtual tool definitions for an app. Send tools (`BrennSend`,
@@ -446,7 +473,7 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
     tools.extend(device_virtual_tools());
     tools.extend(usage_virtual_tools());
     tools.extend(automation_virtual_tools(mqtt));
-    tools.extend(mqtt_virtual_tools(mqtt));
+    tools.extend(mqtt_virtual_tools(mqtt, has_shell));
     tools
 }
 
@@ -475,7 +502,8 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
     // send sentences below and `BrennSend`'s own description are shown to an app
     // whose `brenn:` sends are refused.
     // TODO(correctness-brenn-scheme-send-text-shown-to-ephemeral-only-app)
-    let files = blob_files_sentence(has_shell, enabled);
+    let files = blob_files_sentence(has_shell, enabled, mqtt);
+    let files = files.as_str();
     let cancel_id_source = format!(
         "UUID of the message to cancel (from {}).",
         [
@@ -506,9 +534,8 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
         "MqttSend returned: it is never handed to the broker and no status is published ",
         "for it.\n\n",
     ));
-    let edit_mqtt = mqtt_text(&format!(
-        "A scheduled MqttSend publish is not editable: it answers \"{EDIT_MQTT_PUBLISH_ERR}\".\n\n"
-    ));
+    let edit_mqtt = mqtt_text(EDIT_MQTT_PUBLISH);
+    let edit_reply_to_mqtt = mqtt_text(EDIT_MQTT_REPLY_TO);
     let mut tools = vec![
         VirtualToolDef {
             name: "MessageChannelList".to_string(),
@@ -844,11 +871,19 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
                 "`deliver_after` (RFC3339 or null to deliver immediately), ",
                 "`delivery_deadline` (RFC3339 or null to clear), ",
                 "`urgency` (\"very-low\" | \"low\" | \"normal\" | \"high\"), ",
-                "`reply_to` (brenn: address or null to clear). ",
+                "`reply_to` (brenn: address or null to clear",
+                edit_reply_to_mqtt.as_str(),
+                "). ",
                 "`body` and its content type are replaced together: a `body` given without ",
                 "`content_type` leaves the message untyped, and `content_type` without `body` ",
                 "is an error. The message's attachments cannot be changed: it keeps what it ",
                 "was sent with.\n\n",
+                "An edit is refused when this app could not publish the edited message to its ",
+                "destination now: its publish grant or ACL no longer covers it, the new body is ",
+                "over a limit, or a new `reply_to` is one it may not name. The message is then ",
+                "left as it was and still releases as scheduled unless cancelled. A reply ",
+                "address the message already holds and the edit does not restate is not ",
+                "checked again.\n\n",
                 edit_mqtt.as_str(),
                 "Success: returns updated MessageEnvelope. ",
                 "Errors: `{ ok: false, error: \"...\" }`. ",
@@ -889,7 +924,7 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
                     },
                     "reply_to": {
                         "type": ["string", "null"],
-                        "description": "Reply-to brenn: address, or null to clear."
+                        "description": format!("Reply-to brenn: address{edit_reply_to_mqtt}, or null to clear.")
                     }
                 },
                 "required": ["message_id"]
@@ -1403,6 +1438,10 @@ fn usage_virtual_tools() -> Vec<VirtualToolDef> {
     }]
 }
 
+/// The largest `delivery_deadline_secs` a `send_message` automation action
+/// takes: 30 days.
+pub const MAX_DELIVERY_DEADLINE_SECS: u32 = 2_592_000;
+
 /// Automation virtual tool schemas. Always registered — apps that are not
 /// configured for automation get a structured error at call time. The
 /// `mqtt_publish` action kind, its fields and its mention of `MqttSend` are
@@ -1439,7 +1478,9 @@ fn automation_virtual_tools(mqtt: bool) -> Vec<VirtualToolDef> {
         "  - `body`: message body (markdown), a string.\n",
         "  - `urgency`: \"very-low\", \"low\", \"normal\" or \"high\" (default \"low\").\n",
         "  - `reply_to`: optional brenn: address.\n",
-        "  - `delivery_deadline_secs`: optional integer [1, 2592000].\n",
+    ));
+    create_description.push_str(&format!(
+        "  - `delivery_deadline_secs`: optional integer [1, {MAX_DELIVERY_DEADLINE_SECS}].\n"
     ));
     if mqtt {
         create_description.push_str(concat!(
@@ -1503,7 +1544,7 @@ fn automation_virtual_tools(mqtt: bool) -> Vec<VirtualToolDef> {
                 "status_to": { "type": "string", "description": "mqtt_publish: optional brenn:<channel> this app may publish to; each fire's delivery statuses are published there." },
                 "urgency": { "type": "string", "enum": ["very-low", "low", "normal", "high"], "default": "low", "description": "send_message: urgency intent for this message; whether subscribers wake is their own wake_min policy." },
                 "reply_to": { "type": "string", "description": "send_message: optional brenn: reply address. mqtt_publish: optional mqtt:<client>:<topic> on the same client, a topic this app may publish to, sent as the MQTT 5 Response Topic." },
-                "delivery_deadline_secs": { "type": "integer", "minimum": 1, "maximum": 2592000, "description": "send_message: optional delivery deadline." }
+                "delivery_deadline_secs": { "type": "integer", "minimum": 1, "maximum": MAX_DELIVERY_DEADLINE_SECS, "description": "send_message: optional delivery deadline." }
             },
             "required": ["kind", "to"]
         })
@@ -1517,7 +1558,7 @@ fn automation_virtual_tools(mqtt: bool) -> Vec<VirtualToolDef> {
                 "body": { "type": "string", "description": "Message body (markdown)." },
                 "urgency": { "type": "string", "enum": ["very-low", "low", "normal", "high"], "default": "low", "description": "Urgency intent for this message; whether subscribers wake is their own wake_min policy." },
                 "reply_to": { "type": "string", "description": "Optional brenn: reply address." },
-                "delivery_deadline_secs": { "type": "integer", "minimum": 1, "maximum": 2592000, "description": "Optional delivery deadline." }
+                "delivery_deadline_secs": { "type": "integer", "minimum": 1, "maximum": MAX_DELIVERY_DEADLINE_SECS, "description": "Optional delivery deadline." }
             },
             "required": ["kind", "to", "body"]
         })
@@ -1637,13 +1678,15 @@ fn automation_virtual_tools(mqtt: bool) -> Vec<VirtualToolDef> {
 /// `MqttSubscriptionList` is removed. Ad-hoc retained reads are
 /// served by `MessageSubscribe` (pull-only `push_depth=0`) + `MessageChannelGet`,
 /// the replacement for the removed `MqttGetRetained`.
-fn mqtt_virtual_tools(enabled: bool) -> Vec<VirtualToolDef> {
+fn mqtt_virtual_tools(enabled: bool, has_shell: bool) -> Vec<VirtualToolDef> {
+    let files = if has_shell { MQTT_FILE_WITH_SHELL } else { "" };
     let mut tools: Vec<VirtualToolDef> = Vec::new();
     if enabled {
         tools.push(VirtualToolDef {
             name: "MqttSend".to_string(),
             cli: CliAccess::Available,
-            description: concat!(
+            description: [
+                concat!(
                 "Publish a message to an MQTT topic. Address format: `mqtt:<client>:<topic>`. ",
                 "Example: `mqtt:homeassistant:home/sensor/temperature`.\n\n",
                 "Give the payload in exactly one of three arguments. `body` as a string ",
@@ -1664,8 +1707,11 @@ fn mqtt_virtual_tools(enabled: bool) -> Vec<VirtualToolDef> {
                 "the `message_id` and the attachment's name exactly as the message showed them. ",
                 "The source message must still be retained on its channel and must have been ",
                 "shown to this conversation since its context was last reset; otherwise read it ",
-                "again with MessageChannelGet.\n\n",
-                "A payload over the MQTT client's outbound bound (4 MiB unless the deployment ",
+                "again with MessageChannelGet."
+                ),
+                files,
+                concat!(
+                "\n\nA payload over the MQTT client's outbound bound (4 MiB unless the deployment ",
                 "sets `outbound_payload_cap_bytes`) is refused with reason `payload_too_large`. ",
                 "A refused attachment or an over-bound payload refuses the call with a `reason` ",
                 "and spends no budget.\n\n",
@@ -1680,7 +1726,8 @@ fn mqtt_virtual_tools(enabled: bool) -> Vec<VirtualToolDef> {
                 "`deliver_after` (RFC 3339) schedules the publish: the message is committed now ",
                 "and published at that time; a past or present time publishes now. Until then ",
                 "BrennPendingList lists it and BrennMessageCancel withdraws it by its ",
-                "`message_id`; it cannot be edited. Its statuses begin at release. The publish is ",
+                "`message_id`, and BrennMessageEdit changes its `body`, `deliver_after` or ",
+                "`reply_to`. Its statuses begin at release. The publish is ",
                 "released a moment after the stated time and then needs a connection, so a ",
                 "lifetime of a second or two can pass before it is sent. If its client is removed ",
                 "from the configuration first, it is reported `dropped` with cause `removed`. A ",
@@ -1735,8 +1782,9 @@ fn mqtt_virtual_tools(enabled: bool) -> Vec<VirtualToolDef> {
                 "Returns `{ ok: true, message_id, remaining_budget, client_connected }` on commit ",
                 "or `{ ok: false, error: \"...\" }` on refusal. ",
                 "Counts against the per-conversation send budget."
-            )
-            .to_string(),
+                ),
+            ]
+            .concat(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2423,7 +2471,7 @@ mod tests {
     /// broker wait.
     #[test]
     fn mqtt_send_description_states_commit_and_lifetime() {
-        let tools = mqtt_virtual_tools(true);
+        let tools = mqtt_virtual_tools(true, true);
         let send = tools
             .iter()
             .find(|t| t.name == "MqttSend")
@@ -3010,14 +3058,101 @@ mod tests {
                     "{grants:?} {name}: {description}"
                 );
             }
+            let edit = tool(&tools, "BrennMessageEdit");
             assert_eq!(
-                tool(&tools, "BrennMessageEdit")
-                    .description
-                    .contains(EDIT_MQTT_PUBLISH_ERR),
+                edit.description.contains(EDIT_MQTT_PUBLISH),
+                mqtt,
+                "{grants:?}"
+            );
+            let reply_to = edit.input_schema["properties"]["reply_to"]["description"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                reply_to.contains("mqtt:<client>:<topic>"),
+                mqtt,
+                "{grants:?}: {reply_to}"
+            );
+            assert_eq!(
+                edit.description.contains("mqtt:<client>:<topic>"),
                 mqtt,
                 "{grants:?}"
             );
         }
+    }
+
+    /// The keys, types and `required` list of a tool's input schema.
+    fn schema_shape(
+        tool: &VirtualToolDef,
+    ) -> (Vec<(String, serde_json::Value)>, serde_json::Value) {
+        let schema = &tool.input_schema;
+        let keys = schema["properties"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, property)| (key.clone(), property["type"].clone()))
+            .collect();
+        (keys, schema["required"].clone())
+    }
+
+    /// The edit of a scheduled MQTT publish changes texts only: the schemas
+    /// of `BrennMessageEdit` and `MqttSend` keep their keys, types and
+    /// `required` lists.
+    #[test]
+    fn the_edit_and_mqtt_schemas_keep_their_shape() {
+        use serde_json::json;
+        let tools = tools_for(
+            &[AppCapability::MessagingPublish, AppCapability::MqttPublish],
+            &["WebFetch"],
+        );
+        let shape = |pairs: &[(&str, serde_json::Value)], required: serde_json::Value| {
+            let mut keys: Vec<(String, serde_json::Value)> = pairs
+                .iter()
+                .map(|(k, t)| ((*k).to_string(), t.clone()))
+                .collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            (keys, required)
+        };
+        let sorted = |(mut keys, required): (Vec<(String, serde_json::Value)>, _)| {
+            keys.sort_by(|a: &(String, _), b| a.0.cmp(&b.0));
+            (keys, required)
+        };
+        assert_eq!(
+            sorted(schema_shape(tool(&tools, "BrennMessageEdit"))),
+            shape(
+                &[
+                    ("message_id", json!("string")),
+                    ("body", json!("string")),
+                    ("content_type", json!("string")),
+                    ("deliver_after", json!(["string", "null"])),
+                    ("delivery_deadline", json!(["string", "null"])),
+                    ("urgency", json!("string")),
+                    ("reply_to", json!(["string", "null"])),
+                ],
+                json!(["message_id"]),
+            )
+        );
+        assert_eq!(
+            sorted(schema_shape(tool(&tools, "MqttSend"))),
+            shape(
+                &[
+                    ("to", json!("string")),
+                    (
+                        "body",
+                        json!(["string", "number", "boolean", "object", "array"])
+                    ),
+                    ("body_base64", json!("string")),
+                    ("content_type", json!("string")),
+                    ("attachment", json!("object")),
+                    ("qos", json!("integer")),
+                    ("retain", json!("boolean")),
+                    ("lifetime_s", json!(["integer", "string"])),
+                    ("status_to", json!("string")),
+                    ("reply_to", json!("string")),
+                    ("deliver_after", json!("string")),
+                ],
+                json!(["to", "lifetime_s"]),
+            )
+        );
     }
 
     #[test]
@@ -3076,9 +3211,54 @@ mod tests {
         }
     }
 
+    /// With the shell, a conversation offered `MqttSend` is told that
+    /// `brenn-tool send` publishes a file to a topic, in `MqttSend` and where
+    /// it reaches bytes, whether or not it is offered `BrennSend`; without
+    /// the shell, nowhere.
+    #[test]
+    fn with_mqtt_send_and_the_shell_the_file_route_to_a_topic_is_named() {
+        for grants in [
+            &[AppCapability::MqttPublish][..],
+            &[AppCapability::MqttPublish, AppCapability::MessagingPublish][..],
+        ] {
+            let tools = tools_for(grants, &["WebFetch"]);
+            let mqtt_send = &tool(&tools, "MqttSend").description;
+            assert!(
+                mqtt_send.contains(&format!(
+                    "again with MessageChannelGet.{MQTT_FILE_WITH_SHELL}\n\n"
+                )),
+                "{grants:?}: {mqtt_send}"
+            );
+            for name in ["MessageChannelGet", "BrennPendingList", "BrennMessageEdit"] {
+                let description = &tool(&tools, name).description;
+                assert!(
+                    description.ends_with(MQTT_FILE_WITH_SHELL),
+                    "{grants:?} {name}: {description}"
+                );
+            }
+            let tools = tools_for(grants, &["Bash"]);
+            for def in &tools {
+                assert!(
+                    !def.description.contains(MQTT_FILE_WITH_SHELL),
+                    "{grants:?} {}",
+                    def.name
+                );
+            }
+        }
+        let def = mqtt_virtual_tools(true, false)
+            .into_iter()
+            .find(|def| def.name == "MqttSend")
+            .unwrap();
+        assert!(
+            !def.description.contains("brenn-tool"),
+            "{}",
+            def.description
+        );
+    }
+
     #[test]
     fn mqtt_send_takes_an_attachment_and_states_its_forms_and_bound() {
-        let def = mqtt_virtual_tools(true)
+        let def = mqtt_virtual_tools(true, true)
             .into_iter()
             .find(|def| def.name == "MqttSend")
             .unwrap();
@@ -3173,7 +3353,7 @@ mod tests {
     }
 
     fn mqtt_send_def() -> VirtualToolDef {
-        mqtt_virtual_tools(true)
+        mqtt_virtual_tools(true, true)
             .into_iter()
             .find(|def| def.name == "MqttSend")
             .unwrap()
@@ -3517,7 +3697,7 @@ mod tests {
             .into_iter()
             .find(|t| t.name == "AutoCreate")
             .unwrap();
-        let send = mqtt_virtual_tools(true)
+        let send = mqtt_virtual_tools(true, true)
             .into_iter()
             .find(|t| t.name == "MqttSend")
             .unwrap();

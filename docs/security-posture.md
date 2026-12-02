@@ -195,7 +195,17 @@ In rough order of severity if compromised:
   and sent: nothing re-admits it at release. The operator's recall is
   removing the client (which reports the parked messages `dropped`,
   `removed`) or deleting the message's row. Only the sender's own app can
-  list, cancel or see the parked message through the tools. The client's
+  list, cancel, edit or see the parked message through the tools. An edit is
+  admitted again, as a new publish of the edited message would be now: the
+  `mqtt_publish` grant, the topic ACL, the client, a stated reply topic and
+  the client's payload cap, so a narrowed app cannot put new content or a new
+  release time under a right it has lost. A stored reply topic or
+  `status_to` the edit does not restate is not judged again; it was admitted
+  at the call and the message releases with it either way. The same rule
+  holds for every parked message: an edit of a scheduled `brenn:` message
+  re-asks the `messaging_publish` grant and the channel's publish ACL, so an
+  app that kept only its subscribe grant, or whose ACL was narrowed, can
+  cancel what it parked but not rewrite it. The client's
   deferred cap is shared by every sender to it, so one sender can fill it
   and refuse others' scheduled publishes until some release; immediate
   publishes are unaffected.
@@ -1081,7 +1091,10 @@ by reference (`docs/message-bus.md` §2.1.2a).
   `BrennSend` under every policy `BrennSend` already has; sending the bytes to
   an MQTT broker is an `MqttSend` with `attachment`, under the app's
   `mqtt_publish` grant and per-topic ACL, the send budget and the client's
-  `outbound_payload_cap_bytes`. Two resets of the conversation's
+  `outbound_payload_cap_bytes`. A file of the conversation's own goes to a
+  broker in one step, `brenn-tool send` to the `mqtt:` address, admitted as
+  `MqttSend` and under exactly those policies; it needs no channel publish
+  grant. Two resets of the conversation's
   context are not seen by the host: a resume Claude Code answers with a fresh
   session, after which the read record still stands, and a slash command a
   user sends while a turn is running, where messages handed over before Claude
@@ -1095,8 +1108,11 @@ by reference (`docs/message-bus.md` §2.1.2a).
   conversation can read them with its own tools. That is the conversation's
   act on bytes it may name, not a host rendering.
 - **A conversation is a producer.** `brenn-tool send` seals a new blob per
-  attached file. Each file is reserved at its declared size before any byte
-  crosses, so `max_blob_bytes` and `blob_budget_bytes` refuse it up front; one
+  file it sends. Before any byte crosses, the send is put to the publish
+  path's admission with the declared sizes (address, grant, ACL, MQTT client,
+  the client's payload cap), so a send the path would refuse is refused
+  without an upload, and each file is reserved at its declared size, so
+  `max_blob_bytes` and `blob_budget_bytes` refuse it up front; one
   send's files together are at most `max_blob_bytes`; with eight open socket
   connections per conversation, at most `8 × max_blob_bytes` is charged and
   unsealed at once. A send refused at publish, or a connection that drops,

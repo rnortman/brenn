@@ -371,7 +371,7 @@ async fn release_and_both_durable_edit_paths_keep_attachments_and_blobs() {
     );
     let row = f.message_row_id(uuid).await;
     let body = "edited again".into();
-    update_parked_message(
+    assert!(update_parked_message(
         &*f.db.lock().await,
         row,
         "alice",
@@ -381,8 +381,9 @@ async fn release_and_both_durable_edit_paths_keep_attachments_and_blobs() {
             deliver_after: None,
             delivery_deadline: None,
             urgency: None,
+            transport: None,
         },
-    );
+    ));
     let view = f.store.deferred_for_sender("alice").await;
     assert_eq!(view[0].envelope.attachments, refs);
     f.reap().await;

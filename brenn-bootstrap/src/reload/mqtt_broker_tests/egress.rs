@@ -299,11 +299,7 @@ async fn publish_as_sender(
         .payload_of_bytes(payload.to_vec(), options.content_type.as_deref());
     let request = PublishRequest {
         deliver_after,
-        ..PublishRequest::new(
-            PublishTo::Mqtt { address, options },
-            payload,
-            brenn_lib::messaging::Urgency::Normal,
-        )
+        ..PublishRequest::new(PublishTo::Mqtt { address, options }, payload)
     };
     match booted
         .messenger

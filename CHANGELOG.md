@@ -4,6 +4,64 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking for agents: editing a scheduled message re-checks the right to
+  publish it.** `BrennMessageEdit` (which rewrites a message parked with a
+  future `deliver_after`) is now refused when the app could not publish the
+  edited message to its destination today — its publish grant or ACL no
+  longer covers it, the new body is over a size cap, or a new `reply_to` is
+  one it may not name. The refusal raises the same security signal as the
+  publish would and counts as a denied publish. Before, holding either
+  messaging grant was enough to rewrite a parked `brenn:` message. An app
+  that kept only `messaging_subscribe` can still cancel what it parked, and
+  an edit that races the message's release writes nothing and answers that
+  the message is already published.
+- **Scheduled MQTT publishes can be edited.** `BrennMessageEdit` now works on
+  an `MqttSend` publish parked with a future `deliver_after`: it can replace
+  the payload and its MQTT Content Type, move the release time, and set or
+  clear the Response Topic (`reply_to`, an `mqtt:` address on the same
+  client). `urgency` and `delivery_deadline` are refused, and a publish whose
+  payload is an attachment cannot take a new `body` — cancel and resend it.
+  The `mqtt_publish` grant alone is enough to edit one's own MQTT publishes.
+- **`brenn-tool send` can publish a file to MQTT.** Sending to an `mqtt:`
+  address makes the file the MQTT payload (typed by `--file-type`) and
+  accepts `MqttSend`'s other arguments; the conversation must be offered
+  `MqttSend`. Before, a file reached a broker only by first sending it to a
+  channel and naming that attachment in `MqttSend`.
+- **`brenn-tool send` refuses before uploading.** Address, grant, ACL, MQTT
+  client and payload-size refusals now come back before any file bytes are
+  transferred, with the publish's own answer and security signal. Before, a
+  channel send outside the ACL was refused only after the upload.
+- **`MqttSend` and `BrennSend` now share one publish path and behave alike.**
+  Both tools are thin argument parsers over the same publish code. An MQTT
+  send is now recorded in the conversation's read record as a sent message,
+  as a `BrennSend` already was (the read policy still decides what can be read
+  back; the record keeps at most 1024 messages per conversation). On a server
+  with no messenger, `MqttSend` answers as `BrennSend` does instead of
+  panicking. Both tools validate all non-attachment arguments first, so a bad
+  argument is reported as such. `MqttSend`'s PostToolUse warning is now
+  logged under the context "messaging intercept" (was "mqtt intercept").
+- **Automation jobs are checked by the publish path itself.** `AutoCreate`
+  and `AutoEdit` now validate a job's action with the same admission check a
+  real publish uses (spending nothing), replacing the automation engine's own
+  copy of those checks; a refusal counts as a denied publish. Visible
+  changes:
+  - A `send_message` action whose `to` is not a `brenn:` address (including
+    `ephemeral:` and `local:`) is refused as not a `brenn:` channel address.
+  - Error texts now match `BrennSend`'s, prefixed `action: ` — e.g.
+    `` action: missing or empty `to` argument ``, `` action: missing `body`
+    argument ``, and the `wake` and unknown-`urgency` messages. Malformed
+    addresses and unknown/denied channels get `BrennSend`'s answers, where
+    all three used to share one string.
+  - An over-cap body or payload is answered as before but now also raises
+    the publish's security signal (`brenn_publish_denied` or
+    `mqtt_publish_denied`, kind `body_too_large`). An empty `to` no longer
+    raises `malformed_address`. For an address both outside the ACL and
+    unknown, the security log's `kind` is now `unknown_channel` (was
+    `acl_denied`).
+  - A fire's refusal says whether the `to` or the reply address was refused,
+    and a `send_message` fire refused for a malformed address is recorded
+    `action_error` (was `auth`).
+
 - **Breaking for component authors and operators: one shape for MQTT and
   webhook messages.** Every message on an `mqtt:` or `webhook:` channel is now
   the transport's payload as the body, typed, with the transport's metadata

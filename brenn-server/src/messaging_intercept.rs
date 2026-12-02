@@ -8,23 +8,22 @@
 //!   of `__NOOP__`, and emits the chat-history card.
 //!
 //! The active bridge owns the conversation context (sender_conversation_id,
-//! sender_app_slug); these flow into `Messenger::publish` from the
-//! intercept handlers.
+//! sender_app_slug); these flow into the messenger from the intercept
+//! handlers. `BrennSend` and `MqttSend` are executed by [`crate::send`].
 
 use std::borrow::Cow;
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
+use brenn_envelope::MAX_ATTACHMENTS_PER_MESSAGE;
 use brenn_envelope::tool_schema::ATTACHMENTS_ARGUMENT;
-use brenn_envelope::{BodyError, MAX_ATTACHMENTS_PER_MESSAGE};
-use brenn_lib::messaging::{ChannelScheme, MessageEnvelope, Urgency};
+use brenn_lib::messaging::{ChannelScheme, MessageEnvelope};
 use brenn_messaging::format::{ConversationEnvelopes, ConversationShape};
 use brenn_messaging::{
     AdmittedPart, AttachmentName, CancelResult, ChannelListing, EditFields, EditResult,
-    MessageQuery, NamedPart, PublishOrigin, PublishResult, QueryError, SubscriptionListing,
+    MessageQuery, MqttRefusal, NamedPart, PublishResult, QueryError, SubscriptionListing,
 };
 use brenn_messaging_store::blob::{AttachmentError, BlobHold, HeldAttachments};
-use brenn_obs::security::{DenialKind, SecurityEventType, signal_publish_denial};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -32,11 +31,13 @@ use crate::active_bridge::{ActiveBridge, ToolOutcome};
 use crate::intercept_helpers::{
     PostCard, answer_post_tool_use, outcome_err, outcome_ok, outcome_rejection,
 };
+use crate::send::{self, args::Door};
 use brenn_render::tools::messaging::{
     MCP_MESSAGE_CANCEL_TOOL, MCP_MESSAGE_EDIT_TOOL, MCP_MESSAGE_LIST_CHANNELS_TOOL,
     MCP_MESSAGE_PENDING_LIST_TOOL, MCP_MESSAGE_QUERY_CHANNEL_TOOL, MCP_MESSAGE_SEND_TOOL,
     MCP_MESSAGE_SUBSCRIBE_TOOL, MCP_MESSAGE_SUBSCRIPTION_LIST_TOOL, MCP_MESSAGE_UNSUBSCRIBE_TOOL,
 };
+use brenn_render::tools::mqtt::MCP_MQTT_SEND_TOOL;
 
 // ---------------------------------------------------------------------------
 // Typed tool-response structs (C2)
@@ -57,20 +58,6 @@ struct MessageChannelListResponse<'a> {
 #[derive(Serialize)]
 struct MessageSubscriptionListResponse<'a> {
     subscriptions: &'a [SubscriptionListing],
-}
-
-/// Success response for `BrennSend`.
-///
-/// Fields alphabetical: address, message_id, ok, remaining_budget.
-/// `message_id` is `String` (from `Uuid::to_string()`); `address` borrowed from
-/// `PublishResult::Ok { address, .. }`. `remaining_budget` is `u32` (matches upstream).
-#[derive(Serialize)]
-struct BrennSendOk<'a> {
-    // alphabetical: address, message_id, ok, remaining_budget
-    address: &'a str,
-    message_id: String,
-    ok: bool,
-    remaining_budget: u32,
 }
 
 /// Success response for `BrennMessageCancel`.
@@ -144,10 +131,11 @@ pub enum MessagingHandled {
 }
 
 /// The MCP names of every messaging tool.
-const MESSAGING_TOOLS: [&str; 9] = [
+const MESSAGING_TOOLS: [&str; 10] = [
     MCP_MESSAGE_LIST_CHANNELS_TOOL,
     MCP_MESSAGE_SUBSCRIPTION_LIST_TOOL,
     MCP_MESSAGE_SEND_TOOL,
+    MCP_MQTT_SEND_TOOL,
     MCP_MESSAGE_QUERY_CHANNEL_TOOL,
     MCP_MESSAGE_SUBSCRIBE_TOOL,
     MCP_MESSAGE_UNSUBSCRIBE_TOOL,
@@ -191,7 +179,7 @@ pub async fn try_handle_messaging_tool(
                 tool_input,
                 tool_use_id,
                 tool_response,
-                if tool_name == MCP_MESSAGE_SEND_TOOL {
+                if [MCP_MESSAGE_SEND_TOOL, MCP_MQTT_SEND_TOOL].contains(&tool_name.as_str()) {
                     PostCard::SummaryWithOutcome
                 } else {
                     PostCard::Summary
@@ -214,7 +202,8 @@ pub(crate) async fn execute_messaging_tool(
     let outcome = match mcp_name {
         MCP_MESSAGE_LIST_CHANNELS_TOOL => execute_channel_list(bridge).await,
         MCP_MESSAGE_SUBSCRIPTION_LIST_TOOL => execute_subscription_list(bridge).await,
-        MCP_MESSAGE_SEND_TOOL => execute_send(bridge, mcp_name, input).await,
+        MCP_MESSAGE_SEND_TOOL => send::execute(bridge, Door::BrennSend, input).await,
+        MCP_MQTT_SEND_TOOL => send::execute(bridge, Door::MqttSend, input).await,
         MCP_MESSAGE_QUERY_CHANNEL_TOOL => execute_channel_get(bridge, mcp_name, input).await,
         MCP_MESSAGE_SUBSCRIBE_TOOL => execute_subscribe(bridge, mcp_name, input).await,
         MCP_MESSAGE_UNSUBSCRIBE_TOOL => execute_unsubscribe(bridge, mcp_name, input).await,
@@ -349,195 +338,6 @@ async fn execute_subscription_list(bridge: &ActiveBridge) -> ToolOutcome {
     outcome_ok(&MessageSubscriptionListResponse {
         subscriptions: &listing,
     })
-}
-
-/// A `BrennSend`'s arguments, checked.
-pub(crate) struct SendArgs<'a> {
-    pub to: &'a str,
-    pub body: brenn_lib::messaging::MessageBody,
-    pub urgency: Urgency,
-    pub reply_to: Option<String>,
-    pub deliver_after: Option<DateTime<Utc>>,
-    pub delivery_deadline: Option<DateTime<Utc>>,
-}
-
-/// `BrennSend`: the arguments, the forwarded attachments, the publish.
-async fn execute_send(
-    bridge: &ActiveBridge,
-    tool_name: &str,
-    tool_input: &serde_json::Value,
-) -> ToolOutcome {
-    let (messenger, args) = match parse_send(bridge, tool_name, tool_input) {
-        Ok(parsed) => parsed,
-        Err(outcome) => return outcome,
-    };
-    let forwarded =
-        match resolve_forwarded(bridge, messenger, MESSAGING_TOOL, tool_name, tool_input).await {
-            Ok(forwarded) => forwarded,
-            Err(outcome) => return outcome,
-        };
-    let attachments = match held_attachments(forwarded) {
-        Ok(attachments) => attachments,
-        Err(outcome) => return outcome,
-    };
-    publish_send(bridge, messenger, args, attachments).await
-}
-
-/// Check a `BrennSend`'s arguments other than `attachments`, or the rejection
-/// to return. A bridge with no `Messenger` is refused after the address checks.
-pub(crate) fn parse_send<'a>(
-    bridge: &'a ActiveBridge,
-    tool_name: &str,
-    tool_input: &'a serde_json::Value,
-) -> Result<(&'a std::sync::Arc<brenn_messaging::Messenger>, SendArgs<'a>), ToolOutcome> {
-    // Extract `to` first so cross-protocol errors can fire before the
-    // messenger check (cross-protocol misuse doesn't require a messenger).
-    let to = match tool_input.get("to").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => return Err(reject(tool_name, "missing or empty `to` argument")),
-    };
-    // Cross-protocol misuse: pwa_push: addresses must go to PwaPushSend.
-    if ChannelScheme::of(to) == Some(ChannelScheme::PwaPush) {
-        tracing::debug!(
-            tool = tool_name,
-            to,
-            "BrennSend called with pwa_push: address; redirecting LLM to PwaPushSend"
-        );
-        return Err(reject(
-            tool_name,
-            "BrennSend only accepts `brenn:` and `ephemeral:` addresses. \
-             Use PwaPushSend for `pwa_push:` addresses. \
-             Use MessageChannelList to discover available channels.",
-        ));
-    }
-    // Cross-protocol misuse: mqtt: addresses must go to MqttSend.
-    if ChannelScheme::of(to) == Some(ChannelScheme::Mqtt) {
-        tracing::debug!(
-            tool = tool_name,
-            to,
-            "BrennSend called with mqtt: address; redirecting LLM to MqttSend"
-        );
-        return Err(reject(
-            tool_name,
-            "BrennSend only accepts `brenn:` and `ephemeral:` addresses. \
-             Use MqttSend for `mqtt:` addresses. \
-             Use MessageChannelList to discover available channels.",
-        ));
-    }
-    // Cross-protocol misuse: webhook: addresses are inbound-only (no outbound
-    // send tool).
-    if ChannelScheme::of(to) == Some(ChannelScheme::Webhook) {
-        tracing::debug!(
-            tool = tool_name,
-            to,
-            "BrennSend called with webhook: address; webhook: is inbound-only"
-        );
-        return Err(reject(
-            tool_name,
-            "BrennSend only accepts `brenn:` and `ephemeral:` addresses. \
-             `webhook:` channels are inbound-only in this version. \
-             Use MessageChannelList to discover available channels.",
-        ));
-    }
-    let Some(messenger) = bridge.messenger() else {
-        tracing::warn!(
-            tool = tool_name,
-            "BrennSend: no Messenger configured; returning error to LLM"
-        );
-        return Err(missing_messenger());
-    };
-    let Some(body) = tool_input.get("body").and_then(|v| v.as_str()) else {
-        return Err(reject(tool_name, "missing `body` argument"));
-    };
-    let body = text_body(tool_name, body, tool_input.get("content_type"))?;
-    // Reject legacy `wake` key — reject-and-teach so a stale-habit LLM isn't
-    // silently downgraded to the `urgency` default.
-    if tool_input.get("wake").is_some() {
-        return Err(reject(
-            tool_name,
-            "unknown field `wake`; use `urgency` (\"very-low\", \"low\", \"normal\", \"high\")",
-        ));
-    }
-    // Reject `impetus` by name rather than ignoring it: carried
-    // user-interaction authority is not an LLM's to assert, and a model probing
-    // for it hears "no" instead of silence.
-    if tool_input.get("impetus").is_some() {
-        return Err(reject(
-            tool_name,
-            "unknown field `impetus`; a message's user-interaction authority is set \
-             by the server, never by a tool call",
-        ));
-    }
-    let urgency_str = tool_input
-        .get("urgency")
-        .and_then(|v| v.as_str())
-        .unwrap_or("low");
-    let Some(urgency) = Urgency::parse(urgency_str) else {
-        return Err(reject(
-            tool_name,
-            &format!(
-                "unknown `urgency` value: {urgency_str:?}; \
-                 must be one of \"very-low\", \"low\", \"normal\", \"high\""
-            ),
-        ));
-    };
-    let reply_to = tool_input
-        .get("reply_to")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let deliver_after = parse_optional_rfc3339(tool_input.get("deliver_after"))
-        .map_err(|e| reject(tool_name, &e))?;
-    let delivery_deadline = parse_optional_rfc3339(tool_input.get("delivery_deadline"))
-        .map_err(|e| reject(tool_name, &e))?;
-    Ok((
-        messenger,
-        SendArgs {
-            to,
-            body,
-            urgency,
-            reply_to,
-            deliver_after,
-            delivery_deadline,
-        },
-    ))
-}
-
-/// A conversation's text body with the content type it states, or the
-/// rejection naming the type. Only a text type is accepted: a conversation
-/// publishes bytes as an attachment, never as a body.
-fn text_body(
-    tool_name: &str,
-    body: &str,
-    content_type: Option<&serde_json::Value>,
-) -> Result<brenn_lib::messaging::MessageBody, ToolOutcome> {
-    let content_type = match content_type {
-        None => return Ok(brenn_lib::messaging::MessageBody::text(body)),
-        Some(serde_json::Value::String(ct)) => ct.as_str(),
-        Some(_) => return Err(reject(tool_name, "`content_type` must be a string")),
-    };
-    let shown = sanitize_untrusted_str(content_type, MAX_LOGGED_UNTRUSTED_BYTES);
-    // `is_text` is `is_text_content_type`'s answer; a refused non-text body is
-    // dropped here, before anything can publish it.
-    match brenn_lib::messaging::MessageBody::from_parts(Some(content_type), body.as_bytes()) {
-        Ok(built) if built.is_text() => Ok(built),
-        Ok(_) => Err(reject(
-            tool_name,
-            &format!(
-                "`content_type` {shown:?} is not a text type; a body is text ({}). \
-                 A conversation publishes bytes as an attachment, never as a body",
-                brenn_lib::integration::TEXT_CONTENT_TYPES
-            ),
-        )),
-        // `reason` and not the error itself: its `Display` repeats the whole
-        // input, which `shown` caps.
-        Err(BodyError::InvalidContentType { reason, .. }) => Err(reject(
-            tool_name,
-            &format!("malformed `content_type` {shown:?}: {reason}"),
-        )),
-        Err(e @ BodyError::NotUtf8 { .. }) => {
-            unreachable!("a `&str` body is UTF-8, yet from_parts refused it: {e}")
-        }
-    }
 }
 
 /// Admit every entry of a call's `attachments` argument (`BrennSend`'s, or a
@@ -683,102 +483,6 @@ pub(crate) fn held_attachments(
             format!("attachment name {name} given twice"),
         ),
     })
-}
-
-/// Publish a checked `BrennSend` naming `attachments`, signal a denial, and
-/// map the result. A send that publishes is recorded as read by the
-/// conversation.
-pub(crate) async fn publish_send(
-    bridge: &ActiveBridge,
-    messenger: &brenn_messaging::Messenger,
-    args: SendArgs<'_>,
-    attachments: HeldAttachments,
-) -> ToolOutcome {
-    let to = args.to;
-    let result = messenger
-        .publish_with_attachments(
-            PublishOrigin::Conversation {
-                id: bridge.conversation_id,
-            },
-            &bridge.app_slug,
-            to,
-            args.body,
-            args.urgency,
-            args.reply_to.as_deref(),
-            args.deliver_after,
-            args.delivery_deadline,
-            attachments,
-        )
-        .await;
-
-    // The log `kind` is derived from the result so it stays in lockstep with
-    // the `publish_denied` counter key.
-    if let Some(kind) = result.signal_kind() {
-        let event = match ChannelScheme::of(to) {
-            Some(ChannelScheme::Ephemeral) => SecurityEventType::EphemeralPublishDenied,
-            _ => SecurityEventType::BrennPublishDenied,
-        };
-        signal_publish_denial(
-            bridge.alert_dispatcher(),
-            event,
-            bridge.denial_origin(),
-            kind,
-            result.denied_address().unwrap_or(to),
-        );
-    }
-    match result {
-        PublishResult::Ok {
-            message_id,
-            address,
-            remaining_budget,
-        } => {
-            messenger.note_conversation_sent(bridge.conversation_id, message_id, &address);
-            outcome_ok(&BrennSendOk {
-                address: &address,
-                message_id: message_id.to_string(),
-                ok: true,
-                remaining_budget: remaining_budget
-                    .expect("Conversation-origin publish returns Some(remaining_budget)"),
-            })
-        }
-        PublishResult::BudgetExhausted => outcome_err(Cow::Borrowed(
-            "budget exhausted: 0 remaining; ask the user to send a chat message to reset",
-        )),
-        // One byte-identical message for UnknownChannel and AclDenied — true in
-        // both cases, so the LLM-visible string reveals nothing about which gate
-        // fired; the real `kind` lives only in the server-side security log.
-        PublishResult::UnknownChannel(addr) | PublishResult::AclDenied(addr) => {
-            outcome_err(Cow::Owned(brenn_channel_denied_msg(&addr)))
-        }
-        PublishResult::MalformedAddress(addr) => outcome_err(Cow::Owned(format!(
-            "malformed channel address {addr:?}: must be of the form \"brenn:<name>\" \
-             (or \"ephemeral:<name>\") with {CHANNEL_NAME_RULE}"
-        ))),
-        PublishResult::MissingSender => outcome_err(Cow::Borrowed(MISSING_SENDER_ERR)),
-        PublishResult::BodyTooLarge { len, max } => outcome_err(Cow::Owned(format!(
-            "body too large: {len} bytes (max {max})"
-        ))),
-        PublishResult::RateLimited => outcome_err(Cow::Borrowed(
-            "rate limited: too many publishes to this channel; slow down",
-        )),
-        PublishResult::DeferredQuotaExceeded { cap } => outcome_err(Cow::Owned(format!(
-            "deferred-message quota exceeded: this channel already holds its cap of {cap} \
-             scheduled messages; retry after some release"
-        ))),
-        // `Messenger::publish_with_attachments` carries no impetus and the
-        // `impetus` key is rejected by name before we get here, so this is a
-        // construction bug, not an outcome to hand the model.
-        PublishResult::ImpetusUnauthorized => unreachable!(
-            "BrennSend publish returned ImpetusUnauthorized: this entry point passes no \
-             impetus"
-        ),
-        // This entry passes a channel destination, which the MQTT admission
-        // never decides.
-        PublishResult::MqttRefused(refusal) => unreachable!(
-            "BrennSend publish returned MqttRefused({refusal:?}): this entry passes a channel \
-             destination"
-        ),
-    }
 }
 
 /// A refusal a conversation can tell apart by kind:
@@ -991,9 +695,9 @@ async fn execute_edit(
             );
         }
         (Some(serde_json::Value::String(s)), content_type) => {
-            match text_body(tool_name, s, content_type) {
+            match send::args::text_body(s, content_type) {
                 Ok(body) => Some(body),
-                Err(outcome) => return outcome,
+                Err(e) => return reject(tool_name, &e),
             }
         }
         (Some(_), _) => return reject(tool_name, "`body` must be a string"),
@@ -1029,24 +733,13 @@ async fn execute_edit(
     // Reject legacy `wake` key — reject-and-teach so a stale-habit LLM isn't
     // silently downgraded to the `urgency` default.
     if tool_input.get("wake").is_some() {
-        return reject(
-            tool_name,
-            "unknown field `wake`; use `urgency` (\"very-low\", \"low\", \"normal\", \"high\")",
-        );
+        return reject(tool_name, send::args::WAKE_REFUSAL);
     }
     let urgency = match tool_input.get("urgency").and_then(|v| v.as_str()) {
         None => None,
-        Some(s) => match Urgency::parse(s) {
-            Some(u) => Some(u),
-            None => {
-                return reject(
-                    tool_name,
-                    &format!(
-                        "unknown `urgency` value: {s:?}; \
-                         must be one of \"very-low\", \"low\", \"normal\", \"high\""
-                    ),
-                );
-            }
+        Some(s) => match send::args::urgency(s) {
+            Ok(u) => Some(u),
+            Err(e) => return reject(tool_name, &e),
         },
     };
     // Parse reply_to: distinguish missing, null (clear), string (set).
@@ -1084,26 +777,6 @@ async fn execute_edit(
         urgency,
     };
     let result = messenger.edit(&bridge.app_slug, message_uuid, fields).await;
-    // Close the reply_to existence oracle the same way BrennSend does:
-    // UnknownChannel and AclDenied render one byte-identical
-    // `brenn_channel_denied_msg` so the LLM-visible text never reveals whether a
-    // `brenn:` channel exists, and each reply_to denial is recorded through the
-    // shared security-signal helper (the existence bit lives only in the
-    // server-side security log's `kind`).
-    if let Some((kind, addr)) = match &result {
-        EditResult::MalformedAddress(a) => Some((DenialKind::MalformedAddress, a.as_str())),
-        EditResult::UnknownChannel(a) => Some((DenialKind::UnknownChannel, a.as_str())),
-        EditResult::AclDenied(a) => Some((DenialKind::AclDenied, a.as_str())),
-        _ => None,
-    } {
-        signal_publish_denial(
-            bridge.alert_dispatcher(),
-            SecurityEventType::BrennPublishDenied,
-            bridge.denial_origin(),
-            kind,
-            addr,
-        );
-    }
     match result {
         EditResult::Ok { envelope } => {
             messenger.note_conversation_read(bridge.conversation_id, [&*envelope]);
@@ -1117,26 +790,67 @@ async fn execute_edit(
         EditResult::AlreadyDelivered => outcome_err(Cow::Borrowed(
             brenn_lib::integration::EDIT_ALREADY_PUBLISHED_ERR,
         )),
-        // The tool description quotes this constant.
-        EditResult::MqttPublish => {
-            outcome_err(Cow::Borrowed(brenn_lib::integration::EDIT_MQTT_PUBLISH_ERR))
-        }
         EditResult::NoFieldsProvided => outcome_err(Cow::Borrowed(NO_EDIT_FIELDS_ERR)),
-        EditResult::BodyTooLarge { len, max } => outcome_err(Cow::Owned(format!(
-            "body too large: {len} bytes (max {max})"
-        ))),
-        EditResult::UnknownChannel(addr) | EditResult::AclDenied(addr) => {
-            outcome_err(Cow::Owned(brenn_channel_denied_msg(&addr)))
-        }
-        EditResult::MalformedAddress(addr) => outcome_err(Cow::Owned(format!(
-            "malformed reply_to address {addr:?}: must be of the form \
-             \"brenn:<name>\" with {CHANNEL_NAME_RULE}"
-        ))),
+        EditResult::NotOnMqtt { field } => reject(
+            tool_name,
+            &format!(
+                "`{field}` is not an option of a scheduled MQTT publish: an edit of one may \
+                 change `body` (with `content_type`), `deliver_after` and `reply_to`"
+            ),
+        ),
+        EditResult::Refused { to, refused } => answer_edit_refused(bridge, tool_name, &to, refused),
         EditResult::MissingSender => outcome_err(Cow::Borrowed(MISSING_SENDER_ERR)),
     }
 }
 
-const MISSING_SENDER_ERR: &str = "messaging not configured for this app (sender missing)";
+/// The answer to an edit refused because the sender could no longer publish
+/// the edited message to its destination `to`: the answer and the security
+/// signal a send to `to` gets for the same refusal ([`send::answer::refused`]),
+/// but for three texts of the edit's own. A row's own address is well formed,
+/// so a malformed address on a channel row is the stated reply channel; a
+/// channel row's sender without the grant may still cancel; an MQTT row whose
+/// payload is an attachment takes no body.
+fn answer_edit_refused(
+    bridge: &ActiveBridge,
+    tool_name: &str,
+    to: &str,
+    refused: PublishResult,
+) -> ToolOutcome {
+    let on_mqtt = ChannelScheme::of(to) == Some(ChannelScheme::Mqtt);
+    match refused {
+        PublishResult::MqttRefused(MqttRefusal::PayloadShape) if on_mqtt => {
+            reject(tool_name, EDIT_ATTACHMENT_PAYLOAD_ERR)
+        }
+        PublishResult::MalformedAddress(addr) if !on_mqtt => {
+            send::answer::signal_channel_denial(
+                bridge,
+                to,
+                &PublishResult::MalformedAddress(addr.clone()),
+            );
+            outcome_err(Cow::Owned(format!(
+                "malformed reply_to address {addr:?}: must be of the form \
+                 \"brenn:<name>\" with {CHANNEL_NAME_RULE}"
+            )))
+        }
+        PublishResult::MissingSender if !on_mqtt => {
+            send::answer::signal_channel_denial(bridge, to, &PublishResult::MissingSender);
+            outcome_err(Cow::Owned(format!(
+                "not authorized: this app no longer holds the publish grant for {to}, so it \
+                 cannot edit a message scheduled there; it can still cancel it"
+            )))
+        }
+        other => send::answer::refused(bridge, MESSAGING_TOOL, tool_name, to, other),
+    }
+}
+
+/// An edit stating a body for a scheduled MQTT publish whose payload is an
+/// attachment.
+const EDIT_ATTACHMENT_PAYLOAD_ERR: &str = "this scheduled MQTT publish's payload is an \
+     attachment, which an edit cannot replace with a body: cancel it with BrennMessageCancel \
+     and send it again. Its deliver_after and reply_to can still be edited";
+
+pub(crate) const MISSING_SENDER_ERR: &str =
+    "messaging not configured for this app (sender missing)";
 const NOT_AUTHORIZED_ERR: &str =
     "not authorized: caller's sender does not match this message's sender";
 const NO_EDIT_FIELDS_ERR: &str = "no fields provided: at least one of body, deliver_after, \
@@ -3551,26 +3265,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Wire-shape regression guards for C2 typed structs
     // -----------------------------------------------------------------------
-
-    /// `BrennSendOk` must serialize byte-identically to the source `json!`.
-    #[test]
-    fn brenn_send_ok_matches_reference() {
-        let ok = super::BrennSendOk {
-            ok: true,
-            message_id: "00000000-0000-0000-0000-000000000001".to_string(),
-            address: "brenn:my-channel",
-            remaining_budget: 99,
-        };
-        let produced = serde_json::to_string(&ok).expect("BrennSendOk serialization is infallible");
-        let reference = serde_json::json!({
-            "ok": true,
-            "message_id": "00000000-0000-0000-0000-000000000001",
-            "address": "brenn:my-channel",
-            "remaining_budget": 99_u32,
-        })
-        .to_string();
-        assert_eq!(produced, reference);
-    }
 
     /// `BrennMessageCancelOk` must serialize byte-identically to the source `json!`.
     #[test]

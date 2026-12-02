@@ -608,6 +608,50 @@ fn send_streams_each_file_after_the_go_ahead() {
     );
 }
 
+/// A send to an `mqtt:` topic is the same request: the input as given, with
+/// no `body`, and its one file declared; the answer is printed as the server
+/// gives it.
+#[test]
+fn send_to_a_topic_declares_its_one_file_and_no_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = dir.path().join("snap.png");
+    std::fs::write(&snap, b"\x89PNG").unwrap();
+    let answer = json!({
+        "client_connected": false,
+        "message_id": "m-7",
+        "note": "the client is not connected",
+        "ok": true,
+        "remaining_budget": 4,
+    });
+    let (fake, received) = serve_send(|_| {}, Response::Ok(answer.clone()));
+    let out = run(
+        &[
+            "send",
+            r#"{"to":"mqtt:home:cam/snap","lifetime_s":60}"#,
+            "--file",
+            &format!("snap.png={}", snap.display()),
+            "--file-type",
+            "snap.png=image/png",
+        ],
+        Some(&fake.socket),
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert_eq!(out.json(), answer);
+    assert_eq!(received.recv().unwrap(), b"\x89PNG");
+    assert_eq!(
+        fake.request.join().unwrap(),
+        Request::SendFiles {
+            input: json!({"to": "mqtt:home:cam/snap", "lifetime_s": 60}),
+            files: vec![FileDecl {
+                name: "snap.png".into(),
+                content_type: "image/png".into(),
+                size: 4,
+            }],
+        }
+    );
+}
+
 /// A refusal in place of the go-ahead is reported, and no byte is sent.
 #[test]
 fn a_refusal_before_the_go_ahead_sends_no_byte() {

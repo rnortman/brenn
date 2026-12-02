@@ -376,8 +376,8 @@ attachment by reference (a hold on the same blob, no byte copied);
 `MqttSend`'s `attachment` publishes an attachment's bytes to a broker
 (§2.7.2); `brenn-tool save` writes an attachment's or a body's bytes to a file in the
 conversation's environment; `brenn-tool send` attaches a file of the
-conversation's own to a `BrennSend`, which seals a new blob the published
-message names. The two commands are described in `docs/agent-tool-cli.md`
+conversation's own to a `BrennSend`, or publishes one as an `MqttSend`'s
+payload, and either way seals a new blob the published message names. The two commands are described in `docs/agent-tool-cli.md`
 and need the conversation's shell tool. One function
 admits a name, `Messenger::admit_conversation_name`, and every verb calls it.
 The rule as built asks two things **of the one message named**:
@@ -1100,6 +1100,22 @@ no cron abstraction, no timer service with its own lifecycle and failure modes.
 Time-based triggering is publication with a coordinate on the time axis, and
 everything that is true of messages is true of timers.
 
+Until it is released, a parked message is its sender's to cancel or edit
+(`BrennMessageCancel`, `BrennMessageEdit`). A cancel is always allowed. An
+edit is admitted when, now and under the sender's policy as it stands, a new
+publish by the same sender to the message's destination would be admitted
+that carries the payload as it stands after the edit and the reply address
+the edit states, if it states one: the publish grant and ACL for the
+destination, the body cap (or an MQTT client's own cap), and a stated reply
+address, each refused as the publish would refuse it and counted as a denied
+publish. An address the message already holds and the edit does not restate —
+a stored reply address, an MQTT publish's `status_to` — is not judged again:
+it was admitted at the park, and the message releases with it whether or not
+the edit is made. So a sender that has lost its publish right can no longer
+change what it parked, though it can still cancel it, and the message still
+releases as it was admitted. An edit writes only a message still parked; one
+released meanwhile answers that it is already published.
+
 ### 2.4a A sync call is not a message on the bus
 
 A component can also be *called* synchronously: one request in, one reply out,
@@ -1804,10 +1820,45 @@ bytes never pass through the model's context; `content_type` beside it is an
 argument error, since it publishes its own. A call carrying more than one of
 the three payload arguments, or none, is an argument error.
 
-A file of the conversation's own reaches MQTT through a channel: the
-conversation sends it to a channel it may publish to with `brenn-tool send`
-(`docs/agent-tool-cli.md`), which answers with the new message's id, and
-names the attachment from that answer in `MqttSend`'s `attachment`.
+A file of the conversation's own is published with `brenn-tool send`
+(`docs/agent-tool-cli.md`) to the `mqtt:` address, as `MqttSend`: the call is
+admitted only when the conversation is offered `MqttSend`, its arguments are
+`MqttSend`'s, and exactly one file is the payload, given with none of `body`,
+`body_base64`, `attachment` and `content_type`. The file's declared type is
+the MQTT Content Type. The message is committed as an attachment payload,
+as a forwarded `attachment` is. Before the file's first byte is accepted the
+send is put to the path's own admission, with the declared size
+(`Messenger::check_publish`, which runs every gate of a publish that decides
+without spending, spends nothing, and counts a refusal in the
+denied-publish counter): an address, grant, ACL, client or payload-cap
+refusal comes back before the upload, with the answer and signal the publish
+would give. A send to a channel is checked the same way. The publish after
+the upload decides again.
+
+**What a send carries, by destination.** What a message can carry depends on
+where it goes, and on nothing else:
+
+| A send states | to a channel | to an MQTT topic |
+|---|---|---|
+| a text body with a text `content_type` | yes | yes |
+| a body as a JSON value, bytes as `body_base64`, any `content_type` | no | yes |
+| attachments forwarded by reference | up to 32, beside the body | one, which is the payload |
+| files of the conversation's own, `brenn-tool send` | yes | one file, which is the payload |
+| `urgency` | yes | no |
+| `delivery_deadline` | yes | no |
+| `reply_to` | a `brenn:` channel | a topic on the same client, sent as Response Topic |
+| `deliver_after`, and cancel while parked | yes | yes |
+| edit while parked | yes | yes |
+| `qos`, `retain`, `lifetime_s` | no | yes |
+| `status_to` | no | yes |
+| send budget, send rate, deferred cap | yes | yes |
+
+`urgency` prices a subscriber's wake, and `delivery_deadline` forces one; the
+only reader of an egress channel is the client's reader, which is woken for
+every message and reads in the order messages became sendable, so neither
+changes when or whether a message goes to the broker. The path's request type
+has no field for either on an MQTT destination. MQTT's bound on lateness is
+the lifetime.
 
 **The lifetime.** `lifetime_s` is required: a whole number of seconds from 1
 to 4294967295, or the string `"forever"`. It is how long Brenn keeps trying to
@@ -1853,8 +1904,21 @@ statuses, when it names a `status_to`, begin at release. Until release the
 sender's `BrennPendingList` lists it — its `transport` names the client, the
 topic and the expiry — and `BrennMessageCancel` withdraws it by the
 `message_id` the call returned, under the lock every release takes, so a
-cancelled message is never retained, never handed and told nothing;
-`BrennMessageEdit` refuses it (cancel and send again). The three tools serve
+cancelled message is never retained, never handed and told nothing; and
+`BrennMessageEdit` edits it by that `message_id`, under the rule every edit of
+a parked message follows (§2.4). `body`, with its `content_type` or none,
+replaces the payload and the MQTT Content Type, as a new `MqttSend` with a
+string body states them. `deliver_after` moves the release, and the expiry
+moves with it, so the lifetime still counts from when the message may first
+be sent; an edit that leaves the release time alone leaves the expiry as it
+was. `reply_to` sets the Response Topic to an `mqtt:<client>:<topic>` on the
+publish's own client, held to what `MqttSend` holds a reply topic to, or
+clears it with null. QoS, retain, the lifetime and `status_to` are kept as
+sent. `urgency` and `delivery_deadline` are refused: an MQTT publish has no
+such options. A publish whose payload is an attachment (a forwarded one, or
+an inline payload that rode as a blob over the body cap) takes no `body`, since a
+body beside an attachment is not one payload: cancel it and send it again;
+its release time and reply topic are still editable. The three tools serve
 an app holding only the `mqtt_publish` grant. `BrennPendingList`'s `channel`
 filter never names an egress channel; the unfiltered list shows these
 messages. A client removed while its channel holds a parked message reports
@@ -1863,8 +1927,10 @@ deferred cap is its egress channel's retain depth, shared by every sender to
 that client, so one sender can fill it; a call over it is refused naming the
 cap and refunds its budget unit. Admission happens once, at the commit: an
 app whose ACL is narrowed, or that is removed from the configuration, after
-it parked a publish still has it released and sent; the operator's recall is
-removing the client, or the message's row. There is no bound on how far
+it parked a publish still has it released and sent as it was admitted; the
+operator's recall is removing the client, or the message's row. An edit is
+admitted again: such an app can no longer change what it parked, only cancel
+it. There is no bound on how far
 ahead `deliver_after` may be, as for `BrennSend`.
 
 **Commit, not delivery.** A call that passes every check is committed to the
@@ -1961,11 +2027,19 @@ bytes given as base64; never an attachment, since a job that fires for months wo
 to hold a blob — and `MqttSend`'s `content_type`, `qos`, `retain`,
 `lifetime_s`, `status_to` and `reply_to`. Its arguments are read by the same parser as
 `MqttSend`'s; `deliver_after` is refused by name, since the job's trigger is
-its time. At create and edit the action is put to the same bus admission,
-spending nothing, under the owner app; a refusal is answered as `MqttSend`'s
-is, security signal included, and the payload is also held to the body cap.
-At each fire the engine commits the message through the same admission as
-`MqttSend`, under the owner app, with the lifetime counted from that commit;
+its time. At create and edit the action — this one, or a `send_message`,
+whose `to` must be a `brenn:` channel — is put to the publish path's own
+admission, every gate of a publish that decides without spending, under the
+owner app: no separate check of the engine's own. A refusal is answered as
+the matching tool's (`MqttSend`'s, or `BrennSend`'s) is, security signal
+included, and counts as a denied publish; the payload is checked as a body,
+so one over the body cap is refused as a body is. The engine itself checks
+only what is about a job: the owner's publish grant, ahead of the action, so
+that an app without it is not told which channels exist; the `brenn:` scheme
+of a `send_message` `to`; and the range of its `delivery_deadline_secs`.
+At each fire the engine commits the message through the same path, under the
+owner app, which re-checks the ACL and the directory, with an MQTT lifetime
+counted from that commit;
 the fire is `ok` at commit and never reports delivery, which goes to the
 operator or to the action's `status_to`. A refused fire is recorded with an
 outcome naming the cause — `auth` for a grant, ACL or client that is gone

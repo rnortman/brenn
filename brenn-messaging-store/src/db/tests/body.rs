@@ -298,7 +298,7 @@ fn edits_replace_body_and_content_type_and_keep_the_index_on_text_rows() {
         assert_index_consistent(&conn);
     };
     let update = |row: &InsertedMessage, body: MessageBody| {
-        update_parked_message(
+        assert!(update_parked_message(
             &conn,
             row.id,
             "alice",
@@ -308,8 +308,9 @@ fn edits_replace_body_and_content_type_and_keep_the_index_on_text_rows() {
                 deliver_after: None,
                 delivery_deadline: None,
                 urgency: None,
+                transport: None,
             },
-        );
+        ));
         assert_index_consistent(&conn);
     };
     edit(&text_to_text, markdown("bravo"));

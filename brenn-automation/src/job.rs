@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use brenn_lib::messaging::Urgency;
 use brenn_lib::mqtt::{MqttLifetime, MqttPublishOptions};
+use brenn_messaging::publish::{ChannelPublishOptions, PublishTo};
 
 // The four automation tool names live with every other MCP tool name, so a
 // crate that formats or approves them needs no edge to this engine. Re-exported
@@ -91,6 +92,21 @@ pub struct SendMessageAction {
     /// Relative delivery deadline in seconds from fire time. If `Some`,
     /// must be in `[1, 2_592_000]` (30 days).
     pub delivery_deadline_secs: Option<u32>,
+}
+
+impl SendMessageAction {
+    /// The destination of this action's publish, with its urgency and
+    /// `reply_to`, under `delivery_deadline`.
+    pub fn publish_to(&self, delivery_deadline: Option<DateTime<Utc>>) -> PublishTo<'_> {
+        PublishTo::Channel {
+            address: &self.to,
+            options: ChannelPublishOptions {
+                urgency: self.urgency,
+                reply_to: self.reply_to.as_deref(),
+                delivery_deadline,
+            },
+        }
+    }
 }
 
 /// MQTT publish action parameters: what an `MqttSend` call carries, with the

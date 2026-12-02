@@ -30,27 +30,27 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 const SOURCE: &str = "test-source";
-const APP: &str = "pa-bob";
+pub(super) const APP: &str = "pa-bob";
 const SYSTEM: &str = "egress-prober";
 const CONVERSATION: i64 = 1;
-const CLIENT: &str = "home";
+pub(super) const CLIENT: &str = "home";
 /// A second declared client with its own egress channel.
-const OTHER: &str = "away";
+pub(super) const OTHER: &str = "away";
 /// A client the client table knows and the directory holds no channel for.
 const UNCHANNELLED: &str = "loft";
-const CLIENT_CAP: u32 = 128 * 1024;
-const ADDR: &str = "mqtt:home:lights/kitchen/set";
+pub(super) const CLIENT_CAP: u32 = 128 * 1024;
+pub(super) const ADDR: &str = "mqtt:home:lights/kitchen/set";
 const OTHER_ADDR: &str = "mqtt:away:lights/kitchen/set";
 /// A page subscribed to `home`'s egress channel, fed live.
 const PAGE: &str = "egress-watcher";
 const EGRESS_HOME: &str = "brenn:egress/mqtt/home";
 /// A plain `brenn:` channel in the directory, named as a `status_to`.
-const STATUS: &str = "brenn:light-status";
-const ORIGIN: PublishOrigin = PublishOrigin::Conversation { id: CONVERSATION };
+pub(super) const STATUS: &str = "brenn:light-status";
+pub(super) const ORIGIN: PublishOrigin = PublishOrigin::Conversation { id: CONVERSATION };
 
 /// What a test publishes to an MQTT destination, as `MqttSend` states it.
 #[derive(Debug)]
-enum MqttPayload {
+pub(super) enum MqttPayload {
     /// The bytes themselves: a body, or [`PublishPayload::Oversize`] over the
     /// body cap.
     Inline(Vec<u8>),
@@ -60,22 +60,22 @@ enum MqttPayload {
 
 /// A committed publish's answer.
 #[derive(Debug)]
-struct MqttCommitted {
-    message_id: uuid::Uuid,
+pub(super) struct MqttCommitted {
+    pub(super) message_id: uuid::Uuid,
     remaining_budget: Option<u32>,
 }
 
-struct Fixture {
-    m: Arc<Messenger>,
+pub(super) struct Fixture {
+    pub(super) m: Arc<Messenger>,
     router: Arc<CountingRouter>,
     _blobs: Option<TempBlobDir>,
     /// `home`'s egress channel.
-    outbound: Arc<ChannelEntry>,
+    pub(super) outbound: Arc<ChannelEntry>,
     /// `away`'s egress channel.
     other: Arc<ChannelEntry>,
     ingress: ChannelEntry,
     /// The channel at [`STATUS`].
-    status: ChannelEntry,
+    pub(super) status: ChannelEntry,
 }
 
 /// What the fixture's app holds: the MQTT grant, a topic ACL admitting
@@ -111,7 +111,7 @@ fn publisher() -> brenn_lib::config::AppConfig {
 /// registered at [`CLIENT_CAP`] (`loft` with no egress channel), a blob store,
 /// a system publisher whose ACL covers every `brenn:` name, and a page fed
 /// live from `home`'s egress channel.
-async fn fixture_with(install_clients: bool, install_blobs: bool) -> Fixture {
+pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> Fixture {
     let db = init_db_memory();
     let egress = |client: &str| {
         mqtt_egress_entry(
@@ -219,15 +219,15 @@ async fn fixture_with(install_clients: bool, install_blobs: bool) -> Fixture {
     }
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     fixture_with(true, true).await
 }
 
-fn seconds(n: u32) -> MqttLifetime {
+pub(super) fn seconds(n: u32) -> MqttLifetime {
     MqttLifetime::Seconds(NonZeroU32::new(n).unwrap())
 }
 
-fn options() -> MqttPublishOptions {
+pub(super) fn options() -> MqttPublishOptions {
     MqttPublishOptions {
         qos: 1,
         retain: false,
@@ -238,12 +238,12 @@ fn options() -> MqttPublishOptions {
     }
 }
 
-fn sender() -> String {
+pub(super) fn sender() -> String {
     ParticipantId::for_app(APP, SOURCE).as_str().to_owned()
 }
 
 impl Fixture {
-    async fn rows(&self, channel: &ChannelEntry) -> Vec<MessageEnvelope> {
+    pub(super) async fn rows(&self, channel: &ChannelEntry) -> Vec<MessageEnvelope> {
         let conn = self.m.db.lock().await;
         load_channel_retained_tail(&conn, channel.uuid, Depth::Unbounded)
             .into_iter()
@@ -275,7 +275,7 @@ impl Fixture {
 
     /// A refusal stored nothing on any channel, drew no rate token, spent no
     /// budget and wrote no blob.
-    async fn assert_spent_nothing(&self) {
+    pub(super) async fn assert_spent_nothing(&self) {
         assert!(self.rows(&self.outbound).await.is_empty(), "nothing stored");
         assert!(self.rows(&self.other).await.is_empty(), "nothing stored");
         assert!(!self.rate_drawn_on(&self.other), "no rate token drawn");
@@ -300,19 +300,18 @@ impl Fixture {
         payload: MqttPayload,
         options: &MqttPublishOptions,
     ) -> Result<MqttCommitted, PublishResult> {
-        self.publish(addr, payload, options, None, None).await
+        self.publish(addr, payload, options, None).await
     }
 
     /// The app entry with an MQTT destination at `addr`, as `MqttSend` builds
     /// it: an inline payload through [`Messenger::payload_of_bytes`], held
     /// attachments beside an empty body.
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         addr: &str,
         payload: MqttPayload,
         options: &MqttPublishOptions,
         deliver_after: Option<chrono::DateTime<Utc>>,
-        delivery_deadline: Option<chrono::DateTime<Utc>>,
     ) -> Result<MqttCommitted, PublishResult> {
         let (payload, attachments) = match payload {
             MqttPayload::Inline(bytes) => (
@@ -324,7 +323,6 @@ impl Fixture {
         };
         let request = PublishRequest {
             deliver_after,
-            delivery_deadline,
             attachments,
             ..PublishRequest::new(
                 PublishTo::Mqtt {
@@ -332,7 +330,6 @@ impl Fixture {
                     options,
                 },
                 payload,
-                Urgency::Normal,
             )
         };
         match self.m.publish_request(ORIGIN, APP, request).await {
@@ -349,7 +346,7 @@ impl Fixture {
     }
 
     /// An inline publish to [`ADDR`] stating `deliver_after`.
-    async fn send_at(
+    pub(super) async fn send_at(
         &self,
         bytes: &[u8],
         options: &MqttPublishOptions,
@@ -360,7 +357,6 @@ impl Fixture {
             MqttPayload::Inline(bytes.to_vec()),
             options,
             Some(deliver_after),
-            None,
         )
         .await
     }
@@ -371,7 +367,7 @@ impl Fixture {
     }
 }
 
-fn held(f: &Fixture, entries: &[(&str, &[u8])]) -> HeldAttachments {
+pub(super) fn held(f: &Fixture, entries: &[(&str, &[u8])]) -> HeldAttachments {
     HeldAttachments::new(
         entries
             .iter()
@@ -387,7 +383,7 @@ fn expect_refused(result: Result<MqttCommitted, PublishResult>) -> PublishResult
     }
 }
 
-fn mqtt_transport(envelope: &MessageEnvelope) -> &MqttPublishTransport {
+pub(super) fn mqtt_transport(envelope: &MessageEnvelope) -> &MqttPublishTransport {
     match envelope.transport.as_ref() {
         Some(TransportMeta::MqttPublish(t)) => t,
         other => panic!("expected MqttPublish metadata, got {other:?}"),
@@ -534,58 +530,6 @@ async fn a_messenger_with_no_client_table_knows_no_client() {
     f.assert_spent_nothing().await;
 }
 
-/// A `delivery_deadline`, which a broker cannot carry, is refused whenever
-/// stated, spending nothing; the admission itself takes none.
-#[tokio::test]
-async fn a_delivery_deadline_is_refused_whenever_stated() {
-    let f = fixture().await;
-    let future = Utc::now() + Duration::hours(1);
-    let refusal = expect_refused(
-        f.publish(
-            ADDR,
-            MqttPayload::Inline(b"on".to_vec()),
-            &options(),
-            None,
-            Some(future),
-        )
-        .await,
-    );
-    assert!(
-        matches!(
-            refusal,
-            PublishResult::MqttRefused(MqttRefusal::DeliveryDeadline)
-        ),
-        "{refusal:?}"
-    );
-    f.assert_spent_nothing().await;
-    assert!(
-        f.m.admit_mqtt(&f.policy(), ADDR, &options(), Some(2))
-            .is_ok()
-    );
-}
-
-/// The publisher's authority is answered ahead of a stated deadline.
-#[tokio::test]
-async fn a_denied_topic_with_a_deadline_is_answered_on_its_acl() {
-    let f = fixture().await;
-    let future = Utc::now() + Duration::hours(1);
-    let refusal = expect_refused(
-        f.publish(
-            "mqtt:home:locks/front/set",
-            MqttPayload::Inline(b"on".to_vec()),
-            &options(),
-            None,
-            Some(future),
-        )
-        .await,
-    );
-    assert!(
-        matches!(refusal, PublishResult::AclDenied(_)),
-        "{refusal:?}"
-    );
-    f.assert_spent_nothing().await;
-}
-
 /// An `mqtt:` address given as a channel destination is malformed, as at
 /// every general entry.
 #[tokio::test]
@@ -595,11 +539,7 @@ async fn an_mqtt_address_as_a_channel_destination_is_malformed() {
         f.m.publish_request(
             ORIGIN,
             APP,
-            PublishRequest::new(
-                PublishTo::Channel(ADDR),
-                MessageBody::text("on"),
-                Urgency::Normal,
-            ),
+            PublishRequest::channel(ADDR, MessageBody::text("on"), Urgency::Normal),
         )
         .await;
     assert!(
@@ -612,7 +552,7 @@ async fn an_mqtt_address_as_a_channel_destination_is_malformed() {
 // ── reply_to ─────────────────────────────────────────────────────────────
 
 /// [`options`], stating `reply_to`.
-fn replying(reply_to: &str) -> MqttPublishOptions {
+pub(super) fn replying(reply_to: &str) -> MqttPublishOptions {
     MqttPublishOptions {
         reply_to: Some(reply_to.to_string()),
         ..options()
@@ -888,7 +828,6 @@ async fn the_payload_is_the_body_or_one_attachment_beside_an_empty_body() {
                         options: &opts,
                     },
                     MessageBody::from("beside"),
-                    Urgency::Normal,
                 )
             },
         )
@@ -1105,11 +1044,7 @@ async fn an_oversize_payload_to_a_channel_destination_panics() {
         f.m.publish_request(
             ORIGIN,
             APP,
-            PublishRequest::new(
-                PublishTo::Channel("brenn:anything"),
-                payload,
-                Urgency::Normal,
-            ),
+            PublishRequest::channel("brenn:anything", payload, Urgency::Normal),
         )
         .await;
     unreachable!("the publish answered {result:?}");
@@ -2350,7 +2285,7 @@ async fn detach_taking_all_enacts_the_outrun_and_forgets_the_tally() {
 
 impl Fixture {
     /// Every message parked on `home`'s egress channel, soonest release first.
-    async fn parked_home(&self) -> Vec<brenn_messaging_store::store::DeferredMessage> {
+    pub(super) async fn parked_home(&self) -> Vec<brenn_messaging_store::store::DeferredMessage> {
         let store = self.m.store_for(&self.outbound);
         store.deferred_for_sender(&sender()).await
     }
@@ -2363,7 +2298,7 @@ impl Fixture {
 
 /// A whole-second instant `secs` from now: the database keeps release times
 /// at second granularity.
-fn whole_seconds_from_now(secs: i64) -> chrono::DateTime<Utc> {
+pub(super) fn whole_seconds_from_now(secs: i64) -> chrono::DateTime<Utc> {
     let at = Utc::now() + Duration::seconds(secs);
     chrono::DateTime::from_timestamp(at.timestamp(), 0).expect("representable")
 }
@@ -2626,7 +2561,7 @@ async fn a_parked_blob_payload_is_reaped_when_the_take_removes_it() {
 
 /// The fixture's app with only `MqttPublish` among its grants, its topic ACL
 /// kept.
-fn only_the_mqtt_grant(f: &Fixture) {
+pub(super) fn only_the_mqtt_grant(f: &Fixture) {
     let mut apps = (*f.m.apps.load()).clone();
     let policy = apps.get_mut(APP).unwrap().policy_mut();
     policy.grants = brenn_lib::access::GrantSet::default();
@@ -2636,7 +2571,7 @@ fn only_the_mqtt_grant(f: &Fixture) {
 
 /// The fixture with the app holding every grant, and again holding only
 /// `MqttPublish`.
-async fn grant_sets() -> [(Fixture, &'static str); 2] {
+pub(super) async fn grant_sets() -> [(Fixture, &'static str); 2] {
     let only_mqtt = fixture().await;
     only_the_mqtt_grant(&only_mqtt);
     [
@@ -2701,50 +2636,6 @@ async fn a_cancelled_mqtt_publish_is_never_released() {
     }
 }
 
-/// A parked MQTT publish is not edited in place, whatever field is named; the
-/// refusal changes nothing.
-#[tokio::test]
-async fn a_parked_mqtt_publish_cannot_be_edited() {
-    for (f, label) in grant_sets().await {
-        let release_at = whole_seconds_from_now(3600);
-        let committed = f
-            .send_at(b"on", &options(), release_at)
-            .await
-            .unwrap_or_else(|r| panic!("{label}: {r:?}"));
-        let edits = [
-            EditFields {
-                body: Some(MessageBody::text("off")),
-                ..Default::default()
-            },
-            EditFields {
-                deliver_after: Some(None),
-                ..Default::default()
-            },
-            EditFields {
-                reply_to: Some(Some(STATUS.to_string())),
-                ..Default::default()
-            },
-        ];
-        for fields in edits {
-            let result = f.m.edit(APP, committed.message_id, fields).await;
-            assert!(
-                matches!(result, EditResult::MqttPublish),
-                "{label}: {result:?}"
-            );
-        }
-        let parked = f.parked_home().await;
-        let [entry] = parked.as_slice() else {
-            panic!("{label}: still one parked row, got {}", parked.len());
-        };
-        assert_eq!(entry.release_at, release_at, "{label}: schedule unchanged");
-        assert_eq!(
-            entry.envelope.body.as_bytes(),
-            b"on",
-            "{label}: body unchanged"
-        );
-    }
-}
-
 /// A released MQTT publish answers as any retained message: past recall.
 #[tokio::test]
 async fn a_released_mqtt_publish_is_already_delivered() {
@@ -2789,8 +2680,9 @@ async fn an_app_without_the_three_grants_has_no_sender() {
 }
 
 /// An app left holding only `MqttPublish` cannot rewrite a `brenn:` message it
-/// parked while it held `MessagingPublish`: the edit is refused as having no
-/// sender and the row is unchanged, though the app still lists and cancels it.
+/// parked while it held `MessagingPublish`: the edit is refused on the
+/// channel's publish grant and the row is unchanged, though the app still
+/// lists and cancels it.
 #[tokio::test]
 async fn the_mqtt_grant_alone_does_not_edit_a_parked_bus_message() {
     let f = fixture().await;
@@ -2823,7 +2715,11 @@ async fn the_mqtt_grant_alone_does_not_edit_a_parked_bus_message() {
     ];
     for fields in edits {
         let result = f.m.edit(APP, message_id, fields).await;
-        assert!(matches!(result, EditResult::MissingSender), "{result:?}");
+        assert!(
+            matches!(&result, EditResult::Refused { to, refused: PublishResult::MissingSender }
+                if to == STATUS),
+            "{result:?}"
+        );
     }
     let listed = f.m.list_pending(APP, None).await;
     let [envelope] = listed.as_slice() else {

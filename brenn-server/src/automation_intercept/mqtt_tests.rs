@@ -115,7 +115,7 @@ fn a_number_or_boolean_body_parses_to_its_json_text_and_null_is_refused() {
     );
     assert_eq!(
         action_err(send(json!({ "body": 42 }))),
-        "action.body must be a string for send_message"
+        "action: missing `body` argument"
     );
 }
 
@@ -179,18 +179,18 @@ fn a_send_message_action_refuses_keys_it_does_not_define() {
     }
     assert_eq!(
         action_err(send(json!({ "body": { "state": "ON" } }))),
-        "action.body must be a string for send_message"
+        "action: missing `body` argument"
     );
     assert_eq!(
         action_err(send(json!({ "body": null }))),
-        "action.body is required"
+        "action: missing `body` argument"
     );
     assert_eq!(
         action_err(send(json!({ "to": "mqtt:home:cmd/light" }))),
         "action.to is an mqtt: address: use action kind \"mqtt_publish\""
     );
     assert!(
-        action_err(send(json!({ "wake": "none", "colour": 1 }))).contains("use action.urgency"),
+        action_err(send(json!({ "wake": "none", "colour": 1 }))).contains("use `urgency`"),
         "the wake refusal comes before the unknown-key one"
     );
 }

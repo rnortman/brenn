@@ -140,10 +140,6 @@ async fn dispatch(
     {
         return Some(outcome);
     }
-    if let Some(outcome) = crate::mqtt_intercept::execute_mqtt_tool(bridge, &mcp_name, input).await
-    {
-        return Some(outcome);
-    }
     if let Some(outcome) = device::execute_device_tool(bridge, &mcp_name, input).await {
         return Some(outcome);
     }

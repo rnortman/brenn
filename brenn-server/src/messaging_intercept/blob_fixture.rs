@@ -117,7 +117,7 @@ pub(crate) async fn fixture() -> Fixture {
 
 /// [`fixture`] with a blob store of `limits`.
 pub(crate) async fn fixture_with_limits(limits: BlobLimits) -> Fixture {
-    build(limits, None, None).await
+    build(limits, None, None, false).await
 }
 
 /// The MQTT client [`fixture_with_mqtt`] grants `testapp` and registers.
@@ -134,7 +134,18 @@ pub(crate) async fn fixture_with_mqtt(bound: u32) -> Fixture {
 
 /// [`fixture_with_mqtt`] with a blob store of `limits`.
 pub(crate) async fn fixture_with_mqtt_limits(bound: u32, limits: BlobLimits) -> Fixture {
-    build(limits, None, Some(bound)).await
+    build(limits, None, Some(bound), false).await
+}
+
+/// An MQTT client `testapp`'s `mqtt_publish` ACL names and no session
+/// serves, in [`fixture_with_mqtt_only`].
+pub(crate) const UNSERVED_MQTT_CLIENT: &str = "gone";
+
+/// [`fixture_with_mqtt_limits`] whose `testapp` holds, of the publish grants,
+/// only `MqttPublish`, with an `mqtt_publish` matcher for every topic of
+/// [`MQTT_CLIENT`] and of [`UNSERVED_MQTT_CLIENT`].
+pub(crate) async fn fixture_with_mqtt_only(bound: u32, limits: BlobLimits) -> Fixture {
+    build(limits, None, Some(bound), true).await
 }
 
 /// [`fixture`] whose bridge holds `tools` and grants `testapp` each tool
@@ -159,6 +170,7 @@ pub(crate) async fn fixture_with_rate_limited_tools(
         TEST_BLOB_LIMITS,
         Some((tools, granted, inbox, rate_limit)),
         None,
+        false,
     )
     .await
 }
@@ -174,6 +186,7 @@ async fn build(
     limits: BlobLimits,
     tools: Option<ToolWiring<'_>>,
     mqtt_bound: Option<u32>,
+    mqtt_only: bool,
 ) -> Fixture {
     let mut durable: Vec<_> = ["src", "dst", "hidden", "tool-requests/watched"]
         .into_iter()
@@ -220,7 +233,13 @@ async fn build(
         AppCapability::EphemeralSubscribe,
         AppCapability::EphemeralPublish,
     ] {
-        policy.grants.insert(grant);
+        let publishes = matches!(
+            grant,
+            AppCapability::MessagingPublish | AppCapability::EphemeralPublish
+        );
+        if !(mqtt_only && publishes) {
+            policy.grants.insert(grant);
+        }
     }
     for name in ["src", "dst"] {
         policy
@@ -246,14 +265,22 @@ async fn build(
         .push(ChannelMatcher::Exact("ring".to_string()));
     if mqtt_bound.is_some() {
         policy.grants.insert(AppCapability::MqttPublish);
-        policy
-            .acls
-            .mqtt_publish
-            .push(brenn_lib::access::acl::MqttMatcher {
-                client: MQTT_CLIENT.to_string(),
-                topic_filter: "#".to_string(),
-            });
+        let clients: &[&str] = if mqtt_only {
+            &[MQTT_CLIENT, UNSERVED_MQTT_CLIENT]
+        } else {
+            &[MQTT_CLIENT]
+        };
+        for client in clients {
+            policy
+                .acls
+                .mqtt_publish
+                .push(brenn_lib::access::acl::MqttMatcher {
+                    client: client.to_string(),
+                    topic_filter: "#".to_string(),
+                });
+        }
     }
+
     let mut apps = indexmap::IndexMap::new();
     apps.insert("testapp".to_string(), cfg);
     let rings = vec![ring];

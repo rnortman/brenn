@@ -11,7 +11,14 @@ refusals of a delivery status. It passed three of three reruns. It failed
 once more in one of five reruns of the broker suite during a later change
 that also touches no egress or alert code (an MQTT publish taking a number
 or boolean `body`), with the machine's load average around 16; what that
-failure observed was not captured. The cause is not established. The test
+failure observed was not captured. It failed twice more in pre-commit
+runs of one later change (the edit of a parked message), each time with
+two alerts where one is asserted, and passed each time on the retried
+hook; that change touches no egress or alert code, but it does restructure
+the publish path every status publish passes through (`publish_core` in
+`brenn-messaging/src/publish/mod.rs`): the gates that decide a publish
+were split from the half that spends rate and budget, with the send-rate
+check itself not changed. The cause is not established. The test
 gives its status channel a send rate that admits one status and makes two
 publishes that name it, so several statuses are refused by design — the
 second publish's `handed`, and every later status of both — and what the
@@ -37,6 +44,23 @@ a retry is not a fix. Code site
 (`TODO(mqtt-refused-status-alert-test-sees-two-alerts)`): the alert-count
 assertion in the test.
 
+## `python-bus-server-test-not-attached-after-reattach`
+
+`OutsideGrantTest.test_a_subscribe_outside_the_grant_loses_the_connection_and_reattaches`
+in `attach/python/brenn_bus_server_test.py` (target
+`//attach/python:brenn_bus_server_test`) failed once under the full
+`make check`, a pre-commit run of a change that touches nothing under
+`attach/` (the edit of a parked message): the test had waited until the
+client's status read `Attached`, and the publish on the next line raised
+`brenn_bus.NotAttached: no live attachment`; the other 29 tests of the
+target passed. It passed on an uncached rerun alone and in the retried
+hook, with no change. The cause is not established; the test runs the
+real server, so a server fault is not excluded. Done = the cause is
+established, and either it is fixed or the test is shown to assert
+something the code does not promise and is changed to assert what it
+does; a retry is not a fix. Code site
+(`TODO(python-bus-server-test-not-attached-after-reattach)`): the publish
+after the reattach in that test.
 
 ## `scheduling-component-managed`
 
@@ -530,23 +554,6 @@ entries than the floor can decode completes, and one whose store holds more
 in-flight and backlog rows than the floor and the guest's memory cover read
 whole completes, each with a test. The comment sits at `sweep` in
 `brenn-provider-kit/src/activation.rs`.
-
-## `message-edit-skips-publish-authority`
-
-`Messenger::edit` (`brenn-messaging/src/edit.rs`) rewrites any field of a
-parked message that `EditFields` carries — its body and release time
-among them — after checking that the caller is the row's sender and holds
-a messaging grant. It does not
-check that the sender may still publish to the row's channel. An app that
-kept `MessagingSubscribe` after losing `MessagingPublish`, or whose
-`brenn:` publish ACL was narrowed, can therefore replace the content of a
-message it parked earlier and release it at once: new content published
-under a right it no longer holds. "Admission once, at commit" covers
-releasing what was admitted; it does not cover this. Done = edit re-checks
-the row's channel publish authority before writing, with a test of a
-sender whose grant was revoked and one whose ACL was narrowed. The comment
-sits at the messaging-grant check in `Messenger::edit` in
-`brenn-messaging/src/edit.rs`.
 
 ## `mqtt-added-client-clean-start-lost-to-restart`
 
@@ -5860,9 +5867,8 @@ these descriptions is given its own tool's grant and no other;
 
 The answers a send tool gives a wrong address do the same. Every refusal of
 an address of another send tool's scheme names that tool, in
-`brenn-server/src/messaging_intercept.rs`,
-`brenn-server/src/pwa_push_intercept.rs` and
-`brenn-server/src/mqtt_intercept.rs`. The `WrongProtocol` error texts in
+`brenn-server/src/send/args.rs` and
+`brenn-server/src/pwa_push_intercept.rs`. The `WrongProtocol` error texts in
 `brenn-lib/src/mqtt/error.rs` and `brenn-webhook/src/error.rs` name the other
 send tools too; `MqttSend` answers with the first, and the second has no
 caller that reaches a conversation.

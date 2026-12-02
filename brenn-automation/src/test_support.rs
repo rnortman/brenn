@@ -171,7 +171,6 @@ pub(super) fn make_engine_with_apps(
         db,
         messenger,
         apps,
-        directory,
         FakeIngressRouter::new(),
         AutomationGlobalConfig::default(),
         alerts,
@@ -242,7 +241,6 @@ pub(super) async fn make_engine_on_the_bus(
         db,
         messenger,
         apps,
-        directory,
         ingress_router,
         AutomationGlobalConfig::default(),
         alerts,
@@ -323,15 +321,7 @@ pub(super) fn make_engine_full(
         MessagingGlobalConfig::default(),
     );
 
-    AutomationEngine::new(
-        db,
-        messenger,
-        apps,
-        directory,
-        ingress_router,
-        global_cfg,
-        alerts,
-    )
+    AutomationEngine::new(db, messenger, apps, ingress_router, global_cfg, alerts)
 }
 
 /// The MQTT client every MQTT test engine declares, with an egress channel and
@@ -425,7 +415,6 @@ pub(super) async fn make_mqtt_engine(
         db,
         messenger,
         apps.clone(),
-        directory,
         ingress_router,
         AutomationGlobalConfig::default(),
         alerts,

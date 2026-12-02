@@ -26,13 +26,18 @@ use brenn_automation::{
     },
 };
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
+use brenn_lib::integration::MAX_DELIVERY_DEADLINE_SECS;
+use brenn_lib::mqtt::address::parse_topic_name;
 use serde::Serialize;
 
 use crate::active_bridge::{ActiveBridge, ToolOutcome};
 use crate::intercept_helpers::{
     PostCard, ToolOk, answer_post_tool_use, outcome_err, outcome_ok, outcome_rejection,
 };
-use crate::mqtt_publish_args::{self, ArgPayload, MqttPublishArgs};
+use crate::send::args::{
+    self,
+    mqtt::{self as mqtt_args, ArgPayload, MqttPublishArgs},
+};
 
 /// Returned to CC when `AutomationCreate` succeeds.
 #[derive(Serialize)]
@@ -186,26 +191,16 @@ async fn execute_create(
         )),
         CreateResult::InvalidName(msg) => outcome_err(Cow::Owned(format!("invalid name: {msg}"))),
         CreateResult::InvalidCron(e) => outcome_err(Cow::Owned(format!("invalid cron: {e:?}"))),
-        CreateResult::InvalidAddress { addr, kind } => {
-            signal_address_denial(bridge, kind, &addr);
-            outcome_err(Cow::Owned(automation_address_denied_msg(&addr)))
-        }
-        CreateResult::BodyTooLarge { len, max } => outcome_err(Cow::Owned(format!(
-            "body too large: {len} bytes (max {max})"
-        ))),
+        CreateResult::NotABrennChannel { to } => not_a_brenn_channel(bridge, &to),
         CreateResult::InvalidDeadline(v) => outcome_err(Cow::Owned(format!(
-            "delivery_deadline_secs {v} out of range [1, 2592000]"
+            "delivery_deadline_secs {v} out of range [1, {MAX_DELIVERY_DEADLINE_SECS}]"
         ))),
         CreateResult::TooManyJobs { count, max } => outcome_err(Cow::Owned(format!(
             "job limit reached: {count} jobs exist (max {max} per app); delete a job to free a slot"
         ))),
-        CreateResult::MqttRefused { to, refused } => crate::mqtt_intercept::answer_refused(
-            bridge,
-            REJECTION_CONTEXT,
-            tool_name,
-            &to,
-            refused,
-        ),
+        CreateResult::Refused { to, refused } => {
+            crate::send::answer::refused(bridge, REJECTION_CONTEXT, tool_name, &to, refused)
+        }
     }
 }
 
@@ -283,24 +278,14 @@ async fn execute_edit(
         EditResult::Forbidden { reason } => outcome_err(Cow::Owned(format!("forbidden: {reason}"))),
         EditResult::InvalidName(msg) => outcome_err(Cow::Owned(format!("invalid name: {msg}"))),
         EditResult::InvalidCron(e) => outcome_err(Cow::Owned(format!("invalid cron: {e:?}"))),
-        EditResult::InvalidAddress { addr, kind } => {
-            signal_address_denial(bridge, kind, &addr);
-            outcome_err(Cow::Owned(automation_address_denied_msg(&addr)))
-        }
-        EditResult::BodyTooLarge { len, max } => outcome_err(Cow::Owned(format!(
-            "body too large: {len} bytes (max {max})"
-        ))),
+        EditResult::NotABrennChannel { to } => not_a_brenn_channel(bridge, &to),
         EditResult::InvalidDeadline(v) => outcome_err(Cow::Owned(format!(
-            "delivery_deadline_secs {v} out of range [1, 2592000]"
+            "delivery_deadline_secs {v} out of range [1, {MAX_DELIVERY_DEADLINE_SECS}]"
         ))),
         EditResult::Unauthorized(msg) => outcome_err(Cow::Owned(format!("unauthorized: {msg}"))),
-        EditResult::MqttRefused { to, refused } => crate::mqtt_intercept::answer_refused(
-            bridge,
-            REJECTION_CONTEXT,
-            tool_name,
-            &to,
-            refused,
-        ),
+        EditResult::Refused { to, refused } => {
+            crate::send::answer::refused(bridge, REJECTION_CONTEXT, tool_name, &to, refused)
+        }
     }
 }
 
@@ -387,7 +372,7 @@ fn parse_action(tool_input: &serde_json::Value) -> Result<Action, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "action.kind must be a string".to_string())?;
     match kind {
-        "send_message" => parse_send_message(action_obj),
+        "send_message" => parse_send_message(action_value, action_obj),
         "mqtt_publish" => parse_mqtt_publish(action_value, action_obj),
         other => Err(format!("unknown action kind: {other:?}")),
     }
@@ -407,43 +392,28 @@ fn refuse_unknown_keys(
     }
 }
 
-/// A `send_message` action.
+/// A `send_message` action: `to`, `body`, `urgency` and `reply_to` are read
+/// by `BrennSend`'s readers.
 fn parse_send_message(
+    action_value: &serde_json::Value,
     action_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Action, String> {
+    let in_action = |e: String| format!("action: {e}");
     // Reject legacy `wake` key — a stale-habit sender would otherwise be
     // defaulted to urgency `low`, baking wrong urgency into a recurring job.
     if action_obj.contains_key("wake") {
-        return Err("action.wake is no longer valid; use action.urgency \
-             (\"very-low\"|\"low\"|\"normal\"|\"high\")"
-            .to_string());
+        return Err(in_action(args::WAKE_REFUSAL.to_string()));
     }
     refuse_unknown_keys(action_obj, "send_message", &SEND_MESSAGE_KEYS)?;
-    let to = action_obj
-        .get("to")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "action.to is required".to_string())?
-        .to_string();
-    if brenn_lib::messaging::ChannelScheme::of(&to)
+    let to = args::to(action_value).map_err(in_action)?;
+    if brenn_lib::messaging::ChannelScheme::of(to)
         == Some(brenn_lib::messaging::ChannelScheme::Mqtt)
     {
         return Err("action.to is an mqtt: address: use action kind \"mqtt_publish\"".to_string());
     }
-    let body = match action_obj.get("body") {
-        None => return Err("action.body is required".to_string()),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(_) => return Err("action.body must be a string for send_message".to_string()),
-    };
-    let urgency_str = action_obj
-        .get("urgency")
-        .and_then(|v| v.as_str())
-        .unwrap_or("low");
-    let urgency = brenn_lib::messaging::Urgency::parse(urgency_str)
-        .ok_or_else(|| format!("unknown action.urgency value: {urgency_str:?}"))?;
-    let reply_to = action_obj
-        .get("reply_to")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let body = args::body(action_value).map_err(in_action)?.to_string();
+    let urgency = args::channel_urgency(action_value).map_err(in_action)?;
+    let reply_to = args::channel_reply_to(action_value);
     let delivery_deadline_secs = match action_obj.get("delivery_deadline_secs") {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => {
@@ -453,13 +423,13 @@ fn parse_send_message(
             // Reject before cast: a value > u32::MAX would wrap to a small
             // number that passes the range check.
             let n32 = u32::try_from(n).map_err(|_| {
-                format!("action.delivery_deadline_secs {n} exceeds maximum (2592000)")
+                format!("action.delivery_deadline_secs {n} exceeds maximum ({MAX_DELIVERY_DEADLINE_SECS})")
             })?;
             Some(n32)
         }
     };
     Ok(Action::SendMessage(SendMessageAction {
-        to,
+        to: to.to_string(),
         body,
         urgency,
         reply_to,
@@ -468,7 +438,7 @@ fn parse_send_message(
 }
 
 /// An `mqtt_publish` action: its arguments are `MqttSend`'s, read by
-/// [`mqtt_publish_args`], less `attachment`.
+/// [`mqtt_args`], less `attachment`.
 fn parse_mqtt_publish(
     action_value: &serde_json::Value,
     action_obj: &serde_json::Map<String, serde_json::Value>,
@@ -495,16 +465,16 @@ fn parse_mqtt_publish(
         );
     }
     let mut keys = vec!["kind"];
-    keys.extend(mqtt_publish_args::KEYS);
+    keys.extend(mqtt_args::KEYS);
     refuse_unknown_keys(action_obj, "mqtt_publish", &keys)?;
-    let to = mqtt_publish_args::target(action_value).map_err(|e| format!("action: {e}"))?;
+    let to = args::to(action_value).map_err(|e| format!("action: {e}"))?;
     if brenn_lib::messaging::ChannelScheme::of(to)
         == Some(brenn_lib::messaging::ChannelScheme::Brenn)
     {
         return Err("action.to is a brenn: address: use action kind \"send_message\"".to_string());
     }
+    let address = parse_topic_name(to).map_err(|e| format!("action: {e}"))?;
     let MqttPublishArgs {
-        to,
         payload,
         qos,
         retain,
@@ -512,7 +482,7 @@ fn parse_mqtt_publish(
         status_to,
         reply_to,
         ..
-    } = mqtt_publish_args::parse(action_value).map_err(|e| format!("action: {e}"))?;
+    } = mqtt_args::parse(address, action_value).map_err(|e| format!("action: {e}"))?;
     let outbound = match payload {
         ArgPayload::Inline(outbound) => outbound,
         ArgPayload::Attachment { .. } => {
@@ -522,6 +492,7 @@ fn parse_mqtt_publish(
                     .to_string(),
             );
         }
+        ArgPayload::File => unreachable!("`mqtt_args::parse` reads no file payload"),
     };
     Ok(Action::MqttPublish(MqttPublishAction {
         to: to.to_string(),
@@ -539,25 +510,21 @@ fn parse_mqtt_publish(
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Unified LLM-visible reject for a create/edit address denial. Byte-identical
-/// for malformed, out-of-scope, and unresolved addresses so it discloses no
-/// channel-existence bit — the create/edit-time namespace oracle is closed.
-fn automation_address_denied_msg(addr: &str) -> String {
-    format!("address {addr:?} does not exist or is not allowed for this app")
-}
-
-/// Emit the durable-publish denial security event + once-per-process phone alert
-/// for a create/edit address rejection, via the shared publish-denial signal.
-/// `kind` is the internal denial tag carried on the result variant; `addr` is
-/// CC-supplied and sanitized inside the helper.
-fn signal_address_denial(bridge: &ActiveBridge, kind: brenn_obs::security::DenialKind, addr: &str) {
+/// The answer to a `send_message` action whose `to` is not a `brenn:`
+/// address, with the malformed-address publish-denial signal. `to` is
+/// CC-supplied and sanitized inside the signal helper.
+fn not_a_brenn_channel(bridge: &ActiveBridge, to: &str) -> ToolOutcome {
     brenn_obs::security::signal_publish_denial(
         bridge.alert_dispatcher(),
         brenn_obs::security::SecurityEventType::BrennPublishDenied,
         bridge.denial_origin(),
-        kind,
-        addr,
+        brenn_obs::security::DenialKind::MalformedAddress,
+        to,
     );
+    outcome_err(Cow::Owned(format!(
+        "action.to {to:?} is not a `brenn:` channel address: a send_message action publishes \
+         to a `brenn:` channel"
+    )))
 }
 
 /// Whether an edit can change what the job publishes or when: a new action, a
@@ -1087,10 +1054,9 @@ mod tests {
     }
 
     /// AutoCreate with an address outside the owner's `brenn_publish` scope (and
-    /// absent from the directory) returns the unified reject that discloses no
-    /// channel-existence bit, and drives the create-time denial signal path
-    /// without panicking. The exact wording is pinned (byte-identical to the
-    /// unresolved/malformed cases — the create-time namespace oracle is closed).
+    /// absent from the directory) is answered with `BrennSend`'s one string for
+    /// an unknown and a denied channel, which discloses no channel-existence
+    /// bit.
     #[tokio::test]
     async fn auto_create_denied_address_returns_unified_reject() {
         let bridge = crate::active_bridge::ActiveBridge::test_new_with_automation().await;
@@ -1110,7 +1076,8 @@ mod tests {
                 assert_eq!(v["ok"], json!(false), "should be error: {out}");
                 assert_eq!(
                     v["error"].as_str().unwrap(),
-                    "address \"brenn:no-such-channel\" does not exist or is not allowed for this app",
+                    "channel \"brenn:no-such-channel\" does not exist or is not in this app's \
+                     brenn_publish allowlist",
                     "unified reject wording: {out}"
                 );
             }
@@ -1122,19 +1089,19 @@ mod tests {
     // Create/edit address-denial signal wiring (intercept level)
     // -----------------------------------------------------------------------
 
-    /// The `format!("Security: {event_type}")` title `signal_address_denial`
-    /// derives for `BrennPublishDenied` (routed through `signal_publish_denial`).
+    /// The `format!("Security: {event_type}")` title `signal_publish_denial`
+    /// derives for `BrennPublishDenied`.
     const BRENN_DENIAL_ALERT_TITLE: &str = "Security: brenn_publish_denied";
 
     /// Drive a denial-producing `AutomationCreate` on a capturing bridge and
-    /// return the captured `(title, body)` alerts. Exercises the full intercept
-    /// path so a wiring regression in the create denial signal (a missing
-    /// `signal_address_denial` call, a mislabeled `kind`) is caught, not just the
-    /// engine's own validation logic.
-    async fn capture_create_denial_alerts(
+    /// return its error text and the captured `(title, body)` alerts.
+    /// Exercises the full intercept path so a wiring regression in the create
+    /// denial signal (a missing call, a mislabeled `kind`) is caught, not just
+    /// the engine's own validation logic.
+    async fn capture_create_denial(
         to: &str,
         reply_to: Option<&str>,
-    ) -> Vec<(String, String)> {
+    ) -> (String, Vec<(String, String)>) {
         let (dispatcher, captured, _handle) = brenn_obs::alerting::make_capturing_alerter();
         let bridge =
             crate::active_bridge::ActiveBridge::test_new_with_automation_config_and_dispatcher(
@@ -1154,33 +1121,91 @@ mod tests {
                 "action": action
             }),
         );
-        let _ = try_handle_automation_tool(&bridge, &req).await;
+        let out = match try_handle_automation_tool(&bridge, &req).await {
+            Some(AutomationHandled::Respond(CcApprovalDecision::Continue {
+                updated_output: Some(out),
+            })) => out,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], json!(false), "should be refused: {out}");
         bridge.alert_dispatcher().flush().await;
-        let alerts = captured.lock().unwrap();
-        alerts.clone()
+        let alerts = captured.lock().unwrap().clone();
+        (v["error"].as_str().unwrap().to_string(), alerts)
     }
 
-    /// An out-of-`brenn_publish`-ACL `to` (also absent from the directory) is
-    /// denied `acl_denied` at create time (ACL checked before resolution) and the
-    /// intercept emits exactly one durable-publish security alert with that kind.
+    async fn capture_create_denial_alerts(
+        to: &str,
+        reply_to: Option<&str>,
+    ) -> Vec<(String, String)> {
+        capture_create_denial(to, reply_to).await.1
+    }
+
+    /// An out-of-`brenn_publish`-ACL `to` that is also absent from the
+    /// directory is refused by the path, which resolves before its ACL, so the
+    /// one alert's kind is `unknown_channel`.
     #[tokio::test]
-    async fn auto_create_out_of_acl_to_signals_acl_denied() {
+    async fn auto_create_out_of_acl_unknown_to_signals_unknown_channel() {
         let alerts = capture_create_denial_alerts("brenn:no-such-channel", None).await;
         assert_eq!(alerts.len(), 1, "expected one alert: {alerts:?}");
         let (title, body) = &alerts[0];
         assert_eq!(title, BRENN_DENIAL_ALERT_TITLE);
-        assert!(body.contains("kind=acl_denied"), "body: {body}");
+        assert!(body.contains("kind=unknown_channel"), "body: {body}");
     }
 
-    /// A malformed `to` is denied `malformed_address` at create time and signals
-    /// one alert with that kind.
+    /// A malformed `to` and a malformed `reply_to` are answered with
+    /// `BrennSend`'s text for a malformed address and signal one
+    /// `malformed_address` alert.
     #[tokio::test]
-    async fn auto_create_malformed_to_signals_malformed_address() {
-        let alerts = capture_create_denial_alerts("brenn:bad name", None).await;
-        assert_eq!(alerts.len(), 1, "expected one alert: {alerts:?}");
-        let (title, body) = &alerts[0];
-        assert_eq!(title, BRENN_DENIAL_ALERT_TITLE);
-        assert!(body.contains("kind=malformed_address"), "body: {body}");
+    async fn auto_create_malformed_address_is_answered_as_brenn_send_answers_it() {
+        for (to, reply_to, bad) in [
+            ("brenn:bad name", None, "brenn:bad name"),
+            (
+                "brenn:test-channel",
+                Some("brenn:bad name"),
+                "brenn:bad name",
+            ),
+        ] {
+            let (error, alerts) = capture_create_denial(to, reply_to).await;
+            assert_eq!(
+                error,
+                format!(
+                    "malformed channel address {bad:?}: must be of the form \"brenn:<name>\" \
+                     (or \"ephemeral:<name>\") with {}",
+                    crate::messaging_intercept::CHANNEL_NAME_RULE
+                ),
+                "{to} {reply_to:?}"
+            );
+            assert_eq!(alerts.len(), 1, "expected one alert: {alerts:?}");
+            let (title, body) = &alerts[0];
+            assert_eq!(title, BRENN_DENIAL_ALERT_TITLE);
+            assert!(body.contains("kind=malformed_address"), "body: {body}");
+        }
+    }
+
+    /// A `send_message` action to an `ephemeral:`, a `local:` or a
+    /// scheme-less address is the job rule's refusal, with the
+    /// malformed-address signal, and nothing is stored.
+    #[tokio::test]
+    async fn auto_create_send_message_to_another_scheme_is_the_job_rule() {
+        for to in [
+            "ephemeral:test-channel",
+            "local:test-channel",
+            "test-channel",
+        ] {
+            let (error, alerts) = capture_create_denial(to, None).await;
+            assert_eq!(
+                error,
+                format!(
+                    "action.to {to:?} is not a `brenn:` channel address: a send_message action \
+                     publishes to a `brenn:` channel"
+                )
+            );
+            assert_eq!(alerts.len(), 1, "{to}: expected one alert: {alerts:?}");
+            let (title, body) = &alerts[0];
+            assert_eq!(title, BRENN_DENIAL_ALERT_TITLE);
+            assert!(body.contains("kind=malformed_address"), "body: {body}");
+        }
     }
 
     /// A `reply_to` outside the app's publish∪delivery visibility (with a
@@ -1196,12 +1221,11 @@ mod tests {
         assert!(body.contains("kind=acl_denied"), "body: {body}");
     }
 
-    /// Editing a job's action `to` to an out-of-ACL address is denied at edit
-    /// time: the intercept returns the unified reject (byte-identical to the
-    /// create path) and signals exactly one `acl_denied` alert. Guards the edit
-    /// probe vector's signal wiring.
+    /// Editing a job's action `to` to an out-of-ACL, unknown address is denied
+    /// at edit time with the create path's string and one `unknown_channel`
+    /// alert.
     #[tokio::test]
-    async fn auto_edit_out_of_acl_to_signals_acl_denied() {
+    async fn auto_edit_out_of_acl_to_signals_unknown_channel() {
         let (dispatcher, captured, _handle) = brenn_obs::alerting::make_capturing_alerter();
         let bridge =
             crate::active_bridge::ActiveBridge::test_new_with_automation_config_and_dispatcher(
@@ -1245,7 +1269,8 @@ mod tests {
         assert_eq!(v["ok"], json!(false), "edit should be denied: {out}");
         assert_eq!(
             v["error"].as_str().unwrap(),
-            "address \"brenn:no-such-channel\" does not exist or is not allowed for this app",
+            "channel \"brenn:no-such-channel\" does not exist or is not in this app's \
+             brenn_publish allowlist",
             "edit unified reject wording: {out}"
         );
         bridge.alert_dispatcher().flush().await;
@@ -1257,7 +1282,7 @@ mod tests {
         );
         let (title, body) = &alerts[0];
         assert_eq!(title, BRENN_DENIAL_ALERT_TITLE);
-        assert!(body.contains("kind=acl_denied"), "body: {body}");
+        assert!(body.contains("kind=unknown_channel"), "body: {body}");
     }
 
     /// `AutomationEditOk` must serialize byte-identically to the source `json!`.

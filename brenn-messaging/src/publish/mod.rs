@@ -1,7 +1,7 @@
 //! `Messenger::publish` and the dispatch path that fires after commit.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use tracing::{debug, info, warn};
@@ -30,7 +30,7 @@ use super::{
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
 use brenn_envelope::grants::AppCapability;
 use brenn_envelope::{Attachments, PublishParameters};
-use brenn_messaging_store::blob::HeldAttachments;
+use brenn_messaging_store::blob::{BlobStore, HeldAttachments};
 
 use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_event};
 
@@ -40,6 +40,7 @@ mod mqtt;
 mod payload_blob;
 pub use delivery_status::{DeliveryStatusPublish, DeliveryStatusRefusal};
 pub use ingress::{IngressAppend, IngressOutcome, IngressPayload, IngressRefusal};
+pub(crate) use mqtt::expiry_from;
 pub use mqtt::{
     MqttAdmitted, MqttRefusal, ReplyToRefusal, StatusToRefusal, mqtt_payload_len, mqtt_transport,
 };
@@ -60,12 +61,18 @@ enum PublishTarget<'a> {
     Mqtt(&'a MqttPublishOptions),
 }
 
-/// Where a publish goes.
+/// Where a publish goes, with the options that destination has. An option
+/// belongs to the destination that can carry it, so a publish to an MQTT
+/// topic has no field for an urgency, an envelope reply channel or a
+/// delivery deadline.
 #[derive(Debug, Clone, Copy)]
 pub enum PublishTo<'a> {
-    /// A pub/sub channel address. An `mqtt:` address here is
-    /// `MalformedAddress`.
-    Channel(&'a str),
+    /// A pub/sub channel address, with what a channel's subscribers read
+    /// beside the message. An `mqtt:` address here is `MalformedAddress`.
+    Channel {
+        address: &'a str,
+        options: ChannelPublishOptions<'a>,
+    },
     /// A topic on a declared client, `mqtt:<client>:<topic>`, with the
     /// options its publisher states. Decided by [`Messenger::admit_mqtt`] and
     /// committed to the client's egress channel.
@@ -76,11 +83,42 @@ pub enum PublishTo<'a> {
 }
 
 impl<'a> PublishTo<'a> {
+    /// A channel destination at `urgency`, stating no other option.
+    #[must_use]
+    pub fn channel(address: &'a str, urgency: super::Urgency) -> Self {
+        Self::Channel {
+            address,
+            options: ChannelPublishOptions::at(urgency),
+        }
+    }
+
     /// The address as the publisher stated it.
     #[must_use]
     pub fn address(&self) -> &'a str {
         match *self {
-            Self::Channel(address) | Self::Mqtt { address, .. } => address,
+            Self::Channel { address, .. } | Self::Mqtt { address, .. } => address,
+        }
+    }
+}
+
+/// The options a publish to a pub/sub channel states, which its subscribers
+/// read beside the message.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelPublishOptions<'a> {
+    pub urgency: super::Urgency,
+    /// A `brenn:` channel the reader may reply on.
+    pub reply_to: Option<&'a str>,
+    pub delivery_deadline: Option<DateTime<Utc>>,
+}
+
+impl ChannelPublishOptions<'_> {
+    /// `urgency`, with no reply channel and no deadline.
+    #[must_use]
+    pub fn at(urgency: super::Urgency) -> Self {
+        Self {
+            urgency,
+            reply_to: None,
+            delivery_deadline: None,
         }
     }
 }
@@ -110,39 +148,94 @@ impl From<super::MessageBody> for PublishPayload {
     }
 }
 
-/// One publish, described whole: its destination, its payload, and every
-/// option a publish can state.
+/// One publish, described whole: its destination with that destination's
+/// options, its payload, its release time and its attachments.
 #[derive(Debug)]
 pub struct PublishRequest<'a> {
     pub to: PublishTo<'a>,
     pub payload: PublishPayload,
-    pub urgency: super::Urgency,
-    /// A `brenn:` channel the reader may reply on. None on an MQTT
-    /// destination, whose reply address is in its options.
-    pub reply_to: Option<&'a str>,
     pub deliver_after: Option<DateTime<Utc>>,
-    pub delivery_deadline: Option<DateTime<Utc>>,
     /// Blobs the message names, beside a [`PublishPayload::Body`].
     pub attachments: HeldAttachments,
 }
 
 impl<'a> PublishRequest<'a> {
-    /// A publish of `payload` to `to` at `urgency`, stating nothing else.
-    pub fn new(
-        to: PublishTo<'a>,
-        payload: impl Into<PublishPayload>,
-        urgency: super::Urgency,
-    ) -> Self {
+    /// A publish of `payload` to `to`, released now, naming no attachment.
+    pub fn new(to: PublishTo<'a>, payload: impl Into<PublishPayload>) -> Self {
         Self {
             to,
             payload: payload.into(),
-            urgency,
-            reply_to: None,
             deliver_after: None,
-            delivery_deadline: None,
             attachments: HeldAttachments::none(),
         }
     }
+
+    /// A publish of `payload` to the channel `address` at `urgency`, stating
+    /// nothing else.
+    pub fn channel(
+        address: &'a str,
+        payload: impl Into<PublishPayload>,
+        urgency: super::Urgency,
+    ) -> Self {
+        Self::new(PublishTo::channel(address, urgency), payload)
+    }
+}
+
+/// A publish as the gates that decide without spending read it: its
+/// destination with that destination's options, its body, the sizes of the
+/// blobs it names, and the length of an inline payload over the body cap. No
+/// blob needs to exist for it.
+#[derive(Debug, Clone, Copy)]
+pub struct PublishCheck<'a> {
+    pub to: PublishTo<'a>,
+    /// The body; empty beside an oversize payload or an attachment payload.
+    pub body: &'a super::MessageBody,
+    /// The size of each blob the message would name, in any order.
+    pub attachment_sizes: &'a [u64],
+    /// The length of a [`PublishPayload::Oversize`] payload; `None` for a
+    /// body. Only an MQTT destination carries one.
+    pub oversize_len: Option<u64>,
+}
+
+/// The body stored beside a [`PublishPayload::Oversize`] payload: empty.
+static OVERSIZE_BODY: LazyLock<super::MessageBody> = LazyLock::new(|| super::MessageBody::text(""));
+
+impl<'a> PublishCheck<'a> {
+    /// The check of a publish to `to` carrying `payload` beside blobs of
+    /// `attachment_sizes`, read as the publish's own gates read it: an
+    /// oversize payload is an empty body and its length.
+    #[must_use]
+    pub fn of(to: PublishTo<'a>, payload: &'a PublishPayload, attachment_sizes: &'a [u64]) -> Self {
+        let (body, oversize_len) = match payload {
+            PublishPayload::Body(body) => (body, None),
+            PublishPayload::Oversize { bytes, .. } => (&*OVERSIZE_BODY, Some(bytes.len() as u64)),
+        };
+        PublishCheck {
+            to,
+            body,
+            attachment_sizes,
+            oversize_len,
+        }
+    }
+}
+
+/// What the gates that decide without spending resolved a publish to: what
+/// its commit needs.
+pub(crate) struct Admission {
+    /// The channel the message lands on: the named channel, or an MQTT
+    /// client's egress channel.
+    pub(crate) channel: Arc<ChannelEntry>,
+    /// The scheme the stored message carries: its channel's.
+    pub(crate) envelope_type: ChannelScheme,
+    /// The admitted MQTT transport, for an MQTT destination.
+    pub(crate) mqtt: Option<MqttAdmitted>,
+    /// The send budget of an app principal's policy, read by a
+    /// `Conversation` origin; `None` for every other principal.
+    pub(crate) conversation_send_budget: Option<u32>,
+    /// The resolved reply channel of a channel destination.
+    pub(crate) reply_to: Option<store::ReplyTarget>,
+    /// The blob store an oversize payload is written to.
+    pub(crate) blob_store: Option<Arc<BlobStore>>,
 }
 
 /// Outcome of a publish, on any pub/sub scheme. Maps directly to the success /
@@ -337,7 +430,7 @@ pub enum PublishOrigin {
 /// arms; only this resolution differs, so the app and surface publish entries
 /// share one gate order rather than duplicating it.
 #[derive(Clone, Copy)]
-enum PublishPrincipal<'a> {
+pub(crate) enum PublishPrincipal<'a> {
     /// App/automation publisher: layer-1 resolves against `self.apps`; principal
     /// is `for_app(slug)`; the `Conversation`-origin budget is the app's
     /// configured send budget.
@@ -486,11 +579,19 @@ impl Messenger {
             origin,
             sender_app_slug,
             PublishRequest {
-                reply_to,
                 deliver_after,
-                delivery_deadline,
                 attachments,
-                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+                ..PublishRequest::new(
+                    PublishTo::Channel {
+                        address: addr,
+                        options: ChannelPublishOptions {
+                            urgency,
+                            reply_to,
+                            delivery_deadline,
+                        },
+                    },
+                    body,
+                )
             },
         )
         .await
@@ -507,8 +608,9 @@ impl Messenger {
     /// otherwise. A commit or park that finds no egress reader's position on
     /// that channel — the client's channel was closed by a reload — writes
     /// nothing, refunds the send budget and is answered `UnknownChannel`, as
-    /// for an unknown client. A `delivery_deadline` on an MQTT destination is
-    /// `MqttRefused(DeliveryDeadline)`, after the admission.
+    /// for an unknown client. Its row carries `Urgency::Normal`, no envelope
+    /// reply channel and no delivery deadline: the destination has no field
+    /// for any of them.
     ///
     /// # Panics
     ///
@@ -535,6 +637,39 @@ impl Messenger {
             None,
         )
         .await
+    }
+
+    /// Whether `sender_app_slug` would be admitted to publish this now: every
+    /// gate of a publish that decides without spending, in the publish's order.
+    /// Spends no rate token and no budget, and writes nothing.
+    ///
+    /// A refusal is the `PublishResult` [`Messenger::publish_request`] would
+    /// answer for the same publish, and is counted in the denied-publish
+    /// counter as that publish's would be. A pass promises nothing about a
+    /// later publish: the spending gates and the commit follow it there, and
+    /// the policy may have changed meanwhile.
+    pub fn check_publish(
+        &self,
+        sender_app_slug: &str,
+        check: &PublishCheck<'_>,
+    ) -> Result<(), PublishResult> {
+        self.admit_app(sender_app_slug, check).map(|_| ())
+    }
+
+    /// [`Self::admit`] for an app principal claiming no impetus, with a
+    /// refusal counted in the denied-publish counter as `publish_core`
+    /// counts one.
+    pub(crate) fn admit_app(
+        &self,
+        sender_app_slug: &str,
+        check: &PublishCheck<'_>,
+    ) -> Result<Admission, PublishResult> {
+        let principal = PublishPrincipal::App {
+            slug: sender_app_slug,
+        };
+        let sender = self.principal_identity(principal);
+        self.admit(principal, &sender, check, false)
+            .inspect_err(|refused| self.record_publish_denial(&sender, refused))
     }
 
     /// `bytes` as a payload stated to be of `content_type`: within the body
@@ -604,7 +739,7 @@ impl Messenger {
             },
             PublishRequest {
                 attachments,
-                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+                ..PublishRequest::channel(addr, body, urgency)
             },
             None,
         )
@@ -641,7 +776,7 @@ impl Messenger {
                 attribution: None,
                 platform: true,
             },
-            PublishRequest::new(PublishTo::Channel(addr), body, urgency),
+            PublishRequest::channel(addr, body, urgency),
             // Server-constructed telemetry: no user gesture behind it.
             None,
         )
@@ -672,10 +807,16 @@ impl Messenger {
         self.publish_core(
             PublishOrigin::System,
             PublishPrincipal::System { component },
-            PublishRequest {
-                reply_to,
-                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
-            },
+            PublishRequest::new(
+                PublishTo::Channel {
+                    address: addr,
+                    options: ChannelPublishOptions {
+                        reply_to,
+                        ..ChannelPublishOptions::at(urgency)
+                    },
+                },
+                body,
+            ),
             // In-process substrate output; nothing here descends from a gesture.
             None,
         )
@@ -704,10 +845,18 @@ impl Messenger {
             PublishOrigin::System,
             PublishPrincipal::System { component },
             PublishRequest {
-                reply_to,
                 deliver_after,
                 attachments,
-                ..PublishRequest::new(PublishTo::Channel(addr), body, urgency)
+                ..PublishRequest::new(
+                    PublishTo::Channel {
+                        address: addr,
+                        options: ChannelPublishOptions {
+                            reply_to,
+                            ..ChannelPublishOptions::at(urgency)
+                        },
+                    },
+                    body,
+                )
             },
             None,
         )
@@ -742,7 +891,7 @@ impl Messenger {
                 id: conversation_id,
                 app_slug,
             },
-            PublishRequest::new(PublishTo::Channel(addr), body, urgency),
+            PublishRequest::channel(addr, body, urgency),
             // The conversation's own record and stream. Impetus does not
             // propagate outward through the machinery's republish legs: an
             // attended turn's record must not re-arm every observer downstream.
@@ -961,44 +1110,43 @@ impl Messenger {
         }
     }
 
-    async fn publish_gated(
+    /// Gates 1 to 3a of a publish: every gate that decides without spending,
+    /// in the publish's order. Answers what the commit needs, or the
+    /// `PublishResult` that refuses. Spends nothing, writes nothing and
+    /// records no denial; the caller counts a refusal. `impetus` is whether
+    /// the publish claims impetus.
+    ///
+    /// # Panics
+    ///
+    /// On an oversize payload to a channel destination, or beside an
+    /// attachment.
+    pub(crate) fn admit(
         &self,
-        origin: PublishOrigin,
         principal: PublishPrincipal<'_>,
         sender: &str,
-        request: PublishRequest<'_>,
-        impetus: Option<Impetus>,
-    ) -> PublishResult {
-        let PublishRequest {
+        check: &PublishCheck<'_>,
+        impetus: bool,
+    ) -> Result<Admission, PublishResult> {
+        let PublishCheck {
             to,
-            payload,
-            urgency,
-            reply_to,
-            deliver_after,
-            delivery_deadline,
-            attachments,
-        } = request;
+            body,
+            attachment_sizes,
+            oversize_len,
+        } = *check;
         let addr = to.address();
-        let (body, oversize) = match payload {
-            PublishPayload::Body(body) => (body, None),
-            PublishPayload::Oversize {
-                bytes,
-                content_type,
-            } => {
-                assert!(
-                    matches!(to, PublishTo::Mqtt { .. }),
-                    "an oversize payload to {addr} names a channel destination; only an MQTT \
-                     destination carries one (its refusals are MQTT refusals and its content \
-                     type is checked by the MQTT admission)"
-                );
-                assert!(
-                    attachments.is_empty(),
-                    "an oversize payload to {addr} rides as the one attachment; the request \
-                     carries others"
-                );
-                (super::MessageBody::text(""), Some((bytes, content_type)))
-            }
-        };
+        if oversize_len.is_some() {
+            assert!(
+                matches!(to, PublishTo::Mqtt { .. }),
+                "an oversize payload to {addr} names a channel destination; only an MQTT \
+                 destination carries one (its refusals are MQTT refusals and its content \
+                 type is checked by the MQTT admission)"
+            );
+            assert!(
+                attachment_sizes.is_empty(),
+                "an oversize payload to {addr} rides as the one attachment; the request \
+                 carries others"
+            );
+        }
         // 1. Validate address shape, then resolve. Shape errors return
         //    `MalformedAddress`; well-formed
         //    addresses that don't resolve return `UnknownChannel`. The bare
@@ -1026,21 +1174,21 @@ impl Messenger {
         //    malformed address is `MalformedAddress` ahead of the layer-1
         //    grant, in the admission's order; the channel it commits to is the
         //    client's egress channel, which the admission names at layer 2.
-        let mqtt = match to {
-            PublishTo::Mqtt { options, .. } => Some(options),
-            PublishTo::Channel(_) => None,
+        let (mqtt, reply_to) = match to {
+            PublishTo::Mqtt { options, .. } => (Some(options), None),
+            PublishTo::Channel { options, .. } => (None, options.reply_to),
         };
         let scheme = if mqtt.is_some() {
             ChannelScheme::Mqtt
         } else {
             match ChannelScheme::of(addr) {
                 Some(s) => s,
-                None => return PublishResult::MalformedAddress(addr.to_string()),
+                None => return Err(PublishResult::MalformedAddress(addr.to_string())),
             }
         };
         let target = if let Some(options) = mqtt {
             if parse_topic_name(addr).is_err() {
-                return PublishResult::MalformedAddress(addr.to_string());
+                return Err(PublishResult::MalformedAddress(addr.to_string()));
             }
             PublishTarget::Mqtt(options)
         } else {
@@ -1051,17 +1199,17 @@ impl Messenger {
             let channel_name = if reserved_system_target {
                 match addr.strip_prefix(ChannelScheme::Brenn.prefix()) {
                     Some(name) if !name.is_empty() => name,
-                    _ => return PublishResult::MalformedAddress(addr.to_string()),
+                    _ => return Err(PublishResult::MalformedAddress(addr.to_string())),
                 }
             } else {
                 match well_formed_name(addr, scheme) {
                     Some(name) => name,
-                    None => return PublishResult::MalformedAddress(addr.to_string()),
+                    None => return Err(PublishResult::MalformedAddress(addr.to_string())),
                 }
             };
             let channel = match self.directory.resolve(addr) {
                 Some(c) => c,
-                None => return PublishResult::UnknownChannel(addr.to_string()),
+                None => return Err(PublishResult::UnknownChannel(addr.to_string())),
             };
             PublishTarget::Bus {
                 channel_name,
@@ -1073,8 +1221,8 @@ impl Messenger {
         // (allowlist) below is live. Automation jobs store their target at
         // create time and fire later, so a policy tightened after job creation
         // must be honoured at fire time: the automation fire (`fire_one`)
-        // re-checks `brenn:` policy itself for a `send_message` action, and an
-        // `mqtt_publish` action's fire is decided by the MQTT admission.
+        // checks the owner's grant itself, ahead of its fire cap, and this
+        // ladder is the re-check of the ACL and the directory for every fire.
 
         // 2. Sender authority + publish authorization, resolved per principal
         //    source. Layer-1: gate on the `MessagingPublish` grant
@@ -1102,7 +1250,7 @@ impl Messenger {
             PublishPrincipal::App { slug } => {
                 let app = match resolve_publish_sender(&apps, slug, grant) {
                     Some(a) => a,
-                    None => return PublishResult::MissingSender,
+                    None => return Err(PublishResult::MissingSender),
                 };
                 (Arc::clone(&app.policy), Some(app.messaging_send_budget()))
             }
@@ -1124,7 +1272,7 @@ impl Messenger {
                     .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
-                    None => return PublishResult::MissingSender,
+                    None => return Err(PublishResult::MissingSender),
                 };
                 (
                     policy,
@@ -1147,7 +1295,7 @@ impl Messenger {
                     .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
-                    None => return PublishResult::MissingSender,
+                    None => return Err(PublishResult::MissingSender),
                 };
                 (
                     policy,
@@ -1170,7 +1318,7 @@ impl Messenger {
                     .filter(|p| p.has_grant(grant))
                 {
                     Some(p) => p,
-                    None => return PublishResult::MissingSender,
+                    None => return Err(PublishResult::MissingSender),
                 };
                 (
                     policy,
@@ -1202,7 +1350,7 @@ impl Messenger {
                     // component a reload is restarting has no live registration
                     // here until its successor starts, so a status reported
                     // about its messages meanwhile is refused.
-                    None => return PublishResult::MissingSender,
+                    None => return Err(PublishResult::MissingSender),
                 };
                 (
                     policy,
@@ -1229,33 +1377,19 @@ impl Messenger {
                 channel,
             } => {
                 if !publish_acl_allows(policy, scheme, channel_name) {
-                    return PublishResult::AclDenied(addr.to_string());
+                    return Err(PublishResult::AclDenied(addr.to_string()));
                 }
                 (channel, None)
             }
             PublishTarget::Mqtt(options) => {
-                let payload_len = match &oversize {
-                    Some((bytes, _)) => Some(bytes.len() as u64),
-                    None => mqtt::mqtt_payload_len(&body, attachments.refs()),
+                let payload_len = match oversize_len {
+                    Some(len) => Some(len),
+                    None => mqtt::payload_len_of_sizes(body, attachment_sizes),
                 };
-                assert!(
-                    reply_to.is_none(),
-                    "an MQTT publish to {addr} carries an envelope reply_to; its reply address \
-                     travels in its MQTT options"
-                );
-                let admitted = match self.admit_mqtt(policy, addr, options, payload_len) {
-                    Ok(admitted) => admitted,
-                    Err(refusal) => return refusal,
-                };
-                // A stated option the broker cannot carry is refused, never
-                // silently dropped.
-                if delivery_deadline.is_some() {
-                    return PublishResult::MqttRefused(MqttRefusal::DeliveryDeadline);
-                }
+                let admitted = self.admit_mqtt(policy, addr, options, payload_len)?;
                 (Arc::clone(&admitted.channel), Some(admitted))
             }
         };
-        let capabilities = channel.capabilities();
         // The scheme the stored message carries is its channel's: an MQTT
         // publish is a `brenn:` row on its client's egress channel.
         let envelope_type = if mqtt_admitted.is_some() {
@@ -1279,7 +1413,7 @@ impl Messenger {
         //     both spending gates.
         //
         //     Logged here: no caller boundary reports this denial.
-        if impetus.is_some() && !policy.has_grant(AppCapability::MintImpetus) {
+        if impetus && !policy.has_grant(AppCapability::MintImpetus) {
             log_component_security_event(
                 SecurityEventType::ImpetusMintDenied,
                 &sanitize_untrusted_str(sender, MAX_LOGGED_UNTRUSTED_BYTES),
@@ -1288,28 +1422,28 @@ impl Messenger {
                     sanitize_untrusted_str(addr, MAX_LOGGED_UNTRUSTED_BYTES)
                 ),
             );
-            return PublishResult::ImpetusUnauthorized;
+            return Err(PublishResult::ImpetusUnauthorized);
         }
 
         // 3. Body length.
-        if let Err(e) = check_body_size(&body, self.defaults.max_body_bytes) {
-            return PublishResult::BodyTooLarge {
+        if let Err(e) = check_body_size(body, self.defaults.max_body_bytes) {
+            return Err(PublishResult::BodyTooLarge {
                 len: e.len,
                 max: e.max,
-            };
+            });
         }
 
         //    An oversize payload rides as a blob, so a messenger with no blob
         //    store cannot carry it. Validate-only: refused here, ahead of both
         //    spending gates.
-        let oversize = match oversize {
-            Some((bytes, content_type)) => match self.blob_store() {
-                Some(store) => Some((bytes, content_type, Arc::clone(store))),
+        let blob_store = match oversize_len {
+            Some(len) => match self.blob_store() {
+                Some(store) => Some(Arc::clone(store)),
                 None => {
-                    return PublishResult::MqttRefused(MqttRefusal::NeedsBlobStore {
-                        len: bytes.len() as u64,
+                    return Err(PublishResult::MqttRefused(MqttRefusal::NeedsBlobStore {
+                        len,
                         max_body: self.defaults.max_body_bytes,
-                    });
+                    }));
                 }
             },
             None => None,
@@ -1343,22 +1477,88 @@ impl Messenger {
         let reply_to_target = if let Some(rt_addr) = reply_to {
             let rt_name = match well_formed_name(rt_addr, ChannelScheme::Brenn) {
                 Some(name) => name,
-                None => return PublishResult::MalformedAddress(rt_addr.to_string()),
+                None => return Err(PublishResult::MalformedAddress(rt_addr.to_string())),
             };
             let visible = reply_to_visible(policy, ChannelScheme::Brenn, rt_name, rt_addr);
             if !visible {
-                return PublishResult::AclDenied(rt_addr.to_string());
+                return Err(PublishResult::AclDenied(rt_addr.to_string()));
             }
             match self.directory.resolve(rt_addr) {
                 Some(c) => Some(store::ReplyTarget {
                     uuid: c.uuid,
                     address: c.address.clone(),
                 }),
-                None => return PublishResult::UnknownChannel(rt_addr.to_string()),
+                None => return Err(PublishResult::UnknownChannel(rt_addr.to_string())),
             }
         } else {
             None
         };
+
+        Ok(Admission {
+            channel,
+            envelope_type,
+            mqtt: mqtt_admitted,
+            conversation_send_budget,
+            reply_to: reply_to_target,
+            blob_store,
+        })
+    }
+
+    async fn publish_gated(
+        &self,
+        origin: PublishOrigin,
+        principal: PublishPrincipal<'_>,
+        sender: &str,
+        request: PublishRequest<'_>,
+        impetus: Option<Impetus>,
+    ) -> PublishResult {
+        let PublishRequest {
+            to,
+            payload,
+            deliver_after,
+            attachments,
+        } = request;
+        let addr = to.address();
+        // What the stored row and the feed carry beside the body. An MQTT
+        // destination has none of these options; its row is stored at
+        // `Normal` urgency, with no envelope reply channel and no deadline.
+        let (urgency, reply_to, delivery_deadline) = match to {
+            PublishTo::Channel { options, .. } => {
+                (options.urgency, options.reply_to, options.delivery_deadline)
+            }
+            PublishTo::Mqtt { .. } => (super::Urgency::Normal, None, None),
+        };
+
+        // 1–3a. Every gate that decides without spending.
+        let attachment_sizes: Vec<u64> = attachments.refs().iter().map(|(_, b)| b.size).collect();
+        let Admission {
+            channel,
+            envelope_type,
+            mqtt: mqtt_admitted,
+            conversation_send_budget,
+            reply_to: reply_to_target,
+            blob_store,
+        } = match self.admit(
+            principal,
+            sender,
+            &PublishCheck::of(to, &payload, &attachment_sizes),
+            impetus.is_some(),
+        ) {
+            Ok(admission) => admission,
+            Err(refused) => return refused,
+        };
+        let (body, oversize) = match payload {
+            PublishPayload::Body(body) => (body, None),
+            PublishPayload::Oversize {
+                bytes,
+                content_type,
+            } => (OVERSIZE_BODY.clone(), Some((bytes, content_type))),
+        };
+        let capabilities = channel.capabilities();
+        let oversize = oversize.map(|(bytes, content_type)| {
+            let store = blob_store.expect("admission answers a blob store for an oversize payload");
+            (bytes, content_type, store)
+        });
 
         // 3b. Attach send budget, keyed by principal — the attacher's own bare
         //     identity or one component kind on it. Every durable publish an

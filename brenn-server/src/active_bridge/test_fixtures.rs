@@ -1345,7 +1345,6 @@ impl ActiveBridge {
             db.clone(),
             messenger.clone(),
             apps_arc,
-            dir,
             Arc::new(crate::test_support::NoopEventRouter)
                 as Arc<dyn brenn_automation::IngressRouter>,
             automation_cfg,
@@ -1732,7 +1731,6 @@ impl ActiveBridge {
             db.clone(),
             messenger.clone(),
             apps,
-            messenger.directory().clone(),
             Arc::new(crate::test_support::NoopEventRouter)
                 as Arc<dyn brenn_automation::IngressRouter>,
             brenn_automation::AutomationGlobalConfig::default(),

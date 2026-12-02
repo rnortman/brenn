@@ -9,9 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::AutomationEngine;
 use crate::error_payload::AutomationErrorPayload;
-use crate::job::{
-    Action, JobSnapshot, MqttPublishAction, SendMessageAction, Trigger, compute_next,
-};
+use crate::job::{Action, JobSnapshot, Trigger, compute_next};
 use brenn_db::auth::user::get_user_by_username;
 use brenn_db::conversation::{create_conversation, get_or_create_singleton_conversation};
 use brenn_lib::messaging::Urgency;
@@ -77,14 +75,13 @@ pub async fn fire_one(engine: &AutomationEngine, job: JobSnapshot) {
     };
 
     // Staleness guard: a job stores `action.to` at create time and fires
-    // later, so a grant revoked or an ACL tightened after job creation must
-    // be honored here. For a `send_message` action, layer-1 checks the
-    // `MessagingPublish` grant specifically (the publish/subscribe split);
-    // layer-2 (per-channel `brenn_publish` ACL) is re-checked in
-    // `fire_send_message`. `Messenger::publish` re-checks the same policy as
-    // defense-in-depth, but this explicit re-check yields a fire-specific
-    // audit detail. An `mqtt_publish` action's grants are the MQTT
-    // admission's to decide, at the publish.
+    // later, so a grant revoked after job creation is honoured here, ahead of
+    // the per-app fire cap, so a fire it refuses is not counted against the
+    // app, and so the owner's error report does not say whether the channel
+    // still exists. For a `send_message` action this is the
+    // `MessagingPublish` grant specifically (the publish/subscribe split).
+    // The ACL, the directory and an `mqtt_publish` action's grant are the
+    // publish path's to re-check, at the publish.
     if matches!(job.action, Action::SendMessage(_))
         && !app_config
             .policy
@@ -174,12 +171,7 @@ pub async fn fire_one(engine: &AutomationEngine, job: JobSnapshot) {
     // A fire is published under the owner app and draws no conversation's
     // send budget; the engine's own caps bound it.
     let origin = PublishOrigin::AutomationFire;
-    let (stored_outcome, error_class, detail) = match &job.action {
-        Action::SendMessage(sma) => {
-            fire_send_message(engine, &job, &app_config.policy, origin, fire_ts, sma).await
-        }
-        Action::MqttPublish(mpa) => fire_mqtt_publish(engine, &job, origin, mpa).await,
-    };
+    let (stored_outcome, error_class, detail) = fire_action(engine, &job, origin, fire_ts).await;
 
     finish_fire(
         engine,
@@ -285,166 +277,118 @@ fn action_error(detail: String) -> FireOutcome {
     )
 }
 
-/// Fire a `send_message` action: re-check the destination against the
-/// directory and the owner's `brenn:` publish ACL, then publish.
-async fn fire_send_message(
+/// Fire a job's action: one publish on the path under the owner app, which
+/// decides against the current policy, directory and client table. A fire
+/// states no release time, so an MQTT lifetime counts from the commit. Every
+/// answer a configuration change or a stored row can cause is a recorded
+/// outcome; only answers the call's own construction excludes panic.
+async fn fire_action(
     engine: &AutomationEngine,
     job: &JobSnapshot,
-    policy: &brenn_lib::access::AppPolicy,
     origin: PublishOrigin,
     fire_ts: DateTime<Utc>,
-    sma: &SendMessageAction,
 ) -> FireOutcome {
-    let action_to = &sma.to;
-    if engine.directory.resolve(action_to).is_none() {
-        return auth_failure(format!(
-            "destination address {action_to:?} not found in directory"
-        ));
-    }
-
-    // Layer-2 `brenn_publish` ACL re-check against `action_to`.
-    // `SendMessageAction.to` is always a `brenn:<name>` address (validated
-    // at create), so the prefix strip is infallible. A missing prefix is an
-    // internal invariant violation — panic rather than silently misclassify
-    // it as an ACL denial.
-    let publish_channel = action_to
-        .strip_prefix(brenn_lib::messaging::BRENN_ADDRESS_PREFIX)
-        .unwrap_or_else(|| {
-            panic!(
-                "fire_one: automation action.to {action_to:?} missing brenn: prefix \
-                 — invariant violated at create time; job uuid={}",
+    let mqtt_options;
+    let request = match &job.action {
+        Action::SendMessage(sma) => {
+            // Only a `brenn:` `to` is ever stored; any other is a corrupt row,
+            // which must not be published to another scheme.
+            assert!(
+                sma.to
+                    .starts_with(brenn_lib::messaging::BRENN_ADDRESS_PREFIX),
+                "fire_one: automation action.to {:?} missing brenn: prefix — invariant \
+                 violated at create time; job uuid={}",
+                sma.to,
                 job.uuid
+            );
+            let delivery_deadline = sma
+                .delivery_deadline_secs
+                .map(|secs| fire_ts + chrono::Duration::seconds(i64::from(secs)));
+            PublishRequest::new(
+                sma.publish_to(delivery_deadline),
+                brenn_lib::messaging::MessageBody::text(sma.body.as_str()),
             )
-        });
-    if !policy.allows_brenn_publish(publish_channel) {
-        return auth_failure(format!(
-            "owner app {:?} publish ACL denies {action_to:?}",
-            job.owner_app_slug
-        ));
-    }
-
-    let delivery_deadline = sma
-        .delivery_deadline_secs
-        .map(|secs| fire_ts + chrono::Duration::seconds(secs as i64));
-
-    let publish_result = engine
+        }
+        Action::MqttPublish(mpa) => {
+            mqtt_options = mpa.options();
+            let payload = engine.messenger.payload_of_bytes(
+                mpa.payload.as_bytes().to_vec(),
+                mqtt_options.content_type.as_deref(),
+            );
+            PublishRequest::new(
+                PublishTo::Mqtt {
+                    address: &mpa.to,
+                    options: &mqtt_options,
+                },
+                payload,
+            )
+        }
+    };
+    match engine
         .messenger
-        .publish(
-            origin,
-            &job.owner_app_slug,
-            action_to,
-            sma.body.as_str().into(),
-            sma.urgency,
-            sma.reply_to.as_deref(),
-            None, // no deliver_after on automation fires
-            delivery_deadline,
-        )
-        .await;
-
-    match publish_result {
+        .publish_request(origin, &job.owner_app_slug, request)
+        .await
+    {
         PublishResult::Ok { .. } => (OUTCOME_OK, None, None),
-        PublishResult::UnknownChannel(addr) => auth_failure(format!("unknown channel: {addr}")),
-        PublishResult::MalformedAddress(addr) => auth_failure(format!("malformed address: {addr}")),
-        PublishResult::MissingSender => auth_failure("missing sender".to_string()),
-        // The explicit `to` re-check above short-circuits before
-        // `Messenger::publish`, so this arm is only reachable for `reply_to`:
-        // a job whose `reply_to` was in scope at create time but whose owner
-        // ACLs were later tightened. `addr` is therefore the `reply_to`
-        // address; the detail names it so the operator is not pointed at the
-        // publish target.
-        PublishResult::AclDenied(addr) => {
-            auth_failure(format!("publish ACL denied (reply_to): {addr}"))
+        refused => refusal_outcome(job, refused),
+    }
+}
+
+/// The outcome of a fire the path refused: `auth` for a grant, an ACL or a
+/// destination that is gone, `action_error` for the rest. An address the
+/// refusal names is the action's `to` or its reply address, and the detail
+/// says which.
+fn refusal_outcome(job: &JobSnapshot, refused: PublishResult) -> FireOutcome {
+    let owner = &job.owner_app_slug;
+    let (to, grant, mqtt) = match &job.action {
+        Action::SendMessage(sma) => (sma.to.as_str(), "messaging_publish", false),
+        Action::MqttPublish(mpa) => (mpa.to.as_str(), "mqtt_publish", true),
+    };
+    let named = |addr: &str| {
+        if addr == to {
+            format!("to {addr:?}")
+        } else {
+            format!("reply_to {addr:?}")
+        }
+    };
+    match refused {
+        PublishResult::MissingSender => {
+            auth_failure(format!("owner app {owner:?} holds no {grant} grant"))
+        }
+        PublishResult::AclDenied(addr) => auth_failure(format!(
+            "{}: owner app {owner:?} publish ACL denies it",
+            named(&addr)
+        )),
+        PublishResult::UnknownChannel(addr) if mqtt => auth_failure(format!(
+            "{}: MQTT client is not configured (or was removed)",
+            named(&addr)
+        )),
+        PublishResult::UnknownChannel(addr) => {
+            auth_failure(format!("{}: unknown channel", named(&addr)))
+        }
+        PublishResult::MalformedAddress(addr) => {
+            action_error(format!("{}: malformed address", named(&addr)))
         }
         PublishResult::BodyTooLarge { len, max } => {
             action_error(format!("body too large: {len} > {max}"))
         }
         PublishResult::RateLimited => action_error("send rate limit exceeded".to_string()),
-        PublishResult::DeferredQuotaExceeded { cap } => {
-            action_error(format!("deferred-message quota exceeded (cap {cap})"))
-        }
+        PublishResult::MqttRefused(refusal) if mqtt => mqtt_refusal_outcome(job, refusal),
+        PublishResult::MqttRefused(refusal) => unreachable!(
+            "automation fire publish returned MqttRefused({refusal:?}) for a channel \
+             destination; job uuid={}",
+            job.uuid
+        ),
         PublishResult::BudgetExhausted => unreachable!(
             "automation fire publish returned BudgetExhausted: an AutomationFire origin draws \
              no send budget; job uuid={}",
             job.uuid
         ),
-        // A job's publish passes no impetus — unreachable unless the
-        // publish construction changes.
-        PublishResult::ImpetusUnauthorized => unreachable!(
-            "automation fire publish returned ImpetusUnauthorized: a job's publish passes no \
-             impetus; job uuid={}",
-            job.uuid
-        ),
-        // This entry passes a channel destination, which the MQTT admission
-        // never decides.
-        PublishResult::MqttRefused(refusal) => unreachable!(
-            "automation fire publish returned MqttRefused({refusal:?}): this entry passes a \
-             channel destination; job uuid={}",
-            job.uuid
-        ),
-    }
-}
-
-/// Fire an `mqtt_publish` action: one publish through the MQTT admission
-/// under the owner app, which decides against the current policy and client
-/// table. A fire states no release time, so the lifetime counts from the
-/// commit. Every answer a configuration
-/// change or a stored row can cause is a recorded outcome; only answers the
-/// call's own construction excludes panic.
-async fn fire_mqtt_publish(
-    engine: &AutomationEngine,
-    job: &JobSnapshot,
-    origin: PublishOrigin,
-    mpa: &MqttPublishAction,
-) -> FireOutcome {
-    let to = &mpa.to;
-    let options = mpa.options();
-    let payload = engine.messenger.payload_of_bytes(
-        mpa.payload.as_bytes().to_vec(),
-        options.content_type.as_deref(),
-    );
-    let request = PublishRequest::new(
-        PublishTo::Mqtt {
-            address: to,
-            options: &options,
-        },
-        payload,
-        Urgency::Normal,
-    );
-    let refused = match engine
-        .messenger
-        .publish_request(origin, &job.owner_app_slug, request)
-        .await
-    {
-        PublishResult::Ok { .. } => return (OUTCOME_OK, None, None),
-        refused => refused,
-    };
-    let owner = &job.owner_app_slug;
-    match refused {
-        PublishResult::MissingSender => {
-            auth_failure(format!("owner app {owner:?} holds no mqtt_publish grant"))
-        }
-        PublishResult::AclDenied(addr) => auth_failure(format!(
-            "owner app {owner:?} MQTT publish ACL denies {addr:?}"
-        )),
-        PublishResult::UnknownChannel(addr) => auth_failure(format!(
-            "MQTT client of {addr:?} is not configured (or was removed)"
-        )),
-        PublishResult::MalformedAddress(addr) => {
-            action_error(format!("malformed MQTT address: {addr:?}"))
-        }
-        PublishResult::RateLimited => action_error("send rate limit exceeded".to_string()),
-        PublishResult::MqttRefused(refusal) => mqtt_refusal_outcome(job, refusal),
-        PublishResult::BudgetExhausted => unreachable!(
-            "automation MQTT fire got BudgetExhausted: an AutomationFire origin draws no send \
-             budget; job uuid={}",
-            job.uuid
-        ),
         other @ (PublishResult::Ok { .. }
-        | PublishResult::BodyTooLarge { .. }
         | PublishResult::DeferredQuotaExceeded { .. }
         | PublishResult::ImpetusUnauthorized) => unreachable!(
-            "automation MQTT fire got {other:?}: its publish carries an inline payload and no \
-             release time, deadline or impetus; job uuid={}",
+            "automation fire publish got {other:?}: a fire is a refusal here, states no release \
+             time and passes no impetus; job uuid={}",
             job.uuid
         ),
     }
@@ -500,9 +444,9 @@ fn mqtt_refusal_outcome(job: &JobSnapshot, refusal: MqttRefusal) -> FireOutcome 
         MqttRefusal::BlobRefused { reason } => {
             action_error(format!("payload blob refused: {reason}"))
         }
-        other @ (MqttRefusal::DeliveryDeadline | MqttRefusal::PayloadShape) => unreachable!(
-            "automation MQTT fire refused with {other:?}: its publish carries an inline payload \
-             and no deadline; job uuid={}",
+        MqttRefusal::PayloadShape => unreachable!(
+            "automation MQTT fire refused with PayloadShape: its publish carries an inline \
+             payload; job uuid={}",
             job.uuid
         ),
     }
@@ -1881,7 +1825,6 @@ mod tests {
                 db.clone(),
                 messenger,
                 apps,
-                directory_arc,
                 ingress_router.clone() as Arc<dyn IngressRouter>,
                 AutomationGlobalConfig::default(),
                 alerts,
@@ -1989,7 +1932,6 @@ mod tests {
                 db.clone(),
                 messenger,
                 apps,
-                directory_arc,
                 ingress_router.clone() as Arc<dyn IngressRouter>,
                 AutomationGlobalConfig::default(),
                 alerts,
@@ -2177,7 +2119,6 @@ mod tests {
                 db.clone(),
                 messenger,
                 apps,
-                directory_arc,
                 ingress_router.clone() as Arc<dyn IngressRouter>,
                 global_cfg,
                 alerts,
@@ -2492,7 +2433,6 @@ mod tests {
             db,
             messenger,
             apps,
-            directory_arc,
             ingress_router,
             AutomationGlobalConfig::default(),
             alerts,
@@ -2612,6 +2552,45 @@ mod tests {
         );
     }
 
+    /// A `send_message` fire whose `to` is admitted and whose stored
+    /// `reply_to` the owner may no longer name is recorded `auth`, with the
+    /// detail naming the reply address, not `to`; nothing is published.
+    #[tokio::test]
+    async fn fire_names_the_reply_address_the_path_refused() {
+        let (db, _user_id, _channel_uuid, directory) = make_db_with_user_and_channel().await;
+        let ingress_router = FakeIngressRouter::new();
+        let engine = make_engine_with_policy(
+            db.clone(),
+            directory,
+            ingress_router.clone() as Arc<dyn IngressRouter>,
+            publish_policy_for("test"),
+        );
+        let mut job = make_job_snapshot(1, "test-app");
+        let Action::SendMessage(sma) = &mut job.action else {
+            unreachable!("make_job_snapshot builds a send_message job")
+        };
+        sma.reply_to = Some("brenn:elsewhere".to_string());
+        insert_job_row(&*db.lock().await, &job);
+
+        fire_one(&engine, job).await;
+
+        let conn = db.lock().await;
+        let (outcome, detail): (String, String) = conn
+            .query_row(
+                "SELECT outcome, detail FROM automation_fires WHERE job_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+        assert_eq!(outcome, OUTCOME_AUTH);
+        assert!(
+            detail.starts_with("reply_to \"brenn:elsewhere\": "),
+            "{detail}"
+        );
+        assert_eq!(test_channel_rows(&engine).await, 0, "nothing published");
+    }
+
     /// Layer-1 staleness: `MessagingPublish` revoked after create (only
     /// `MessagingSubscribe` left) denies the fire with `OUTCOME_AUTH`. This is the
     /// publish/subscribe split applied at the fire re-check — `messaging_enabled()`
@@ -2692,7 +2671,8 @@ mod tests {
     /// The rows on `client`'s egress channel.
     async fn egress_rows(engine: &AutomationEngine, client: &str) -> Vec<MessageEnvelope> {
         let channel = engine
-            .directory
+            .messenger
+            .directory()
             .resolve(&brenn_messaging::mqtt_egress_address(client))
             .unwrap();
         let conn = engine.db.lock().await;
@@ -2777,6 +2757,48 @@ mod tests {
             };
             assert_eq!(t.expires, expected);
         }
+    }
+
+    /// A row whose `action_payload` is the stored JSON of each action kind,
+    /// written as literal text, is loaded by the due-job query and fires: the
+    /// stored format is pinned at the fire, not only at the serde layer.
+    #[tokio::test]
+    async fn a_stored_row_of_each_kind_loads_and_fires() {
+        let (db, _user_id, _channel_uuid, directory) = make_db_with_user_and_channel().await;
+        let channel_engine = make_engine_with_policy(
+            db,
+            directory,
+            FakeIngressRouter::new() as Arc<dyn IngressRouter>,
+            publish_policy_for("test"),
+        );
+        let (mqtt_engine, _) =
+            make_mqtt_engine(mqtt_sender_policy(), FakeIngressRouter::new()).await;
+        for (engine, stored) in [
+            (
+                &channel_engine,
+                r#"{"kind":"send_message","to":"brenn:test","body":"hi","urgency":"low","reply_to":null,"delivery_deadline_secs":300}"#,
+            ),
+            (
+                &mqtt_engine,
+                r#"{"kind":"mqtt_publish","to":"mqtt:home:lights/kitchen/set","body":"ON","qos":1,"retain":false,"lifetime_s":300}"#,
+            ),
+        ] {
+            {
+                let conn = engine.db.lock().await;
+                insert_job_row(&conn, &make_job_snapshot(1, "test-app"));
+                conn.execute(
+                    "UPDATE automation_jobs SET action_payload = ?1 WHERE id = 1",
+                    [stored],
+                )
+                .unwrap();
+            }
+            let job = engine.get_due_jobs().await.pop().expect("the row is due");
+            fire_one(engine, job).await;
+            assert_eq!(last_fire(engine).await, ("ok".into(), String::new(), 0));
+        }
+        assert_eq!(test_channel_rows(&channel_engine).await, 1);
+        let row = egress_rows(&mqtt_engine, "home").await.pop().unwrap();
+        assert_eq!(row.body.as_bytes(), b"ON");
     }
 
     /// Each refusal a configuration change or a stored row can cause is
@@ -3290,7 +3312,7 @@ mod tests {
 
     /// The rows on the `brenn:test` fixture channel.
     async fn test_channel_rows(engine: &AutomationEngine) -> usize {
-        let channel = engine.directory.resolve("brenn:test").unwrap();
+        let channel = engine.messenger.directory().resolve("brenn:test").unwrap();
         let conn = engine.db.lock().await;
         brenn_messaging_store::db::load_channel_retained_tail(&conn, channel.uuid, Depth::Unbounded)
             .len()

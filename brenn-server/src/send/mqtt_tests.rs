@@ -12,7 +12,12 @@ use serde_json::json;
 use super::*;
 use crate::active_bridge::test_fixtures::BrennStatusChannels;
 use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req, send_budget_row};
+use crate::messaging_intercept::{
+    MessagingHandled, brenn_channel_denied_msg, execute_messaging_tool, try_handle_messaging_tool,
+};
 use crate::test_support::mqtt::register_test_client;
+use brenn_lib::mqtt::address::parse_topic_name;
+use brenn_render::tools::mqtt::MCP_MQTT_SEND_TOOL;
 
 /// The rows committed to `client`'s egress channel, oldest first.
 async fn committed(bridge: &ActiveBridge, client: &str) -> Vec<MessageEnvelope> {
@@ -46,8 +51,8 @@ fn transport(envelope: &MessageEnvelope) -> &MqttPublishTransport {
 /// answer it gives CC.
 async fn through_hook(bridge: &ActiveBridge, input: serde_json::Value) -> serde_json::Value {
     let req = post_tool_use_req(MCP_MQTT_SEND_TOOL, input);
-    match try_handle_mqtt_tool(bridge, &req).await {
-        Some(MqttHandled::Respond(CcApprovalDecision::Continue {
+    match try_handle_messaging_tool(bridge, &req).await {
+        Some(MessagingHandled::Respond(CcApprovalDecision::Continue {
             updated_output: Some(out),
         })) => serde_json::from_str(&out).unwrap(),
         other => panic!("unexpected: {other:?}"),
@@ -55,7 +60,7 @@ async fn through_hook(bridge: &ActiveBridge, input: serde_json::Value) -> serde_
 }
 
 async fn call(bridge: &ActiveBridge, input: serde_json::Value) -> Option<ToolOutcome> {
-    execute_mqtt_tool(bridge, MCP_MQTT_SEND_TOOL, &input).await
+    execute_messaging_tool(bridge, MCP_MQTT_SEND_TOOL, &input).await
 }
 
 /// Assert `answer` is a refusal of kind `reason` that committed nothing and
@@ -115,8 +120,8 @@ async fn commit(bridge: &ActiveBridge, mut input: serde_json::Value) -> MessageE
 async fn pre_tool_use_send_auto_approves() {
     let bridge = ActiveBridge::test_new_for_pwa_push().await;
     let req = pre_tool_use_req(MCP_MQTT_SEND_TOOL);
-    match try_handle_mqtt_tool(&bridge, &req).await {
-        Some(MqttHandled::Respond(CcApprovalDecision::Allow {
+    match try_handle_messaging_tool(&bridge, &req).await {
+        Some(MessagingHandled::Respond(CcApprovalDecision::Allow {
             updated_input: None,
         })) => {}
         other => panic!("expected Allow, got {other:?}"),
@@ -127,7 +132,7 @@ async fn pre_tool_use_send_auto_approves() {
 async fn pre_tool_use_unrelated_returns_none() {
     let bridge = ActiveBridge::test_new_for_pwa_push().await;
     let req = pre_tool_use_req("mcp__brenn__SomethingElse");
-    assert!(try_handle_mqtt_tool(&bridge, &req).await.is_none());
+    assert!(try_handle_messaging_tool(&bridge, &req).await.is_none());
 }
 
 // ── Arguments ───────────────────────────────────────────────────────────
@@ -255,6 +260,24 @@ async fn a_lifetime_in_seconds_expires_that_long_after_the_commit() {
         transport(&row).expires,
         MqttExpiry::At(row.publish_ts + chrono::Duration::seconds(4_294_967_295))
     );
+}
+
+/// A committed `MqttSend` is in the conversation's read record, as a
+/// `BrennSend` is: the conversation may name the message it sent.
+#[tokio::test]
+async fn a_committed_send_is_recorded_as_read_by_the_conversation() {
+    let bridge = bridge_with_bound(1024).await;
+    let Some(ToolOutcome::Ok(v)) = call(
+        &bridge,
+        json!({ "to": "mqtt:home:cmd/light", "body": "on", "lifetime_s": 60 }),
+    )
+    .await
+    else {
+        panic!("expected a commit");
+    };
+    let message_id: uuid::Uuid = v["message_id"].as_str().unwrap().parse().unwrap();
+    let messenger = bridge.messenger().unwrap();
+    assert!(messenger.conversation_has_read(bridge.conversation_id, message_id));
 }
 
 #[tokio::test]
@@ -774,7 +797,7 @@ async fn execution_alone_emits_no_card() {
         Some(ToolOutcome::Ok(_))
     ));
     assert_eq!(
-        execute_mqtt_tool(&bridge, "mcp__brenn__BrennSend", &json!({})).await,
+        execute_messaging_tool(&bridge, "mcp__brenn__SomethingElse", &json!({})).await,
         None
     );
 
@@ -1110,10 +1133,11 @@ async fn messaging(bridge: &ActiveBridge, tool: &str, input: serde_json::Value) 
 
 /// A future `deliver_after` commits the call parked: the answer carries its
 /// message id, nothing is retained, and the app — holding only the MQTT
-/// publish grant — finds it with BrennPendingList, cannot edit it, and
-/// withdraws it with BrennMessageCancel.
+/// publish grant — finds it with BrennPendingList, edits its body with
+/// BrennMessageEdit (which refuses an `urgency` and a reply topic on another
+/// client), and withdraws it with BrennMessageCancel.
 #[tokio::test]
-async fn a_deferred_call_parks_and_is_listed_refused_an_edit_and_cancelled() {
+async fn a_deferred_call_parks_and_is_listed_edited_and_cancelled() {
     use brenn_render::tools::messaging::{
         MCP_MESSAGE_CANCEL_TOOL, MCP_MESSAGE_EDIT_TOOL, MCP_MESSAGE_PENDING_LIST_TOOL,
     };
@@ -1165,16 +1189,42 @@ async fn a_deferred_call_parks_and_is_listed_refused_an_edit_and_cancelled() {
         "the filter never selects it"
     );
 
+    let ToolOutcome::Ok(edited) = messaging(
+        &bridge,
+        MCP_MESSAGE_EDIT_TOOL,
+        json!({ "message_id": message_id, "body": "off" }),
+    )
+    .await
+    else {
+        panic!("the body edit succeeds");
+    };
+    assert_eq!(edited["ok"], json!(true), "{edited}");
+    assert_eq!(edited["message_id"], json!(message_id), "{edited}");
+    assert_eq!(edited["body"], json!("off"), "{edited}");
     assert_eq!(
         messaging(
             &bridge,
             MCP_MESSAGE_EDIT_TOOL,
-            json!({ "message_id": message_id, "body": "off" }),
+            json!({ "message_id": message_id, "urgency": "high" }),
         )
         .await,
         ToolOutcome::Err(json!({
             "ok": false,
-            "error": brenn_lib::integration::EDIT_MQTT_PUBLISH_ERR,
+            "error": "`urgency` is not an option of a scheduled MQTT publish: an edit of one \
+                      may change `body` (with `content_type`), `deliver_after` and `reply_to`",
+        }))
+    );
+    assert_eq!(
+        messaging(
+            &bridge,
+            MCP_MESSAGE_EDIT_TOOL,
+            json!({ "message_id": message_id, "reply_to": "mqtt:elsewhere:cmd/reply" }),
+        )
+        .await,
+        ToolOutcome::Err(json!({
+            "ok": false,
+            "error": "`reply_to` must name a topic on the client the message is published \
+                      through (`home`)",
         }))
     );
 

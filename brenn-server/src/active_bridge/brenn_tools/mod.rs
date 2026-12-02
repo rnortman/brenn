@@ -69,8 +69,6 @@ pub(in crate::active_bridge) async fn handle_brenn_tools(
     if let Some(result) = registry_adapter::handle(bridge, req).await {
         return Some(result);
     }
-    // Try the messaging intercepts first. They cover all three messaging
-    // tools (auto-approved).
     if let Some(crate::messaging_intercept::MessagingHandled::Respond(decision)) =
         crate::messaging_intercept::try_handle_messaging_tool(bridge, req).await
     {
@@ -85,12 +83,6 @@ pub(in crate::active_bridge) async fn handle_brenn_tools(
     // Try pwa_push intercepts: PushSend + PushListTargets.
     if let Some(crate::pwa_push_intercept::PwaPushHandled::Respond(decision)) =
         crate::pwa_push_intercept::try_handle_pwa_push_tool(bridge, req).await
-    {
-        return Some(HandleBrennToolResult::Respond(decision));
-    }
-    // Try MQTT intercepts: MqttSend.
-    if let Some(crate::mqtt_intercept::MqttHandled::Respond(decision)) =
-        crate::mqtt_intercept::try_handle_mqtt_tool(bridge, req).await
     {
         return Some(HandleBrennToolResult::Respond(decision));
     }

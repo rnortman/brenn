@@ -33,11 +33,9 @@ use uuid::Uuid;
 
 use brenn_db::Db;
 use brenn_lib::config::AppTable;
-use brenn_lib::messaging::MessagingDirectory;
 use brenn_messaging::Messenger;
-use brenn_messaging::publish::PublishResult;
+use brenn_messaging::publish::{PublishCheck, PublishResult, PublishTo};
 use brenn_obs::alerting::AlertDispatcher;
-use brenn_obs::security::DenialKind;
 
 pub use brenn_lib::config::AutomationGlobalConfig;
 pub use job::{
@@ -83,21 +81,15 @@ pub enum CreateResult {
     InvalidName(String),
     /// Cron trigger is invalid (bad expression, bad timezone, never matches).
     InvalidCron(job::CronValidationError),
-    /// Action `to`/`reply_to` address is malformed, outside the owner's publish
-    /// (or, for `reply_to`, publish∪delivery) scope, or resolves to no channel.
-    /// `kind` (`MalformedAddress` / `AclDenied` / `UnknownChannel`) selects the
-    /// security-event kind; the LLM-visible message is unified so it discloses no
-    /// channel-existence bit.
-    InvalidAddress { addr: String, kind: DenialKind },
-    /// Action `body` exceeds `max_body_bytes`.
-    BodyTooLarge { len: usize, max: usize },
+    /// A `send_message` action's `to` is not a `brenn:` address.
+    NotABrennChannel { to: String },
+    /// The publish path would refuse the action's publish to `to`.
+    Refused { to: String, refused: PublishResult },
     /// `delivery_deadline_secs` is outside `[1, 2_592_000]`.
     InvalidDeadline(u32),
     /// App has reached the per-app job cap (`max_jobs_per_app`). Includes
     /// disabled jobs — delete a job to free a slot.
     TooManyJobs { count: u32, max: u32 },
-    /// The MQTT admission refused the action's publish to `to`.
-    MqttRefused { to: String, refused: PublishResult },
 }
 
 /// Result of `AutomationEngine::edit`.
@@ -115,20 +107,14 @@ pub enum EditResult {
     /// Same field errors as `CreateResult`.
     InvalidName(String),
     InvalidCron(job::CronValidationError),
-    InvalidAddress {
-        addr: String,
-        kind: DenialKind,
+    NotABrennChannel {
+        to: String,
     },
-    BodyTooLarge {
-        len: usize,
-        max: usize,
-    },
-    InvalidDeadline(u32),
-    /// The MQTT admission refused the action's publish to `to`.
-    MqttRefused {
+    Refused {
         to: String,
         refused: PublishResult,
     },
+    InvalidDeadline(u32),
     /// Owner lost the grant the job's action needs since the job was authored.
     Unauthorized(String),
 }
@@ -155,7 +141,6 @@ pub struct AutomationEngine {
     pub(crate) db: Db,
     pub(crate) messenger: Arc<Messenger>,
     pub(crate) apps: AppTable,
-    pub(crate) directory: Arc<MessagingDirectory>,
     /// Used by fire/error_route to submit ingress error reports.
     pub(crate) ingress_router: Arc<dyn IngressRouter>,
     /// Configuration defaults: rate limits, failure thresholds.
@@ -179,7 +164,6 @@ impl AutomationEngine {
         db: Db,
         messenger: Arc<Messenger>,
         apps: impl Into<AppTable>,
-        directory: Arc<MessagingDirectory>,
         ingress_router: Arc<dyn IngressRouter>,
         defaults: AutomationGlobalConfig,
         alerts: AlertDispatcher,
@@ -188,7 +172,6 @@ impl AutomationEngine {
             db,
             messenger,
             apps: apps.into(),
-            directory,
             ingress_router,
             defaults,
             kick: Arc::new(Notify::new()),
@@ -206,9 +189,11 @@ impl AutomationEngine {
 
         // Publish/subscribe split: a `send_message` job gates on the
         // `MessagingPublish` grant specifically — a subscribe-only app cannot
-        // author a job it could never fire. Per-channel ACL scope is checked
-        // with the action and re-runs at fire time. An `mqtt_publish` job's
-        // grants are the MQTT admission's to decide, with the action.
+        // author a job it could never fire — ahead of the action, since the
+        // path resolves a channel before it asks for the grant and would tell
+        // a grantless app which channels exist. Everything else about the
+        // publish is the path's to decide, with the action, and again at each
+        // fire. An `mqtt_publish` job's grant is the path's too.
         let app_config = match self.apps.get(caller_app_slug) {
             Some(c) => c,
             // Unknown slug: no app entry — publish disabled by definition.
@@ -253,9 +238,7 @@ impl AutomationEngine {
         };
         let _ = (cron_expr, tz);
 
-        // Action validation. ACL scope is checked BEFORE resolution so an
-        // out-of-scope address discloses no channel-existence bit.
-        if let Err(e) = self.validate_action(&req.action, &app_config.policy) {
+        if let Err(e) = self.validate_action(caller_app_slug, &req.action) {
             return e.into_create();
         }
 
@@ -417,11 +400,11 @@ impl AutomationEngine {
 
         // Publish grant pre-check, following the resulting action: runs even
         // for a name- or enabled-only edit, so an owner that lost the grant
-        // its job needs is rejected. A grant-absent owner gets a distinct
-        // `Unauthorized` rather than folding into the unified address error
-        // below. An `mqtt_publish` action given in this request is left to
-        // its validation, so create and edit answer a missing grant the same
-        // way.
+        // its job needs is rejected, and ahead of the action's validation for
+        // the reason create's runs first. A grant-absent owner gets a distinct
+        // `Unauthorized`. An `mqtt_publish` action given in this request is
+        // left to its validation, so create and edit answer a missing grant
+        // the same way.
         let needed = match (&new_action, req.action.is_some()) {
             (Action::SendMessage(_), _) => {
                 Some(brenn_envelope::grants::AppCapability::MessagingPublish)
@@ -441,7 +424,7 @@ impl AutomationEngine {
         }
 
         if req.action.is_some()
-            && let Err(e) = self.validate_action(&new_action, &app_config.policy)
+            && let Err(e) = self.validate_action(caller_app_slug, &new_action)
         {
             return e.into_edit();
         }
@@ -552,41 +535,64 @@ impl AutomationEngine {
         db::get_due_jobs(&conn, Utc::now())
     }
 
-    /// Validate an action for a job whose owner app's policy is `policy`. A
-    /// `send_message` action is checked here against `brenn:` policy and the
-    /// directory. An `mqtt_publish` action is first put to the MQTT admission
-    /// under `policy`, so a caller without authority learns nothing else, and
-    /// its payload is then held to the bus's body cap, which bounds what a job
-    /// row stores.
+    /// Validate an action for a job owned by `owner_app_slug`: the rules about
+    /// a job first, then the path's own admission of the publish the action
+    /// would make, which spends nothing. A `send_message` action publishes to
+    /// a `brenn:` channel only, so any other `to` is refused before the path,
+    /// which would admit an `ephemeral:` or `local:` address, is asked. The
+    /// payload is checked as a body, so one over the body cap, which bounds
+    /// what a job row stores, is the path's `BodyTooLarge`.
     fn validate_action(
         &self,
+        owner_app_slug: &str,
         action: &Action,
-        policy: &brenn_lib::access::AppPolicy,
     ) -> Result<(), ActionValidationError> {
-        let max_body_bytes = self.messenger.max_body_bytes();
+        let refused = |to: &str, refused| ActionValidationError::Refused {
+            to: to.to_string(),
+            refused,
+        };
         match action {
             Action::SendMessage(sma) => {
-                validate_send_message(sma, policy, &self.directory, max_body_bytes)
+                if !sma
+                    .to
+                    .starts_with(brenn_lib::messaging::BRENN_ADDRESS_PREFIX)
+                {
+                    return Err(ActionValidationError::NotABrennChannel { to: sma.to.clone() });
+                }
+                if let Some(d) = sma.delivery_deadline_secs
+                    && !(1..=brenn_lib::integration::MAX_DELIVERY_DEADLINE_SECS).contains(&d)
+                {
+                    return Err(ActionValidationError::InvalidDeadline(d));
+                }
+                let body = brenn_lib::messaging::MessageBody::text(sma.body.as_str());
+                let check = PublishCheck {
+                    to: sma.publish_to(None),
+                    body: &body,
+                    attachment_sizes: &[],
+                    oversize_len: None,
+                };
+                self.messenger
+                    .check_publish(owner_app_slug, &check)
+                    .map_err(|r| refused(&sma.to, r))
             }
             Action::MqttPublish(mpa) => {
+                let options = mpa.options();
+                let body = brenn_lib::messaging::MessageBody::carrying(
+                    options.content_type.as_deref(),
+                    mpa.payload.as_bytes(),
+                );
+                let check = PublishCheck {
+                    to: PublishTo::Mqtt {
+                        address: &mpa.to,
+                        options: &options,
+                    },
+                    body: &body,
+                    attachment_sizes: &[],
+                    oversize_len: None,
+                };
                 self.messenger
-                    .admit_mqtt(
-                        policy,
-                        &mpa.to,
-                        &mpa.options(),
-                        Some(mpa.payload.len() as u64),
-                    )
-                    .map_err(|refused| ActionValidationError::MqttRefused {
-                        to: mpa.to.clone(),
-                        refused,
-                    })?;
-                if mpa.payload.len() > max_body_bytes {
-                    return Err(ActionValidationError::BodyTooLarge {
-                        len: mpa.payload.len(),
-                        max: max_body_bytes,
-                    });
-                }
-                Ok(())
+                    .check_publish(owner_app_slug, &check)
+                    .map_err(|r| refused(&mpa.to, r))
             }
         }
     }
@@ -604,141 +610,27 @@ fn validate_name(name: &str) -> Result<(), String> {
 
 /// Errors from `validate_action`.
 enum ActionValidationError {
-    InvalidAddress { addr: String, kind: DenialKind },
-    BodyTooLarge { len: usize, max: usize },
+    NotABrennChannel { to: String },
     InvalidDeadline(u32),
-    MqttRefused { to: String, refused: PublishResult },
+    Refused { to: String, refused: PublishResult },
 }
 
 impl ActionValidationError {
     fn into_create(self) -> CreateResult {
         match self {
-            Self::InvalidAddress { addr, kind } => CreateResult::InvalidAddress { addr, kind },
-            Self::BodyTooLarge { len, max } => CreateResult::BodyTooLarge { len, max },
+            Self::NotABrennChannel { to } => CreateResult::NotABrennChannel { to },
             Self::InvalidDeadline(v) => CreateResult::InvalidDeadline(v),
-            Self::MqttRefused { to, refused } => CreateResult::MqttRefused { to, refused },
+            Self::Refused { to, refused } => CreateResult::Refused { to, refused },
         }
     }
 
     fn into_edit(self) -> EditResult {
         match self {
-            Self::InvalidAddress { addr, kind } => EditResult::InvalidAddress { addr, kind },
-            Self::BodyTooLarge { len, max } => EditResult::BodyTooLarge { len, max },
+            Self::NotABrennChannel { to } => EditResult::NotABrennChannel { to },
             Self::InvalidDeadline(v) => EditResult::InvalidDeadline(v),
-            Self::MqttRefused { to, refused } => EditResult::MqttRefused { to, refused },
+            Self::Refused { to, refused } => EditResult::Refused { to, refused },
         }
     }
-}
-
-/// Validate a `brenn:` publish target: shape → `brenn_publish` ACL scope →
-/// directory resolution, in that order. The scope check runs BEFORE resolution
-/// so an address outside the owner's allowlist fails identically whether or not
-/// the channel exists, closing the create/edit-time existence oracle. `policy`
-/// is the owner's; the grant is assumed already confirmed by the caller, so the
-/// scope check reduces to the layer-2 matcher.
-fn validate_publish_target(
-    addr: &str,
-    policy: &brenn_lib::access::AppPolicy,
-    directory: &MessagingDirectory,
-) -> Result<(), ActionValidationError> {
-    let name = match brenn_lib::messaging::gates::well_formed_name(
-        addr,
-        brenn_lib::messaging::ChannelScheme::Brenn,
-    ) {
-        Some(n) => n,
-        None => {
-            return Err(ActionValidationError::InvalidAddress {
-                addr: addr.to_string(),
-                kind: DenialKind::MalformedAddress,
-            });
-        }
-    };
-    if !brenn_lib::messaging::gates::publish_acl_allows(
-        policy,
-        brenn_lib::messaging::ChannelScheme::Brenn,
-        name,
-    ) {
-        return Err(ActionValidationError::InvalidAddress {
-            addr: addr.to_string(),
-            kind: DenialKind::AclDenied,
-        });
-    }
-    if directory.resolve(addr).is_none() {
-        return Err(ActionValidationError::InvalidAddress {
-            addr: addr.to_string(),
-            kind: DenialKind::UnknownChannel,
-        });
-    }
-    Ok(())
-}
-
-/// Validate a `reply_to` address: shape → visibility scope → resolution. Same
-/// order and oracle-closing rationale as `validate_publish_target`, but the
-/// scope is the union of the owner's publish allowlist and its delivery scope
-/// (a reply target is a channel the sender may name or may legitimately receive
-/// deliveries on) — matching the `Messenger::publish` reply_to gate.
-fn validate_reply_to(
-    addr: &str,
-    policy: &brenn_lib::access::AppPolicy,
-    directory: &MessagingDirectory,
-) -> Result<(), ActionValidationError> {
-    let name = match brenn_lib::messaging::gates::well_formed_name(
-        addr,
-        brenn_lib::messaging::ChannelScheme::Brenn,
-    ) {
-        Some(n) => n,
-        None => {
-            return Err(ActionValidationError::InvalidAddress {
-                addr: addr.to_string(),
-                kind: DenialKind::MalformedAddress,
-            });
-        }
-    };
-    let visible = brenn_lib::messaging::gates::reply_to_visible(
-        policy,
-        brenn_lib::messaging::ChannelScheme::Brenn,
-        name,
-        addr,
-    );
-    if !visible {
-        return Err(ActionValidationError::InvalidAddress {
-            addr: addr.to_string(),
-            kind: DenialKind::AclDenied,
-        });
-    }
-    if directory.resolve(addr).is_none() {
-        return Err(ActionValidationError::InvalidAddress {
-            addr: addr.to_string(),
-            kind: DenialKind::UnknownChannel,
-        });
-    }
-    Ok(())
-}
-
-fn validate_send_message(
-    sma: &SendMessageAction,
-    policy: &brenn_lib::access::AppPolicy,
-    directory: &MessagingDirectory,
-    max_body_bytes: usize,
-) -> Result<(), ActionValidationError> {
-    validate_publish_target(&sma.to, policy, directory)?;
-    if let Some(rt) = &sma.reply_to {
-        validate_reply_to(rt, policy, directory)?;
-    }
-    // Body size.
-    if sma.body.len() > max_body_bytes {
-        return Err(ActionValidationError::BodyTooLarge {
-            len: sma.body.len(),
-            max: max_body_bytes,
-        });
-    }
-    // Delivery deadline bounds.
-    if let Some(d) = sma.delivery_deadline_secs
-        && !(1..=2_592_000).contains(&d)
-    {
-        return Err(ActionValidationError::InvalidDeadline(d));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -762,6 +654,7 @@ mod tests {
         config::{Depth, Sink},
     };
     use brenn_obs::alerting::AlertDispatcher;
+    use brenn_obs::security::DenialKind;
 
     fn make_engine_with_directory(directory: MessagingDirectory) -> Arc<AutomationEngine> {
         make_engine_full(
@@ -847,7 +740,6 @@ mod tests {
             db,
             messenger,
             apps,
-            directory_arc,
             FakeIngressRouter::new(),
             AutomationGlobalConfig::default(),
             alerts,
@@ -894,7 +786,7 @@ mod tests {
         }
     }
 
-    /// `validate_create_job`: unknown channel address → `InvalidAddress`.
+    /// An unknown channel address is the path's `UnknownChannel`.
     #[tokio::test]
     async fn validate_address_unknown_channel_rejected() {
         // Empty directory — no channels known.
@@ -902,8 +794,14 @@ mod tests {
         let req = minimal_create_job("brenn:unknown-channel");
         let result = engine.create("test-app", req).await;
         assert!(
-            matches!(result, CreateResult::InvalidAddress { .. }),
-            "unknown channel must return InvalidAddress, got {result:?}"
+            matches!(
+                &result,
+                CreateResult::Refused {
+                    to,
+                    refused: PublishResult::UnknownChannel(_),
+                } if to == "brenn:unknown-channel"
+            ),
+            "unknown channel must be refused by the path, got {result:?}"
         );
     }
 
@@ -1225,7 +1123,6 @@ mod tests {
             db,
             messenger,
             apps,
-            directory,
             FakeIngressRouter::new(),
             AutomationGlobalConfig::default(),
             alerts,
@@ -1246,16 +1143,18 @@ mod tests {
         p
     }
 
+    /// The denial kind of a create the path refused.
     fn create_invalid_kind(r: &CreateResult) -> Option<DenialKind> {
         match r {
-            CreateResult::InvalidAddress { kind, .. } => Some(*kind),
+            CreateResult::Refused { refused, .. } => refused.signal_kind(),
             _ => None,
         }
     }
 
+    /// The denial kind of an edit the path refused.
     fn edit_invalid_kind(r: &EditResult) -> Option<DenialKind> {
         match r {
-            EditResult::InvalidAddress { kind, .. } => Some(*kind),
+            EditResult::Refused { refused, .. } => refused.signal_kind(),
             _ => None,
         }
     }
@@ -1302,12 +1201,12 @@ mod tests {
         job_uuid
     }
 
-    /// Vector-3 oracle: an out-of-ACL `to` returns `acl_denied` at create whether
-    /// or not the channel exists — the ACL gate runs before resolution, so the
-    /// unified LLM-visible reject (built from the address alone) is byte-identical
-    /// and leaks no channel-existence bit.
+    /// An out-of-ACL `to` is refused at create whether or not the channel
+    /// exists: `acl_denied` for one that does, `unknown_channel` for one that
+    /// does not, since the path resolves the address before its ACL. The
+    /// caller's answer is one string for both (pinned at the intercept).
     #[tokio::test]
-    async fn create_to_out_of_acl_is_acl_denied_regardless_of_existence() {
+    async fn create_to_out_of_acl_is_refused_whether_or_not_it_exists() {
         let exists = make_engine_with_policy(
             restricted_publish_policy(),
             brenn_directory(&["allowed", "secret"]),
@@ -1327,7 +1226,7 @@ mod tests {
         );
         assert_eq!(
             create_invalid_kind(&r_absent),
-            Some(DenialKind::AclDenied),
+            Some(DenialKind::UnknownChannel),
             "{r_absent:?}"
         );
     }
@@ -1354,9 +1253,9 @@ mod tests {
         );
     }
 
-    /// Vector-3 oracle for `reply_to`: an out-of-visibility `reply_to` returns
-    /// `acl_denied` whether or not the channel exists. `to` is in scope so the
-    /// reply_to gate is reached.
+    /// An out-of-visibility `reply_to` is `acl_denied` whether or not the
+    /// channel exists: the path checks a reply address's visibility before
+    /// resolving it. `to` is in scope so the reply_to gate is reached.
     #[tokio::test]
     async fn create_reply_to_out_of_visibility_is_acl_denied_regardless_of_existence() {
         let exists = make_engine_with_policy(
@@ -1417,10 +1316,10 @@ mod tests {
         );
     }
 
-    /// Edit path, vector-3 oracle: editing a job's action `to` to an out-of-ACL
-    /// address returns `acl_denied` regardless of the channel's existence.
+    /// Editing a job's action `to` to an out-of-ACL address is refused
+    /// whether or not the channel exists, as at create.
     #[tokio::test]
-    async fn edit_to_out_of_acl_is_acl_denied_regardless_of_existence() {
+    async fn edit_to_out_of_acl_is_refused_whether_or_not_it_exists() {
         let new_action = |to: &str| {
             Some(Action::SendMessage(SendMessageAction {
                 to: to.to_string(),
@@ -1472,25 +1371,183 @@ mod tests {
         );
         assert_eq!(
             edit_invalid_kind(&r_absent),
-            Some(DenialKind::AclDenied),
+            Some(DenialKind::UnknownChannel),
             "{r_absent:?}"
         );
     }
 
-    /// A malformed `to` is tagged `malformed_address` (distinct signal kind) — it
-    /// still renders through the same unified LLM-visible reject.
+    /// A malformed `brenn:` `to` is the path's `malformed_address`.
     #[tokio::test]
     async fn create_malformed_to_is_malformed_kind() {
         let engine =
             make_engine_with_policy(restricted_publish_policy(), brenn_directory(&["allowed"]));
         let r = engine
-            .create("test-app", minimal_create_job("not-a-brenn-address"))
+            .create("test-app", minimal_create_job("brenn:bad name"))
             .await;
         assert_eq!(
             create_invalid_kind(&r),
             Some(DenialKind::MalformedAddress),
             "{r:?}"
         );
+    }
+
+    /// A `send_message` `to` that is not a `brenn:` address is the job rule's
+    /// `NotABrennChannel` at create and at edit, even for an owner holding
+    /// that scheme's publish grant and ACL, and nothing is stored or changed.
+    #[tokio::test]
+    async fn a_send_message_to_another_scheme_is_refused_by_the_job_rule() {
+        use brenn_envelope::grants::AppCapability;
+        use brenn_lib::access::acl::ChannelMatcher;
+        let mut policy = restricted_publish_policy();
+        policy.grants.insert(AppCapability::EphemeralPublish);
+        policy.grants.insert(AppCapability::LocalPublish);
+        policy
+            .acls
+            .ephemeral_publish
+            .push(ChannelMatcher::Exact("allowed".to_string()));
+        policy
+            .acls
+            .local_publish
+            .push(ChannelMatcher::Exact("allowed".to_string()));
+        for to in ["ephemeral:allowed", "local:allowed", "allowed"] {
+            let engine = make_engine_with_policy(policy.clone(), brenn_directory(&["allowed"]));
+            let r = engine.create("test-app", minimal_create_job(to)).await;
+            assert!(
+                matches!(&r, CreateResult::NotABrennChannel { to: t } if t == to),
+                "{to}: {r:?}"
+            );
+            assert_eq!(
+                db::count_jobs_for_app(&*engine.db.lock().await, "test-app"),
+                0
+            );
+
+            let id = insert_allowed_job(&engine).await;
+            let r = engine
+                .edit(
+                    "test-app",
+                    EditJob {
+                        id: id.to_string(),
+                        name: None,
+                        trigger: None,
+                        action: Some(minimal_create_job(to).action),
+                        enabled: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r, EditResult::NotABrennChannel { to: t } if t == to),
+                "{to}: {r:?}"
+            );
+            let conn = engine.db.lock().await;
+            let Action::SendMessage(stored) = db::get_job(&conn, id).unwrap().action else {
+                panic!("the seeded job is a send_message job")
+            };
+            assert_eq!(stored.to, "brenn:allowed", "{to}: row unchanged");
+        }
+    }
+
+    /// An owner without `MessagingPublish` is answered `MissingSender` at
+    /// create for a `brenn:` channel that exists and for one that does not.
+    #[tokio::test]
+    async fn a_grantless_create_is_one_answer_whether_or_not_the_channel_exists() {
+        let engine = make_subscribe_only_engine();
+        for to in ["brenn:test", "brenn:nowhere"] {
+            let r = engine.create("test-app", minimal_create_job(to)).await;
+            assert!(matches!(r, CreateResult::MissingSender), "{to}: {r:?}");
+        }
+    }
+
+    /// The rest of the path's validate-only refusals of a `send_message`
+    /// action, each at create and at edit, with nothing stored or changed.
+    #[tokio::test]
+    async fn send_message_refusals_are_the_paths() {
+        let max = make_engine_with_policy(restricted_publish_policy(), brenn_directory(&[]))
+            .messenger
+            .max_body_bytes();
+        type Expect = fn(&PublishResult) -> bool;
+        let cases: Vec<(&str, &str, Option<&str>, usize, Expect)> = vec![
+            (
+                "malformed to",
+                "brenn:bad name",
+                None,
+                2,
+                |r| matches!(r, PublishResult::MalformedAddress(a) if a == "brenn:bad name"),
+            ),
+            (
+                "malformed reply_to",
+                "brenn:allowed",
+                Some("brenn:bad name"),
+                2,
+                |r| matches!(r, PublishResult::MalformedAddress(a) if a == "brenn:bad name"),
+            ),
+            (
+                "reply_to not visible",
+                "brenn:allowed",
+                Some("brenn:secret"),
+                2,
+                |r| matches!(r, PublishResult::AclDenied(a) if a == "brenn:secret"),
+            ),
+            ("body over the cap", "brenn:allowed", None, max + 1, |r| {
+                matches!(r, PublishResult::BodyTooLarge { .. })
+            }),
+        ];
+        for (case, to, reply_to, len, expect) in cases {
+            let engine = make_engine_with_policy(
+                restricted_publish_policy(),
+                brenn_directory(&["allowed", "secret"]),
+            );
+            let mut job = minimal_create_job(to);
+            let Action::SendMessage(sma) = &mut job.action else {
+                unreachable!("minimal_create_job builds a send_message action")
+            };
+            sma.reply_to = reply_to.map(str::to_string);
+            sma.body = "x".repeat(len);
+            let r = engine.create("test-app", job.clone()).await;
+            assert!(
+                matches!(&r, CreateResult::Refused { to: t, refused } if t == to && expect(refused)),
+                "{case}: {r:?}"
+            );
+            assert_eq!(
+                db::count_jobs_for_app(&*engine.db.lock().await, "test-app"),
+                0
+            );
+
+            let id = insert_allowed_job(&engine).await;
+            let r = engine
+                .edit(
+                    "test-app",
+                    EditJob {
+                        id: id.to_string(),
+                        name: None,
+                        trigger: None,
+                        action: Some(job.action),
+                        enabled: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r, EditResult::Refused { to: t, refused } if t == to && expect(refused)),
+                "{case}: {r:?}"
+            );
+        }
+    }
+
+    /// A refused job write counts one denial in the denied-publish counter,
+    /// as the publish it stands for would.
+    #[tokio::test]
+    async fn a_refused_create_counts_one_denial() {
+        let engine = make_engine_with_policy(restricted_publish_policy(), brenn_directory(&[]));
+        let sender = brenn_lib::messaging::ParticipantId::for_app("test-app", "brenn://test");
+        let count = || {
+            engine
+                .messenger
+                .publish_denied_count(sender.as_str(), DenialKind::UnknownChannel.as_str())
+        };
+        let r = engine
+            .create("test-app", minimal_create_job("brenn:nowhere"))
+            .await;
+        assert!(matches!(r, CreateResult::Refused { .. }), "{r:?}");
+        assert_eq!(count(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -1593,7 +1650,7 @@ mod tests {
                 |r| {
                     matches!(
                         r,
-                        CreateResult::MqttRefused {
+                        CreateResult::Refused {
                             refused: PublishResult::AclDenied(_),
                             ..
                         }
@@ -1606,7 +1663,7 @@ mod tests {
                 |r| {
                     matches!(
                         r,
-                        CreateResult::MqttRefused {
+                        CreateResult::Refused {
                             refused: PublishResult::UnknownChannel(_),
                             ..
                         }
@@ -1622,7 +1679,7 @@ mod tests {
                 |r| {
                     matches!(
                         r,
-                        CreateResult::MqttRefused {
+                        CreateResult::Refused {
                             refused: PublishResult::MqttRefused(MqttRefusal::InvalidQos { qos: 3 }),
                             ..
                         }
@@ -1632,7 +1689,7 @@ mod tests {
             ("content type", typed("text/"), |r| {
                 matches!(
                     r,
-                    CreateResult::MqttRefused {
+                    CreateResult::Refused {
                         refused: PublishResult::MqttRefused(MqttRefusal::InvalidContentType { .. }),
                         ..
                     }
@@ -1641,7 +1698,7 @@ mod tests {
             ("client cap", mqtt_action(KITCHEN, &over_cap), |r| {
                 matches!(
                     r,
-                    CreateResult::MqttRefused {
+                    CreateResult::Refused {
                         refused: PublishResult::MqttRefused(
                             MqttRefusal::PayloadOverClientCap { .. }
                         ),
@@ -1681,7 +1738,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                CreateResult::MqttRefused {
+                CreateResult::Refused {
                     refused: PublishResult::MissingSender,
                     ..
                 }
@@ -1724,7 +1781,7 @@ mod tests {
     fn status_to_refused(r: &CreateResult, expected: StatusToRefusal) -> bool {
         matches!(
             r,
-            CreateResult::MqttRefused {
+            CreateResult::Refused {
                 refused: PublishResult::MqttRefused(MqttRefusal::StatusTo { why, .. }),
                 ..
             } if *why == expected
@@ -1747,7 +1804,13 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, CreateResult::BodyTooLarge { len, max: m } if len == max + 1 && m == max),
+            matches!(
+                result,
+                CreateResult::Refused {
+                    refused: PublishResult::BodyTooLarge { len, max: m },
+                    ..
+                } if len == max + 1 && m == max
+            ),
             "{result:?}"
         );
         assert_eq!(job_count(&engine).await, 0);
@@ -1772,7 +1835,7 @@ mod tests {
         assert!(
             matches!(
                 r,
-                EditResult::MqttRefused {
+                EditResult::Refused {
                     refused: PublishResult::AclDenied(_),
                     ..
                 }

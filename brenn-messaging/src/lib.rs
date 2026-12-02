@@ -83,11 +83,11 @@ pub use ingress::{
 };
 pub use live::{GapReason, PrepaidDestination, PrepaidEntry, Replay};
 pub use publish::{
-    AttachBatchPublish, AttachSendDraw, AttachSendVerdict, BlobRefusal, IngressAppend,
-    IngressOutcome, IngressPayload, IngressRefusal, MissingChannelPosture, MqttAdmitted,
-    MqttRefusal, PAYLOAD_ATTACHMENT, PublishOrigin, PublishPayload, PublishRequest, PublishResult,
-    PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish, WasmPublish,
-    is_well_formed_address,
+    AttachBatchPublish, AttachSendDraw, AttachSendVerdict, BlobRefusal, ChannelPublishOptions,
+    IngressAppend, IngressOutcome, IngressPayload, IngressRefusal, MissingChannelPosture,
+    MqttAdmitted, MqttRefusal, PAYLOAD_ATTACHMENT, PublishCheck, PublishOrigin, PublishPayload,
+    PublishRequest, PublishResult, PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish,
+    WasmPublish, is_well_formed_address,
 };
 pub use query::{MessageQuery, QueryError};
 pub use retained_part::{AdmittedPart, NamedPart, PartRefusal, ToolChannelAttachments};

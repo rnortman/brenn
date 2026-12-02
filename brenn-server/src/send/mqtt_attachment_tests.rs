@@ -13,12 +13,14 @@ use crate::active_bridge::test_support::send_budget_row;
 use crate::messaging_intercept::blob_fixture::{
     Fixture, HIDDEN, MQTT_CLIENT, PRODUCER, SRC, fixture_with_mqtt, fixture_with_mqtt_limits,
 };
+use crate::messaging_intercept::execute_messaging_tool;
 use brenn_envelope::{MessageEnvelope, TransportMeta};
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::messaging::{egress_channel_uuid, mqtt_egress_address};
 use brenn_messaging::testutils::publish_attached;
 use brenn_messaging_store::blob::BlobLimits;
 use brenn_messaging_store::testutils::seal_bytes;
+use brenn_render::tools::mqtt::MCP_MQTT_SEND_TOOL;
 
 use crate::test_support::mqtt::register_test_client;
 
@@ -54,7 +56,7 @@ async fn call(f: &Fixture, mut input: serde_json::Value) -> Option<ToolOutcome> 
         .unwrap()
         .entry("lifetime_s")
         .or_insert_with(|| json!(60));
-    execute_mqtt_tool(&f.bridge, MCP_MQTT_SEND_TOOL, &input).await
+    execute_messaging_tool(&f.bridge, MCP_MQTT_SEND_TOOL, &input).await
 }
 
 /// The rows committed to the client's egress channel, oldest first.
