@@ -497,12 +497,12 @@ fn dynamic_ingress_sides(
     let baseline_static: HashSet<Uuid> = baseline
         .mqtt_ingress
         .iter()
-        .map(|channel| channel.channel_uuid)
+        .map(|channel| channel.address.channel_uuid)
         .collect();
     let candidate_static: HashSet<Uuid> = candidate
         .mqtt_ingress
         .iter()
-        .map(|channel| channel.channel_uuid)
+        .map(|channel| channel.address.channel_uuid)
         .collect();
     (
         dynamic_ingress(
@@ -1774,13 +1774,15 @@ mod tests {
         let live = one_entry(live_entry);
         let before = one_entry(planned.clone());
         let after = MessagingDirectory::with_entries(vec![]);
-        let ingress = vec![ResolvedMqttIngressChannel {
-            channel_uuid: uuid,
-            channel_address: ADDRESS.to_string(),
-            client_slug: "ha".to_string(),
-            topic: "home/state".to_string(),
-            urgency: brenn_lib::messaging::Urgency::Normal,
-        }];
+        let ingress = vec![
+            brenn_lib::mqtt::config::MqttIngressAddress {
+                client_slug: "ha".to_string(),
+                topic: "home/state".to_string(),
+                channel_address: ADDRESS.to_string(),
+                channel_uuid: uuid,
+            }
+            .with_urgency(brenn_lib::messaging::Urgency::Normal),
+        ];
         let empty = HashMap::new();
         let old = PlanFacts {
             apps: &NO_APPS,
@@ -1832,13 +1834,15 @@ mod tests {
             let ingress = match ChannelScheme::of(address) {
                 Some(ChannelScheme::Mqtt) => {
                     minted.transport_type = ChannelScheme::Mqtt;
-                    vec![ResolvedMqttIngressChannel {
-                        channel_uuid: minted.uuid,
-                        channel_address: address.to_string(),
-                        client_slug: "ha".to_string(),
-                        topic: "home/state".to_string(),
-                        urgency: brenn_lib::messaging::Urgency::Normal,
-                    }]
+                    vec![
+                        brenn_lib::mqtt::config::MqttIngressAddress {
+                            client_slug: "ha".to_string(),
+                            topic: "home/state".to_string(),
+                            channel_address: address.to_string(),
+                            channel_uuid: minted.uuid,
+                        }
+                        .with_urgency(brenn_lib::messaging::Urgency::Normal),
+                    ]
                 }
                 _ => Vec::new(),
             };
@@ -2790,7 +2794,10 @@ mod tests {
         let (before, after) = dynamic_ingress_sides(&facts, &facts, &delta, &live);
         assert_eq!(before.len(), 1, "one filter for the two folded rows");
         assert_eq!(
-            after.iter().map(|c| c.channel_uuid).collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|c| c.address.channel_uuid)
+                .collect::<Vec<_>>(),
             vec![uuid],
             "the writer still holds it folded, so the candidate still needs it",
         );

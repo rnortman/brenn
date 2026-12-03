@@ -440,8 +440,7 @@ pub(crate) fn dormant_rows_the_reload_cannot_follow(
 /// static ones *plus* every dynamic `mqtt:` row the merge kept — so a reload
 /// that diffed only the static lists would unsubscribe a filter the candidate
 /// still needs, or leave one subscribed that it does not. This is how a dynamic
-/// row joins that list (parallel to boot's `DynamicMqttIngress` conversion;
-/// both must produce the same shape).
+/// row joins that list.
 ///
 /// A pair whose channel is not `mqtt:`, or whose client the candidate does not
 /// declare, is not one: the first is another transport and the second cannot be
@@ -463,58 +462,28 @@ pub(crate) fn dynamic_ingress(
     stopping: &BTreeSet<String>,
     exclude: &HashSet<Uuid>,
 ) -> Vec<brenn_lib::mqtt::config::ResolvedMqttIngressChannel> {
-    let mut seen: HashSet<Uuid> = HashSet::new();
     let mut out = Vec::new();
-    for row in rows {
-        let channel_uuid = &row.channel_uuid;
-        // One descriptor per channel, none where a static binding holds it
-        // (`exclude`): every row of a channel agrees on whether a route and a
-        // filter exist, so which row is kept does not matter.
-        if exclude.contains(channel_uuid) || !seen.insert(*channel_uuid) {
-            continue;
-        }
-        let Some(entry) = live.by_uuid(channel_uuid) else {
-            continue;
-        };
-        if entry.transport_type != brenn_lib::messaging::ChannelScheme::Mqtt {
-            continue;
-        }
-        // A stored `mqtt:` channel address that does not parse is host-state
-        // corruption.
-        let parsed =
-            brenn_lib::mqtt::address::parse_mqtt_address(&entry.address).unwrap_or_else(|error| {
-                panic!(
-                    "reload: stored dynamic mqtt channel address {:?} does not parse ({error}) — \
-                     channel-address corruption (host bug)",
-                    entry.address
-                )
-            });
-        let Some(client) = clients.get(&parsed.client) else {
-            if stopping.contains(&parsed.client) {
+    for (row, address) in brenn_messaging_boot::stored_mqtt_ingress(rows, live, exclude) {
+        let Some(client) = clients.get(&address.client_slug) else {
+            if stopping.contains(&address.client_slug) {
                 tracing::debug!(
                     app = %row.app_slug,
-                    address = %entry.address,
-                    client = %parsed.client,
+                    address = %address.channel_address,
+                    client = %address.client_slug,
                     "reload: dynamic mqtt row on a client this reload stops",
                 );
             } else {
                 tracing::warn!(
                     app = %row.app_slug,
-                    address = %entry.address,
-                    client = %parsed.client,
+                    address = %address.channel_address,
+                    client = %address.client_slug,
                     "reload: dynamic mqtt row on a client no document declares — the row \
                      names a broker session this process does not hold",
                 );
             }
             continue;
         };
-        out.push(brenn_lib::mqtt::config::ResolvedMqttIngressChannel {
-            channel_uuid: *channel_uuid,
-            channel_address: entry.address.clone(),
-            client_slug: parsed.client,
-            topic: parsed.topic,
-            urgency: client.urgency,
-        });
+        out.push(address.with_urgency(client.urgency));
     }
     out
 }
@@ -1157,9 +1126,9 @@ mod tests {
             &HashSet::new(),
         );
         assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0].channel_address, "mqtt:ha:home/state");
-        assert_eq!(projected[0].topic, "home/state");
-        assert_eq!(projected[0].client_slug, "ha");
+        assert_eq!(projected[0].address.channel_address, "mqtt:ha:home/state");
+        assert_eq!(projected[0].address.topic, "home/state");
+        assert_eq!(projected[0].address.client_slug, "ha");
     }
 
     /// A row on another transport is nothing the broker knows about, and one
@@ -1192,6 +1161,33 @@ mod tests {
             .is_empty(),
             "the row's client is not declared",
         );
+    }
+
+    /// A stored `mqtt:` channel whose address does not parse is corruption: the
+    /// reload panics rather than skipping the row, and the panic is reported
+    /// in this file, so the alert tells a reload from a boot.
+    #[test]
+    fn a_corrupt_stored_mqtt_address_panics_at_the_reload() {
+        use brenn_lib::panic_util::{catch_quietly, last_quiet_panic_location, panic_message};
+        let (live, uuids) = mqtt_directory(&["mqtt:home/x"]);
+        let rows = [mqtt_row(uuids[0], "reader")];
+        let payload = catch_quietly(|| {
+            dynamic_ingress(
+                &rows,
+                &live,
+                &clients(&["ha"]),
+                &BTreeSet::new(),
+                &HashSet::new(),
+            )
+        })
+        .expect_err("a corrupt stored address panics");
+        let message = panic_message(&*payload).expect("a text panic");
+        assert!(
+            message.contains("channel-address corruption (host bug)"),
+            "{message}"
+        );
+        let (file, _) = last_quiet_panic_location().expect("a located panic");
+        assert_eq!(file, file!());
     }
 
     /// The two meanings of an undeclared client are told apart in the journal:

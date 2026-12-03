@@ -1,39 +1,33 @@
-//! Runtime `mqtt:` subscribe-**activation** wrapper.
+//! Runtime dynamic subscribe and unsubscribe: the entry point the
+//! `MessageSubscribe` / `MessageUnsubscribe` tools call, for every scheme.
 //!
-//! The transport-agnostic *core* of a dynamic subscribe lives in `brenn-lib`
-//! ([`Messenger::subscribe_dynamic`]): it resolves params, persists the durable
-//! row, creates a not-yet-existing `mqtt:` channel, and folds the subscriber
-//! into the in-memory directory. That core is
-//! transport-blind and makes **no broker call**.
+//! The transport-agnostic *core* lives in `brenn-messaging`
+//! ([`Messenger::subscribe_dynamic`]): it resolves params, writes the
+//! registration, creates a not-yet-existing channel from a mint, and folds the
+//! subscriber into the in-memory directory. It makes **no broker call**.
 //!
-//! For `mqtt:` addresses there is one more transport-specific step — *activation*
-//! — that only the binary crate can do (it owns the live `MqttService` ingress
-//! supervisors and the concrete `MqttEventRouterImpl`): issue the broker
-//! SUBSCRIBE and add the routing-table `IngressRoute` so the broker's deliveries
-//! actually flow to the new channel. This module is that activation, composed on
-//! top of the lib core. `brenn:`/`webhook:` need no activation — the lib core is
-//! the whole operation for them.
-//!
-//! Ordering:
-//! 1. **Configured-client guard, *before* persisting**. An `mqtt:`
-//!    subscribe to a client with no running ingress supervisor is a tool error;
-//!    we never spawn supervisors at runtime. The guard runs first so the lib core
-//!    never creates a durable channel + row for an unconfigured client.
-//! 2. **Lib core** ([`Messenger::subscribe_dynamic`]): resolve +
-//!    persist + create-channel-if-absent + directory fold.
-//! 3. **Router `IngressRoute` add**, stamped with the client's ingress
-//!    `urgency`, so `deliver_inbound` routes matching topics to the new channel.
-//! 4. **Broker SUBSCRIBE + reconnect-set registration**, via
-//!    [`MqttService::subscribe_filter`] (live now if connected, deferred to next
-//!    reconnect if disconnected — both survive reconnect).
+//! One sequence serves every scheme; what MQTT makes different is named where
+//! it happens:
+//! 1. **Classify the address.** An `mqtt:` address is parsed into its *mint*,
+//!    the channel the subscribe may create (a filter names its channel); a
+//!    malformed one is `InvalidAddress`. An unclassifiable or `pwa_push:`
+//!    address is `UnknownChannel`.
+//! 2. **Policy**, one decision for every scheme.
+//! 3. **Declared client** (mint only), *before* anything is persisted: clients
+//!    are never created at runtime.
+//! 4. **Core** ([`Messenger::subscribe_dynamic`]).
+//! 5. **Activate** (mint only): the router `IngressRoute`, stamped with the
+//!    client's ingress `urgency`, then the broker SUBSCRIBE via
+//!    [`MqttService::subscribe_filter`] (live now if connected, deferred to the
+//!    next reconnect if not).
 //!
 //! Every failure path is a returned error, never a panic — a misconfigured
 //! dynamic subscribe is LLM/attacker-shaped tool input, not a host bug (CLAUDE.md
-//! "panic on host bug, error on bad input"). The caller is the `MessageSubscribe`
-//! tool.
+//! "panic on host bug, error on bad input").
 
 use brenn_lib::messaging::ChannelScheme;
-use brenn_lib::mqtt::address::parse_mqtt_address;
+use brenn_lib::mqtt::address::parse_topic_filter;
+use brenn_lib::mqtt::config::MqttIngressAddress;
 use brenn_messaging::subscribe::{
     DynamicSubscribeParams, RuntimeSubscribeError, RuntimeUnsubscribeError, SubscribeOutcome,
     UnsubscribeOutcome,
@@ -114,16 +108,19 @@ pub enum SubscribeActivateError {
     /// channel/row is created for an undeclared client. Declaring the client and
     /// reloading is the remedy.
     UnconfiguredMqttClient { client: String },
+    /// An `mqtt:` address that is not a valid `mqtt:<client>:<topic-filter>`:
+    /// malformed, or a topic filter MQTT's wildcard rules refuse. Reported
+    /// before policy is asked, whatever client it names. Carries the parser's
+    /// detail.
+    InvalidAddress { address: String, detail: String },
     /// The lib core (`Messenger::subscribe_dynamic`) rejected the subscribe —
-    /// unknown `brenn:`/`webhook:` channel, invalid mqtt filter, a duplicate
-    /// dynamic sub for this app, or a resolver/invariant violation. Carries the core's typed error.
+    /// an unknown channel, a duplicate dynamic sub for this app, or a
+    /// resolver/invariant violation. Carries the core's typed error.
     Core(RuntimeSubscribeError),
     /// The app's resolved `AppPolicy` does not permit a dynamic subscribe to this
-    /// address (any transport: `mqtt:`/`brenn:`/`webhook:`). Either the
-    /// `DynamicSubscribe` grant or the per-transport grant is missing, or no ACL
-    /// matcher on the relevant list covers the requested resource. Returned (never
-    /// panicked): the address is LLM/tool input, and CC output is
-    /// attacker-influenceable.
+    /// address: the `DynamicSubscribe` grant or the transport grant is missing,
+    /// or no ACL matcher covers the channel. Returned (never panicked): the
+    /// address is LLM/tool input, and CC output is attacker-influenceable.
     PolicyDenied { address: String },
 }
 
@@ -135,6 +132,9 @@ impl std::fmt::Display for SubscribeActivateError {
                 "mqtt client {client:?} is not a declared `mqtt_client`; cannot subscribe \
                  (clients are not created at runtime)"
             ),
+            SubscribeActivateError::InvalidAddress { address, detail } => {
+                write!(f, "invalid mqtt topic filter in {address:?}: {detail}")
+            }
             SubscribeActivateError::Core(e) => write!(f, "{e}"),
             // Deliberately does NOT echo whether the client/channel exists — avoid
             // leaking config topology to an unauthorized caller.
@@ -174,13 +174,8 @@ fn app_policy(
 }
 
 /// Create a dynamic subscription for `app_slug` on `address` and activate the
-/// transport. The single runtime subscribe entry point
-/// the `MessageSubscribe` tool calls.
-///
-/// `brenn:`/`webhook:` are pure lib-core operations (no activation).
-/// `mqtt:` runs the configured-client guard **before** the lib core (so nothing is persisted for an unconfigured client), then adds
-/// the router `IngressRoute` and issues the broker SUBSCRIBE after the core
-/// persists the durable state.
+/// transport. The single runtime subscribe entry point the `MessageSubscribe`
+/// tool calls; the sequence is the module's.
 pub async fn subscribe_dynamic_activated(
     bridge: &ActiveBridge,
     app_slug: &str,
@@ -213,199 +208,105 @@ pub(crate) async fn activate_dynamic_subscribe(
     address: &str,
     params: DynamicSubscribeParams,
 ) -> Result<SubscribeActivation, SubscribeActivateError> {
-    let is_mqtt = matches!(ChannelScheme::of(address), Some(ChannelScheme::Mqtt));
-    if !is_mqtt {
-        // --- Phase 1: per-app dynamic-subscribe ACL (non-mqtt schemes) ---
-        // Runs before subscribe_dynamic persists anything (same no-side-effect
-        // invariant as the mqtt: gate below). Classify by scheme and consult the
-        // matching ACL list. An unrecognized/malformed prefix is NOT policy-denied:
-        // we fall through to the lib core, which returns its canonical address
-        // error rather than masking a bad address as PolicyDenied.
-        // The address is classified into exactly one arm below, so the policy is
-        // looked up once here (mirroring the mqtt: branch, which binds `policy`
-        // before the guard) rather than per-arm.
-        let policy = app_policy(messenger, app_slug);
-        let allowed = match ChannelScheme::split(address) {
-            Some((ChannelScheme::Brenn, channel)) => policy.allows_brenn_dynamic_subscribe(channel),
-            Some((ChannelScheme::Webhook, endpoint)) => {
-                policy.allows_webhook_dynamic_subscribe(endpoint)
-            }
-            Some((ChannelScheme::Ephemeral, channel)) => {
-                policy.allows_ephemeral_dynamic_subscribe(channel)
-            }
-            Some((ChannelScheme::Local, channel)) => policy.allows_local_dynamic_subscribe(channel),
-            // PwaPush / unrecognized: do not policy-deny here — defer to the lib
-            // core's address validation, which rejects the address with its
-            // canonical error below. A deliberate defer, not a missing policy
-            // check. (`pwa_push:` is egress-only: nothing subscribes to it.)
-            Some((ChannelScheme::PwaPush, _)) | None => true,
-            // Mqtt has its own ACL gate in the `is_mqtt` branch above; the
-            // `!is_mqtt` guard makes this arm unreachable. Reaching it means the
-            // guard was broken — a host bug, so panic rather than guess a policy.
-            Some((ChannelScheme::Mqtt, _)) => {
-                unreachable!("mqtt address reached the non-mqtt dynamic-subscribe ACL branch")
-            }
-        };
-        if !allowed {
-            return Err(SubscribeActivateError::PolicyDenied {
-                address: address.to_string(),
-            });
+    // 1. Classify. Neither a malformed `mqtt:` address nor one this tool cannot
+    //    subscribe to at all reaches policy, so neither reads as an app
+    //    exceeding its grant.
+    let mint = match ChannelScheme::of(address) {
+        Some(ChannelScheme::Mqtt) => {
+            Some(MqttIngressAddress::parse(address).map_err(|detail| {
+                SubscribeActivateError::InvalidAddress {
+                    address: address.to_string(),
+                    detail,
+                }
+            })?)
         }
+        None | Some(ChannelScheme::PwaPush) => {
+            return Err(SubscribeActivateError::Core(
+                RuntimeSubscribeError::UnknownChannel {
+                    address: address.to_string(),
+                },
+            ));
+        }
+        Some(
+            ChannelScheme::Brenn
+            | ChannelScheme::Ephemeral
+            | ChannelScheme::Local
+            | ChannelScheme::Webhook,
+        ) => None,
+    };
 
-        // Non-MQTT: the lib core is the whole operation, no activation.
-        let outcome = messenger
-            .subscribe_dynamic(app_slug, address, params)
-            .await?;
-        return Ok(match outcome {
-            SubscribeOutcome::Created(_) => SubscribeActivation::LocalOnly,
-            SubscribeOutcome::AlreadySubscribedIdentical(_) => {
-                SubscribeActivation::AlreadySubscribed
-            }
+    // 2. Policy, before anything that reveals topology or persists.
+    if !app_policy(messenger, app_slug).allows_dynamic_subscribe(address) {
+        return Err(SubscribeActivateError::PolicyDenied {
+            address: address.to_string(),
         });
     }
 
-    // --- mqtt: activation ---
-    // The per-client guard below is what refuses an address on a client no
-    // `[[mqtt_client]]` declares.
-
-    // Parse the mqtt: address once. Both the configured-client guard and the
-    // Phase-1 ACL gate need fields off the same parse (`client` and `topic`),
-    // so we keep the whole `MqttAddress` rather than re-parsing. A malformed
-    // mqtt: address (bad prefix/slug) is surfaced through the lib core's own
-    // InvalidMqttFilter path, so a parse failure here just means "let the core
-    // produce the error message": skip the guard and fall through to the core,
-    // which rejects it cleanly.
-    let parsed = parse_mqtt_address(address).ok();
-    let parsed_client = parsed.as_ref().map(|a| a.client.as_str());
-
-    // --- Phase 1: per-app dynamic-subscribe ACL (mqtt:) ---
-    // Authorization precedes the configured-client guard so an unauthorized
-    // subscribe is rejected without leaking whether the client exists, and
-    // nothing is persisted (same no-side-effect invariant as the guard).
-    if let Some(addr_parts) = parsed.as_ref() {
-        // A malformed address has `parsed == None` and falls through to the
-        // core, which produces the canonical InvalidMqttFilter error — we never
-        // policy-deny a malformed address (no client to scope against).
-        let client = addr_parts.client.as_str();
-        let requested_filter = addr_parts.topic.as_str();
-        // parse_mqtt_address validates the client slug + topic byte limits but
-        // NOT MQTT wildcard placement — that lives in validate_topic_filter_str,
-        // which on this path is only called later inside the lib core's
-        // resolve_or_create_channel. So the requested filter may be syntactically
-        // invalid here (e.g. `sensors/#/extra`, `home/+x`), which would violate
-        // mqtt::topic_filter::covers' validated-input precondition and risk a mis-split
-        // over-match (a silent authorization bug). Validate it FIRST; on failure
-        // skip the ACL check and fall through to the core, which returns the
-        // canonical InvalidMqttFilter — never PolicyDenied a malformed filter
-        // (consistent with the malformed-address handling above).
-        if brenn_lib::mqtt::address::validate_topic_filter_str(requested_filter).is_ok() {
-            let policy = app_policy(messenger, app_slug);
-            if !policy.allows_mqtt_dynamic_subscribe(client, requested_filter) {
-                return Err(SubscribeActivateError::PolicyDenied {
-                    address: address.to_string(),
-                });
-            }
-        }
-        // else: malformed wildcard placement — fall through to the core's
-        // InvalidMqttFilter.
-    }
-
-    // Configured-client guard: the client must have a running
-    // session. Checked before the core so no durable channel/row is created for an
-    // unconfigured client. (If the address didn't parse, the core will reject it as
-    // InvalidMqttFilter without creating anything.)
-    if let Some(client) = parsed_client
-        && mqtt_svc.get_client(client).is_none()
+    // 3. The client must have a session; checked before the core so nothing
+    //    is persisted for an undeclared client.
+    if let Some(mint) = &mint
+        && mqtt_svc.get_client(&mint.client_slug).is_none()
     {
         return Err(SubscribeActivateError::UnconfiguredMqttClient {
-            client: client.to_string(),
+            client: mint.client_slug.clone(),
         });
     }
 
-    // Lib core: resolve + persist durable row + mirror +
-    // create-channel-if-absent + directory fold. Returns the subscribe outcome.
-    let outcome = messenger
-        .subscribe_dynamic(app_slug, address, params)
-        .await?;
-    // Idempotent re-subscribe (identical params): nothing was
-    // created and the subscription is already live — do NOT re-add the route or
-    // re-issue the broker SUBSCRIBE. Return the no-op status.
-    let resolved = match outcome {
-        SubscribeOutcome::Created(r) => r,
+    // 4. Core. An identical re-subscribe created nothing and is already live,
+    //    so it is not activated again.
+    match messenger
+        .subscribe_dynamic(app_slug, address, mint.as_ref(), params)
+        .await?
+    {
+        SubscribeOutcome::Created(_) => {}
         SubscribeOutcome::AlreadySubscribedIdentical(_) => {
             return Ok(SubscribeActivation::AlreadySubscribed);
         }
+    }
+    let Some(mint) = mint else {
+        return Ok(SubscribeActivation::LocalOnly);
     };
 
-    // The route's channel identity comes straight from the core's resolved output
-    // (`channel_uuid`/`channel_address`), which is the authority — never a second,
-    // independent re-derivation (errhandling-1). A re-parse + re-hash here could
-    // diverge from the core on any future canonicalization change and silently
-    // install a route mapping to a UUID the directory does not hold (every inbound
-    // message on the filter then dropped, no log), and the old `debug_assert_eq!`
-    // guard against that was compiled out in release. The client/topic are still
-    // parsed from the address — they are the route's `(client, filter)` *match
-    // key* and the broker SUBSCRIBE target, not the channel identity. The core
-    // already created the channel from this same address, so it parses here.
-    let parsed = parse_mqtt_address(address).expect(
-        "subscribe_dynamic_activated: mqtt: address parsed by the core must parse here too",
-    );
-    let channel_uuid = resolved.channel_uuid;
-    let canonical = resolved.channel_address.clone();
-
-    // Router IngressRoute add: stamp the route with the
-    // client's ingress urgency (the same the client's static routes carry) so
-    // deliver_inbound routes broker deliveries on this filter to the new channel.
-    // The client is configured (guard above), so ingress_urgency is Some.
+    // 5. Activate: the route, then the broker SUBSCRIBE at the client's `qos`
+    //    (every subscriber of the filter shares one broker subscription).
     //
-    // The client is re-resolved here rather than read off the guard above: a
-    // reload's commit stops a removed client's session after it swaps the
-    // authority that named it, and the durable write between the two is an
-    // await, so the session can be gone by now. The row stays where the write
-    // left it — nothing rolls a durable subscription back — and it is dormant
-    // by construction, since no session can fold it onto a broker filter.
-    let Some(urgency) = mqtt_svc.ingress_urgency(&parsed.client).await else {
+    // The client is re-resolved here rather than read off step 3: a reload's
+    // commit stops a removed client's session after it swaps the authority
+    // that named it, and the durable write between the two is an await, so the
+    // session can be gone by now. The row stays where the write left it —
+    // nothing rolls a durable subscription back — and it is dormant by
+    // construction, since no session can fold it onto a broker filter.
+    let client = mint.client_slug.clone();
+    let Some(urgency) = mqtt_svc.ingress_urgency(&client).await else {
         tracing::warn!(
             app_slug,
             address,
-            client = %parsed.client,
+            client = %client,
             "subscribe_dynamic_activated: the client's session was stopped mid-call (a reload \
              removed it); the durable row remains and is dormant",
         );
-        return Err(SubscribeActivateError::UnconfiguredMqttClient {
-            client: parsed.client.clone(),
-        });
+        return Err(SubscribeActivateError::UnconfiguredMqttClient { client });
     };
-    router.add_route(IngressRoute {
-        client_slug: parsed.client.clone(),
-        topic_filter: parsed.topic.clone(),
-        channel_address: canonical,
-        channel_uuid,
-        urgency,
-    });
+    let channel = mint.with_urgency(urgency);
+    router.add_route(IngressRoute::from(&channel));
 
-    // Broker SUBSCRIBE + reconnect-set registration, at the client's `qos`:
-    // every subscriber of the filter shares one broker subscription.
-    //
     // Same window as the urgency read above, one await later: a `None` is the
     // client's session having been stopped, not an inconsistency. The route
     // installed a moment ago comes back out — it maps to a filter no session
     // will ever assert — and the durable row is left dormant.
     let Some(outcome) = mqtt_svc
-        .subscribe_filter(&parsed.client, parsed.topic.clone())
+        .subscribe_filter(&client, channel.address.topic)
         .await
     else {
-        router.remove_route(channel_uuid);
+        router.remove_route(channel.address.channel_uuid);
         tracing::warn!(
             app_slug,
             address,
-            client = %parsed.client,
+            client = %client,
             "subscribe_dynamic_activated: the client's session was stopped mid-call (a reload \
              removed it); the route is withdrawn and the durable row remains dormant",
         );
-        return Err(SubscribeActivateError::UnconfiguredMqttClient {
-            client: parsed.client.clone(),
-        });
+        return Err(SubscribeActivateError::UnconfiguredMqttClient { client });
     };
 
     Ok(match outcome {
@@ -538,8 +439,7 @@ pub async fn unsubscribe_dynamic_activated(
         return Ok(UnsubscribeActivation::LocalOnly);
     }
 
-    let is_mqtt = matches!(ChannelScheme::of(address), Some(ChannelScheme::Mqtt));
-    if !is_mqtt {
+    if ChannelScheme::of(address) != Some(ChannelScheme::Mqtt) {
         // Non-MQTT: the lib core is the whole operation, no deactivation.
         return Ok(UnsubscribeActivation::LocalOnly);
     }
@@ -565,10 +465,10 @@ pub async fn unsubscribe_dynamic_activated(
     // so it must be a well-formed `mqtt:<client>:<topic>` address — a parse failure
     // here is host-state corruption (a stored mqtt: channel with a malformed
     // address), not bad input.
-    let parsed = parse_mqtt_address(address).unwrap_or_else(|_| {
+    let parsed = parse_topic_filter(address).unwrap_or_else(|e| {
         panic!(
             "unsubscribe_dynamic_activated: mqtt: address {address:?} resolved a channel but \
-             does not parse — stored channel-address corruption (host bug)"
+             does not parse ({e}) — stored channel-address corruption (host bug)"
         )
     });
     // A `None` is the client's session having been stopped by a reload while
@@ -1223,16 +1123,12 @@ mod tests {
         );
     }
 
-    /// A *malformed* requested filter (invalid `#` placement) is **not**
-    /// `PolicyDenied` — the gate validates the requested filter first and, on
-    /// failure, falls through to the lib core, which returns the canonical
-    /// `Core(InvalidMqttFilter)`. (Policy-denying a malformed address would both
-    /// pre-empt the proper error and risk a mis-split over-match inside
-    /// `mqtt::topic_filter::covers`, whose precondition is validated input.) Asserted even with
-    /// an empty policy: the malformed filter must short-circuit to the core
-    /// *before* the ACL check is consulted.
+    /// A *malformed* requested filter (invalid `#` placement) is
+    /// `InvalidAddress`, never `PolicyDenied`: the address is classified before
+    /// policy is asked, so an empty policy does not turn bad input into a grant
+    /// violation. Nothing is persisted and no channel is created.
     #[tokio::test]
-    async fn subscribe_mqtt_malformed_filter_falls_through_to_core_not_policy_denied() {
+    async fn subscribe_mqtt_malformed_filter_is_invalid_address_not_policy_denied() {
         let bridge =
             ActiveBridge::test_new_for_mqtt_subscribe_with_policy(Default::default()).await;
         // `sensors/#/extra`: `#` is not terminal — invalid wildcard placement.
@@ -1241,14 +1137,82 @@ mod tests {
         let err = subscribe_dynamic_activated(&bridge, "testapp", addr, pull_only())
             .await
             .unwrap_err();
+        let SubscribeActivateError::InvalidAddress { address, detail } = &err else {
+            panic!("malformed filter must be InvalidAddress, not PolicyDenied: {err:?}");
+        };
+        assert_eq!(address, addr);
+        assert!(detail.contains("is invalid"), "{detail}");
         assert!(
-            matches!(
-                err,
-                SubscribeActivateError::Core(RuntimeSubscribeError::InvalidMqttFilter { .. })
-            ),
-            "malformed filter must surface the core's InvalidMqttFilter, not PolicyDenied: {err:?}"
+            err.to_string()
+                .starts_with("invalid mqtt topic filter in \"mqtt:home:sensors/#/extra\": "),
+            "{err}"
         );
         assert!(dynamic_rows(&bridge).await.is_empty());
+        assert!(
+            bridge
+                .messenger()
+                .unwrap()
+                .directory()
+                .resolve(addr)
+                .is_none()
+        );
+    }
+
+    /// An invalid filter on a client no `[[mqtt_client]]` declares is still
+    /// `InvalidAddress`: a malformed address is malformed whatever it names,
+    /// and the reply says nothing about whether the client exists.
+    #[tokio::test]
+    async fn subscribe_mqtt_invalid_filter_on_an_undeclared_client_is_invalid_address() {
+        let policy = crate::test_support::app_config::mqtt_acl_policy("nope", "#");
+        let bridge = ActiveBridge::test_new_for_mqtt_subscribe_with_policy(policy).await;
+        let err = subscribe_dynamic_activated(&bridge, "testapp", "mqtt:nope:a/#/b", pull_only())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SubscribeActivateError::InvalidAddress { .. }),
+            "not UnconfiguredMqttClient: {err:?}"
+        );
+        assert!(dynamic_rows(&bridge).await.is_empty());
+    }
+
+    /// An `mqtt:` address with no client segment is `InvalidAddress` too.
+    #[tokio::test]
+    async fn subscribe_mqtt_address_without_a_client_is_invalid_address() {
+        let bridge = ActiveBridge::test_new_for_mqtt_subscribe().await;
+        let err = subscribe_dynamic_activated(&bridge, "testapp", "mqtt:sensors/x", pull_only())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SubscribeActivateError::InvalidAddress { .. }),
+            "{err:?}"
+        );
+        assert!(dynamic_rows(&bridge).await.is_empty());
+    }
+
+    /// The route a runtime subscribe installs is the projection boot and reload
+    /// install for the same channel: `IngressRoute::from` of the resolved
+    /// channel, stamped with the client's urgency.
+    #[tokio::test]
+    async fn subscribe_mqtt_installs_the_route_boot_would() {
+        let bridge = ActiveBridge::test_new_for_mqtt_subscribe().await;
+        let addr = "mqtt:home:sensors/+/temp";
+        subscribe_dynamic_activated(&bridge, "testapp", addr, pull_only())
+            .await
+            .expect("mqtt subscribe activates");
+        let urgency = bridge
+            .mqtt_service()
+            .ingress_urgency("home")
+            .await
+            .expect("home has a session");
+        let expected = IngressRoute::from(
+            &MqttIngressAddress::parse(addr)
+                .expect("valid")
+                .with_urgency(urgency),
+        );
+        assert!(
+            bridge.mqtt_event_router().routes().contains(&expected),
+            "the installed route is IngressRoute::from of the resolved channel"
+        );
     }
 
     /// Build an `AppPolicy` for the `brenn:`/`webhook:` gate tests: optionally
@@ -1453,8 +1417,8 @@ mod tests {
 
     /// A `brenn:` runtime subscribe with `DynamicSubscribe` present but the
     /// `MessagingSubscribe` transport grant **absent** is `PolicyDenied` — the
-    /// integration-level guard for the second-grant condition of
-    /// `allows_brenn_dynamic_subscribe` (parallel to the MQTT branch's
+    /// integration-level guard for the transport-grant condition of a `brenn:`
+    /// dynamic subscribe (parallel to the MQTT branch's
     /// `subscribe_mqtt_denied_without_dynamic_subscribe_grant`). A covering matcher
     /// is present, so absent the transport-grant check this would have succeeded.
     #[tokio::test]
@@ -1486,15 +1450,13 @@ mod tests {
         assert!(!has_app_subscriber(&bridge, addr, "testapp"));
     }
 
-    /// An address with an **unrecognized protocol prefix** is *not* `PolicyDenied`
-    /// by the non-MQTT gate (the `true` sentinel): it falls through to
-    /// the lib core, which returns its canonical address error. Pins that a future
-    /// change flipping the sentinel to `false` (policy-denying an unparseable
-    /// address) would be caught. The app is fully granted, so a `PolicyDenied` here
-    /// could only come from the sentinel arm, not a missing grant.
+    /// An address with an **unrecognized protocol prefix**, or a `pwa_push:`
+    /// one, is `UnknownChannel` and never `PolicyDenied`: it is classified
+    /// before policy is asked. The app is fully granted, so a `PolicyDenied`
+    /// here could only come from asking policy about an address it cannot
+    /// classify.
     #[tokio::test]
-    async fn subscribe_unknown_prefix_falls_through_not_policy_denied() {
-        // Fully-permissive policy: any PolicyDenied could only be the sentinel arm.
+    async fn subscribe_unknown_prefix_is_unknown_channel_not_policy_denied() {
         let policy = brenn_webhook_policy(
             true,
             true,
@@ -1505,17 +1467,18 @@ mod tests {
             vec!["test-ep"],
         );
         let bridge = ActiveBridge::test_new_for_mqtt_subscribe_with_policy(policy).await;
-        let addr = "bogus-proto:whatever";
-
-        let err = subscribe_dynamic_activated(&bridge, "testapp", addr, pull_only())
-            .await
-            .unwrap_err();
-        assert!(
-            !matches!(err, SubscribeActivateError::PolicyDenied { .. }),
-            "an unrecognized prefix must fall through to the core's address error, \
-             never PolicyDenied: {err:?}"
-        );
-        // Nothing persisted regardless of which core error fired.
+        for addr in ["bogus-proto:whatever", "pwa_push:alice"] {
+            let err = subscribe_dynamic_activated(&bridge, "testapp", addr, pull_only())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SubscribeActivateError::Core(RuntimeSubscribeError::UnknownChannel { .. })
+                ),
+                "{addr:?} must be UnknownChannel, never PolicyDenied: {err:?}"
+            );
+        }
         assert!(dynamic_rows(&bridge).await.is_empty());
     }
 
@@ -1736,8 +1699,9 @@ mod tests {
         // adds NO route (route activation is the bin-crate wrapper's job). Fold the
         // subscriber back out, leaving the durable row → the dormant shape:
         // durable-only, unfolded, and never activated (no route).
+        let mint = MqttIngressAddress::parse(addr).expect("a valid mqtt: address");
         messenger
-            .subscribe_dynamic("testapp", addr, pull_only())
+            .subscribe_dynamic("testapp", addr, Some(&mint), pull_only())
             .await
             .expect("core mqtt subscribe");
         let uuid = messenger.directory().resolve(addr).expect("channel").uuid;

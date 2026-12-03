@@ -11,17 +11,15 @@
 //! record that dies with the ring it names, so a subscription never outlives the
 //! data it subscribes to.
 //!
-//! Scope of *this* layer: for `brenn:`/`webhook:` the channel must already
-//! exist in the directory (never auto-create a channel nobody publishes to).
-//! For `mqtt:`, a not-yet-existing topic-filter channel is **created** here —
-//! validate the filter, derive the canonical address + UUID, upsert
-//! `messaging_channels`, and `add_channel` into the directory. The
-//! transport-specific *broker activation* (the live MQTT SUBSCRIBE, the
-//! configured-client check, and the router `IngressRoute` add) is **not** done
-//! here — it is layered on top by the per-transport activation increment and
-//! the `MessageSubscribe` tool. No broker call is made here, and no QoS is
-//! taken or stored: an `mqtt:` filter is subscribed at its client's configured
-//! `qos`.
+//! The channel must already be in the directory unless the caller hands a
+//! *mint*: the parsed `mqtt:` address whose channel a subscription to it may
+//! create (an `mqtt:` channel's identity is its address). A miss with a mint
+//! upserts `messaging_channels` and adds the channel to the directory; a miss
+//! without one is `UnknownChannel` (never auto-create a channel nobody
+//! publishes to). The transport-specific *broker activation* (the live MQTT
+//! SUBSCRIBE, the configured-client check, and the router `IngressRoute` add)
+//! is the caller's. No broker call is made here, and no QoS is taken or
+//! stored: an `mqtt:` filter is subscribed at its client's configured `qos`.
 //!
 //! Every failure path returns an error (never panics): a misconfigured dynamic
 //! subscribe is LLM/attacker-shaped tool input, not a host bug (CLAUDE.md
@@ -31,18 +29,15 @@
 
 use super::config::{
     self, RawSubscriptionParams, ResolvedSubscription, SubscribeError, SubscriptionParamDefaults,
-    resolve_system_channel,
+    mqtt_ingress_channel_entry,
 };
 use super::db::{
     DynamicSubscriptionRow, delete_dynamic_subscription, insert_dynamic_subscription,
     upsert_channels,
 };
-use super::{
-    ChannelEntry, ChannelScheme, Depth, Messenger, NoiseLevel, SubscriberEntry,
-    SubscriberEntryKind, WakeMin, mqtt_channel_uuid_from_address,
-};
+use super::{Depth, Messenger, NoiseLevel, SubscriberEntry, SubscriberEntryKind, WakeMin};
 use brenn_db::format_ts_for_db;
-use brenn_lib::mqtt::address::{parse_mqtt_address, validate_topic_filter_str};
+use brenn_lib::mqtt::config::MqttIngressAddress;
 
 /// Raw (pre-resolution) parameters for a runtime dynamic subscribe, as supplied
 /// by the `MessageSubscribe` tool.
@@ -68,17 +63,11 @@ pub struct DynamicSubscribeParams {
 /// tool/LLM input, not a host bug.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeSubscribeError {
-    /// No channel with this address exists in the directory and the transport
-    /// does not auto-create one. For `brenn:`/`webhook:` this is terminal:
-    /// nothing publishes there; a subscription to a channel nobody can publish to
-    /// is meaningless, so it is never auto-created. (For `mqtt:` an
-    /// absent topic-filter channel is created rather than erroring.)
+    /// No channel with this address exists in the directory and the caller
+    /// handed no mint to create one: nothing publishes there, and a
+    /// subscription to a channel nobody can publish to is meaningless, so it is
+    /// never auto-created.
     UnknownChannel { address: String },
-    /// An `mqtt:` address with an invalid topic filter (wildcard placement, empty
-    /// topic, etc.). Surfaced here because channel creation validates the filter
-    /// before deriving the channel. Carries the parser's
-    /// detail string.
-    InvalidMqttFilter { address: String, detail: String },
     /// The calling app already holds a dynamic subscription on this channel and
     /// the newly-supplied params resolve to **different** values. Re-subscribe
     /// param-mutation is withheld: the caller must
@@ -128,9 +117,6 @@ impl std::fmt::Display for RuntimeSubscribeError {
                 "unknown channel {address:?} — nothing publishes there; a dynamic \
                  subscription requires an existing channel"
             ),
-            RuntimeSubscribeError::InvalidMqttFilter { address, detail } => {
-                write!(f, "invalid mqtt topic filter in {address:?}: {detail}")
-            }
             RuntimeSubscribeError::AlreadySubscribedDiffers { address } => write!(
                 f,
                 "already subscribed to {address:?} with different parameters; \
@@ -272,62 +258,35 @@ pub struct UnsubscribeOutcome {
 }
 
 impl Messenger {
-    /// Resolve the channel for `address`, creating it when the address is a
-    /// not-yet-existing `mqtt:` topic filter.
+    /// Resolve the channel for `address`, creating it from `mint` on a miss.
     ///
-    /// - **Existing channel** → returned as-is (any transport).
-    /// - **Absent `brenn:`/`webhook:`** → `UnknownChannel` (never auto-created —
-    ///   a channel nobody can publish to is meaningless).
-    /// - **Absent `mqtt:`** → validate the topic filter, derive the canonical
-    ///   address + deterministic UUID, build a `ChannelEntry` resolved through
-    ///   [`resolve_system_channel`] (every system-channel creation site calls the
-    ///   same function, so a runtime-minted channel and its DB-reconstructed twin
-    ///   agree by construction), upsert `messaging_channels`, and `add_channel`
-    ///   into the directory. The broker SUBSCRIBE / `IngressRoute` add / live
-    ///   configured-client check are the bin-crate activation layer's job, not
-    ///   this generic core.
+    /// - **Existing channel** → returned as-is (any transport); the mint is
+    ///   unused.
+    /// - **Absent, with a mint** → the entry [`mqtt_ingress_channel_entry`]
+    ///   builds (every `mqtt:` channel-minting site calls it, so a
+    ///   runtime-minted channel and its boot or DB-reconstructed twin agree by
+    ///   construction), upserted into `messaging_channels` and added to the
+    ///   directory.
+    /// - **Absent, no mint** → `UnknownChannel`.
     async fn resolve_or_create_channel(
         &self,
         address: &str,
-        is_mqtt: bool,
+        mint: Option<&MqttIngressAddress>,
     ) -> Result<std::sync::Arc<super::ChannelEntry>, RuntimeSubscribeError> {
         if let Some(entry) = self.directory.resolve(address) {
             return Ok(entry);
         }
-        if !is_mqtt {
+        let Some(mint) = mint else {
             return Err(RuntimeSubscribeError::UnknownChannel {
                 address: address.to_string(),
             });
-        }
-
-        // New `mqtt:` topic-filter channel. Parse + validate the filter (wildcard
-        // placement, non-empty topic, byte limits) and re-derive the canonical
-        // `mqtt:<client>:<topic>` address so the UUID matches the static/router
-        // derivation exactly (they all key off the canonical formatter).
-        let parsed =
-            parse_mqtt_address(address).map_err(|e| RuntimeSubscribeError::InvalidMqttFilter {
-                address: address.to_string(),
-                detail: e.to_string(),
-            })?;
-        validate_topic_filter_str(&parsed.topic).map_err(|detail| {
-            RuntimeSubscribeError::InvalidMqttFilter {
-                address: address.to_string(),
-                detail,
-            }
-        })?;
-        let canonical = parsed.format();
-        let uuid = mqtt_channel_uuid_from_address(&canonical);
-        let resolved_channel =
-            resolve_system_channel(&canonical, &self.system_channel_tuning, &self.defaults);
-        let entry = ChannelEntry {
-            uuid,
-            address: canonical,
-            description: None,
-            resolved_channel,
-            subscribers: Vec::new(),
-            transport_type: ChannelScheme::Mqtt,
-            mount: None,
         };
+        let entry = mqtt_ingress_channel_entry(
+            &mint.channel_address,
+            mint.channel_uuid,
+            &self.system_channel_tuning,
+            &self.defaults,
+        );
         // Persist the channel row, then make it resolvable in the directory. The
         // upsert is keyed by UUID (idempotent if a concurrent path created it);
         // `add_channel` panics on a UUID/address collision, which after the
@@ -337,21 +296,16 @@ impl Messenger {
             let conn = self.db.lock().await;
             upsert_channels(&conn, std::slice::from_ref(&entry));
         }
-        let canonical = entry.address.clone();
         self.directory.add_channel(entry);
-        // Re-resolve by the *canonical* address — the exact key `add_channel`
-        // indexed (errhandling-2). The raw caller `address` may normalize to a
-        // different string; resolving by it could miss the just-added entry and
-        // panic with a misleading "host bug" message. The canonical key is the one
-        // actually stored, so this resolve is infallible.
         Ok(self
             .directory
-            .resolve(&canonical)
+            .resolve(&mint.channel_address)
             .expect("subscribe_dynamic: channel absent immediately after add_channel"))
     }
 
-    /// Create a dynamic subscription for `app_slug` on a channel, creating the
-    /// channel for a not-yet-existing `mqtt:` topic filter.
+    /// Create a dynamic subscription for `app_slug` on the channel at `address`,
+    /// creating the channel from `mint` when the directory does not hold it.
+    /// `mint` is the parsed `address` itself or `None`.
     ///
     /// Steps: resolve or create the channel → resolve params (shared resolver) →
     /// reject an already-present dynamic sub for this app → persist the
@@ -362,14 +316,26 @@ impl Messenger {
     /// the [`ResolvedSubscription`] so the caller (tool/activation layer) has the
     /// concrete resolved params.
     ///
-    /// Errors (never panics): unknown channel, an invalid `mqtt:` filter, an
-    /// existing subscription for this app, or any resolver/invariant violation.
+    /// Errors (never panics): unknown channel, an existing subscription for
+    /// this app, or any resolver/invariant violation.
+    ///
+    /// # Panics
+    ///
+    /// If `mint` names a channel other than `address`: the caller derives the
+    /// mint from the address, so a mismatch is a host bug.
     pub async fn subscribe_dynamic(
         &self,
         app_slug: &str,
         address: &str,
+        mint: Option<&MqttIngressAddress>,
         params: DynamicSubscribeParams,
     ) -> Result<SubscribeOutcome, RuntimeSubscribeError> {
+        if let Some(mint) = mint {
+            assert_eq!(
+                mint.channel_address, address,
+                "subscribe_dynamic: the mint names a channel other than the address subscribed"
+            );
+        }
         // 0. Serialize against every other dynamic (un)subscribe. Steps 4 and 5
         //    are a classify-then-write pair over the same registration record
         //    with `.await` points between them; two concurrent calls for one
@@ -377,15 +343,9 @@ impl Messenger {
         //    the loser would collide on the write.
         let _gate = self.dynamic_subscribe_gate.lock().await;
 
-        // 1. Determine the transport from the address prefix (not the directory
-        //    entry, which may not exist yet for a new `mqtt:` filter).
-        let is_mqtt = matches!(ChannelScheme::of(address), Some(ChannelScheme::Mqtt));
-
-        // 2. Resolve the target channel, creating it for a not-yet-existing
-        //    `mqtt:` topic-filter address. `brenn:`/`webhook:` never auto-create:
-        //    a channel nobody publishes to is meaningless, so an absent one is a
-        //    terminal `UnknownChannel` error.
-        let entry = self.resolve_or_create_channel(address, is_mqtt).await?;
+        // 1-2. Resolve the target channel, creating it from the mint when
+        //      absent; with no mint an absent channel is `UnknownChannel`.
+        let entry = self.resolve_or_create_channel(address, mint).await?;
         // 2b. Registration persistence follows channel durability: a durable
         //     channel keeps its dynamic subscription as a row, a non-durable one
         //     keeps it in memory, where it expires with the data it names.
@@ -707,7 +667,7 @@ mod tests {
     use crate::test_support::test_app_config;
     use crate::{
         ChannelDetails, ChannelEntry, ChannelScheme, MessageEnvelope, MessagingDirectory,
-        ParticipantId, Urgency, WakeRouter,
+        ParticipantId, Urgency, WakeRouter, mqtt_channel_uuid_from_address,
     };
     use brenn_lib::config::AppConfig;
     use indexmap::IndexMap;
@@ -852,6 +812,11 @@ mod tests {
         app
     }
 
+    /// The mint a caller derives from a valid `mqtt:` address.
+    fn mint(address: &str) -> MqttIngressAddress {
+        MqttIngressAddress::parse(address).expect("a valid mqtt: address")
+    }
+
     fn pull_only() -> DynamicSubscribeParams {
         DynamicSubscribeParams {
             push_depth: Depth::Bounded(0),
@@ -897,7 +862,7 @@ mod tests {
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
 
         let outcome = m
-            .subscribe_dynamic("graf", "ephemeral:chatter", pull_only())
+            .subscribe_dynamic("graf", "ephemeral:chatter", None, pull_only())
             .await
             .expect("a pull-only subscribe to a non-durable channel succeeds");
         assert!(outcome.is_created());
@@ -944,7 +909,7 @@ mod tests {
     async fn list_subscriptions_reports_a_nondurable_dynamic_subscription() {
         let ch = channel("ephemeral:chatter", ChannelScheme::Ephemeral);
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
-        m.subscribe_dynamic("graf", "ephemeral:chatter", pull_only())
+        m.subscribe_dynamic("graf", "ephemeral:chatter", None, pull_only())
             .await
             .expect("a pull-only subscribe to a non-durable channel succeeds");
 
@@ -997,7 +962,7 @@ mod tests {
         let m = messenger(vec![ch], &[("graf", true, &["u"])]).await;
         seed_owner(&m, "u").await;
 
-        m.subscribe_dynamic("graf", "ephemeral:chatter", push_enabled())
+        m.subscribe_dynamic("graf", "ephemeral:chatter", None, push_enabled())
             .await
             .expect("push delivery is available on a non-durable channel");
 
@@ -1030,7 +995,7 @@ mod tests {
         )
         .await;
         seed_owner(&m, "u").await;
-        m.subscribe_dynamic("graf", "ephemeral:chatter", push_enabled())
+        m.subscribe_dynamic("graf", "ephemeral:chatter", None, push_enabled())
             .await
             .expect("subscribe");
         let conversation = {
@@ -1086,12 +1051,12 @@ mod tests {
     async fn resubscribe_nondurable_follows_the_identity_policy() {
         let ch = channel("ephemeral:chatter", ChannelScheme::Ephemeral);
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
-        m.subscribe_dynamic("graf", "ephemeral:chatter", pull_only())
+        m.subscribe_dynamic("graf", "ephemeral:chatter", None, pull_only())
             .await
             .expect("first subscribe succeeds");
 
         let outcome = m
-            .subscribe_dynamic("graf", "ephemeral:chatter", pull_only())
+            .subscribe_dynamic("graf", "ephemeral:chatter", None, pull_only())
             .await
             .expect("identical re-subscribe is a no-op success");
         assert!(matches!(
@@ -1106,7 +1071,7 @@ mod tests {
             wake_min: None,
         };
         let err = m
-            .subscribe_dynamic("graf", "ephemeral:chatter", differing)
+            .subscribe_dynamic("graf", "ephemeral:chatter", None, differing)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1124,7 +1089,7 @@ mod tests {
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
 
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only())
+            .subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .expect("subscribe succeeds");
         assert!(outcome.is_created());
@@ -1156,7 +1121,7 @@ mod tests {
     async fn subscribe_unknown_channel_errors() {
         let m = messenger(vec![], &[("graf", false, &["u"])]).await;
         let err = m
-            .subscribe_dynamic("graf", "nope", pull_only())
+            .subscribe_dynamic("graf", "nope", None, pull_only())
             .await
             .unwrap_err();
         assert!(matches!(err, RuntimeSubscribeError::UnknownChannel { .. }));
@@ -1180,7 +1145,7 @@ mod tests {
             wake_min: None,
         };
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", params)
+            .subscribe_dynamic("graf", "heartbeat", None, params)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1208,7 +1173,7 @@ mod tests {
             wake_min: None,
         };
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", fatal)
+            .subscribe_dynamic("graf", "heartbeat", None, fatal)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1228,7 +1193,7 @@ mod tests {
             noise: Some(NoiseLevel::Alarm),
             wake_min: None,
         };
-        m.subscribe_dynamic("graf", "heartbeat", alarm)
+        m.subscribe_dynamic("graf", "heartbeat", None, alarm)
             .await
             .expect("alarm noise must resolve");
     }
@@ -1240,12 +1205,12 @@ mod tests {
     async fn subscribe_resubscribe_identical_is_idempotent_noop() {
         let ch = channel("heartbeat", ChannelScheme::Brenn);
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
-        m.subscribe_dynamic("graf", "heartbeat", pull_only())
+        m.subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .expect("first subscribe succeeds");
 
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only())
+            .subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .expect("identical re-subscribe is a no-op success");
         assert!(matches!(
@@ -1268,7 +1233,7 @@ mod tests {
     async fn subscribe_resubscribe_differs_errors() {
         let ch = channel("heartbeat", ChannelScheme::Brenn);
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
-        m.subscribe_dynamic("graf", "heartbeat", pull_only())
+        m.subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .expect("first subscribe succeeds");
 
@@ -1282,7 +1247,7 @@ mod tests {
             wake_min: None,
         };
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", differing)
+            .subscribe_dynamic("graf", "heartbeat", None, differing)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1316,7 +1281,7 @@ mod tests {
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
 
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only())
+            .subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1388,7 +1353,12 @@ mod tests {
         )
         .await;
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Unbounded))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Unbounded),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1412,7 +1382,12 @@ mod tests {
         )
         .await;
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(11)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(11)),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1432,7 +1407,12 @@ mod tests {
         )
         .await;
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(10)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(10)),
+            )
             .await
             .expect("retain == standing is allowed");
         assert!(outcome.is_created(), "equal depth creates the sub");
@@ -1448,7 +1428,12 @@ mod tests {
         )
         .await;
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(3)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(3)),
+            )
             .await
             .expect("retain < standing is allowed");
         assert!(outcome.is_created(), "lesser depth creates the sub");
@@ -1473,6 +1458,7 @@ mod tests {
             .subscribe_dynamic(
                 "graf",
                 "heartbeat",
+                None,
                 DynamicSubscribeParams {
                     push_depth: Depth::Bounded(5),
                     retain_depth: Depth::Bounded(4),
@@ -1509,6 +1495,7 @@ mod tests {
             .subscribe_dynamic(
                 "graf",
                 "heartbeat",
+                None,
                 DynamicSubscribeParams {
                     push_depth: Depth::Bounded(4),
                     retain_depth: Depth::Bounded(4),
@@ -1535,7 +1522,12 @@ mod tests {
         )
         .await;
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Unbounded))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Unbounded),
+            )
             .await
             .expect("unbounded standing accepts unbounded retain");
         assert!(outcome.is_created());
@@ -1568,7 +1560,12 @@ mod tests {
 
         let address = "mqtt:home:sensors/temp";
         let outcome = m
-            .subscribe_dynamic("graf", address, pull_only_retain(Depth::Bounded(5)))
+            .subscribe_dynamic(
+                "graf",
+                address,
+                Some(&mint(address)),
+                pull_only_retain(Depth::Bounded(5)),
+            )
             .await
             .expect("a retain of 5 is inside the ingress family's default window");
         assert!(outcome.is_created());
@@ -1632,9 +1629,14 @@ mod tests {
         .with_system_channel_tuning(tuning.clone());
 
         let address = "mqtt:home:sensors/temp";
-        m.subscribe_dynamic("graf", address, pull_only_retain(Depth::Bounded(5)))
-            .await
-            .expect("a retain of 5 is inside the tuned window");
+        m.subscribe_dynamic(
+            "graf",
+            address,
+            Some(&mint(address)),
+            pull_only_retain(Depth::Bounded(5)),
+        )
+        .await
+        .expect("a retain of 5 is inside the tuned window");
         let entry = m
             .directory
             .resolve(address)
@@ -1671,7 +1673,12 @@ mod tests {
 
         // Re-subscribe with identical (over-standing) params.
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(5)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(5)),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1698,7 +1705,12 @@ mod tests {
         let m = messenger(vec![ch], &[("graf", false, &["u"])]).await;
 
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(5)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(5)),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1721,7 +1733,12 @@ mod tests {
 
         // Conforming subscribe (retain 5 <= standing 10) must NOT panic.
         let err = m
-            .subscribe_dynamic("graf", "heartbeat", pull_only_retain(Depth::Bounded(5)))
+            .subscribe_dynamic(
+                "graf",
+                "heartbeat",
+                None,
+                pull_only_retain(Depth::Bounded(5)),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1746,7 +1763,7 @@ mod tests {
         let address = "mqtt:home:sensors/+/temp";
 
         let outcome = m
-            .subscribe_dynamic("graf", address, pull_only())
+            .subscribe_dynamic("graf", address, Some(&mint(address)), pull_only())
             .await
             .expect("new mqtt filter subscribe creates the channel and succeeds");
         assert!(outcome.is_created());
@@ -1783,21 +1800,19 @@ mod tests {
         assert_eq!(channel_count, 1);
     }
 
-    /// An absent `mqtt:` address with an invalid topic filter (`#` not terminal)
-    /// → `InvalidMqttFilter`; no channel created, nothing persisted.
+    /// An absent `mqtt:` address with no mint is `UnknownChannel`, exactly as an
+    /// absent `brenn:` one: only a mint creates a channel. Nothing is created or
+    /// persisted.
     #[tokio::test]
-    async fn subscribe_new_mqtt_invalid_filter_errors() {
+    async fn subscribe_absent_mqtt_channel_without_a_mint_is_unknown() {
         let m = messenger(vec![], &[("graf", false, &["u"])]).await;
+        let address = "mqtt:home:sensors/temp";
         let err = m
-            .subscribe_dynamic("graf", "mqtt:home:a/#/b", pull_only())
+            .subscribe_dynamic("graf", address, None, pull_only())
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            RuntimeSubscribeError::InvalidMqttFilter { .. }
-        ));
-        // No channel created, no durable row written.
-        assert!(m.directory.resolve("mqtt:home:a/#/b").is_none());
+        assert!(matches!(err, RuntimeSubscribeError::UnknownChannel { .. }));
+        assert!(m.directory.resolve(address).is_none());
         let (rows_empty, channel_count): (bool, i64) = {
             let conn = m.db.lock().await;
             let rows = load_dynamic_subscriptions(&conn);
@@ -1808,6 +1823,46 @@ mod tests {
         };
         assert!(rows_empty);
         assert_eq!(channel_count, 0);
+    }
+
+    /// The first subscriber's mint creates the channel once; a second app's
+    /// subscribe to the same address finds it in the directory and joins it,
+    /// leaving one channel with both subscribers.
+    #[tokio::test]
+    async fn a_second_subscriber_reuses_the_minted_channel() {
+        let m = messenger(vec![], &[("graf", false, &["u"]), ("pfin", false, &["u"])]).await;
+        let address = "mqtt:home:sensors/+/temp";
+        let mint = mint(address);
+        m.subscribe_dynamic("graf", address, Some(&mint), pull_only())
+            .await
+            .expect("the first subscribe mints the channel");
+        m.subscribe_dynamic("pfin", address, Some(&mint), pull_only())
+            .await
+            .expect("the second subscribe joins it");
+        let entry = m.directory.resolve(address).expect("channel present");
+        assert_eq!(entry.uuid, mint.channel_uuid);
+        assert_eq!(entry.subscribers.len(), 2);
+        let channel_count: i64 = {
+            let conn = m.db.lock().await;
+            conn.query_row("SELECT COUNT(*) FROM messaging_channels", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(channel_count, 1, "one channel row for both subscribers");
+    }
+
+    /// A mint for another address is a caller bug.
+    #[tokio::test]
+    #[should_panic(expected = "the mint names a channel other than the address subscribed")]
+    async fn a_mint_for_another_address_panics() {
+        let m = messenger(vec![], &[("graf", false, &["u"])]).await;
+        let _ = m
+            .subscribe_dynamic(
+                "graf",
+                "mqtt:home:a",
+                Some(&mint("mqtt:home:b")),
+                pull_only(),
+            )
+            .await;
     }
 
     /// Push-enabled sub on a singleton, single-user app succeeds and the resolved
@@ -1823,7 +1878,7 @@ mod tests {
             wake_min: None,
         };
         let outcome = m
-            .subscribe_dynamic("graf", "heartbeat", params)
+            .subscribe_dynamic("graf", "heartbeat", None, params)
             .await
             .expect("push-enabled singleton subscribe succeeds");
         assert_eq!(outcome.resolved().push_depth, Depth::Bounded(3));
@@ -1866,6 +1921,7 @@ mod tests {
         m.subscribe_dynamic(
             "graf",
             "heartbeat",
+            None,
             DynamicSubscribeParams {
                 push_depth: Depth::Bounded(2),
                 ..push_enabled()
@@ -1905,7 +1961,7 @@ mod tests {
             let user = brenn_db::auth::user::create_user(&conn, "u", "$argon2id$fake");
             brenn_db::conversation::get_or_create_singleton_conversation(&conn, user, "graf").id
         };
-        m.subscribe_dynamic("graf", "heartbeat", push_enabled())
+        m.subscribe_dynamic("graf", "heartbeat", None, push_enabled())
             .await
             .expect("subscribe succeeds");
 
@@ -2016,6 +2072,7 @@ mod tests {
         m.subscribe_dynamic(
             "graf",
             &address,
+            None,
             DynamicSubscribeParams {
                 push_depth: Depth::Bounded(1),
                 noise: Some(NoiseLevel::Metered),
@@ -2151,10 +2208,10 @@ mod tests {
             &[("graf", false, &["u"]), ("pfin", false, &["u"])],
         )
         .await;
-        m.subscribe_dynamic("graf", "heartbeat", pull_only())
+        m.subscribe_dynamic("graf", "heartbeat", None, pull_only())
             .await
             .expect("graf subscribe");
-        m.subscribe_dynamic("pfin", "heartbeat", pull_only())
+        m.subscribe_dynamic("pfin", "heartbeat", None, pull_only())
             .await
             .expect("pfin subscribe");
 
@@ -2284,7 +2341,7 @@ mod tests {
         let m = messenger(vec![brenn_ch, mqtt_ch], &[("graf", false, &["u"])]).await;
 
         // Create the dynamic mqtt: subscription at runtime.
-        m.subscribe_dynamic("graf", "mqtt:home:sensors/temp", pull_only())
+        m.subscribe_dynamic("graf", "mqtt:home:sensors/temp", None, pull_only())
             .await
             .expect("mqtt subscribe succeeds");
 

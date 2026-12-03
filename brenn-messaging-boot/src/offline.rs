@@ -28,7 +28,7 @@ use crate::{PlanInputs, plan_messaging};
 ///   working-dir stats, the XDG runtime dir, the integration registry, the
 ///   webhook endpoints' and mqtt clients' secret files (a key's or token's
 ///   `secret_file`, a client's `password_file` / `ca_file`), the directory a
-///   replay `store_path` lives in, and per-app mqtt subscription stamping.
+///   replay `store_path` lives in, and per-app subscription resolution.
 /// - The async tool substrate: with no registry there are no request channels,
 ///   no result inboxes, no executor participant and no derived async grants, so
 ///   the `brenn:tools/` and `brenn:tool-results/` arms of the exact-tuning

@@ -2439,7 +2439,7 @@ channel scratch at "ephemeral:scratch" {{
     async fn mqtt_runtime(
         plan: &MessagingPlan,
         clients: &IndexMap<String, brenn_lib::mqtt::config::MqttClientConfig>,
-        dynamic_ingress: &[brenn_messaging_boot::DynamicMqttIngress],
+        dynamic_ingress: &[brenn_lib::mqtt::config::MqttIngressAddress],
         db: &brenn_db::Db,
     ) -> (
         Arc<brenn_mqtt::MqttService>,
@@ -2508,7 +2508,7 @@ channel scratch at "ephemeral:scratch" {{
     fn live_mqtt_runtime(
         config: &BrennConfig,
         plan: &MessagingPlan,
-        dynamic_ingress: &[brenn_messaging_boot::DynamicMqttIngress],
+        dynamic_ingress: &[brenn_lib::mqtt::config::MqttIngressAddress],
         db: &brenn_db::Db,
         messenger: &Arc<Messenger>,
         alert_dispatcher: &AlertDispatcher,
@@ -5224,7 +5224,7 @@ new sifter: Demo {{
     /// This is the case the whole plan-only diff rests on: a purely dynamic
     /// filter is in neither plan and its route is keyed by a uuid no plan entry
     /// carries, so nothing in the walk can reach either. Driven through the two
-    /// steps `mqtt_subscribe` composes — the transport-blind core that mints
+    /// steps `dynamic_subscribe` composes — the transport-blind core that mints
     /// the channel and folds the subscriber, then the activation that
     /// SUBSCRIBEs and adds the route — because a delta computed off the live
     /// router table instead of the plan would pass every unit test and take
@@ -5248,11 +5248,14 @@ new sifter: Demo {{
         let (service, router) = booted.mqtt.clone();
 
         let address = format!("mqtt:ha:{DYNAMIC}");
+        let mint = brenn_lib::mqtt::config::MqttIngressAddress::parse(&address)
+            .expect("a valid mqtt: address");
         booted
             .messenger
             .subscribe_dynamic(
                 READER,
                 &address,
+                Some(&mint),
                 brenn_messaging::subscribe::DynamicSubscribeParams {
                     push_depth: brenn_lib::messaging::config::Depth::Bounded(0),
                     retain_depth: brenn_lib::messaging::config::Depth::Bounded(1),
@@ -5262,13 +5265,7 @@ new sifter: Demo {{
             )
             .await
             .expect("a dynamic subscribe on a filter the document does not declare");
-        let dynamic = brenn_lib::mqtt::config::ResolvedMqttIngressChannel {
-            channel_uuid: brenn_lib::messaging::mqtt_channel_uuid_from_address(&address),
-            channel_address: address.clone(),
-            client_slug: "ha".to_string(),
-            topic: DYNAMIC.to_string(),
-            urgency: brenn_lib::messaging::Urgency::Normal,
-        };
+        let dynamic = mint.with_urgency(brenn_lib::messaging::Urgency::Normal);
         assert!(
             router.add_route(brenn_server::mqtt_router::IngressRoute::from(&dynamic)),
             "the dynamic route is new to the table",
@@ -5300,7 +5297,7 @@ new sifter: Demo {{
             "the dynamic filter left the reconnect-survival set",
         );
         assert!(
-            router.route_uuids().contains(&dynamic.channel_uuid),
+            router.route_uuids().contains(&dynamic.address.channel_uuid),
             "the dynamic route left the table",
         );
     }
@@ -9105,6 +9102,7 @@ new sifter: Sifter {{
             .subscribe_dynamic(
                 READER,
                 "brenn:work",
+                None,
                 brenn_messaging::subscribe::DynamicSubscribeParams {
                     push_depth: brenn_lib::messaging::config::Depth::Bounded(0),
                     retain_depth: brenn_lib::messaging::config::Depth::Bounded(2),
@@ -9194,6 +9192,7 @@ new sifter: Sifter {{
             .subscribe_dynamic(
                 READER,
                 address,
+                None,
                 brenn_messaging::subscribe::DynamicSubscribeParams {
                     push_depth: brenn_lib::messaging::config::Depth::Bounded(0),
                     retain_depth: brenn_lib::messaging::config::Depth::Bounded(2),

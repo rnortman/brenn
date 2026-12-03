@@ -114,7 +114,6 @@ pub fn test_app_config(slug: &str) -> AppConfig {
         policy: std::sync::Arc::new(AppPolicy::default()),
         pwa_push: None,
         webhook_subscriptions: vec![],
-        mqtt_subscriptions: vec![],
         chat_harness_policy: std::sync::Arc::new(AppPolicy::default()),
     }
 }

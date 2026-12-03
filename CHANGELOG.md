@@ -30,6 +30,34 @@ All notable changes to Brenn are documented here.
   `acl publish [topic_filter "mqtt:<client>:<topic>"]` — a template's
   `{name}` levels written `+`. The refusal names the line to add. The same
   binding in the deployment's own text needs nothing new.
+- **Changed for agents and operators: an agent's MQTT subscription is an
+  ordinary subscription.** No config change is needed: `subscribe
+  "mqtt:<client>:<filter>" { push_depth = …; retain_depth = …; }` reads as
+  before and must still state both depths.
+  - `MessageChannelList` now lists an `mqtt:` channel that already exists and
+    that the agent's ACL covers as an `existing` row, beside one `pattern` row
+    per `mqtt_subscribe` matcher; a matcher whose address is already an
+    `existing` row is not listed again.
+  - `MessageSubscribe` reports a malformed `mqtt:` topic filter as malformed
+    even when the address names an undeclared client, where it used to report
+    the client as not configured.
+  - Boot panic wording changed. A malformed `mqtt:` address in an agent's or
+    component's subscription, or in a `[[channel]]` tuning block, now panics
+    with one message — "… is not a valid mqtt:<client>:<topic-filter>
+    address: …" — carrying the check that failed; the filter is checked
+    before the client, so an address with both an invalid filter and an
+    undeclared client reports the filter. A subscription naming an address
+    no channel has says it "names no declared channel".
+  - For out-of-tree host-side Rust code: `AppMqttIngressSubscriptionRaw`,
+    `ResolvedMqttIngressSubscription`, `resolve_app_mqtt_subscriptions` and
+    the `mqtt_subscriptions` fields of `AppConfigRaw`, `AppConfig` and
+    `AppAuthority` are gone (an agent's `mqtt:` subscription is in
+    `messaging.subscribe`); the five `AppPolicy::allows_*_dynamic_subscribe`
+    methods are one, `allows_dynamic_subscribe(address)`;
+    `Messenger::subscribe_dynamic` takes an `Option<&MqttIngressAddress>`
+    in place of its `is_mqtt` flag; `RuntimeSubscribeError::InvalidMqttFilter`
+    is gone; `brenn_messaging_boot::DynamicMqttIngress` is gone and
+    `MessagingResult::dynamic_mqtt_ingress` is a `Vec<MqttIngressAddress>`.
 - **For out-of-tree host-side Rust code: type changes.**
   `mqtt_port_channel_address` and `mqtt_port_channel` take and answer a
   `PortOwner` (`Consumer` or `Surface { surface, instance }`), and

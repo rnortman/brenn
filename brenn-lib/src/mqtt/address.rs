@@ -1,6 +1,6 @@
 //! MQTT address parsing: `mqtt:<client-slug>:<topic>`.
 //!
-//! Two public entry points:
+//! Three public entry points:
 //! - `parse_mqtt_address` — base parse; no wildcard rules enforced.
 //! - `parse_topic_filter` — adds MQTT wildcard validation (`+`, `#`).
 //! - `parse_topic_name`   — rejects any `+` or `#` (publish context).
@@ -103,16 +103,15 @@ pub fn parse_mqtt_address(addr: &str) -> Result<MqttAddress, MqttError> {
     })
 }
 
-/// Validate that `+` appears only as a complete level segment and `#` is
-/// a terminal segment preceded by `/` or the string boundary.
-///
-/// Called after `parse_mqtt_address` in subscription / topic-filter contexts.
-pub fn parse_topic_filter(addr: &str) -> Result<MqttAddress, MqttError> {
-    let parsed = parse_mqtt_address(addr)?;
-    validate_topic_filter(&parsed.topic).map_err(|detail| MqttError::AddressInvalid {
-        address: addr.to_string(),
-        detail,
-    })?;
+/// Parse a subscription address and validate its topic filter by MQTT's
+/// wildcard rules (`+` a complete level, `#` a complete terminal level). The
+/// `Err` is the detail of the check that failed: the address parser's own text
+/// for a malformed address, or `topic filter … is invalid: …` for a filter the
+/// wildcard rules refuse.
+pub fn parse_topic_filter(addr: &str) -> Result<MqttAddress, String> {
+    let parsed = parse_mqtt_address(addr).map_err(|e| e.to_string())?;
+    validate_topic_filter(&parsed.topic)
+        .map_err(|detail| format!("topic filter {:?} is invalid: {detail}", parsed.topic))?;
     Ok(parsed)
 }
 
@@ -322,19 +321,28 @@ mod tests {
     #[test]
     fn filter_hash_not_terminal_rejected() {
         let err = parse_topic_filter("mqtt:ha:home/#/extra").unwrap_err();
-        assert!(matches!(err, MqttError::AddressInvalid { .. }));
+        assert!(
+            err.starts_with(r#"topic filter "home/#/extra" is invalid"#),
+            "{err}"
+        );
     }
 
     #[test]
     fn filter_plus_not_complete_segment_rejected() {
         let err = parse_topic_filter("mqtt:ha:home/+x").unwrap_err();
-        assert!(matches!(err, MqttError::AddressInvalid { .. }));
+        assert!(
+            err.starts_with(r#"topic filter "home/+x" is invalid"#),
+            "{err}"
+        );
     }
 
     #[test]
     fn filter_hash_not_complete_segment_rejected() {
         let err = parse_topic_filter("mqtt:ha:home/#extra").unwrap_err();
-        assert!(matches!(err, MqttError::AddressInvalid { .. }));
+        assert!(
+            err.starts_with(r#"topic filter "home/#extra" is invalid"#),
+            "{err}"
+        );
     }
 
     // --- parse_topic_name ---

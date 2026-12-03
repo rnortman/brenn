@@ -4070,6 +4070,7 @@ mod tests {
                 .subscribe_dynamic(
                     slug,
                     address,
+                    None,
                     brenn_messaging::subscribe::DynamicSubscribeParams {
                         push_depth: brenn_lib::messaging::config::Depth::Bounded(8),
                         retain_depth: brenn_lib::messaging::config::Depth::Bounded(0),

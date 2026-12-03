@@ -313,18 +313,13 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
     let mqtt_ingress_channels = derive_mqtt_ingress_channels(config, mqtt_clients);
     let mqtt_channel_entries: Vec<ChannelEntry> = mqtt_ingress_channels
         .iter()
-        .map(|channel| ChannelEntry {
-            uuid: channel.channel_uuid,
-            address: channel.channel_address.clone(),
-            description: None,
-            resolved_channel: messaging::config::resolve_system_channel(
-                &channel.channel_address,
+        .map(|channel| {
+            messaging::config::mqtt_ingress_channel_entry(
+                &channel.address.channel_address,
+                channel.address.channel_uuid,
                 &system_channel_tuning,
                 global_defaults,
-            ),
-            subscribers: vec![],
-            transport_type: ChannelScheme::Mqtt,
-            mount: None,
+            )
         })
         .collect();
 
@@ -830,7 +825,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
     // diagnostic naming the offending subscription rather than booting into a
     // silently-dead subscription. The check runs against the just-finalized
     // directory (config static subscribers only — App `[[app.messaging.subscribe]]`
-    // / `[[app.mqtt_subscription]]` / `[[app.webhook_subscription]]`,
+    // (every scheme but webhook) / `[[app.webhook_subscription]]`,
     // `[[wasm_consumer.subscription]]`, and `brenn:` `[[surface.subscription]]`);
     // it runs BEFORE the dynamic-row boot merge, so dynamic durable rows (handled
     // by the non-destructive `revoked` classification — those may be re-granted

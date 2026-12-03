@@ -19,7 +19,6 @@ use crate::messaging::config::{
     SurfaceSubscriptionRaw, WasmConsumerIoPortRaw, WasmConsumerOutputRaw,
     WasmConsumerSubscriptionRaw,
 };
-use crate::mqtt::config::AppMqttIngressSubscriptionRaw;
 use crate::webhook::config::AppWebhookSubscriptionRaw;
 
 /// Every field is a tail key or a listed head field; every key is a field here
@@ -90,21 +89,6 @@ fn a_subscribe_tail_accounts_for_the_three_families_it_can_become() {
     assert_tail_parity(
         "messaging subscription",
         &messaging,
-        SubscribeTail::KEYS,
-        &["channel"],
-        &[],
-    );
-
-    let mqtt = field_names!(AppMqttIngressSubscriptionRaw {
-        channel,
-        push_depth,
-        retain_depth,
-        noise,
-        wake_min,
-    });
-    assert_tail_parity(
-        "mqtt ingress subscription",
-        &mqtt,
         SubscribeTail::KEYS,
         &["channel"],
         &[],

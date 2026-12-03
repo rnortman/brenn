@@ -2317,6 +2317,14 @@ may name class parameters), `subscribe`, `acl`, and named sub-blocks like
 `start_hooks`. Agents have no port bindings, so **every plane an agent reaches is
 authored** — nothing is derived from wiring.
 
+A `subscribe` names its channel by declaration or by address, whatever the
+scheme. A subscription to an ingress channel — `mqtt:<client>:<filter>`, or a
+`webhook:` endpoint — states both `push_depth` and `retain_depth`, and boot
+refuses one that omits either: such a channel's own depths are a system family
+default unless a tuning block covers it, not a number stated for this
+subscriber. An `mqtt:` subscription's channel needs no declaration; the
+subscription brings it into being.
+
 `env` is a table of strings applied to the agent's Claude Code process. Bare, it
 goes over the inherited server environment: an `env` key overrides an inherited
 one and cannot unset one. Containerized, each entry is a `-e KEY=VAL` on the
@@ -3305,8 +3313,8 @@ What converges is components, surfaces and their wiring:
   `reply_topic` alone leaves the surface unchanged and reloads no page, and
   the next message goes out under the new options.
 - `agent` blocks — compared **field by field**, not whole. An agent's grants,
-  ACLs, tool grants, `subscribe` lines, `mqtt_subscription`s,
-  `webhook_subscription`s, `send_budget`, and
+  ACLs, tool grants, `subscribe` lines (`mqtt:` and `webhook:` among them),
+  `send_budget`, and
   its display and door settings (`name`, `icon`, `models`, `multiuser`,
   `allowed_users`, the `prefix_*` flags, `attachment_targets`,
   `history_replay_limit`, `start_hooks`, `post_pull_hooks`, …) converge at once:
@@ -3494,8 +3502,8 @@ Three further refusals come from the wiring rather than from a section:
   declares has one from the instant it applied, so a `wasm_consumer`'s `mqtt:`
   binding on any declared client converges — including the first binding a
   document ever puts on a broker, on a broker the same reload declared, and the
-  removal of the last. An `[[app.mqtt_subscription]]` converges too, with the
-  rest of the agent's fields.
+  removal of the last. An agent's `subscribe` to an `mqtt:` address converges
+  too, with the rest of the agent's fields.
 
 The outcome vocabulary, on `brenn:config.status` and in the journal:
 

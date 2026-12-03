@@ -1520,6 +1520,26 @@ the channel's identity by construction, since a declaration derives its uuid
 from its address; a `uuid_pins` entry that moves it is refused, because the
 address still belongs to the stored row the dormant subscription names.
 
+**An `mqtt:` channel is named by its address.** No block declares one: the
+channel `mqtt:<client>:<filter>` exists because something subscribed to that
+address — an agent's `subscribe` line, a component's `in` port, or a running
+session's `MessageSubscribe` — and every one of them reaches the same channel,
+the same route and the same broker subscription. An agent's `subscribe
+"mqtt:…"` line is an ordinary subscription, resolved with the agent's other
+`subscribe` lines; what is particular to it is that its channel is minted from
+its address rather than found among declarations, that its client must be
+declared, and that it must state both `push_depth` and `retain_depth`, as every
+agent subscription to an ingress channel must (an ingress channel's rung is the
+family default of the table above unless a tuning block covers it).
+`MessageChannelList` lists an `mqtt:` channel that exists and that the
+caller's ACL covers as an `existing` row, as it lists a `brenn:` channel, and
+beside them one `pattern` row per `mqtt_subscribe` matcher not already listed:
+a matcher names channels that subscribing can create, and a broker cannot
+enumerate its topics. An `existing` row says the channel and its window are
+there, not that anything still subscribes or that its broker subscription is
+live; a channel outlives its last subscriber, and a dormant dynamic
+subscription leaves its channel in place with no broker filter.
+
 **An `mqtt:` filter is subscribed at its client's QoS.** The broker
 subscription behind an `mqtt:<client>:<filter>` channel is made at that
 client's `[[mqtt_client]].qos`, and at nothing else. Every subscriber of the

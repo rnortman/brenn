@@ -971,7 +971,6 @@ pub fn resolve_apps(
             // in `resolve_pwa_push_layer`.
             pwa_push: raw.pwa_push.clone(),
             webhook_subscriptions: vec![],
-            mqtt_subscriptions: vec![],
         };
 
         // Refuse an agent `env` key that Brenn or any integration may emit.
@@ -1035,13 +1034,20 @@ pub fn resolve_apps(
     // (with subscribers populated) is rebuilt from the same source by
     // `build_messaging_directory` at server startup; the apps' resolved
     // configs carry every fact a hot path needs.
-    resolve_messaging_layer(&config.channels, &config.messaging, &config.apps, &mut apps);
-
-    // Local to this pass, and deliberately not returned: the tuning is a pure
-    // function of the document, and every mint site derives it from the
+    //
+    // The tuning is local to this pass, and deliberately not returned: it is a
+    // pure function of the document, and every mint site derives it from the
     // document it is minting for rather than from a boot-time snapshot.
     let system_channel_tuning =
         crate::messaging::config::build_system_channel_tuning(&config.channels, &config.messaging);
+    resolve_messaging_layer(
+        &config.channels,
+        &config.messaging,
+        &system_channel_tuning,
+        mqtt_clients,
+        &config.apps,
+        &mut apps,
+    );
 
     // WASM-consumer / app slug disjointness is a namespace invariant that
     // directory-keyed WASM resources rely on: identities and other per-owner
@@ -1057,21 +1063,6 @@ pub fn resolve_apps(
              the app so their slugs are disjoint",
             consumer.slug,
         );
-    }
-
-    for raw in &config.apps {
-        if raw.mqtt_subscriptions.is_empty() {
-            continue;
-        }
-        let subs = crate::mqtt::config::resolve_app_mqtt_subscriptions(
-            raw,
-            mqtt_clients,
-            &system_channel_tuning,
-            &config.messaging,
-        );
-        if let Some(app) = apps.get_mut(&raw.slug) {
-            app.mqtt_subscriptions = subs;
-        }
     }
 
     for (app_slug, subs) in webhook_subscriptions {
@@ -1140,13 +1131,32 @@ pub fn pwa_push_grant_without_section(config: &BrennConfig) -> Option<String> {
 /// populating `AppConfig::messaging` on each app that participates in
 /// messaging. Panics on any validation failure (see
 /// `crate::messaging::config` for the rules).
+///
+/// The directory the subscriptions resolve against holds the declared
+/// channels plus one `mqtt:` ingress channel per distinct address an agent
+/// subscribes to: such a channel has no declaring block, and a subscription
+/// naming it is what brings it into being.
 fn resolve_messaging_layer(
     channels: &[crate::messaging::config::ChannelConfigRaw],
     defaults: &crate::messaging::config::MessagingGlobalConfig,
+    tuning: &crate::messaging::config::SystemChannelTuning,
+    mqtt_clients: &IndexMap<String, crate::mqtt::config::MqttClientIdentity>,
     raw_apps: &[AppConfigRaw],
     apps: &mut IndexMap<String, AppConfig>,
 ) {
-    let entries = crate::messaging::config::build_channel_entries(channels, defaults);
+    let mut entries = crate::messaging::config::build_channel_entries(channels, defaults);
+    let minted = crate::mqtt::config::resolve_mqtt_ingress_channels(
+        crate::mqtt::config::app_mqtt_subscription_addresses(raw_apps),
+        mqtt_clients,
+    );
+    entries.extend(minted.iter().map(|channel| {
+        crate::messaging::config::mqtt_ingress_channel_entry(
+            &channel.address.channel_address,
+            channel.address.channel_uuid,
+            tuning,
+            defaults,
+        )
+    }));
     let directory = crate::messaging::MessagingDirectory::with_entries(entries);
 
     for raw in raw_apps {

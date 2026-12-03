@@ -19,7 +19,7 @@ use brenn_lib::messaging::remote::{RemoteFacts, ResolvedRemote};
 use brenn_lib::messaging::{
     ChannelEntry, ChannelScheme, MessagingDirectory, webhook_channel_uuid_from_slug,
 };
-use brenn_lib::mqtt::config::ResolvedMqttIngressChannel;
+use brenn_lib::mqtt::config::{MqttIngressAddress, ResolvedMqttIngressChannel};
 use brenn_messaging as messaging;
 use brenn_obs::alerting::AlertDispatcher;
 use indexmap::IndexMap;
@@ -537,14 +537,15 @@ pub(crate) use wasm::resolve_wasm_consumers;
 /// Build the `apps_with_messaging` list from a resolved app map and global
 /// messaging defaults.
 ///
-/// An app is included when it has a `[app.messaging]` block, transport
-/// subscriptions (webhook and/or MQTT bridge), or both. For transport-only apps
-/// (no `[app.messaging]`), a minimal `ResolvedMessagingConfig` carrying only the
-/// derived transport subscriptions is synthesised — this is the phonebuddy
-/// target shape.
+/// An app is included when it has a `[app.messaging]` block, webhook
+/// subscriptions, or both. For a webhook-only app (no `[app.messaging]`), a
+/// minimal `ResolvedMessagingConfig` carrying only the derived webhook
+/// subscriptions is synthesised.
 ///
 /// Extracted as a standalone function so it can be unit-tested without
 /// constructing a full `BrennConfig` / running database setup.
+// TODO(agent-webhook-subscription-third-family): a webhook subscription is the
+// one family still resolved apart and copied in here.
 pub(crate) fn build_apps_with_messaging(
     apps: &IndexMap<String, AppConfig>,
     global_defaults: &brenn_lib::messaging::config::MessagingGlobalConfig,
@@ -552,7 +553,7 @@ pub(crate) fn build_apps_with_messaging(
     let mut apps_with_messaging: Vec<(String, ResolvedMessagingConfig)> = Vec::new();
 
     for (slug, app) in apps.iter() {
-        let mut transport_resolved_subs: Vec<ResolvedSubscription> = app
+        let webhook_resolved_subs: Vec<ResolvedSubscription> = app
             .webhook_subscriptions
             .iter()
             .map(|ws| ResolvedSubscription {
@@ -565,41 +566,21 @@ pub(crate) fn build_apps_with_messaging(
             })
             .collect();
 
-        // MQTT ingress subscriptions are already fully resolved (address parsed,
-        // channel UUID derived, generic params resolved via sub → channel →
-        // global). Copy them straight across into the shared subscription list so
-        // finalize_directory_with_subscribers populates channel.subscribers for
-        // mqtt: channels exactly as it does for webhooks. The
-        // per-app resolved sub already carries the full generic set, so this is a
-        // direct copy, not a re-resolution.
-        transport_resolved_subs.extend(app.mqtt_subscriptions.iter().map(|ms| {
-            ResolvedSubscription {
-                channel_uuid: ms.channel_uuid,
-                channel_address: ms.channel_address.clone(),
-                push_depth: ms.push_depth,
-                retain_depth: ms.retain_depth,
-                noise: ms.noise,
-                wake_min: ms.wake_min,
-            }
-        }));
-
         match app.messaging.clone() {
             Some(mut resolved_msg) => {
-                resolved_msg.subscriptions.extend(transport_resolved_subs);
+                resolved_msg.subscriptions.extend(webhook_resolved_subs);
                 apps_with_messaging.push((slug.clone(), resolved_msg));
             }
-            None if !transport_resolved_subs.is_empty() => {
-                // Transport-only app (phonebuddy target shape): no [app.messaging]
-                // block but has [[app.webhook_subscription]] and/or
-                // [[app.mqtt_subscription]] entries. Build a minimal
+            None if !webhook_resolved_subs.is_empty() => {
+                // Webhook-only app: no [app.messaging] block. Build a minimal
                 // ResolvedMessagingConfig so the app appears in
-                // apps_with_messaging and its transport subscriptions reach
+                // apps_with_messaging and its webhook subscriptions reach
                 // finalize_directory_with_subscribers.
                 apps_with_messaging.push((
                     slug.clone(),
                     ResolvedMessagingConfig {
                         send_budget: global_defaults.default_send_budget,
-                        subscriptions: transport_resolved_subs,
+                        subscriptions: webhook_resolved_subs,
                     },
                 ));
             }
@@ -727,23 +708,39 @@ fn system_publisher_bare_channel(label: &str, channel_address: &str) -> String {
         .to_string()
 }
 
-/// A durable dynamic `mqtt:` subscription that survived the boot merge and whose
-/// channel has **no** static ingress channel backing it ("Dynamic sub +
-/// restart → re-issues the MQTT SUBSCRIBE on connect"). The boot merge folds these
-/// into the directory, but the ingress supervisor's broker SUBSCRIBE set and the
-/// router's `IngressRoute` table are built only from the *static*
-/// `mqtt_ingress_channels`; without re-deriving the dynamic ones here a runtime
-/// `mqtt:` subscription to a never-statically-declared filter would silently stop
-/// delivering after a restart (it would have a directory subscriber but no broker
-/// SUBSCRIBE and no route). The caller (`bootstrap/mod.rs`) converts each into a
-/// `ResolvedMqttIngressChannel` — filling `urgency` from the client's
-/// `[[mqtt_client]]` — and appends it to the ingress-channel list threaded into
-/// `build_mqtt`/`wire_and_spawn`, so the SUBSCRIBE and the route are rebuilt.
-pub struct DynamicMqttIngress {
-    pub channel_address: String,
-    pub channel_uuid: uuid::Uuid,
-    pub client_slug: String,
-    pub topic: String,
+/// The `mqtt:` channel each dynamic row stands for, paired with the first row
+/// that names it: one per channel, none for a channel in `exclude` (the static
+/// ingress channels, which are subscribed and routed on their own), and none for
+/// a row whose channel `directory` does not hold or is not `mqtt:`. Every row of
+/// a channel agrees on whether a route and a filter exist, so which row is kept
+/// does not matter.
+#[track_caller]
+pub fn stored_mqtt_ingress<'a>(
+    rows: &'a [brenn_lib::messaging::DynamicSubscriptionRow],
+    directory: &MessagingDirectory,
+    exclude: &std::collections::HashSet<uuid::Uuid>,
+) -> Vec<(
+    &'a brenn_lib::messaging::DynamicSubscriptionRow,
+    MqttIngressAddress,
+)> {
+    let mut seen: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if exclude.contains(&row.channel_uuid) || !seen.insert(row.channel_uuid) {
+            continue;
+        }
+        let Some(entry) = directory.by_uuid(&row.channel_uuid) else {
+            continue;
+        };
+        if entry.transport_type != ChannelScheme::Mqtt {
+            continue;
+        }
+        out.push((
+            row,
+            MqttIngressAddress::from_stored(&entry.address, row.channel_uuid),
+        ));
+    }
+    out
 }
 
 /// Outcome of building the messaging layer.
@@ -755,18 +752,21 @@ pub struct MessagingResult {
     pub messenger: Option<Arc<messaging::Messenger>>,
     pub router: Option<Arc<WakeRouterImpl>>,
     /// Fully resolved WASM consumers, in declaration order.
-    /// The caller (`bootstrap/mod.rs`) uses these to load each `ProcessorComponent`,
+    /// The caller (`brenn-bootstrap/src/lib.rs`) uses these to load each `ProcessorComponent`,
     /// create a `tokio::sync::Notify` per slug, and register it on the router.
     /// Empty when no `[[wasm_consumer]]` blocks are configured.
     pub wasm_consumers: Vec<ResolvedWasmConsumer>,
     /// Durable dynamic `mqtt:` subscriptions whose filter has no static ingress
-    /// channel — these need their broker SUBSCRIBE + `IngressRoute` rebuilt at boot
-    /// (see [`DynamicMqttIngress`]). Empty when no such rows survived the merge.
-    pub dynamic_mqtt_ingress: Vec<DynamicMqttIngress>,
+    /// channel — these need their broker SUBSCRIBE + `IngressRoute` rebuilt at
+    /// boot, because the broker SUBSCRIBE set and the route table are built from
+    /// the static ingress channels, so such a kept row would otherwise have a
+    /// subscriber and no delivery after a restart. Empty when no such rows
+    /// survived the merge.
+    pub dynamic_mqtt_ingress: Vec<MqttIngressAddress>,
     /// Fully resolved `[[surface]]` blocks, in declaration order.
     /// Boot-cross-validated. Carried for later consumers (the surface WS
     /// endpoint); the only reader today is the boot-time observability log in
-    /// `bootstrap/mod.rs`. Empty when no `[[surface]]` blocks are configured.
+    /// `brenn-bootstrap/src/lib.rs`. Empty when no `[[surface]]` blocks are configured.
     pub surfaces: Vec<ResolvedSurface>,
     /// Fully resolved `[[remote]]` blocks, in declaration order, each carrying
     /// its loaded bearer token and lowered policy. Empty when no `[[remote]]`
@@ -1032,9 +1032,9 @@ pub(crate) fn assert_mqtt_matcher_clients_declared<V>(
 }
 
 /// The distinct `mqtt:<client>:<topic>` ingress channels this document mints,
-/// deduplicated by `channel_uuid` in mint order: every
-/// `[[app.mqtt_subscription]]` first, then every `[[wasm_consumer.subscription]]`
-/// naming an `mqtt:` address, then every `[[surface.subscription]]` naming one.
+/// deduplicated by `channel_uuid` in mint order: every agent `subscribe` naming
+/// an `mqtt:` address first, then every `[[wasm_consumer.subscription]]` naming
+/// one, then every `[[surface.subscription]]` naming one.
 ///
 /// Every source must feed the same channel entry, broker SUBSCRIBE, and
 /// router route: a filter in one but not another would leave deliveries
@@ -1048,14 +1048,7 @@ pub(crate) fn derive_mqtt_ingress_channels(
     config: &BrennConfig,
     mqtt_clients: &IndexMap<String, brenn_lib::mqtt::config::MqttClientIdentity>,
 ) -> Vec<ResolvedMqttIngressChannel> {
-    let apps = config.apps.iter().flat_map(|app| {
-        app.mqtt_subscriptions.iter().map(|sub| {
-            (
-                sub.channel.as_str(),
-                format!("app {:?}: [[app.mqtt_subscription]]", app.slug),
-            )
-        })
-    });
+    let apps = brenn_lib::mqtt::config::app_mqtt_subscription_addresses(&config.apps);
     // A free port rides an auto channel, never `mqtt:`, so a binding with no
     // `channel` is no source.
     let consumers = config.wasm_consumers.iter().flat_map(|consumer| {
@@ -1079,19 +1072,7 @@ pub(crate) fn derive_mqtt_ingress_channels(
     let bindings = consumers
         .chain(surfaces)
         .filter(|(address, _)| brenn_lib::mqtt::address::is_mqtt_address(address));
-    let mut channels: Vec<ResolvedMqttIngressChannel> = Vec::new();
-    let mut seen: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
-    for (address, owner_desc) in apps.chain(bindings) {
-        let channel = brenn_lib::mqtt::config::resolve_mqtt_ingress_channel(
-            address,
-            mqtt_clients,
-            &owner_desc,
-        );
-        if seen.insert(channel.channel_uuid) {
-            channels.push(channel);
-        }
-    }
-    channels
+    brenn_lib::mqtt::config::resolve_mqtt_ingress_channels(apps.chain(bindings), mqtt_clients)
 }
 
 /// Cross-check every **exact** `[[channel]]` tuning block against the system
@@ -1471,9 +1452,8 @@ pub async fn commit_messaging(
     //
     // `dynamic_mqtt_ingress` collects the surviving dynamic `mqtt:` subscriptions
     // whose filter has no static ingress channel, so the caller can rebuild their
-    // broker SUBSCRIBE + `IngressRoute` (boot re-activation gap — see
-    // `DynamicMqttIngress`).
-    let mut dynamic_mqtt_ingress: Vec<DynamicMqttIngress> = Vec::new();
+    // broker SUBSCRIBE + `IngressRoute` (boot re-activation gap).
+    let dynamic_mqtt_ingress: Vec<MqttIngressAddress>;
     // Every dynamic row the merge held back. The rows stay in their table for a
     // later re-grant, so the cursor reconcile below must count them as
     // registrations — the directory alone cannot see them, and for the
@@ -1567,44 +1547,16 @@ pub async fn commit_messaging(
         // SUBSCRIBE union and the router routes are built only from the *static*
         // `mqtt_ingress_channels`. Any kept dynamic `mqtt:` row whose channel is
         // NOT one of those static channels needs its broker SUBSCRIBE + route
-        // rebuilt; collect a descriptor per such channel (deduped by channel_uuid,
-        // since two apps can dynamically subscribe to one filter — one channel,
-        // one SUBSCRIBE/route). Every row of a channel agrees on whether a route
-        // and a filter exist, so which row is kept does not matter. The filter is
-        // subscribed at the client's `qos`; `urgency` is filled by the caller from
-        // the client config.
+        // rebuilt.
         let static_mqtt_uuids: std::collections::HashSet<uuid::Uuid> = mqtt_ingress_channels
             .iter()
-            .map(|c| c.channel_uuid)
+            .map(|c| c.address.channel_uuid)
             .collect();
-        let mut seen: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
-        for row in &merge_outcome.kept {
-            if static_mqtt_uuids.contains(&row.channel_uuid) || !seen.insert(row.channel_uuid) {
-                continue;
-            }
-            let Some(entry) = directory.by_uuid(&row.channel_uuid) else {
-                continue;
-            };
-            if entry.transport_type != ChannelScheme::Mqtt {
-                continue;
-            }
-            // The address is a stored `mqtt:<client>:<topic>` channel the dynamic
-            // subscribe created; a parse failure here is host-state corruption.
-            let parsed = brenn_lib::mqtt::address::parse_mqtt_address(&entry.address)
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "build_messaging: stored dynamic mqtt channel address {:?} does not parse \
-                         — channel-address corruption (host bug)",
-                        entry.address
-                    )
-                });
-            dynamic_mqtt_ingress.push(DynamicMqttIngress {
-                channel_address: entry.address.clone(),
-                channel_uuid: row.channel_uuid,
-                client_slug: parsed.client,
-                topic: parsed.topic,
-            });
-        }
+        dynamic_mqtt_ingress =
+            stored_mqtt_ingress(&merge_outcome.kept, directory, &static_mqtt_uuids)
+                .into_iter()
+                .map(|(_, address)| address)
+                .collect();
     }
 
     // An epoch handoff the last process died inside: its successor row

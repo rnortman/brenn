@@ -100,10 +100,8 @@ impl AppPolicy {
 
     /// Does some `mqtt_subscribe` matcher cover `(client, requested_filter)`?
     ///
-    /// The ACL-matcher half shared by `allows_mqtt_dynamic_subscribe` and
-    /// `allows_mqtt_delivery`: the two differ only in whether they additionally
-    /// require the `DynamicSubscribe` grant. With no matcher
-    /// the `.any(...)` is `false` — deny-by-default.
+    /// The ACL-matcher half of `allows_mqtt_delivery`. With no matcher the
+    /// `.any(...)` is `false` — deny-by-default.
     fn mqtt_acl_covers(&self, client: &str, requested_filter: &str) -> bool {
         self.acls
             .mqtt_subscribe
@@ -120,8 +118,8 @@ impl AppPolicy {
         list.iter().any(|m| m.matches(channel))
     }
 
-    /// Does some `brenn_subscribe` matcher cover `channel`? Shared ACL-matcher
-    /// half of the brenn dynamic-subscribe and delivery decisions.
+    /// Does some `brenn_subscribe` matcher cover `channel`? The ACL-matcher half
+    /// of the brenn delivery decision.
     ///
     /// Never for a name in the app result-inbox namespace, whatever the
     /// matchers say: an app's result inbox holds every one of its
@@ -133,64 +131,19 @@ impl AppPolicy {
             && Self::acl_covers(&self.acls.brenn_subscribe, channel)
     }
 
-    /// Does some `webhook` matcher exactly match `endpoint`? Shared ACL-matcher
-    /// half of the webhook dynamic-subscribe and delivery decisions.
+    /// Does some `webhook` matcher exactly match `endpoint`? The ACL-matcher half
+    /// of the webhook delivery decision.
     fn webhook_acl_covers(&self, endpoint: &str) -> bool {
         self.acls.webhook.iter().any(|m| m.endpoint == endpoint)
     }
 
-    /// May this app dynamically subscribe to `requested_filter` on MQTT `client`?
-    ///
-    /// Both layers must agree: the `DynamicSubscribe` grant (the runtime
-    /// `MessageSubscribe` tool) **and** the `MqttSubscribe` transport grant
-    /// **and** at least one `mqtt_subscribe` matcher whose `(client,
-    /// allowed_filter)` covers the request ([`topic_filter::covers`], `$` rule
-    /// included). With
-    /// no matcher the `.any(...)` is `false` — deny-by-default.
-    ///
-    /// Precondition: `requested_filter` is a *validated* MQTT topic filter; the
-    /// enforcement site validates it before calling.
-    pub fn allows_mqtt_dynamic_subscribe(&self, client: &str, requested_filter: &str) -> bool {
-        self.grants.has(AppCapability::DynamicSubscribe)
-            && self.grants.has(AppCapability::MqttSubscribe)
-            && self.mqtt_acl_covers(client, requested_filter)
-    }
-
-    /// May this app dynamically subscribe to `brenn:` `channel`? Requires the
-    /// `DynamicSubscribe` grant, the `MessagingSubscribe` transport grant, and a
-    /// `brenn_subscribe` matcher covering the channel.
-    pub fn allows_brenn_dynamic_subscribe(&self, channel: &str) -> bool {
-        self.grants.has(AppCapability::DynamicSubscribe)
-            && self.grants.has(AppCapability::MessagingSubscribe)
-            && self.brenn_acl_covers(channel)
-    }
-
-    /// May this app dynamically subscribe to webhook `endpoint`? Requires the
-    /// `DynamicSubscribe` grant, the `Webhook` transport grant, and a `webhook`
-    /// matcher for the endpoint (exact match).
-    pub fn allows_webhook_dynamic_subscribe(&self, endpoint: &str) -> bool {
-        self.grants.has(AppCapability::DynamicSubscribe)
-            && self.grants.has(AppCapability::Webhook)
-            && self.webhook_acl_covers(endpoint)
-    }
-
-    /// May this app dynamically subscribe to `ephemeral:` `channel`? Requires the
-    /// `DynamicSubscribe` grant, the `EphemeralSubscribe` transport grant, and a
-    /// covering `ephemeral_subscribe` matcher. `channel` is the
-    /// `ephemeral:`-stripped bare channel name.
-    pub fn allows_ephemeral_dynamic_subscribe(&self, channel: &str) -> bool {
-        self.grants.has(AppCapability::DynamicSubscribe) && self.allows_ephemeral_delivery(channel)
-    }
-
-    /// May this app dynamically subscribe to a confined `local:` `channel`?
-    /// Requires the `DynamicSubscribe` grant, the `LocalSubscribe` transport
-    /// grant, and a covering `local_subscribe` matcher. `LocalSubscribe` is not
-    /// authorable on an LLM app, so this denies for every app today; it is
-    /// written as the `local:` arm of the dynamic-subscribe family so the
-    /// enforcement point lives where the other schemes' do rather than as a
-    /// special case at the call site.
-    pub fn allows_local_dynamic_subscribe(&self, channel: &str) -> bool {
-        self.grants.has(AppCapability::DynamicSubscribe) && self.allows_local_delivery(channel)
+    /// May this app dynamically subscribe to the channel at `address`? The
+    /// `DynamicSubscribe` grant (the runtime `MessageSubscribe` tool) **and**
+    /// access to the channel ([`Self::allows_channel_access`]): one decision for
+    /// every scheme, so an address that cannot be classified, a `pwa_push:`
+    /// address and a malformed `mqtt:` address all deny.
+    pub fn allows_dynamic_subscribe(&self, address: &str) -> bool {
+        self.grants.has(AppCapability::DynamicSubscribe) && self.allows_channel_access(address)
     }
 
     /// May this app still *receive a delivery* on MQTT `(client, filter)`, where
@@ -219,8 +172,7 @@ impl AppPolicy {
     /// gating grant is `EphemeralSubscribe`, not `MessagingSubscribe` — the two
     /// delivery classes carry distinct transport grants. `channel` is
     /// the `ephemeral:`-stripped bare channel name (matcher values carry no
-    /// scheme). The dynamic-subscribe analogue is
-    /// `allows_ephemeral_dynamic_subscribe`.
+    /// scheme).
     pub fn allows_ephemeral_delivery(&self, channel: &str) -> bool {
         self.grants.has(AppCapability::EphemeralSubscribe)
             && Self::acl_covers(&self.acls.ephemeral_subscribe, channel)
@@ -230,8 +182,7 @@ impl AppPolicy {
     /// The `LocalSubscribe` transport grant + a covering `local_subscribe`
     /// matcher. Same deliberate asymmetry as the ephemeral family: the gating
     /// grant is `LocalSubscribe`, not `MessagingSubscribe`. `channel` is the
-    /// `local:`-stripped bare channel name (matcher values carry no scheme). No
-    /// dynamic-subscribe analogue.
+    /// `local:`-stripped bare channel name (matcher values carry no scheme).
     pub fn allows_local_delivery(&self, channel: &str) -> bool {
         self.grants.has(AppCapability::LocalSubscribe)
             && Self::acl_covers(&self.acls.local_subscribe, channel)
@@ -331,17 +282,14 @@ impl AppPolicy {
     pub fn allows_channel_access(&self, channel_address: &str) -> bool {
         match ChannelScheme::split(channel_address) {
             Some((ChannelScheme::Mqtt, _)) => {
-                // The channel's own stored `mqtt:<client>:<topic>` address. Parse it
-                // and re-validate the filter; `topic` is by construction covered by
-                // itself, so `mqtt_acl_covers` re-confirms the operator's *current*
-                // allowed matcher still covers it. A parse/validate failure is host
-                // corruption, but on the delivery/read path we deny rather than panic.
-                let Ok(addr) = crate::mqtt::address::parse_mqtt_address(channel_address) else {
+                // The `mqtt:<client>:<topic-filter>` address, parsed and its filter
+                // validated; `mqtt_acl_covers` then confirms the operator's
+                // *current* matcher covers the filter. On a stored channel a
+                // failure is host corruption, on a requested one bad input; either
+                // way this denies rather than panics.
+                let Ok(addr) = crate::mqtt::address::parse_topic_filter(channel_address) else {
                     return false;
                 };
-                if crate::mqtt::address::validate_topic_filter_str(&addr.topic).is_err() {
-                    return false;
-                }
                 self.allows_mqtt_delivery(&addr.client, &addr.topic)
             }
             Some((ChannelScheme::Brenn, channel)) => self.allows_brenn_delivery(channel),
@@ -412,8 +360,8 @@ mod tests {
 
     #[test]
     fn two_grants_are_independently_queryable() {
-        // Directly exercises the two-grant pattern Phase 1's enforcement depends
-        // on (e.g. `allows_mqtt_dynamic_subscribe` requires both
+        // Directly exercises the two-grant pattern dynamic-subscribe enforcement depends
+        // on (e.g. a dynamic `mqtt:` subscribe requires both
         // `DynamicSubscribe` and `MqttSubscribe`): inserting two distinct
         // capabilities leaves both present and an unrelated third absent.
         let mut g = GrantSet::default();
@@ -476,9 +424,9 @@ mod tests {
     fn default_policy_denies_all_dynamic_subscribes() {
         let p = AppPolicy::default();
         assert!(!p.has_grant(AppCapability::DynamicSubscribe));
-        assert!(!p.allows_mqtt_dynamic_subscribe("home", "sensors/temp"));
-        assert!(!p.allows_brenn_dynamic_subscribe("alerts"));
-        assert!(!p.allows_webhook_dynamic_subscribe("hook"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home:sensors/temp"));
+        assert!(!p.allows_dynamic_subscribe("brenn:alerts"));
+        assert!(!p.allows_dynamic_subscribe("webhook:hook"));
     }
 
     #[test]
@@ -492,10 +440,10 @@ mod tests {
         };
         // Matcher covers the request, but missing the DynamicSubscribe grant.
         let only_transport = policy(&[AppCapability::MqttSubscribe], acls.clone());
-        assert!(!only_transport.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
+        assert!(!only_transport.allows_dynamic_subscribe("mqtt:home:sensors/kitchen/temp"));
         // Matcher covers the request, but missing the MqttSubscribe transport grant.
         let only_dynamic = policy(&[AppCapability::DynamicSubscribe], acls.clone());
-        assert!(!only_dynamic.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
+        assert!(!only_dynamic.allows_dynamic_subscribe("mqtt:home:sensors/kitchen/temp"));
         // Both grants + covering matcher ⇒ allowed.
         let both = policy(
             &[
@@ -504,7 +452,7 @@ mod tests {
             ],
             acls,
         );
-        assert!(both.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
+        assert!(both.allows_dynamic_subscribe("mqtt:home:sensors/kitchen/temp"));
     }
 
     #[test]
@@ -517,7 +465,7 @@ mod tests {
             ],
             AclSet::default(),
         );
-        assert!(!p.allows_mqtt_dynamic_subscribe("home", "sensors/temp"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home:sensors/temp"));
     }
 
     #[test]
@@ -536,13 +484,13 @@ mod tests {
             },
         );
         // Covered request on the right client.
-        assert!(p.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
+        assert!(p.allows_dynamic_subscribe("mqtt:home:sensors/kitchen/temp"));
         // Same request, wrong client ⇒ deny.
-        assert!(!p.allows_mqtt_dynamic_subscribe("office", "sensors/kitchen/temp"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:office:sensors/kitchen/temp"));
         // Right client, broader request not covered by the allowed filter ⇒ deny
         // (the canonical over-grant trap: allow `sensors/+/temp`, request `#`).
-        assert!(!p.allows_mqtt_dynamic_subscribe("home", "#"));
-        assert!(!p.allows_mqtt_dynamic_subscribe("home", "sensors/+/humidity"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home:#"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home:sensors/+/humidity"));
     }
 
     #[test]
@@ -561,10 +509,10 @@ mod tests {
         };
         // Missing MessagingSubscribe transport grant.
         let only_dynamic = policy(&[AppCapability::DynamicSubscribe], acls.clone());
-        assert!(!only_dynamic.allows_brenn_dynamic_subscribe("alerts.high"));
+        assert!(!only_dynamic.allows_dynamic_subscribe("brenn:alerts.high"));
         // Missing DynamicSubscribe grant.
         let only_transport = policy(&[AppCapability::MessagingSubscribe], acls.clone());
-        assert!(!only_transport.allows_brenn_dynamic_subscribe("alerts.high"));
+        assert!(!only_transport.allows_dynamic_subscribe("brenn:alerts.high"));
         // Both grants present: each arm's happy path and its deny path.
         let both = policy(
             &[
@@ -574,12 +522,12 @@ mod tests {
             acls,
         );
         // Prefix arm: covered ⇒ allow; uncovered ⇒ deny.
-        assert!(both.allows_brenn_dynamic_subscribe("alerts.high"));
-        assert!(!both.allows_brenn_dynamic_subscribe("nope"));
+        assert!(both.allows_dynamic_subscribe("brenn:alerts.high"));
+        assert!(!both.allows_dynamic_subscribe("brenn:nope"));
         // Exact arm: exact channel ⇒ allow; a string merely sharing the prefix
         // of the Exact matcher ⇒ deny (proves Exact is not treated as Prefix).
-        assert!(both.allows_brenn_dynamic_subscribe("status.ready"));
-        assert!(!both.allows_brenn_dynamic_subscribe("status.ready.extra"));
+        assert!(both.allows_dynamic_subscribe("brenn:status.ready"));
+        assert!(!both.allows_dynamic_subscribe("brenn:status.ready.extra"));
     }
 
     #[test]
@@ -591,7 +539,7 @@ mod tests {
             ],
             AclSet::default(),
         );
-        assert!(!p.allows_brenn_dynamic_subscribe("alerts"));
+        assert!(!p.allows_dynamic_subscribe("brenn:alerts"));
     }
 
     #[test]
@@ -604,17 +552,17 @@ mod tests {
         };
         // Missing Webhook transport grant.
         let only_dynamic = policy(&[AppCapability::DynamicSubscribe], acls.clone());
-        assert!(!only_dynamic.allows_webhook_dynamic_subscribe("github"));
+        assert!(!only_dynamic.allows_dynamic_subscribe("webhook:github"));
         // Missing DynamicSubscribe grant.
         let only_transport = policy(&[AppCapability::Webhook], acls.clone());
-        assert!(!only_transport.allows_webhook_dynamic_subscribe("github"));
+        assert!(!only_transport.allows_dynamic_subscribe("webhook:github"));
         // Both grants + exact endpoint ⇒ allowed; other endpoint ⇒ deny (exact).
         let both = policy(
             &[AppCapability::DynamicSubscribe, AppCapability::Webhook],
             acls,
         );
-        assert!(both.allows_webhook_dynamic_subscribe("github"));
-        assert!(!both.allows_webhook_dynamic_subscribe("gitlab"));
+        assert!(both.allows_dynamic_subscribe("webhook:github"));
+        assert!(!both.allows_dynamic_subscribe("webhook:gitlab"));
     }
 
     #[test]
@@ -623,7 +571,7 @@ mod tests {
             &[AppCapability::DynamicSubscribe, AppCapability::Webhook],
             AclSet::default(),
         );
-        assert!(!p.allows_webhook_dynamic_subscribe("github"));
+        assert!(!p.allows_dynamic_subscribe("webhook:github"));
     }
 
     #[test]
@@ -641,11 +589,11 @@ mod tests {
             ],
             acls.clone(),
         );
-        assert!(!only_dynamic.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(!only_dynamic.allows_dynamic_subscribe("ephemeral:chatter.room"));
         // Missing DynamicSubscribe grant: the app may hold the subscription but
         // may not create one with the runtime tool.
         let only_transport = policy(&[AppCapability::EphemeralSubscribe], acls.clone());
-        assert!(!only_transport.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(!only_transport.allows_dynamic_subscribe("ephemeral:chatter.room"));
         assert!(only_transport.allows_ephemeral_delivery("chatter.room"));
         // Both grants + covering matcher ⇒ allowed; uncovered channel ⇒ deny.
         let both = policy(
@@ -655,8 +603,8 @@ mod tests {
             ],
             acls,
         );
-        assert!(both.allows_ephemeral_dynamic_subscribe("chatter.room"));
-        assert!(!both.allows_ephemeral_dynamic_subscribe("secrets"));
+        assert!(both.allows_dynamic_subscribe("ephemeral:chatter.room"));
+        assert!(!both.allows_dynamic_subscribe("ephemeral:secrets"));
         // Empty matcher list denies even with both grants.
         let no_matcher = policy(
             &[
@@ -665,7 +613,7 @@ mod tests {
             ],
             AclSet::default(),
         );
-        assert!(!no_matcher.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(!no_matcher.allows_dynamic_subscribe("ephemeral:chatter.room"));
     }
 
     #[test]
@@ -684,7 +632,7 @@ mod tests {
             ],
             acls.clone(),
         );
-        assert!(!without.allows_local_dynamic_subscribe("ticker"));
+        assert!(!without.allows_dynamic_subscribe("local:ticker"));
         let with = policy(
             &[
                 AppCapability::DynamicSubscribe,
@@ -692,7 +640,37 @@ mod tests {
             ],
             acls,
         );
-        assert!(with.allows_local_dynamic_subscribe("ticker"));
+        assert!(with.allows_dynamic_subscribe("local:ticker"));
+    }
+
+    /// An address the decision cannot classify, a `pwa_push:` address and an
+    /// `mqtt:` address whose filter is malformed all deny, even for an app
+    /// holding every grant and a matcher that would cover anything.
+    #[test]
+    fn dynamic_subscribe_denies_what_it_cannot_authorize() {
+        let p = policy(
+            &[
+                AppCapability::DynamicSubscribe,
+                AppCapability::MqttSubscribe,
+                AppCapability::MessagingSubscribe,
+                AppCapability::PwaPush,
+            ],
+            AclSet {
+                mqtt_subscribe: vec![MqttMatcher {
+                    client: "home".to_string(),
+                    topic_filter: "#".to_string(),
+                }],
+                brenn_subscribe: vec![ChannelMatcher::Prefix(String::new())],
+                ..AclSet::default()
+            },
+        );
+        assert!(p.allows_dynamic_subscribe("mqtt:home:a/b"));
+        assert!(p.allows_dynamic_subscribe("brenn:anything"));
+        assert!(!p.allows_dynamic_subscribe("bogus-proto:whatever"));
+        assert!(!p.allows_dynamic_subscribe("anything"));
+        assert!(!p.allows_dynamic_subscribe("pwa_push:alice"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home:a/#/b"));
+        assert!(!p.allows_dynamic_subscribe("mqtt:home/a"));
     }
 
     // --- Delivery-time decisions: subscription-holding authorization —
@@ -984,11 +962,11 @@ mod tests {
         );
         assert!(!p.allows_channel_access("brenn:app-tool-results/pfin"));
         assert!(!p.allows_channel_access("brenn:app-tool-results/graf"));
-        assert!(!p.allows_brenn_dynamic_subscribe("app-tool-results/pfin"));
+        assert!(!p.allows_dynamic_subscribe("brenn:app-tool-results/pfin"));
         assert!(!p.allows_brenn_delivery("app-tool-results/pfin"));
         // A component's result inbox stays reachable by its own prefix.
         assert!(p.allows_channel_access("brenn:tool-results/mailer"));
-        assert!(p.allows_brenn_dynamic_subscribe("tool-results/mailer"));
+        assert!(p.allows_dynamic_subscribe("brenn:tool-results/mailer"));
     }
 
     #[test]
@@ -1152,13 +1130,13 @@ mod tests {
         let hash = subscriber("#");
         for denied in ["$SYS/#", "$SYS/broker", "$share/g/a"] {
             assert!(
-                !hash.allows_mqtt_dynamic_subscribe("home", denied),
+                !hash.allows_dynamic_subscribe(&format!("mqtt:home:{denied}")),
                 "`#` must not cover {denied:?}",
             );
         }
         for admitted in ["#", "a/#", "a/b"] {
             assert!(
-                hash.allows_mqtt_dynamic_subscribe("home", admitted),
+                hash.allows_dynamic_subscribe(&format!("mqtt:home:{admitted}")),
                 "`#` must cover {admitted:?}",
             );
         }
@@ -1167,13 +1145,13 @@ mod tests {
         assert!(hash.allows_channel_access("mqtt:home:a/#"));
 
         let plus = subscriber("+/x");
-        assert!(!plus.allows_mqtt_dynamic_subscribe("home", "$SYS/x"));
-        assert!(plus.allows_mqtt_dynamic_subscribe("home", "a/x"));
+        assert!(!plus.allows_dynamic_subscribe("mqtt:home:$SYS/x"));
+        assert!(plus.allows_dynamic_subscribe("mqtt:home:a/x"));
 
         let sys = subscriber("$SYS/#");
-        assert!(sys.allows_mqtt_dynamic_subscribe("home", "$SYS/#"));
-        assert!(sys.allows_mqtt_dynamic_subscribe("home", "$SYS/broker"));
-        assert!(!sys.allows_mqtt_dynamic_subscribe("home", "a/b"));
+        assert!(sys.allows_dynamic_subscribe("mqtt:home:$SYS/#"));
+        assert!(sys.allows_dynamic_subscribe("mqtt:home:$SYS/broker"));
+        assert!(!sys.allows_dynamic_subscribe("mqtt:home:a/b"));
     }
 
     #[test]

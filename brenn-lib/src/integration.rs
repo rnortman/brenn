@@ -561,11 +561,17 @@ fn messaging_virtual_tools(enabled: bool, mqtt: bool, has_shell: bool) -> Vec<Vi
                 "Per-transport behavior:\n",
                 "- `brenn:` / `webhook:` rows are always `existing` — real channels in the ",
                 "directory that your ACL covers (exact answer).\n",
-                "- `mqtt:` rows are always `pattern`, derived from your `mqtt_subscribe` ACL ",
-                "matchers — NOT from the broker (MQTT brokers cannot enumerate topics). A ",
-                "matcher may be a wildcard like `sensors/#`; treat it as a SUBSCRIBE TARGET, ",
-                "not a literal topic name. To discover what concretely exists under a pattern, ",
-                "MessageSubscribe to a concrete topic under it and observe traffic.\n\n",
+                "- An `mqtt:` row is `existing` when that topic filter is already a channel ",
+                "here and your ACL covers it; the channel keeps whatever history it has for ",
+                "MessageChannelGet to read. An `existing` `mqtt:` row does not mean anything ",
+                "is subscribed or receiving: whether the broker subscription is live is what ",
+                "the row's `health` / `last_error` fields report.\n",
+                "- An `mqtt:` row is `pattern` for each of your `mqtt_subscribe` ACL matchers ",
+                "not already listed as `existing` — derived from your ACL, NOT from the broker ",
+                "(MQTT brokers cannot enumerate topics). A matcher may be a wildcard like ",
+                "`sensors/#`; treat it as a SUBSCRIBE TARGET, not a literal topic name. To ",
+                "discover what concretely exists under a pattern, MessageSubscribe to a ",
+                "concrete topic under it and observe traffic.\n\n",
             )
             .to_owned()
                 + if enabled {
@@ -2580,8 +2586,9 @@ mod tests {
 
     /// `MessageChannelList`'s rewritten description must document its repurposed,
     /// app-scoped meaning: it names the `access` field and the
-    /// `existing`-vs-`pattern` distinction, and explains that MQTT rows are
-    /// ACL-derived wildcard *matchers*, not concrete broker channels. This guards
+    /// `existing`-vs-`pattern` distinction, and explains that an MQTT `pattern` row
+    /// is an ACL-derived wildcard *matcher*, an `existing` one a channel already
+    /// here that does not claim a live broker subscription. This guards
     /// against the prose drifting back to describing a system-wide unfiltered list
     /// — the original bug class is an LLM picking the wrong tool from stale prose.
     #[test]
@@ -2605,6 +2612,10 @@ mod tests {
         assert!(
             desc.contains("mqtt_subscribe") && desc.contains("wildcard"),
             "description must document mqtt: rows as ACL-derived wildcard matchers: {desc}"
+        );
+        assert!(
+            desc.contains("already a channel here") && desc.contains("`health`"),
+            "description must document existing mqtt: rows and where liveness is read: {desc}"
         );
         assert!(
             desc.contains("could") && !desc.contains("all messaging channels"),

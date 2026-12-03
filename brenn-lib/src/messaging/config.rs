@@ -2773,22 +2773,13 @@ pub fn build_system_channel_tuning(
                 // thing that can be checked at all: an address the mint path
                 // could never produce would match nothing, ever, which is the
                 // silent no-op the existence check exists to prevent.
-                if ChannelScheme::of(&canonical) == Some(ChannelScheme::Mqtt) {
-                    let parsed = crate::mqtt::address::parse_mqtt_address(&canonical)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "config: [[channel]] address {address:?} is not a well-formed \
-                                 mqtt:<client>:<topic> address, so no minted channel can ever \
-                                 carry it: {e}"
-                            )
-                        });
-                    crate::mqtt::address::validate_topic_filter_str(&parsed.topic).unwrap_or_else(
-                        |detail| {
-                            panic!(
-                                "config: [[channel]] address {address:?} is not a valid MQTT \
-                                 topic filter, so no minted channel can ever carry it: {detail}"
-                            )
-                        },
+                if ChannelScheme::of(&canonical) == Some(ChannelScheme::Mqtt)
+                    && let Err(e) = crate::mqtt::config::MqttIngressAddress::parse(&canonical)
+                {
+                    panic!(
+                        "config: [[channel]] address {address:?} is not a valid \
+                         mqtt:<client>:<topic-filter> address, so no minted channel can ever \
+                         carry it: {e}"
                     );
                 }
                 (format!("{address:?}"), canonical)
@@ -3077,6 +3068,27 @@ pub fn resolve_system_channel(
     }
 }
 
+/// The directory entry of the `mqtt:` ingress channel at `channel_address`: the
+/// one constructor every site that mints such a channel uses, so a channel
+/// minted at boot and one minted by a runtime subscribe are the same entry.
+/// It starts with no subscribers and no mount.
+pub fn mqtt_ingress_channel_entry(
+    channel_address: &str,
+    channel_uuid: Uuid,
+    tuning: &SystemChannelTuning,
+    defaults: &MessagingGlobalConfig,
+) -> ChannelEntry {
+    ChannelEntry {
+        uuid: channel_uuid,
+        address: channel_address.to_string(),
+        description: None,
+        resolved_channel: resolve_system_channel(channel_address, tuning, defaults),
+        subscribers: vec![],
+        transport_type: ChannelScheme::Mqtt,
+        mount: None,
+    }
+}
+
 /// Raw (pre-inheritance) subscription params handed to `resolve_subscription_params`.
 /// `None` means "inherit from the rung". `channel_uuid`/`channel_address` identify
 /// the target channel for the resulting `ResolvedSubscription`.
@@ -3116,7 +3128,7 @@ pub enum SubscribeError {
     /// by inheriting a `fatal` channel/global default — is rejected. A `fatal`
     /// channel default is legal as long as no backend subscription inherits it.
     ///
-    /// This variant covers app/mqtt/webhook subscriptions. WASM consumer
+    /// This variant covers app and webhook subscriptions. WASM consumer
     /// subscriptions reject `fatal` separately at boot; the two sites enforce
     /// the same rule and must stay in step.
     FatalNoise { channel_address: String },
@@ -3167,8 +3179,7 @@ impl std::error::Error for SubscribeError {}
 
 /// Resolve one subscription's params via sub → rung inheritance and enforce the
 /// push-enabled invariants. Single source of truth shared by the boot path
-/// (`resolve_app_messaging`, `resolve_app_mqtt_subscriptions`) and the runtime
-/// dynamic-subscribe tool (later increment).
+/// (`resolve_app_messaging`) and the runtime dynamic-subscribe tool.
 ///
 /// `singleton`/`allowed_users` come from the owning app's config; they gate the
 /// push-enabled invariants. The `noise`/`wake_min` pull-only checks read the *raw*
@@ -3246,6 +3257,7 @@ pub fn resolve_subscription_params(
 ///
 /// Validation:
 /// - subscribed channels exist (by canonical address)
+/// - a subscription to an ingress-family channel states both depths
 /// - push-enabled subscriptions require `singleton == true` and
 ///   exactly one `allowed_users` entry
 /// - `noise` on a pull-only (`push_depth=0`) subscription is a hard config error
@@ -3274,13 +3286,26 @@ pub fn resolve_app_messaging(
     for sub in &raw.subscribe {
         let entry = directory.resolve(&sub.channel).unwrap_or_else(|| {
             panic!(
-                "app {:?}: messaging.subscribe.channel {:?} is not a known [[channel]] address",
+                "app {:?}: messaging.subscribe.channel {:?} names no declared channel",
                 raw_app.slug, sub.channel,
             )
         });
         assert!(
             seen_addresses.insert(entry.address.clone()),
             "app {:?}: duplicate messaging.subscribe entry for {:?}",
+            raw_app.slug,
+            entry.address,
+        );
+        // An ingress channel's rung is its family default (or a `[[channel]]`
+        // tuning block) sizing the channel's own window, not this subscriber's;
+        // how much of that window one activation hands over is a decision the
+        // subscription states for itself.
+        assert!(
+            SystemChannelFamily::of(&entry.address) != Some(SystemChannelFamily::Ingress)
+                || (sub.push_depth.is_some() && sub.retain_depth.is_some()),
+            "app {:?}: messaging.subscribe for channel {:?} requires both push_depth and \
+             retain_depth — an ingress channel's rung is a system family default, not a \
+             depth the operator stated for this subscriber",
             raw_app.slug,
             entry.address,
         );
@@ -4689,14 +4714,21 @@ channel demo at "ephemeral:protobar-demo" {
     /// would tune nothing, forever, which is the silent no-op the existence
     /// check exists to prevent.
     #[test]
-    #[should_panic(expected = "not a well-formed mqtt:<client>:<topic> address")]
+    #[should_panic(
+        expected = "is not a valid mqtt:<client>:<topic-filter> address, so no minted channel \
+                    can ever carry it: invalid mqtt address 'mqtt:home/sensors/temp': missing \
+                    separator"
+    )]
     fn an_exact_mqtt_key_that_names_no_possible_channel_panics() {
         tuning_of(&[tuning_block("mqtt:home/sensors/temp", 1, 8, 8)]);
     }
 
     /// Same for a key whose topic is not a legal filter.
     #[test]
-    #[should_panic(expected = "not a valid MQTT topic filter")]
+    #[should_panic(
+        expected = "is not a valid mqtt:<client>:<topic-filter> address, so no minted channel \
+                    can ever carry it: topic filter \"sensors/#/temp\" is invalid"
+    )]
     fn an_exact_mqtt_key_with_a_bad_wildcard_panics() {
         tuning_of(&[tuning_block("mqtt:home:sensors/#/temp", 1, 8, 8)]);
     }

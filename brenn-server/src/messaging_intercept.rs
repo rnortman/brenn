@@ -1056,10 +1056,10 @@ async fn execute_subscribe(
 
     let app_slug = bridge.app_slug.clone();
     let outcome =
-        crate::mqtt_subscribe::subscribe_dynamic_activated(bridge, &app_slug, &address, params)
+        crate::dynamic_subscribe::subscribe_dynamic_activated(bridge, &app_slug, &address, params)
             .await;
 
-    use crate::mqtt_subscribe::SubscribeActivation;
+    use crate::dynamic_subscribe::SubscribeActivation;
     match outcome {
         Ok(activation) => {
             // A send failure still leaves a durable subscription + route; the
@@ -1110,7 +1110,7 @@ async fn execute_subscribe(
             // requesting a read window beyond the operator's baseline). Other
             // subscribe errors (bad address, dormant row, resolver invariants) are
             // plain tool errors and do not warn.
-            use crate::mqtt_subscribe::SubscribeActivateError;
+            use crate::dynamic_subscribe::SubscribeActivateError;
             use brenn_messaging::subscribe::RuntimeSubscribeError;
             let denial_reason = match &e {
                 SubscribeActivateError::PolicyDenied { .. } => Some("access policy"),
@@ -1151,7 +1151,7 @@ async fn execute_unsubscribe(
 
     let app_slug = bridge.app_slug.clone();
     let outcome =
-        crate::mqtt_subscribe::unsubscribe_dynamic_activated(bridge, &app_slug, &address).await;
+        crate::dynamic_subscribe::unsubscribe_dynamic_activated(bridge, &app_slug, &address).await;
 
     match outcome {
         Ok(activation) => {
@@ -1774,9 +1774,8 @@ mod tests {
             mount: None,
         };
         let dir = brenn_lib::messaging::MessagingDirectory::with_entries(vec![entry]);
-        // mqtt: rows are ACL-sourced, so register "testapp" with
-        // an mqtt_subscribe matcher covering (home, sensors/+/temp); that Pattern
-        // row is what appears in the listing (the directory mqtt: entry is ignored).
+        // Register "testapp" with an mqtt_subscribe matcher equal to the directory
+        // channel's address: the channel is listed once, as an existing row.
         let mut messenger_apps = indexmap::IndexMap::new();
         let mut testapp_cfg =
             crate::test_support::app_config::default_test_app_config("testapp", "testapp");
@@ -1813,12 +1812,17 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let channels = v["channels"].as_array().expect("channels array");
-        let mqtt = channels
+        let mqtt_rows: Vec<&serde_json::Value> = channels
             .iter()
-            .find(|e| e["protocol"].as_str() == Some("mqtt"))
-            .unwrap_or_else(|| panic!("expected an mqtt: entry, got: {channels:?}"));
-        // mqtt: rows are ACL-derived Pattern rows now.
-        assert_eq!(mqtt["access"], json!("pattern"));
+            .filter(|e| e["protocol"].as_str() == Some("mqtt"))
+            .collect();
+        assert_eq!(
+            mqtt_rows.len(),
+            1,
+            "the matcher's pattern row is not listed beside the existing channel: {channels:?}"
+        );
+        let mqtt = mqtt_rows[0];
+        assert_eq!(mqtt["access"], json!("existing"));
         assert_eq!(mqtt["details"]["client"], json!("home"));
         assert_eq!(mqtt["details"]["topic"], json!("sensors/+/temp"));
         assert_eq!(mqtt["details"]["health"], json!("disconnected"));

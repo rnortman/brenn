@@ -182,25 +182,6 @@ pub fn surface_io_port_raw(
     }
 }
 
-#[cfg(test)]
-/// A resolved MQTT ingress subscription for `mqtt:<client>:<topic>` with
-/// push-enabled (Unbounded) depths.
-pub(super) fn resolved_ingress_sub(
-    address: &str,
-) -> brenn_lib::mqtt::config::ResolvedMqttIngressSubscription {
-    let parsed = brenn_lib::mqtt::parse_mqtt_address(address).expect("valid mqtt address");
-    brenn_lib::mqtt::config::ResolvedMqttIngressSubscription {
-        channel_address: address.to_string(),
-        channel_uuid: brenn_lib::messaging::mqtt_channel_uuid_from_address(address),
-        client_slug: parsed.client,
-        topic: parsed.topic,
-        push_depth: Depth::Unbounded,
-        retain_depth: Depth::Unbounded,
-        noise: NoiseLevel::Silent,
-        wake_min: brenn_lib::messaging::WakeMin::Normal,
-    }
-}
-
 /// A minimal `[[wasm_consumer]]` with empty grants, no store, and no
 /// subscriptions/outputs — trips none of `resolve_wasm_consumers`'
 /// validation panics. The single base `WasmConsumerConfigRaw` literal in
@@ -352,8 +333,8 @@ pub fn home_mqtt_clients() -> indexmap::IndexMap<String, brenn_lib::mqtt::config
     brenn_lib::mqtt::config::resolve_client_identities(&[minimal_mqtt_client("home")])
 }
 
-/// An `[[app]]` block whose only messaging content is one
-/// `[[app.mqtt_subscription]]` on `channel` — the shape that mints an
+/// An `[[app]]` block whose only messaging content is one `subscribe` on the
+/// `mqtt:` address `channel` — the shape that mints an
 /// `mqtt:<client>:<topic>` ingress channel from the app side.
 pub fn app_raw_with_mqtt_subscription(
     slug: &str,
@@ -361,13 +342,16 @@ pub fn app_raw_with_mqtt_subscription(
 ) -> brenn_lib::config::AppConfigRaw {
     brenn_lib::config::AppConfigRaw {
         slug: slug.to_string(),
-        mqtt_subscriptions: vec![brenn_lib::mqtt::config::AppMqttIngressSubscriptionRaw {
-            channel: channel.to_string(),
-            push_depth: Some(Depth::Bounded(4)),
-            retain_depth: Some(Depth::Bounded(4)),
-            noise: None,
-            wake_min: None,
-        }],
+        messaging: Some(brenn_lib::messaging::config::MessagingConfigRaw {
+            subscribe: vec![brenn_lib::messaging::config::MessagingSubscriptionRaw {
+                channel: channel.to_string(),
+                push_depth: Some(Depth::Bounded(4)),
+                retain_depth: Some(Depth::Bounded(4)),
+                noise: None,
+                wake_min: None,
+            }],
+            send_budget: None,
+        }),
         ..Default::default()
     }
 }

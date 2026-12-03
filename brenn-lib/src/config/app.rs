@@ -167,10 +167,6 @@ pub struct AppConfigRaw {
     /// declaration by slug.
     /// See `crate::webhook::config::AppWebhookSubscriptionRaw`.
     pub webhook_subscriptions: Vec<crate::webhook::config::AppWebhookSubscriptionRaw>,
-    /// MQTT ingress subscriptions for this app. Each entry names a channel by
-    /// its full address `mqtt:<client>:<topic>` (client mandatory).
-    /// See `crate::mqtt::config::AppMqttIngressSubscriptionRaw`.
-    pub mqtt_subscriptions: Vec<crate::mqtt::config::AppMqttIngressSubscriptionRaw>,
     /// Layer-1 capability grants for this app (deny-by-default). Absent ⇒ no
     /// grants. Resolved into the app's `AppPolicy` by
     /// `resolve_access_policies` in `config/resolve.rs`.
@@ -336,9 +332,6 @@ pub struct AppConfig {
     /// Resolved webhook subscriptions for this app. Empty vec when the app
     /// subscribes to no webhook endpoint.
     pub webhook_subscriptions: Vec<crate::webhook::config::ResolvedWebhookSubscription>,
-    /// Resolved MQTT ingress subscriptions for this app. Empty vec when the app
-    /// subscribes to no MQTT topic.
-    pub mqtt_subscriptions: Vec<crate::mqtt::config::ResolvedMqttIngressSubscription>,
     /// Resolved access-control policy (grants + ACLs) for this app. Built from
     /// the operator's explicit `grant`/`acl` statements. `Default` (empty,
     /// deny-everything) until populated by the access-policy resolution phase.
@@ -378,8 +371,6 @@ pub struct AppAuthority<'a> {
     /// The global default budget stamped on every agent, which
     /// `messaging_send_budget()` falls back to.
     pub messaging_default_send_budget: u32,
-    /// Static MQTT ingress subscriptions.
-    pub mqtt_subscriptions: &'a [crate::mqtt::config::ResolvedMqttIngressSubscription],
 }
 
 /// The fields of an [`AppConfig`] that a Claude Code process is spawned with,
@@ -479,7 +470,6 @@ impl AppConfig {
             chat_harness: &self.chat_harness_policy,
             messaging: self.messaging.as_ref(),
             messaging_default_send_budget: self.messaging_default_send_budget,
-            mqtt_subscriptions: &self.mqtt_subscriptions,
         }
     }
 
@@ -539,7 +529,6 @@ impl AppConfig {
             // Authority: compared through `AppAuthority`.
             messaging: _,
             messaging_default_send_budget: _,
-            mqtt_subscriptions: _,
             policy: _,
             chat_harness_policy: _,
         } = self;
@@ -798,7 +787,6 @@ impl Default for AppConfigRaw {
             messaging: None,
             pwa_push: None,
             webhook_subscriptions: vec![],
-            mqtt_subscriptions: vec![],
             grants: vec![],
             acl: crate::access::raw::AppAclRaw::default(),
             tool_grants: vec![],

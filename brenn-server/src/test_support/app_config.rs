@@ -57,7 +57,7 @@ pub fn mqtt_acl_policy(client: &str, filter: &str) -> brenn_lib::access::AppPoli
         }],
         // The `brenn:` channels the fixture-family tests dynamically subscribe to
         // (matched on the bare channel name after the `brenn:` prefix is stripped,
-        // mqtt_subscribe.rs `subscribe_dynamic_activated`). Each is a resolvable
+        // dynamic_subscribe.rs `subscribe_dynamic_activated`). Each is a resolvable
         // exact matcher, so the policy is production-shaped.
         brenn_subscribe: vec![
             ChannelMatcher::Exact("test-channel".to_string()),

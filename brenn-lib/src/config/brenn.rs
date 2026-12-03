@@ -245,7 +245,6 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
             messaging: _,
             pwa_push: _,
             webhook_subscriptions: _,
-            mqtt_subscriptions: _,
             grants,
             acl,
             tool_grants: _,

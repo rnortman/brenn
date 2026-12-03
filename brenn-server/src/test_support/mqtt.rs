@@ -69,7 +69,7 @@ pub async fn subscribe_dynamic(
     address: &str,
     params: brenn_messaging::subscribe::DynamicSubscribeParams,
 ) -> &'static str {
-    crate::mqtt_subscribe::activate_dynamic_subscribe(
+    crate::dynamic_subscribe::activate_dynamic_subscribe(
         messenger, mqtt_svc, router, app_slug, address, params,
     )
     .await

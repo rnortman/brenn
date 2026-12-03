@@ -5,16 +5,14 @@
 //!
 //! Validation free functions paralleling `messaging::config::resolve_app_messaging`.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
 use uuid::Uuid;
 
 use crate::config::{AppConfigRaw, load_secret_file};
-use crate::messaging::config::{Depth, NoiseLevel};
-use crate::messaging::{Urgency, WakeMin, mqtt_channel_uuid_from_address};
-use crate::mqtt::address::{parse_mqtt_address, validate_topic_filter_str};
+use crate::messaging::{Urgency, mqtt_channel_uuid_from_address};
+use crate::mqtt::address::{parse_mqtt_address, parse_topic_filter};
 
 // ---------------------------------------------------------------------------
 // Raw config types (as lowered from a document)
@@ -66,7 +64,7 @@ pub struct MqttClientConfigRaw {
     pub reconnect_backoff_max_secs: u32,
     /// Broker SUBSCRIBE QoS for this client's ingress subscriptions, 0 or 1
     /// (per-connection default). Transport/sender-side feed property; applied to
-    /// every `[[app.mqtt_subscription]]` naming this client. Publishes carry
+    /// every subscription to an `mqtt:` channel on this client. Publishes carry
     /// their own QoS. Default: 1.
     pub qos: u8,
     /// Sender-side injection urgency stamped on every inbound message ingested
@@ -155,36 +153,6 @@ pub struct LastWillRaw {
 
 pub(crate) fn default_subscription_qos() -> u8 {
     1
-}
-
-/// Per-app `[[app.mqtt_subscription]]` block (ingress).
-///
-/// An app subscribes to an MQTT ingress channel by naming its full address
-/// `mqtt:<client>:<topic>` (the client segment is mandatory). Many apps may
-/// subscribe to the same `(client, topic)` (multi-subscriber fanout via the
-/// bus). The subscriber-side params are the shared generic messaging set —
-/// identical to `[[app.messaging.subscribe]]` (`MessagingSubscriptionRaw`) —
-/// resolved via the same sub → channel ladder, except that both depths are
-/// required here: a synthesized `mqtt:` channel's rung sizes the channel's own
-/// window, not this subscriber's.
-///
-/// Transport/sender-side feed properties (`qos`/`urgency`) live on
-/// `[[mqtt_client]]`, not here.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AppMqttIngressSubscriptionRaw {
-    /// Full channel address `mqtt:<client>:<topic>`; client segment mandatory.
-    pub channel: String,
-    /// Per-subscription push depth. Required: the `mqtt:` channel's rung sizes
-    /// the channel's window, not this subscriber's activation.
-    pub push_depth: Option<Depth>,
-    /// Per-subscription retain depth. Required, same reason as
-    /// [`Self::push_depth`].
-    pub retain_depth: Option<Depth>,
-    /// Per-subscription noise level for push overflow. `None` ⇒ inherit.
-    pub noise: Option<NoiseLevel>,
-    /// Per-subscription wake-min policy (subscriber side). `None` ⇒ inherit the
-    /// channel rung.
-    pub wake_min: Option<WakeMin>,
 }
 
 // ---------------------------------------------------------------------------
@@ -280,45 +248,82 @@ impl std::fmt::Debug for MqttClientConfig {
     }
 }
 
-/// Resolved per-app MQTT ingress subscription.
-///
-/// The channel identity is the full resolved address `mqtt:<client>:<topic>`;
-/// the subscriber-side generic params are resolved sub → channel. The
-/// parsed `client_slug`/`topic` are retained for the router table and ingress
-/// union-set derivation.
+/// An `mqtt:<client>:<topic-filter>` address as a channel identity. Two
+/// constructors: `parse` for an address a caller states now (validated topic
+/// filter, canonical address, derived uuid), and `from_stored` for a channel row
+/// read back from the store (address and uuid as stored, the address checked
+/// only as far as `parse_mqtt_address` goes), because a stored row is durable
+/// state that may predate this binary's checks and is carried under the
+/// identity the directory already holds it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedMqttIngressSubscription {
-    /// Canonical channel address `mqtt:<client>:<topic>` (the channel identity).
-    pub channel_address: String,
-    /// Channel UUID = `mqtt_channel_uuid_from_address(channel_address)`.
-    pub channel_uuid: Uuid,
-    /// Declared client (the address's `<client>` segment; the ACL boundary).
+pub struct MqttIngressAddress {
+    /// The address's `<client>` segment (not checked against declared clients).
     pub client_slug: String,
-    /// MQTT topic filter (the subscribed pattern, not an actual published topic).
+    /// The address's topic filter: valid by MQTT's wildcard rules for a `parse`d
+    /// value; for a `from_stored` value, the stored topic unchecked by them.
     pub topic: String,
-    /// Resolved push depth (stated on the subscription).
-    pub push_depth: Depth,
-    /// Resolved retain depth (stated on the subscription).
-    pub retain_depth: Depth,
-    /// Resolved noise level (sub → channel).
-    pub noise: NoiseLevel,
-    /// Resolved wake-min policy (sub → channel).
-    pub wake_min: WakeMin,
+    /// Channel address: canonical (`MqttAddress::format`) for a `parse`d value;
+    /// the stored address for a `from_stored` value.
+    pub channel_address: String,
+    /// Channel uuid: `mqtt_channel_uuid_from_address(channel_address)` for a
+    /// `parse`d value; the stored uuid for a `from_stored` value.
+    pub channel_uuid: Uuid,
 }
 
-/// Resolved distinct MQTT ingress channel, deduplicated by `channel_uuid` across
-/// all apps' subscriptions. Drives `mqtt:` channel-entry derivation, the ingress
-/// union-subscription set, and the router routing table at bootstrap.
+impl MqttIngressAddress {
+    /// Parse `address` and validate its topic filter (`parse_topic_filter`,
+    /// whose detail is the `Err`), then derive the channel's address and uuid.
+    /// A caller that only needs the validated `(client, topic)` calls
+    /// `parse_topic_filter` itself.
+    pub fn parse(address: &str) -> Result<Self, String> {
+        let parsed = parse_topic_filter(address)?;
+        let channel_address = parsed.format();
+        let channel_uuid = mqtt_channel_uuid_from_address(&channel_address);
+        Ok(Self {
+            client_slug: parsed.client,
+            topic: parsed.topic,
+            channel_address,
+            channel_uuid,
+        })
+    }
+
+    /// The channel a stored `mqtt:` channel row names, as stored: no wildcard
+    /// validation and no derived uuid. Panics if `address` does not parse,
+    /// which for a stored row is corruption; the panic reports the caller's
+    /// location, which tells a boot from a reload.
+    #[track_caller]
+    pub fn from_stored(address: &str, channel_uuid: Uuid) -> Self {
+        let parsed = match parse_mqtt_address(address) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!(
+                "stored mqtt channel address {address:?} does not parse ({error}) — \
+                 channel-address corruption (host bug)"
+            ),
+        };
+        Self {
+            client_slug: parsed.client,
+            topic: parsed.topic,
+            channel_address: address.to_string(),
+            channel_uuid,
+        }
+    }
+
+    /// This channel with the sender-side urgency its client stamps on ingress.
+    pub fn with_urgency(self, urgency: Urgency) -> ResolvedMqttIngressChannel {
+        ResolvedMqttIngressChannel {
+            address: self,
+            urgency,
+        }
+    }
+}
+
+/// Resolved distinct MQTT ingress channel, deduplicated by channel uuid across
+/// every subscription source. Drives `mqtt:` channel-entry derivation, the
+/// ingress union-subscription set, and the router routing table at bootstrap.
 #[derive(Debug, Clone)]
 pub struct ResolvedMqttIngressChannel {
-    /// Canonical channel address `mqtt:<client>:<topic>` (the channel identity).
-    pub channel_address: String,
-    /// Channel UUID = `mqtt_channel_uuid_from_address(channel_address)`.
-    pub channel_uuid: Uuid,
-    /// Declared client (the ACL/provenance boundary; resolves to `[[mqtt_client]]`).
-    pub client_slug: String,
-    /// MQTT topic filter (the subscribed pattern).
-    pub topic: String,
+    /// The channel's identity; its client is a declared `[[mqtt_client]]`.
+    pub address: MqttIngressAddress,
     /// Sender-side injection urgency (from the client's `[[mqtt_client]].urgency`).
     pub urgency: Urgency,
 }
@@ -674,124 +679,23 @@ pub fn client_identities(
         .collect()
 }
 
-/// Resolve per-app `[[app.mqtt_subscription]]` (ingress) entries into validated,
-/// fully-resolved ingress subscriptions.
-///
-/// `app` is the raw app config; `clients` is the global resolved client map;
-/// `tuning` + `global_messaging` resolve the target channel's rung. For each raw
-/// subscription this:
-///
-/// - parses the `channel` address `mqtt:<client>:<topic>` (client mandatory),
-/// - validates the parsed client against the client map,
-/// - validates the topic filter,
-/// - requires `push_depth` and `retain_depth` on the block itself: the channel's
-///   rung is its family default (or a `[[channel]]` tuning block) sizing the
-///   channel's own window, not this subscriber's — how much of that window one
-///   activation hands over is the block's own decision.
-/// - resolves `noise`/`wake_min` via sub → channel rung, exactly as `brenn:` does.
-/// - enforces the shared push-enabled constraint: a push-enabled subscription
-///   (`push_depth > 0`) requires `singleton = true` with exactly one
-///   `allowed_users` entry, exactly as `brenn:` does. A pull-only
-///   (`push_depth = 0`) subscription may be multi-user / non-singleton.
-///
-/// `qos`/`urgency` are NOT per-subscription — they are connection-level on
-/// `[[mqtt_client]]`. The urgency is copied onto the channel; the filter is
-/// subscribed at the `qos` of the session the client runs.
-///
-/// # Panics
-///
-/// Panics on:
-/// - A `channel` not prefixed `mqtt:`, or missing the client segment (no `:`
-///   after the prefix — the client is mandatory).
-/// - A parsed client not present in `clients`.
-/// - An invalid topic filter.
-/// - `noise`/`wake_min` set on a pull-only (`push_depth = 0`) subscription.
-/// - A push-enabled subscription on a non-singleton or multi-user app.
-pub fn resolve_app_mqtt_subscriptions(
-    app: &AppConfigRaw,
-    clients: &IndexMap<String, MqttClientIdentity>,
-    tuning: &crate::messaging::config::SystemChannelTuning,
-    global_messaging: &crate::messaging::config::MessagingGlobalConfig,
-) -> Vec<ResolvedMqttIngressSubscription> {
-    let mut result = Vec::new();
-    // Reject two `[[app.mqtt_subscription]]` blocks in one app that resolve to
-    // the same channel (`mqtt:<client>:<topic>` → same `channel_uuid`). Without
-    // this guard the duplicate survives into `app.mqtt_subscriptions`, the
-    // subscriber appears twice in the channel's subscriber set, and each inbound
-    // MQTT message is enqueued twice to the same conversation. Every other
-    // subscription resolver fails fast on an in-app duplicate (`resolve_app_messaging`
-    // `seen_addresses`, `resolve_wasm_consumers` `seen_addresses`); mirror that.
-    let mut seen_channels: HashSet<String> = HashSet::new();
-
-    for raw_sub in &app.mqtt_subscriptions {
-        // Address→channel resolution (parse, mandatory-client check, declared-client
-        // cross-check, topic-filter validation, canonical address + UUID) via the
-        // shared ingress-channel resolver, so this path and every other MQTT-ingress
-        // source validate identically and share one set of panic messages.
-        let owner_desc = format!("app {:?}: [[app.mqtt_subscription]]", app.slug);
-        let channel = resolve_mqtt_ingress_channel(&raw_sub.channel, clients, &owner_desc);
-
-        assert!(
-            seen_channels.insert(channel.channel_address.clone()),
-            "app {:?}: duplicate [[app.mqtt_subscription]] for channel {:?} \
-             (resolves to {:?}) — one subscription per channel per app",
-            app.slug,
-            raw_sub.channel,
-            channel.channel_address,
-        );
-
-        // Generic subscriber params + push-enabled invariants via the shared
-        // resolver, against the rung the synthesized `mqtt:` channel carries.
-        // Depths are not inheritable here: the channel's rung is a family
-        // default (or the operator's tuning block) sized for the channel's
-        // window, not for this subscriber, and how much of that window one
-        // activation hands over is the sizing decision this block has to state
-        // for itself. At boot a violation is an operator-config error, so
-        // `.expect()` is the right path.
-        assert!(
-            raw_sub.push_depth.is_some() && raw_sub.retain_depth.is_some(),
-            "app {:?}: [[app.mqtt_subscription]] for channel {:?} requires both push_depth \
-             and retain_depth — an `mqtt:` channel is system-synthesized and has no \
-             [[channel]] block to inherit depths from",
-            app.slug,
-            channel.channel_address,
-        );
-        let raw_params = crate::messaging::config::RawSubscriptionParams {
-            channel_uuid: channel.channel_uuid,
-            channel_address: channel.channel_address.clone(),
-            push_depth: raw_sub.push_depth,
-            retain_depth: raw_sub.retain_depth,
-            noise: raw_sub.noise,
-            wake_min: raw_sub.wake_min,
-        };
-        let rung = crate::messaging::config::SubscriptionParamDefaults::from_channel(
-            &crate::messaging::config::resolve_system_channel(
-                &channel.channel_address,
-                tuning,
-                global_messaging,
-            ),
-        );
-        let resolved = crate::messaging::config::resolve_subscription_params(
-            &raw_params,
-            &rung,
-            app.singleton,
-            app.allowed_users.len(),
-        )
-        .unwrap_or_else(|e| panic!("app {:?}: [[app.mqtt_subscription]]: {e}", app.slug));
-
-        result.push(ResolvedMqttIngressSubscription {
-            channel_address: channel.channel_address,
-            channel_uuid: channel.channel_uuid,
-            client_slug: channel.client_slug,
-            topic: channel.topic,
-            push_depth: resolved.push_depth,
-            retain_depth: resolved.retain_depth,
-            noise: resolved.noise,
-            wake_min: resolved.wake_min,
-        });
-    }
-
-    result
+/// Every `mqtt:` address an agent's static `subscribe` names, in declaration
+/// order, each with the owner description a diagnostic about it carries.
+pub fn app_mqtt_subscription_addresses(
+    apps: &[AppConfigRaw],
+) -> impl Iterator<Item = (&str, String)> {
+    apps.iter().flat_map(|app| {
+        app.messaging
+            .iter()
+            .flat_map(|messaging| messaging.subscribe.iter())
+            .filter(|sub| crate::mqtt::address::is_mqtt_address(&sub.channel))
+            .map(move |sub| {
+                (
+                    sub.channel.as_str(),
+                    format!("agent {:?}: subscribe", app.slug),
+                )
+            })
+    })
 }
 
 /// Build the canonical `mqtt:<client>:<topic>` address via the shared formatter.
@@ -812,50 +716,48 @@ pub fn parsed_address_canonical(client_slug: &str, topic: &str) -> String {
 /// with fail-fast validation of the client and topic filter. `owner_desc` names
 /// the declaring block in panic messages (e.g. `[[wasm_consumer]] "foo"`).
 ///
-/// This is the address→channel half of ingress resolution, shared by any config
-/// source that contributes MQTT ingress channels. The app path additionally
-/// resolves per-subscription params (`resolve_app_mqtt_subscriptions`); callers
-/// that need only the channel identity a broker SUBSCRIBE and router route
-/// require (e.g. WASM consumers, whose sub params resolve later against the
-/// derived channel entry) use this directly.
+/// This is the address→channel half of ingress resolution, shared by every
+/// config source that contributes MQTT ingress channels; each subscriber's
+/// params resolve later against the channel entry built from it.
 pub fn resolve_mqtt_ingress_channel(
     channel: &str,
     clients: &IndexMap<String, MqttClientIdentity>,
     owner_desc: &str,
 ) -> ResolvedMqttIngressChannel {
-    let parsed = parse_mqtt_address(channel).unwrap_or_else(|e| {
+    let address = MqttIngressAddress::parse(channel).unwrap_or_else(|e| {
         panic!(
             "{owner_desc}: mqtt subscription channel {channel:?} is not a valid \
-             mqtt:<client>:<topic> address (client is mandatory): {e}",
+             mqtt:<client>:<topic-filter> address: {e}",
         )
     });
-    let client_slug = parsed.client;
-    let topic = parsed.topic;
 
-    // The parsed client must be a declared `[[mqtt_client]]` (the ACL/session
+    // The client must be a declared `[[mqtt_client]]` (the ACL/session
     // boundary); the channel's urgency is read from it.
-    let client = clients.get(&client_slug).unwrap_or_else(|| {
+    let client = clients.get(&address.client_slug).unwrap_or_else(|| {
         panic!(
             "{owner_desc}: mqtt subscription channel {channel:?} references client \
-             {client_slug:?} which is not declared in any [[mqtt_client]] block",
+             {:?} which is not declared in any [[mqtt_client]] block",
+            address.client_slug,
         )
     });
+    let urgency = client.urgency;
+    address.with_urgency(urgency)
+}
 
-    validate_topic_filter_str(&topic).unwrap_or_else(|detail| {
-        panic!(
-            "{owner_desc}: mqtt subscription channel {channel:?} topic {topic:?} is invalid: {detail}",
-        )
-    });
-
-    let channel_address = parsed_address_canonical(&client_slug, &topic);
-    let channel_uuid = mqtt_channel_uuid_from_address(&channel_address);
-    ResolvedMqttIngressChannel {
-        channel_address,
-        channel_uuid,
-        client_slug,
-        topic,
-        urgency: client.urgency,
-    }
+/// Resolve every `(address, owner_desc)` source with
+/// `resolve_mqtt_ingress_channel`, keeping the first channel of each uuid in
+/// source order. The resolve-time directory and the plan both derive their
+/// `mqtt:` channels through this one walk.
+pub fn resolve_mqtt_ingress_channels<'a>(
+    sources: impl IntoIterator<Item = (&'a str, String)>,
+    clients: &IndexMap<String, MqttClientIdentity>,
+) -> Vec<ResolvedMqttIngressChannel> {
+    let mut seen = std::collections::HashSet::new();
+    sources
+        .into_iter()
+        .map(|(address, owner_desc)| resolve_mqtt_ingress_channel(address, clients, &owner_desc))
+        .filter(|channel| seen.insert(channel.address.channel_uuid))
+        .collect()
 }
 
 #[cfg(test)]
@@ -880,15 +782,6 @@ mod tests {
             urgency: Urgency::Normal,
             session_expiry_secs: 0,
             stop_wait_secs: default_stop_wait(),
-        }
-    }
-
-    fn minimal_app_raw(slug: &str, singleton: bool, allowed_users: Vec<String>) -> AppConfigRaw {
-        AppConfigRaw {
-            slug: slug.to_string(),
-            singleton,
-            allowed_users,
-            ..Default::default()
         }
     }
 
@@ -1282,222 +1175,109 @@ mod tests {
         resolve_client_identities(&[raw_broker("ha", "mqtts://broker.example.com:8883")])
     }
 
-    // --- resolve_app_mqtt_subscriptions (ingress, channel-address form) ---
+    // --- MqttIngressAddress ---
 
-    use crate::messaging::WakeMin;
-    use crate::messaging::config::{Depth, MessagingGlobalConfig, SystemChannelTuning};
+    #[test]
+    fn ingress_address_parse_round_trips_the_canonical_address_and_uuid() {
+        let address = MqttIngressAddress::parse("mqtt:ha:home/+/state").expect("valid");
+        assert_eq!(address.client_slug, "ha");
+        assert_eq!(address.topic, "home/+/state");
+        assert_eq!(address.channel_address, "mqtt:ha:home/+/state");
+        assert_eq!(
+            address.channel_uuid,
+            mqtt_channel_uuid_from_address("mqtt:ha:home/+/state")
+        );
+        let channel = address.clone().with_urgency(Urgency::High);
+        assert_eq!(channel.address, address);
+        assert_eq!(channel.urgency, Urgency::High);
+    }
 
-    /// A block with both depths stated — what the resolver requires of every
-    /// `[[app.mqtt_subscription]]`.
-    fn ingress_sub(channel: &str) -> AppMqttIngressSubscriptionRaw {
-        AppMqttIngressSubscriptionRaw {
-            channel: channel.to_string(),
-            push_depth: Some(Depth::Bounded(4)),
-            retain_depth: Some(Depth::Bounded(4)),
-            noise: None,
-            wake_min: None,
+    #[test]
+    fn ingress_address_parse_refuses_each_malformation_with_its_detail() {
+        let bad_prefix = MqttIngressAddress::parse("brenn:ha:x").unwrap_err();
+        assert!(
+            bad_prefix.contains("is not an mqtt: address"),
+            "{bad_prefix}"
+        );
+        let missing_client = MqttIngressAddress::parse("mqtt:home/x").unwrap_err();
+        assert!(
+            missing_client.contains("missing separator"),
+            "{missing_client}"
+        );
+        let empty_topic = MqttIngressAddress::parse("mqtt:ha:").unwrap_err();
+        assert!(
+            empty_topic.contains("topic must be non-empty"),
+            "{empty_topic}"
+        );
+        let wildcard = MqttIngressAddress::parse("mqtt:ha:a/#/b").unwrap_err();
+        assert!(
+            wildcard.starts_with("topic filter \"a/#/b\" is invalid: "),
+            "{wildcard}"
+        );
+    }
+
+    #[test]
+    fn ingress_address_from_stored_carries_the_stored_address_and_uuid() {
+        let stored_uuid = Uuid::from_u128(0x1234);
+        assert_ne!(
+            stored_uuid,
+            mqtt_channel_uuid_from_address("mqtt:ha:home/+/state")
+        );
+        let address = MqttIngressAddress::from_stored("mqtt:ha:home/+/state", stored_uuid);
+        assert_eq!(address.client_slug, "ha");
+        assert_eq!(address.topic, "home/+/state");
+        assert_eq!(address.channel_address, "mqtt:ha:home/+/state");
+        assert_eq!(address.channel_uuid, stored_uuid);
+    }
+
+    #[test]
+    fn ingress_address_from_stored_does_not_revalidate_the_filter() {
+        assert!(MqttIngressAddress::parse("mqtt:ha:a/#/b").is_err());
+        let stored_uuid = Uuid::from_u128(7);
+        let address = MqttIngressAddress::from_stored("mqtt:ha:a/#/b", stored_uuid);
+        assert_eq!(address.topic, "a/#/b");
+        assert_eq!(address.channel_address, "mqtt:ha:a/#/b");
+        assert_eq!(address.channel_uuid, stored_uuid);
+    }
+
+    #[test]
+    fn ingress_address_from_stored_panics_on_an_unparseable_address() {
+        use crate::panic_util::{catch_quietly, panic_message};
+        for address in ["mqtt:home/x", "brenn:ha:x"] {
+            let error = parse_mqtt_address(address).expect_err("unparseable");
+            let payload = catch_quietly(|| {
+                MqttIngressAddress::from_stored(address, Uuid::from_u128(1));
+            })
+            .expect_err("a stored address that does not parse panics");
+            assert_eq!(
+                panic_message(&*payload),
+                Some(
+                    format!(
+                        "stored mqtt channel address {address:?} does not parse ({error}) — \
+                         channel-address corruption (host bug)"
+                    )
+                    .as_str()
+                ),
+            );
         }
     }
 
     #[test]
-    fn empty_mqtt_subscriptions_returns_empty() {
-        let app = minimal_app_raw("myapp", false, vec![]);
-        let result = resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-        assert!(result.is_empty());
+    fn ingress_address_from_stored_reads_back_a_parsed_value() {
+        for address in ["mqtt:ha:home/+/state", "mqtt:ha:#", "mqtt:ha:a/b"] {
+            let parsed = MqttIngressAddress::parse(address).expect("valid");
+            assert_eq!(
+                MqttIngressAddress::from_stored(&parsed.channel_address, parsed.channel_uuid),
+                parsed
+            );
+        }
     }
 
+    /// The filter is checked before the client is looked up, so an address
+    /// with both an undeclared client and an invalid filter reports the filter.
     #[test]
-    fn mqtt_subscription_to_known_client_resolves() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("mqtt:ha:home/+/state")];
-        let result = resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-        assert_eq!(result.len(), 1);
-        let sub = &result[0];
-        assert_eq!(sub.channel_address, "mqtt:ha:home/+/state");
-        assert_eq!(sub.client_slug, "ha");
-        assert_eq!(sub.topic, "home/+/state");
-        assert_eq!(
-            sub.channel_uuid,
-            mqtt_channel_uuid_from_address("mqtt:ha:home/+/state")
-        );
-        // Depths are the block's own; the rest inherits the global defaults.
-        let g = MessagingGlobalConfig::default();
-        assert_eq!(sub.push_depth, Depth::Bounded(4));
-        assert_eq!(sub.retain_depth, Depth::Bounded(4));
-        assert_eq!(sub.noise, g.default_noise);
-        assert_eq!(sub.wake_min, g.default_wake_min);
-    }
-
-    #[test]
-    fn mqtt_subscription_generic_params_override_kept() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        let mut raw = ingress_sub("mqtt:ha:home/+/state");
-        raw.wake_min = Some(WakeMin::High);
-        raw.push_depth = Some(Depth::Bounded(8));
-        raw.retain_depth = Some(Depth::Bounded(1));
-        app.mqtt_subscriptions = vec![raw];
-        let result = resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-        assert_eq!(result[0].wake_min, WakeMin::High);
-        assert_eq!(result[0].push_depth, Depth::Bounded(8));
-        assert_eq!(result[0].retain_depth, Depth::Bounded(1));
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate [[app.mqtt_subscription]]")]
-    fn mqtt_subscription_in_app_duplicate_channel_panics() {
-        // Two subscriptions in one app resolving to the same channel must
-        // fail-fast, or the subscriber appears twice in the channel's subscriber
-        // set and each inbound message is delivered twice (correctness-1). Use
-        // pull-only subs so the dedup check fires (not the singleton requirement).
-        let mut app = minimal_app_raw("myapp", false, vec!["alice".to_string()]);
-        let mut a = ingress_sub("mqtt:ha:home/+/state");
-        a.push_depth = Some(Depth::Bounded(0));
-        let mut b = ingress_sub("mqtt:ha:home/+/state");
-        b.push_depth = Some(Depth::Bounded(0));
-        app.mqtt_subscriptions = vec![a, b];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "not declared in any [[mqtt_client]] block")]
-    fn mqtt_subscription_to_unknown_client_panics() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("mqtt:nonexistent:home/+/state")];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "is not a valid")]
-    fn mqtt_subscription_missing_client_segment_panics() {
-        // `mqtt:home/x` — no `:` after the prefix, so the client segment is
-        // missing. The client is mandatory; this is a parse error.
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("mqtt:home/x")];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "is not a valid")]
-    fn mqtt_subscription_not_mqtt_prefixed_panics() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("brenn:ha:home/+/state")];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "is invalid")]
-    fn mqtt_subscription_invalid_topic_filter_panics() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("mqtt:ha:home/#/extra")]; // # not terminal
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    #[test]
-    fn multi_user_app_may_subscribe_pull_only() {
-        // A multi-user / non-singleton app may subscribe pull-only
-        // (push_depth = 0): no push target is needed. Must NOT panic.
-        let mut app = minimal_app_raw("myapp", false, vec!["alice".to_string(), "bob".to_string()]);
-        let mut raw = ingress_sub("mqtt:ha:home/+/state");
-        raw.push_depth = Some(Depth::Bounded(0));
-        app.mqtt_subscriptions = vec![raw];
-        let result = resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].client_slug, "ha");
-        assert_eq!(result[0].push_depth, Depth::Bounded(0));
-    }
-
-    #[test]
-    #[should_panic(expected = "requires `singleton = true`")]
-    fn multi_user_app_push_enabled_subscription_panics() {
-        // A push-enabled subscription on a multi-user / non-singleton app must
-        // panic (parity with `brenn:`).
-        let mut app = minimal_app_raw("myapp", false, vec!["alice".to_string(), "bob".to_string()]);
-        app.mqtt_subscriptions = vec![ingress_sub("mqtt:ha:home/+/state")];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    /// A synthesized `mqtt:` channel has no `[[channel]]` block, so a
-    /// subscription that states no depth has nothing to inherit and the sizing
-    /// decision would be made by nobody. Boot refuses instead.
-    #[test]
-    #[should_panic(expected = "requires both push_depth and retain_depth")]
-    fn mqtt_subscription_without_depths_panics() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        let mut raw = ingress_sub("mqtt:ha:home/+/state");
-        raw.push_depth = None;
-        app.mqtt_subscriptions = vec![raw];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
-    }
-
-    /// The other half of the same rule: retain stated, push missing is equally
-    /// refused — the block states both or neither is trusted.
-    #[test]
-    #[should_panic(expected = "requires both push_depth and retain_depth")]
-    fn mqtt_subscription_without_retain_depth_panics() {
-        let mut app = minimal_app_raw("myapp", true, vec!["alice".to_string()]);
-        let mut raw = ingress_sub("mqtt:ha:home/+/state");
-        raw.retain_depth = None;
-        app.mqtt_subscriptions = vec![raw];
-        resolve_app_mqtt_subscriptions(
-            &app,
-            &clients_map(),
-            &SystemChannelTuning::default(),
-            &MessagingGlobalConfig::default(),
-        );
+    #[should_panic(expected = "topic filter \"a/#/b\" is invalid")]
+    fn ingress_channel_with_invalid_filter_on_undeclared_client_panics_on_the_filter() {
+        resolve_mqtt_ingress_channel("mqtt:nonexistent:a/#/b", &clients_map(), "test");
     }
 }

@@ -1000,7 +1000,7 @@ impl ActiveBridge {
     }
 
     /// Test bridge for the runtime `mqtt:` subscribe-activation wrapper
-    /// (`crate::mqtt_subscribe`).
+    /// (`crate::dynamic_subscribe`).
     ///
     /// Wires the three collaborators the wrapper composes, sharing one DB and one
     /// `Messenger`:

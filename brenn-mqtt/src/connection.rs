@@ -58,11 +58,11 @@ pub fn union_subscriptions(
 ) -> Vec<IngressSubscription> {
     let mut subs: Vec<IngressSubscription> = Vec::new();
     for channel in channels {
-        if channel.client_slug != client_slug {
+        if channel.address.client_slug != client_slug {
             continue;
         }
-        if !subs.iter().any(|s| s.topic_filter == channel.topic) {
-            subs.push(IngressSubscription::new(channel.topic.clone()));
+        if !subs.iter().any(|s| s.topic_filter == channel.address.topic) {
+            subs.push(IngressSubscription::new(channel.address.topic.clone()));
         }
     }
     subs
@@ -2351,13 +2351,9 @@ mod tests {
 
     fn channel(client: &str, topic: &str) -> ResolvedMqttIngressChannel {
         let address = brenn_lib::mqtt::config::parsed_address_canonical(client, topic);
-        ResolvedMqttIngressChannel {
-            channel_uuid: brenn_lib::messaging::mqtt_channel_uuid_from_address(&address),
-            channel_address: address,
-            client_slug: client.to_string(),
-            topic: topic.to_string(),
-            urgency: Urgency::Normal,
-        }
+        brenn_lib::mqtt::config::MqttIngressAddress::parse(&address)
+            .expect("a valid mqtt: address")
+            .with_urgency(Urgency::Normal)
     }
 
     // --- union_subscriptions ---

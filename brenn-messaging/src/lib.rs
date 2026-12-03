@@ -60,6 +60,8 @@ use brenn_db::{Db, format_ts_for_db};
 use brenn_lib::config::{AppTable, ServerConfig};
 #[cfg(any(test, feature = "testutils"))]
 pub use brenn_lib::messaging::test_support;
+use brenn_lib::mqtt::address::parse_topic_filter;
+use brenn_lib::mqtt::config::parsed_address_canonical;
 // Glob re-export: the vocabulary lives in `brenn_lib::messaging`; one list,
 // one place to add items.
 pub use brenn_lib::messaging::*;
@@ -2853,93 +2855,43 @@ impl Messenger {
         }
     }
 
-    /// **System-wide** directory dump — every channel in the process, NOT
-    /// app-scoped. Emits all directory entries (brenn: and webhook: and mqtt:)
-    /// with the appropriate protocol + details, all marked
-    /// [`AccessKind::Existing`] (these are concrete channels that exist now).
+    /// **System-wide** directory dump — every durable channel in the process,
+    /// NOT app-scoped, each marked [`AccessKind::Existing`] with its protocol
+    /// detail from [`channel_details`].
     ///
-    /// This is **not** the per-app tool surface. `MessageChannelList` is now
+    /// This is **not** the per-app tool surface. `MessageChannelList` is
     /// backed by [`list_accessible_channels`](Self::list_accessible_channels),
     /// which scopes to the calling app's ACL. `list_channels` is
-    /// retained for a possible future operator/admin surface (Open Question 2);
-    /// do not re-nominate it for the per-app role.
+    /// retained for a possible future operator/admin surface; do not
+    /// re-nominate it for the per-app role.
     pub fn list_channels(&self) -> Vec<ChannelListing> {
         // Durable channels only: this dump describes persisted channel state, so
         // the non-durable half of the directory is not its subject.
         self.directory
             .list_durable()
             .iter()
-            .map(|entry| match entry.transport_type {
-                ChannelScheme::Webhook => ChannelListing {
-                    protocol: ChannelScheme::Webhook,
-                    address: entry.address.clone(),
-                    description: entry.description.clone(),
-                    access: AccessKind::Existing,
-                    details: entry
-                        .mount
-                        .as_ref()
-                        .map(|m| ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })),
-                },
-                ChannelScheme::Mqtt => {
-                    // Parse client/topic from the canonical `mqtt:<client>:<topic>`
-                    // address. The address was validated at channel-creation time,
-                    // so a parse failure here is a host-state corruption (a stored
-                    // mqtt: channel with a malformed address) — panic, don't mislabel
-                    // (CLAUDE.md BETTER DEAD THAN WRONG). The runtime health fields stay
-                    // `None`; the `MessageChannelList` intercept enriches them
-                    // so `Messenger` keeps no MQTT-runtime dependency.
-                    let parsed = brenn_lib::mqtt::parse_mqtt_address(&entry.address)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "list_channels: mqtt: channel {:?} has an unparseable \
-                                 address — host state corruption: {e}",
-                                entry.address
-                            )
-                        });
-                    ChannelListing {
-                        protocol: ChannelScheme::Mqtt,
-                        address: entry.address.clone(),
-                        description: entry.description.clone(),
-                        access: AccessKind::Existing,
-                        details: Some(ChannelDetails::Mqtt(MqttDetails {
-                            client: parsed.client,
-                            topic: parsed.topic,
-                            qos: None,
-                            urgency: None,
-                            health: None,
-                            last_error: None,
-                        })),
-                    }
-                }
-                // `Ephemeral` channels are never persisted and `pwa_push:` is an
-                // egress-only protocol with no channel rows; neither ever appears
-                // in the durable messaging directory, so one reaching this
-                // system-wide operator/admin dump is a host-wiring invariant
-                // violation — fail fast (BETTER DEAD THAN WRONG) rather than mislabel it
-                // as a `brenn:` row and hide the corruption from the surface an
-                // operator would consult to diagnose it. Mirrors the sibling
-                // durable-directory walkers `list_accessible_channels` and
-                // `list_subscriptions`.
-                ChannelScheme::Ephemeral | ChannelScheme::Local | ChannelScheme::PwaPush => {
+            .map(|entry| {
+                // `Ephemeral`/`Local` channels are never persisted and `pwa_push:` is
+                // an egress-only protocol with no channel rows; neither ever appears
+                // in the durable directory, so one here is a host-wiring invariant
+                // violation — fail fast rather than mislabel it on the surface an
+                // operator would consult to diagnose it.
+                if matches!(
+                    entry.transport_type,
+                    ChannelScheme::Ephemeral | ChannelScheme::Local | ChannelScheme::PwaPush
+                ) {
                     panic!(
                         "list_channels: non-durable channel {:?} in messaging directory \
                          — host-wiring invariant violated",
                         entry.address
-                    )
+                    );
                 }
-                ChannelScheme::Brenn => {
-                    let subscribers: Vec<String> = entry
-                        .subscribers
-                        .iter()
-                        .map(|s| s.kind.slug().to_string())
-                        .collect();
-                    ChannelListing {
-                        protocol: ChannelScheme::Brenn,
-                        address: entry.address.clone(),
-                        description: entry.description.clone(),
-                        access: AccessKind::Existing,
-                        details: Some(ChannelDetails::Brenn(BrennDetails { subscribers })),
-                    }
+                ChannelListing {
+                    protocol: entry.transport_type,
+                    address: entry.address.clone(),
+                    description: entry.description.clone(),
+                    access: AccessKind::Existing,
+                    details: channel_details(entry, subscriber_slugs(entry)),
                 }
             })
             .collect()
@@ -2949,23 +2901,22 @@ impl Messenger {
     /// subscribe to** — the app-scoped discovery surface.
     ///
     /// Unlike [`list_channels`](Self::list_channels) (the unfiltered system-wide
-    /// dump), this returns only channels the app's [`AppPolicy`] permits, split by
-    /// transport:
+    /// dump), this returns only what the app's [`AppPolicy`] permits:
     ///
-    /// - **`brenn:` / `webhook:`** (exact-answer transports): the directory entries
-    ///   the app's ACL covers, decided by `AppPolicy::allows_channel_access`. A channel
-    ///   another app created appears only when this app's ACL also covers it
-    ///   (genuinely subscribable) — so the cross-app leak the old unfiltered list
-    ///   produced is gone. These rows are [`AccessKind::Existing`].
-    /// - **`mqtt:`**: the directory is **ignored** (MQTT brokers expose no topic
-    ///   enumeration). Instead, one [`AccessKind::Pattern`] row is synthesized per
-    ///   `mqtt_subscribe` ACL matcher, rendered as the canonical
-    ///   `mqtt:<client>:<topic_filter>` address. A wildcard matcher (`sensors/#`)
-    ///   renders verbatim and is a subscribe *target*, not a literal topic.
+    /// - every directory entry, of any scheme, for which
+    ///   `AppPolicy::allows_channel_access` holds, as an [`AccessKind::Existing`]
+    ///   row. A channel another app created appears only when this app's ACL also
+    ///   covers it. An `mqtt:` channel is here when it exists in the directory —
+    ///   a subscription named it — whether or not anything still subscribes.
+    /// - one [`AccessKind::Pattern`] row per `mqtt_subscribe` ACL matcher,
+    ///   rendered as the canonical `mqtt:<client>:<topic_filter>` address, unless
+    ///   an `Existing` row already carries that address. A matcher names channels
+    ///   that subscribing can create (MQTT brokers expose no topic enumeration);
+    ///   a wildcard matcher (`sensors/#`) is a subscribe *target*, not a literal
+    ///   topic.
     ///
     /// `pwa_push:` is appended by the intercept (already app-scoped); the runtime
-    /// `mqtt:` health fields are left `None` for intercept enrichment, same as
-    /// `list_channels`.
+    /// `mqtt:` health fields are left `None` for intercept enrichment.
     ///
     /// Panics if `app_policy(app_slug)` is `None`: a registered app always carries
     /// a (possibly empty) policy, so `None` for a live app slug is a host wiring
@@ -2978,78 +2929,28 @@ impl Messenger {
             )
         });
 
-        // brenn: / webhook: / ephemeral: / local: — keep directory entries the
-        // app's ACL covers. mqtt: directory entries are deliberately skipped here;
-        // mqtt: access is sourced from the ACL matchers below, not the directory.
-        let mut rows: Vec<ChannelListing> =
-            self.directory
-                .list()
-                .iter()
-                .filter_map(|entry| match entry.transport_type {
-                    ChannelScheme::Webhook if policy.allows_channel_access(&entry.address) => {
-                        Some(ChannelListing {
-                            protocol: ChannelScheme::Webhook,
-                            address: entry.address.clone(),
-                            description: entry.description.clone(),
-                            access: AccessKind::Existing,
-                            details: entry.mount.as_ref().map(|m| {
-                                ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })
-                            }),
-                        })
-                    }
-                    ChannelScheme::Mqtt => None,
-                    ChannelScheme::Webhook => None,
-                    ChannelScheme::Brenn if policy.allows_channel_access(&entry.address) => {
-                        let subscribers: Vec<String> = entry
-                            .subscribers
-                            .iter()
-                            .map(|s| s.kind.slug().to_string())
-                            .collect();
-                        Some(ChannelListing {
-                            protocol: ChannelScheme::Brenn,
-                            address: entry.address.clone(),
-                            description: entry.description.clone(),
-                            access: AccessKind::Existing,
-                            details: Some(ChannelDetails::Brenn(BrennDetails { subscribers })),
-                        })
-                    }
-                    ChannelScheme::Brenn => None,
-                    // Non-durable channels are listed on the same ACL terms as
-                    // `brenn:` ones — an app that may subscribe to and read a channel
-                    // may see that it exists. They carry no protocol detail shape.
-                    ChannelScheme::Ephemeral | ChannelScheme::Local
-                        if policy.allows_channel_access(&entry.address) =>
-                    {
-                        Some(ChannelListing {
-                            protocol: entry.transport_type,
-                            address: entry.address.clone(),
-                            description: entry.description.clone(),
-                            access: AccessKind::Existing,
-                            details: None,
-                        })
-                    }
-                    ChannelScheme::Ephemeral | ChannelScheme::Local => None,
-                    // `pwa_push:` is an egress-only protocol with no channel rows and
-                    // never appears in the messaging directory. One here is a
-                    // host-wiring invariant violation — fail fast rather than
-                    // mislabel it (BETTER DEAD THAN WRONG).
-                    ChannelScheme::PwaPush => {
-                        panic!(
-                            "list_accessible_channels: egress-only channel {:?} in messaging \
-                         directory — host-wiring invariant violated",
-                            entry.address
-                        )
-                    }
-                })
-                .collect();
+        let mut rows: Vec<ChannelListing> = self
+            .directory
+            .list()
+            .iter()
+            .filter(|entry| policy.allows_channel_access(&entry.address))
+            .map(|entry| ChannelListing {
+                protocol: entry.transport_type,
+                address: entry.address.clone(),
+                description: entry.description.clone(),
+                access: AccessKind::Existing,
+                details: channel_details(entry, subscriber_slugs(entry)),
+            })
+            .collect();
 
-        // mqtt: — synthesize one Pattern row per ACL matcher (no broker
-        // enumeration). Render as the canonical mqtt:<client>:<filter>
-        // address; the filter may be a wildcard.
         for matcher in &policy.acls.mqtt_subscribe {
+            let address = parsed_address_canonical(&matcher.client, &matcher.topic_filter);
+            if rows.iter().any(|row| row.address == address) {
+                continue;
+            }
             rows.push(ChannelListing {
                 protocol: ChannelScheme::Mqtt,
-                address: format!("mqtt:{}:{}", matcher.client, matcher.topic_filter),
+                address,
                 description: None,
                 access: AccessKind::Pattern,
                 details: Some(ChannelDetails::Mqtt(MqttDetails {
@@ -3089,11 +2990,9 @@ impl Messenger {
     /// the method is `async`: it acquires the same `db` lock the subscribe path
     /// takes, once, for the duration of the per-app point-lookups.
     ///
-    /// `mqtt:` rows leave the runtime-health fields `None` (the
-    /// `MessageSubscriptionList` intercept enriches them via `MqttService`,
-    /// exactly as for `MessageChannelList`); a malformed stored `mqtt:` address is
-    /// host-state corruption and panics, the same parse-or-panic contract
-    /// `list_channels` uses.
+    /// Each row's protocol detail comes from [`channel_details`]; `mqtt:` rows
+    /// leave the runtime-health fields `None` for the `MessageSubscriptionList`
+    /// intercept to enrich, exactly as for `MessageChannelList`.
     pub async fn list_subscriptions(&self, app_slug: &str) -> Vec<SubscriptionListing> {
         let entries = self.directory.list();
         let conn = self.db.lock().await;
@@ -3113,53 +3012,10 @@ impl Messenger {
                 } else {
                     self.nondurable_dynamic_sub_exists(&entry.uuid, app_slug)
                 };
-                let details = match entry.transport_type {
-                    ChannelScheme::Webhook => entry
-                        .mount
-                        .as_ref()
-                        .map(|m| ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })),
-                    ChannelScheme::Mqtt => {
-                        // Same parse-or-panic contract as `list_channels`: a stored
-                        // mqtt: address that no longer parses is host-state corruption.
-                        let parsed = brenn_lib::mqtt::parse_mqtt_address(&entry.address)
-                            .unwrap_or_else(|e| {
-                                panic!(
-                                    "list_subscriptions: mqtt: channel {:?} has an unparseable \
-                                     address — host state corruption: {e}",
-                                    entry.address
-                                )
-                            });
-                        Some(ChannelDetails::Mqtt(MqttDetails {
-                            client: parsed.client,
-                            topic: parsed.topic,
-                            qos: None,
-                            urgency: None,
-                            health: None,
-                            last_error: None,
-                        }))
-                    }
-                    ChannelScheme::Brenn => Some(ChannelDetails::Brenn(BrennDetails {
-                        // This row describes *this app's own* subscription, not the
-                        // channel-wide roster (quality-1 / security-1): emit only the
-                        // calling app's slug, never co-subscribers (other apps or
-                        // Wasm consumers). Matches the struct doc's per-app contract.
-                        subscribers: vec![app_slug.to_string()],
-                    })),
-                    // A non-durable channel carries no protocol-specific detail
-                    // shape: its address is the whole story and its retention
-                    // knobs are already on the listing.
-                    ChannelScheme::Ephemeral | ChannelScheme::Local => None,
-                    // `pwa_push:` is an egress-only protocol — nothing subscribes
-                    // to it, so it never carries an `App` subscriber and never
-                    // reaches here. Fail fast per BETTER DEAD THAN WRONG.
-                    ChannelScheme::PwaPush => {
-                        panic!(
-                            "list_subscriptions: egress-only channel {:?} carries a subscriber \
-                             — host-wiring invariant violated",
-                            entry.address
-                        )
-                    }
-                };
+                // This row describes *this app's own* subscription, not the
+                // channel-wide roster: a `brenn:` row names only the calling app,
+                // never co-subscribers (other apps or Wasm consumers).
+                let details = channel_details(entry, vec![app_slug.to_string()]);
                 let protocol = entry.transport_type;
                 Some(SubscriptionListing {
                     protocol,
@@ -3516,6 +3372,59 @@ impl Messenger {
     }
 }
 
+/// A listing row's protocol detail for `entry`.
+///
+/// `brenn_subscribers` is the roster a `brenn:` row shows; each caller chooses
+/// it. `webhook:` carries its mount, `mqtt:` the client and topic of its address
+/// with the runtime-health fields `None` for intercept enrichment, and
+/// `ephemeral:`/`local:` no detail.
+///
+/// Panics on an `mqtt:` entry whose address does not parse (every `mqtt:`
+/// channel is created from a parsed address, so this is host-state corruption)
+/// and on a `pwa_push:` entry (an egress-only protocol with no channel rows).
+fn channel_details(entry: &ChannelEntry, brenn_subscribers: Vec<String>) -> Option<ChannelDetails> {
+    match entry.transport_type {
+        ChannelScheme::Webhook => entry
+            .mount
+            .as_ref()
+            .map(|m| ChannelDetails::Webhook(WebhookDetails { mount: m.clone() })),
+        ChannelScheme::Mqtt => {
+            let parsed = parse_topic_filter(&entry.address).unwrap_or_else(|e| {
+                panic!(
+                    "mqtt: channel {:?} in the messaging directory has an invalid address — \
+                     host state corruption: {e}",
+                    entry.address
+                )
+            });
+            Some(ChannelDetails::Mqtt(MqttDetails {
+                client: parsed.client,
+                topic: parsed.topic,
+                qos: None,
+                urgency: None,
+                health: None,
+                last_error: None,
+            }))
+        }
+        ChannelScheme::Brenn => Some(ChannelDetails::Brenn(BrennDetails {
+            subscribers: brenn_subscribers,
+        })),
+        ChannelScheme::Ephemeral | ChannelScheme::Local => None,
+        ChannelScheme::PwaPush => panic!(
+            "egress-only channel {:?} in messaging directory — host-wiring invariant violated",
+            entry.address
+        ),
+    }
+}
+
+/// The slug of every subscriber on `entry`, the channel-wide roster.
+fn subscriber_slugs(entry: &ChannelEntry) -> Vec<String> {
+    entry
+        .subscribers
+        .iter()
+        .map(|s| s.kind.slug().to_string())
+        .collect()
+}
+
 /// One resolved window depth as the count the store reads at.
 ///
 /// A WASM consumer's depths are resolved and bounded at or below
@@ -3835,8 +3744,8 @@ mod tests {
     }
 
     /// `mqtt_subscribe` ACL matchers surface as `Pattern` rows with canonical
-    /// `mqtt:<client>:<filter>` addresses; a wildcard filter renders verbatim and
-    /// is NOT sourced from the directory.
+    /// `mqtt:<client>:<filter>` addresses; a wildcard filter renders verbatim. A
+    /// directory `mqtt:` channel no matcher covers is not listed.
     #[test]
     fn list_accessible_channels_synthesizes_mqtt_pattern_rows() {
         let mut policy = brenn_lib::access::AppPolicy::default();
@@ -3858,8 +3767,8 @@ mod tests {
                 topic_filter: "lights/+/state".to_string(),
             });
 
-        // The directory holds an mqtt: channel the app is NOT scoped to; it must
-        // not leak in (mqtt: rows come from the ACL, not the directory).
+        // The directory holds an mqtt: channel the app's ACL does not cover; it
+        // must not leak in.
         let mut foreign = entry("ignored");
         foreign.address = "mqtt:home:secret/topic".to_string();
         foreign.uuid = mqtt_channel_uuid_from_address(&foreign.address);
@@ -3891,7 +3800,7 @@ mod tests {
         );
         assert!(
             !addrs.contains(&"mqtt:home:secret/topic"),
-            "directory mqtt: channel must NOT leak in (not ACL-sourced): {addrs:?}"
+            "uncovered directory mqtt: channel must NOT leak in: {addrs:?}"
         );
     }
 
@@ -4025,8 +3934,7 @@ mod tests {
 
     /// An app with `MessagingSubscribe` + a brenn matcher but NO `mqtt_subscribe`
     /// matchers produces zero mqtt: rows, even when the directory holds an mqtt:
-    /// channel — mqtt: rows are ACL-matcher-sourced, so an empty matcher list means
-    /// no rows regardless of the directory.
+    /// channel: no matcher covers it and there is no pattern to list.
     #[test]
     fn list_accessible_channels_no_mqtt_matcher_returns_no_mqtt_rows() {
         let mut brenn_chan = entry("alpha");
@@ -4051,6 +3959,101 @@ mod tests {
             listing.iter().any(|c| c.address == "brenn:alpha"),
             "covered brenn: channel still present: {listing:?}"
         );
+    }
+
+    /// An `AppPolicy` granting `MqttSubscribe` with one `mqtt_subscribe` matcher
+    /// per `(client, filter)` pair.
+    fn mqtt_policy(matchers: &[(&str, &str)]) -> brenn_lib::access::AppPolicy {
+        let mut p = brenn_lib::access::AppPolicy::default();
+        p.grants
+            .insert(brenn_envelope::grants::AppCapability::MqttSubscribe);
+        for (client, filter) in matchers {
+            p.acls
+                .mqtt_subscribe
+                .push(brenn_lib::access::acl::MqttMatcher {
+                    client: (*client).to_string(),
+                    topic_filter: (*filter).to_string(),
+                });
+        }
+        p
+    }
+
+    /// A directory entry for the `mqtt:` channel at `address`, with no subscriber.
+    fn mqtt_entry(address: &str) -> ChannelEntry {
+        let mut chan = entry("ignored");
+        chan.address = address.to_string();
+        chan.uuid = mqtt_channel_uuid_from_address(address);
+        chan.transport_type = ChannelScheme::Mqtt;
+        chan.subscribers = vec![];
+        chan
+    }
+
+    /// An `mqtt:` channel in the directory that the app's ACL covers is an
+    /// `Existing` row carrying its client and topic, on the terms a `brenn:`
+    /// channel is — including one no subscriber is left on.
+    #[test]
+    fn list_accessible_channels_lists_a_covered_mqtt_channel_as_existing() {
+        let messenger = accessible_messenger(
+            vec![mqtt_entry("mqtt:home:sensors/temp")],
+            &[("app-a", mqtt_policy(&[("home", "sensors/temp")]))],
+        );
+        let listing = messenger.list_accessible_channels("app-a");
+        assert_eq!(
+            listing.len(),
+            1,
+            "one row, no duplicate pattern: {listing:?}"
+        );
+        let row = &listing[0];
+        assert_eq!(row.address, "mqtt:home:sensors/temp");
+        assert_eq!(row.protocol, ChannelScheme::Mqtt);
+        assert_eq!(row.access, AccessKind::Existing);
+        let Some(ChannelDetails::Mqtt(details)) = row.details.as_ref() else {
+            panic!("expected MqttDetails, got {:?}", row.details);
+        };
+        assert_eq!(details.client, "home");
+        assert_eq!(details.topic, "sensors/temp");
+        assert!(details.qos.is_none() && details.health.is_none());
+    }
+
+    /// A wildcard matcher yields its `Pattern` row beside an `Existing` row for
+    /// every directory channel it covers; a channel on another client, or outside
+    /// the filter, is absent.
+    #[test]
+    fn list_accessible_channels_wildcard_matcher_lists_pattern_beside_existing() {
+        let messenger = accessible_messenger(
+            vec![
+                mqtt_entry("mqtt:home:sensors/temp"),
+                mqtt_entry("mqtt:home:sensors/humidity"),
+                mqtt_entry("mqtt:home:lights/kitchen"),
+                mqtt_entry("mqtt:away:sensors/temp"),
+            ],
+            &[("app-a", mqtt_policy(&[("home", "sensors/#")]))],
+        );
+        let listing = messenger.list_accessible_channels("app-a");
+        let mut rows: Vec<(&str, AccessKind)> = listing
+            .iter()
+            .map(|c| (c.address.as_str(), c.access))
+            .collect();
+        rows.sort_by_key(|(a, _)| *a);
+        assert_eq!(
+            rows,
+            vec![
+                ("mqtt:home:sensors/#", AccessKind::Pattern),
+                ("mqtt:home:sensors/humidity", AccessKind::Existing),
+                ("mqtt:home:sensors/temp", AccessKind::Existing),
+            ]
+        );
+    }
+
+    /// A stored `mqtt:` channel whose address does not parse is host-state
+    /// corruption; building its row panics rather than mislabel it.
+    #[test]
+    #[should_panic(expected = "has an invalid address — host state corruption")]
+    fn channel_details_panics_on_a_corrupt_mqtt_address() {
+        let mut chan = entry("ignored");
+        chan.address = "mqtt:home:sensors/#/bad".to_string();
+        chan.transport_type = ChannelScheme::Mqtt;
+        let _ = super::channel_details(&chan, vec![]);
     }
 
     /// A registered app that somehow carries no policy is a host wiring bug; the

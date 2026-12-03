@@ -251,7 +251,8 @@ pub(crate) fn address_of(client: &str, topic_filter: &str) -> String {
 /// would have subscribed at the broker and routed.
 ///
 /// Two parts, because they are derived from two places and only one of them is
-/// in the plan. `static_` is the document's own `mqtt_subscription` lines.
+/// in the plan. `static_` is the document's own `mqtt:` subscriptions and
+/// bindings.
 /// `dynamic` is the live dynamic `mqtt:` subscriptions that side stands behind —
 /// on the baseline the ones this process holds folded, on the candidate the ones
 /// it would still hold after the re-merge. Both are the oracle's: a fresh boot
@@ -289,7 +290,7 @@ impl<'a> MqttIngressSet<'a> {
         self.static_
             .iter()
             .chain(&self.dynamic)
-            .map(|channel| channel.channel_uuid)
+            .map(|channel| channel.address.channel_uuid)
             .collect()
     }
 }
@@ -324,8 +325,8 @@ pub(crate) fn mqtt_delta(
     let candidate_all = candidate.all();
     let mut slugs: Vec<&str> = Vec::new();
     for channel in candidate_all.iter().chain(&baseline_all) {
-        if !slugs.contains(&channel.client_slug.as_str()) {
-            slugs.push(channel.client_slug.as_str());
+        if !slugs.contains(&channel.address.client_slug.as_str()) {
+            slugs.push(channel.address.client_slug.as_str());
         }
     }
 
@@ -365,7 +366,7 @@ pub(crate) fn mqtt_delta(
     let by_uuid: BTreeMap<Uuid, &ResolvedMqttIngressChannel> = candidate
         .static_
         .iter()
-        .map(|channel| (channel.channel_uuid, channel))
+        .map(|channel| (channel.address.channel_uuid, channel))
         .collect();
     for entry in channels_joining {
         if entry.transport_type != ChannelScheme::Mqtt {
@@ -402,15 +403,15 @@ pub(crate) fn mqtt_delta(
     let baseline_uuids = baseline.uuids();
     let candidate_uuids = candidate.uuids();
     for channel in &candidate.dynamic {
-        if !baseline_uuids.contains(&channel.channel_uuid) {
+        if !baseline_uuids.contains(&channel.address.channel_uuid) {
             delta.routes_added.push(IngressRoute::from(channel));
         }
     }
     for channel in &baseline.dynamic {
-        if !candidate_uuids.contains(&channel.channel_uuid) {
+        if !candidate_uuids.contains(&channel.address.channel_uuid) {
             delta.routes_removed.push(RouteRemoval {
-                channel_uuid: channel.channel_uuid,
-                channel_address: channel.channel_address.clone(),
+                channel_uuid: channel.address.channel_uuid,
+                channel_address: channel.address.channel_address.clone(),
             });
         }
     }
@@ -421,25 +422,20 @@ pub(crate) fn mqtt_delta(
 mod tests {
     use super::*;
 
+    use brenn_lib::messaging::Urgency;
     use brenn_lib::messaging::test_support::test_channel_entry;
-    use brenn_lib::messaging::{Urgency, mqtt_channel_uuid_from_address};
     use brenn_lib::mqtt::config::parsed_address_canonical;
 
     fn ingress(client: &str, topic: &str) -> ResolvedMqttIngressChannel {
-        let address = parsed_address_canonical(client, topic);
-        ResolvedMqttIngressChannel {
-            channel_uuid: mqtt_channel_uuid_from_address(&address),
-            channel_address: address,
-            client_slug: client.to_string(),
-            topic: topic.to_string(),
-            urgency: Urgency::Normal,
-        }
+        brenn_lib::mqtt::config::MqttIngressAddress::parse(&parsed_address_canonical(client, topic))
+            .expect("a valid mqtt: address")
+            .with_urgency(Urgency::Normal)
     }
 
     /// The directory entry the planner mints for an ingress channel.
     fn entry(channel: &ResolvedMqttIngressChannel) -> ChannelEntry {
-        let mut entry = test_channel_entry(&channel.channel_address, Vec::new());
-        entry.uuid = channel.channel_uuid;
+        let mut entry = test_channel_entry(&channel.address.channel_address, Vec::new());
+        entry.uuid = channel.address.channel_uuid;
         entry.transport_type = ChannelScheme::Mqtt;
         entry
     }
@@ -461,7 +457,10 @@ mod tests {
         assert!(delta.clients[0].unsubscribe.is_empty());
         assert_eq!(delta.routes_added.len(), 1);
         assert_eq!(delta.routes_added[0].topic_filter, "a/b");
-        assert_eq!(delta.routes_added[0].channel_uuid, arriving.channel_uuid);
+        assert_eq!(
+            delta.routes_added[0].channel_uuid,
+            arriving.address.channel_uuid
+        );
         assert!(delta.routes_removed.is_empty());
         assert_eq!(delta.subscribed(), vec!["mqtt:chef:a/b".to_string()]);
     }
@@ -481,7 +480,10 @@ mod tests {
         assert_eq!(delta.clients[0].unsubscribe, vec!["a/b"]);
         assert!(delta.clients[0].subscribe.is_empty());
         assert_eq!(delta.routes_removed.len(), 1);
-        assert_eq!(delta.routes_removed[0].channel_uuid, leaving.channel_uuid);
+        assert_eq!(
+            delta.routes_removed[0].channel_uuid,
+            leaving.address.channel_uuid
+        );
         assert_eq!(delta.unsubscribed(), vec!["mqtt:chef:a/b".to_string()]);
     }
 
@@ -630,7 +632,10 @@ mod tests {
         assert!(delta.clients[0].unsubscribe.is_empty());
         assert!(delta.clients[0].resubscribe.is_empty());
         assert_eq!(delta.routes_added.len(), 1);
-        assert_eq!(delta.routes_added[0].channel_uuid, arriving.channel_uuid);
+        assert_eq!(
+            delta.routes_added[0].channel_uuid,
+            arriving.address.channel_uuid
+        );
         assert!(delta.routes_removed.is_empty());
     }
 
@@ -653,7 +658,10 @@ mod tests {
 
         assert_eq!(delta.clients[0].unsubscribe, vec!["a/b"]);
         assert_eq!(delta.routes_removed.len(), 1);
-        assert_eq!(delta.routes_removed[0].channel_uuid, dynamic.channel_uuid);
+        assert_eq!(
+            delta.routes_removed[0].channel_uuid,
+            dynamic.address.channel_uuid
+        );
         assert!(delta.routes_added.is_empty());
     }
 
@@ -676,7 +684,10 @@ mod tests {
 
         assert_eq!(delta.clients[0].subscribe, vec!["a/b"]);
         assert_eq!(delta.routes_added.len(), 1);
-        assert_eq!(delta.routes_added[0].channel_uuid, dynamic.channel_uuid);
+        assert_eq!(
+            delta.routes_added[0].channel_uuid,
+            dynamic.address.channel_uuid
+        );
         assert!(delta.routes_removed.is_empty());
     }
 
@@ -754,7 +765,7 @@ mod tests {
                 .iter()
                 .map(|removal| removal.channel_uuid)
                 .collect::<Vec<_>>(),
-            vec![departing.channel_uuid],
+            vec![departing.address.channel_uuid],
             "the kept dynamic channel's route stays",
         );
         assert!(delta.routes_added.is_empty());

@@ -101,6 +101,19 @@ dropped by name in `CHANGELOG.md`; and whatever lets an LLM choose what
 a schedule publishes must price that choice against the choosing
 conversation's send budget.
 
+## `agent-webhook-subscription-third-family`
+
+An agent's static `subscribe` to a `webhook:` endpoint still lowers to its
+own raw struct (`AppWebhookSubscriptionRaw`), resolves to its own struct
+(`ResolvedWebhookSubscription`) and is copied into a `ResolvedSubscription`
+by `build_apps_with_messaging`, which exists only for that copy. Fold it
+into `messaging.subscribe` the way `mqtt:` was folded: the endpoint's
+channel is in the directory by declaration, the both-depths rule already
+keys on the ingress family, and the refusal of `noise` on a webhook
+subscription needs a home in the shared resolver or a decision that it goes.
+Done when `build_apps_with_messaging` and the two webhook subscription
+structs are gone.
+
 ## `blob-append-finish-erases-write-error`
 
 `brenn-provider-kit`'s `Append::finish` writes the buffered tail and turns
@@ -253,6 +266,27 @@ the automation schedule's time zones. Choose a replacement (the advisory names
 stored and wire timestamp formats. Done = neither crate is in `Cargo.lock` or
 `brenn-wasm/components/Cargo.lock`, and both `ignore` entries are gone from
 `deny.toml`.
+
+## `component-ingress-port-depths-inherited`
+
+A component's `in` port bound to an ingress-family channel (`mqtt:`,
+`webhook:`) takes an omitted `push_depth` or `retain_depth` from the
+channel's rung (`resolve_wasm_consumers`), while an agent's subscription to
+the same channel must state both: the shared resolver
+(`resolve_app_messaging`) refuses to boot otherwise, because such a
+channel's rung is an in-code family default unless a tuning block covers
+it, and inheriting it is inheriting a number the operator did not state.
+Bring the port under that same check, so one both-depths rule covers both
+principals; a surface binding's port resolves an omitted `push_depth` from
+the rung the same way (`resolve_page_queue_depth`) and comes under it too.
+The design must handle the out-of-tree impact: a component binding that
+omits a depth on such a channel boots today and stops booting, so every
+out-of-tree config that has one needs the depths written before the deploy,
+and the change is called out in the CHANGELOG. Done when a component or
+surface binding on an ingress-family channel that omits either depth panics
+at boot with the text an agent's subscription gets, the check is one piece
+of code for all of them, and `docs/config-dsl.md` states the rule once for
+every subscriber.
 
 ## `correctness-built-bodies-share-activation-write-cap-and-fail-instead-of-queue`
 

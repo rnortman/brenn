@@ -3,7 +3,7 @@
 use super::test_fixtures::{
     app_raw_with_mqtt_subscription, boot_messaging_carrying, boot_messaging_with,
     boot_messaging_with_tools, io_port_raw, local_sub_raw, minimal_app_config, minimal_mqtt_client,
-    minimal_surface_raw, minimal_wasm_consumer, resolved_ingress_sub, surface_description_channels,
+    minimal_surface_raw, minimal_wasm_consumer, surface_description_channels,
     surface_index_channel, surface_sub_raw, webhook_endpoint_raw,
 };
 use super::*;
@@ -110,56 +110,6 @@ fn webhook_only_app_included_in_apps_with_messaging() {
     );
 }
 
-/// An MQTT-bridge-only app (no `[app.messaging]` block, only
-/// `[[app.mqtt_subscription]]` entries) must appear in `apps_with_messaging`
-/// with a synthesised `ResolvedMessagingConfig` whose `subscriptions` list
-/// carries one `mqtt:<bridge>` entry per declared subscription, derived
-/// exactly as webhook subscriptions are.
-#[test]
-fn mqtt_only_app_included_in_apps_with_messaging() {
-    let slug = "pa-alice";
-    let address = "mqtt:ha:home/+/state";
-
-    let mut app = minimal_app_config(slug, None, vec![]);
-    app.mqtt_subscriptions = vec![resolved_ingress_sub(address)];
-
-    let mut apps: IndexMap<String, AppConfig> = IndexMap::new();
-    apps.insert(slug.to_string(), app);
-
-    let global = MessagingGlobalConfig::default();
-    let result = build_apps_with_messaging(&apps, &global);
-
-    // The mqtt-only app must appear in the result.
-    assert_eq!(result.len(), 1, "mqtt-only app must be included");
-    let (result_slug, result_cfg) = &result[0];
-    assert_eq!(result_slug, slug);
-
-    // The synthesised config must carry exactly one mqtt: subscription with
-    // the resolved channel UUID and `mqtt:<client>:<topic>` address.
-    assert_eq!(
-        result_cfg.subscriptions.len(),
-        1,
-        "one mqtt subscription expected"
-    );
-    let sub = &result_cfg.subscriptions[0];
-    assert_eq!(
-        sub.channel_address, address,
-        "channel_address must be the resolved mqtt:<client>:<topic>"
-    );
-    assert_eq!(
-        sub.channel_uuid,
-        brenn_lib::messaging::mqtt_channel_uuid_from_address(address),
-        "channel_uuid must be derived from the resolved address"
-    );
-    assert!(
-        sub.push_depth.is_push_enabled(),
-        "push_depth must be push-enabled so Immediate wakes survive"
-    );
-    // (The former `!result_cfg.enabled` assertion was removed with the
-    // `ResolvedMessagingConfig::enabled` field — messaging-send authorization
-    // is now decided by the app's `AppPolicy`, not this synthesised config.)
-}
-
 /// An app with no messaging block and no webhook subscriptions must not
 /// appear in `apps_with_messaging` at all.
 #[test]
@@ -241,7 +191,7 @@ fn a_transport_only_apps_budget_survives_the_unmerged_map() {
     );
 }
 
-/// An `[[app.mqtt_subscription]]` produces an `mqtt:<client>:<topic>`
+/// An agent's `subscribe` to an `mqtt:` address produces an `mqtt:<client>:<topic>`
 /// `ChannelEntry` in the directory. Drives the real `build_messaging` over a
 /// document whose only messaging content is that subscription and its
 /// `[[mqtt_client]]`, and asserts the resulting `Messenger` directory carries
@@ -288,9 +238,9 @@ async fn build_messaging_derives_mqtt_channel_entry() {
         1,
         "one subscription on one filter mints one ingress fact"
     );
-    assert_eq!(ingress[0].channel_address, address);
-    assert_eq!(ingress[0].client_slug, "homeassistant");
-    assert_eq!(ingress[0].topic, "home/+/state");
+    assert_eq!(ingress[0].address.channel_address, address);
+    assert_eq!(ingress[0].address.client_slug, "homeassistant");
+    assert_eq!(ingress[0].address.topic, "home/+/state");
 
     // Ingress channels alone bring the service up.
     let messenger = result
@@ -320,7 +270,7 @@ async fn build_messaging_derives_mqtt_channel_entry() {
 /// the real `build_messaging` with a config that omits that filter, and
 /// assert the persistence loop closes: the channel is folded back into the
 /// directory (so the merge keeps the row instead of dropping it), the durable
-/// row is **not** pruned, and a `DynamicMqttIngress` re-activation descriptor
+/// row is **not** pruned, and a re-activation entry in `dynamic_mqtt_ingress`
 /// is produced so the broker SUBSCRIBE + route get rebuilt. Before the boot
 /// fold this test failed: the channel was absent from the config-built
 /// directory, the merge dropped the row, and `prune` erased it.
@@ -431,7 +381,7 @@ async fn build_messaging_reconstructs_runtime_created_mqtt_channel() {
     assert_eq!(
         result.dynamic_mqtt_ingress.len(),
         1,
-        "kept dynamic mqtt row must yield a DynamicMqttIngress re-activation descriptor"
+        "kept dynamic mqtt row must yield a re-activation entry in dynamic_mqtt_ingress"
     );
     assert_eq!(result.dynamic_mqtt_ingress[0].channel_uuid, channel_uuid);
     assert_eq!(result.dynamic_mqtt_ingress[0].channel_address, address);
@@ -884,7 +834,7 @@ async fn build_messaging_does_not_reconstruct_orphan_channel() {
 ///       the operator may re-grant; pruning would destroy durable user state);
 ///   (b) fold NO subscriber onto the channel (the merge classifies it
 ///       `revoked`, so the directory entry's subscriber list is empty); and
-///   (c) produce NO `DynamicMqttIngress` re-activation descriptor (a `revoked`
+///   (c) produce NO re-activation entry in `dynamic_mqtt_ingress` (a `revoked`
 ///       row is not in `kept`, so the broker SUBSCRIBE is NOT re-asserted —
 ///       we stop pulling traffic from the broker, not just dropping it).
 /// Then a *second* restart with the ACL restored resumes the subscription
@@ -1000,7 +950,7 @@ async fn build_messaging_revokes_then_resumes_dynamic_mqtt_subscription_across_r
     // for a revoked-ACL channel (we stop pulling its traffic from the broker).
     assert!(
         revoked.dynamic_mqtt_ingress.is_empty(),
-        "revoked-ACL row must NOT yield a DynamicMqttIngress descriptor (no broker re-SUBSCRIBE)"
+        "revoked-ACL row must NOT yield a re-activation entry in dynamic_mqtt_ingress (no broker re-SUBSCRIBE)"
     );
 
     // --- Phase 2: restart AGAIN with the ACL RESTORED. The non-prune of the
@@ -1045,7 +995,7 @@ async fn build_messaging_revokes_then_resumes_dynamic_mqtt_subscription_across_r
     assert_eq!(
         resumed.dynamic_mqtt_ingress.len(),
         1,
-        "restored-ACL kept row must yield a DynamicMqttIngress re-activation descriptor"
+        "restored-ACL kept row must yield a re-activation entry in dynamic_mqtt_ingress"
     );
     assert_eq!(resumed.dynamic_mqtt_ingress[0].channel_uuid, channel_uuid);
 }
@@ -5017,7 +4967,7 @@ fn ingress_identities(
     brenn_lib::mqtt::config::resolve_client_identities(&config.mqtt_clients)
 }
 
-/// An `[[app.mqtt_subscription]]` mints its channel.
+/// An agent's `subscribe` to an `mqtt:` address mints its channel.
 #[test]
 fn an_app_subscription_mints_its_ingress_channel() {
     let config = ingress_document(
@@ -5027,8 +4977,8 @@ fn an_app_subscription_mints_its_ingress_channel() {
     );
     let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
     assert_eq!(channels.len(), 1);
-    assert_eq!(channels[0].channel_address, "mqtt:ha:home/+/state");
-    assert_eq!(channels[0].client_slug, "ha");
+    assert_eq!(channels[0].address.channel_address, "mqtt:ha:home/+/state");
+    assert_eq!(channels[0].address.client_slug, "ha");
 }
 
 /// A `[[wasm_consumer.subscription]]` naming an `mqtt:` address mints its
@@ -5048,7 +4998,7 @@ fn a_consumer_subscription_mints_its_ingress_channel() {
     );
     let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
     assert_eq!(channels.len(), 1);
-    assert_eq!(channels[0].channel_address, "mqtt:ha:home/+/state");
+    assert_eq!(channels[0].address.channel_address, "mqtt:ha:home/+/state");
 }
 
 /// Two apps, or an app and a consumer, on one `(client, topic)` collapse to one
@@ -5071,6 +5021,179 @@ fn one_filter_declared_twice_mints_one_channel() {
     );
     let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
     assert_eq!(channels.len(), 1);
+}
+
+/// The agent side of the mint names an agent's `mqtt:` subscriptions in
+/// declaration order, and none of its other schemes.
+#[test]
+fn app_mqtt_subscription_addresses_names_only_mqtt_in_declaration_order() {
+    use brenn_lib::messaging::config::{MessagingConfigRaw, MessagingSubscriptionRaw};
+    let sub = |channel: &str| MessagingSubscriptionRaw {
+        channel: channel.to_string(),
+        push_depth: Some(Depth::Bounded(0)),
+        retain_depth: Some(Depth::Bounded(4)),
+        noise: None,
+        wake_min: None,
+    };
+    let agent = |slug: &str, channels: &[&str]| brenn_lib::config::AppConfigRaw {
+        slug: slug.to_string(),
+        messaging: Some(MessagingConfigRaw {
+            subscribe: channels.iter().map(|c| sub(c)).collect(),
+            send_budget: None,
+        }),
+        ..Default::default()
+    };
+    let apps = vec![
+        agent(
+            "pa",
+            &[
+                "brenn:notes",
+                "mqtt:ha:b/state",
+                "ephemeral:presence",
+                "mqtt:ha:a/state",
+            ],
+        ),
+        agent("pb", &["mqtt:ha2:c"]),
+        brenn_lib::config::AppConfigRaw {
+            slug: "pc".to_string(),
+            ..Default::default()
+        },
+    ];
+    let named: Vec<(&str, String)> =
+        brenn_lib::mqtt::config::app_mqtt_subscription_addresses(&apps).collect();
+    assert_eq!(
+        named,
+        vec![
+            ("mqtt:ha:b/state", "agent \"pa\": subscribe".to_string()),
+            ("mqtt:ha:a/state", "agent \"pa\": subscribe".to_string()),
+            ("mqtt:ha2:c", "agent \"pb\": subscribe".to_string()),
+        ]
+    );
+}
+
+/// An agent `slug` with the grant and matcher that cover `address`, subscribing
+/// to it pull-only at `retain_depth`.
+fn covered_mqtt_agent(
+    dir: &std::path::Path,
+    slug: &str,
+    address: &str,
+    retain_depth: u64,
+) -> brenn_lib::config::AppConfigRaw {
+    use brenn_lib::access::raw::{AppAclRaw, MqttMatcherRaw};
+    let (client, filter) = address
+        .strip_prefix("mqtt:")
+        .and_then(|rest| rest.split_once(':'))
+        .expect("an mqtt:<client>:<filter> address");
+    let mut app = app_raw_with_mqtt_subscription(slug, address);
+    app.working_dir = Some(dir.to_path_buf());
+    let sub = &mut app.messaging.as_mut().unwrap().subscribe[0];
+    sub.push_depth = Some(Depth::Bounded(0));
+    sub.retain_depth = Some(Depth::Bounded(retain_depth));
+    app.grants = vec![brenn_envelope::grants::AppCapability::MqttSubscribe];
+    app.acl = AppAclRaw {
+        mqtt_subscribe: vec![MqttMatcherRaw {
+            client: client.to_string(),
+            topic_filter: filter.to_string(),
+        }],
+        ..Default::default()
+    };
+    app
+}
+
+/// Resolve `config` the way boot does, then plan it with the resolved agents.
+fn resolve_and_plan(
+    config: &brenn_lib::config::BrennConfig,
+) -> (Arc<IndexMap<String, AppConfig>>, crate::MessagingPlan) {
+    let resolved = brenn_lib::config::validate_and_resolve(
+        config,
+        &brenn_lib::integration::IntegrationRegistry::new(vec![]),
+        brenn_lib::runtime_dir::test_runtime_dir_once(),
+    );
+    let clients = ingress_identities(config);
+    let plan = crate::plan_messaging(&crate::PlanInputs {
+        config,
+        apps: Some(&resolved.apps),
+        mqtt_clients: &clients,
+        tool_registry: None,
+        replay_store_paths: &[],
+        device_location_users: &[],
+    })
+    .expect("a document with agents configures messaging");
+    (resolved.apps, plan)
+}
+
+/// A document whose agents subscribe to `mqtt:` filters statically, with the
+/// public URL validation requires.
+fn agents_on_mqtt_document(
+    apps: Vec<brenn_lib::config::AppConfigRaw>,
+) -> brenn_lib::config::BrennConfig {
+    let mut config = ingress_document(&["ha"], apps, vec![]);
+    config.server.public_url = Some("https://brenn.example.com".to_string());
+    config.channels.push(surface_index_channel());
+    config
+}
+
+/// An agent's static `mqtt:` subscription plans the channel, the agent as an
+/// `App` subscriber at its stated depths, and the ingress fact the broker
+/// SUBSCRIBE and route are built from; every uuid an agent's resolved
+/// subscription carries is a channel of the planned directory.
+#[test]
+fn an_agents_static_mqtt_subscription_plans_channel_subscriber_and_ingress() {
+    use brenn_lib::messaging::SubscriberEntryKind;
+    let dir = tempfile::tempdir().unwrap();
+    let config = agents_on_mqtt_document(vec![
+        covered_mqtt_agent(dir.path(), "pa", "mqtt:ha:home/+/state", 4),
+        covered_mqtt_agent(dir.path(), "pb", "mqtt:ha:home/+/state", 9),
+        covered_mqtt_agent(dir.path(), "pc", "mqtt:ha:garden/temp", 2),
+    ]);
+    let (apps, plan) = resolve_and_plan(&config);
+
+    for app in apps.values() {
+        for sub in &app.messaging.as_ref().unwrap().subscriptions {
+            assert!(
+                plan.directory.by_uuid(&sub.channel_uuid).is_some(),
+                "agent {:?}'s subscription to {:?} resolved against a channel the plan \
+                 does not hold",
+                app.slug,
+                sub.channel_address,
+            );
+        }
+    }
+
+    let uuid = brenn_lib::messaging::mqtt_channel_uuid_from_address("mqtt:ha:home/+/state");
+    let entry = plan
+        .directory
+        .by_uuid(&uuid)
+        .expect("the channel is planned");
+    assert_eq!(entry.transport_type, ChannelScheme::Mqtt);
+    let depth_of = |slug: &str| {
+        entry
+            .subscribers
+            .iter()
+            .find(|s| s.kind == SubscriberEntryKind::App(slug.to_string()))
+            .map(|s| (s.push_depth, s.retain_depth))
+    };
+    assert_eq!(depth_of("pa"), Some((Depth::Bounded(0), Depth::Bounded(4))));
+    assert_eq!(depth_of("pb"), Some((Depth::Bounded(0), Depth::Bounded(9))));
+
+    let mut ingress: Vec<&str> = plan
+        .mqtt_ingress_channels
+        .iter()
+        .map(|c| c.address.channel_address.as_str())
+        .collect();
+    ingress.sort_unstable();
+    assert_eq!(ingress, vec!["mqtt:ha:garden/temp", "mqtt:ha:home/+/state"]);
+}
+
+/// An agent's static `mqtt:` subscription its ACL does not cover is refused
+/// at plan time, as any other static subscription is.
+#[test]
+#[should_panic(expected = "can never deliver on")]
+fn an_uncovered_static_mqtt_subscription_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = covered_mqtt_agent(dir.path(), "pa", "mqtt:ha:home/+/state", 4);
+    app.acl.mqtt_subscribe[0].topic_filter = "garden/#".to_string();
+    resolve_and_plan(&agents_on_mqtt_document(vec![app]));
 }
 
 /// A `[[surface]]` whose `protobar` instance reads `address` on its `state`
@@ -5108,8 +5231,11 @@ fn a_surface_subscription_mints_its_ingress_channel() {
     config.surfaces = vec![surface_reading_mqtt("mqtt:ha:home/lamp/state")];
     let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
     assert_eq!(channels.len(), 1);
-    assert_eq!(channels[0].channel_address, "mqtt:ha:home/lamp/state");
-    assert_eq!(channels[0].client_slug, "ha");
+    assert_eq!(
+        channels[0].address.channel_address,
+        "mqtt:ha:home/lamp/state"
+    );
+    assert_eq!(channels[0].address.client_slug, "ha");
 }
 
 /// A surface and a consumer on one filter share one channel.
@@ -5609,6 +5735,43 @@ fn a_system_channel_holding_non_text_is_told_to_delete_its_messages() {
              is always text-only — delete the channel's stored messages"
                 .to_string(),
         ],
+    );
+}
+
+/// A stored `mqtt:` channel whose address does not parse panics the walk
+/// rather than being skipped, and the panic reports the walk's caller.
+#[test]
+fn stored_mqtt_ingress_panics_at_its_caller_on_a_corrupt_address() {
+    use brenn_lib::messaging::test_support::test_channel_entry;
+    use brenn_lib::panic_util::{catch_quietly, last_quiet_panic_location, panic_message};
+
+    let mut entry = test_channel_entry("corrupt", vec![]);
+    entry.address = "mqtt:home/x".to_string();
+    entry.transport_type = ChannelScheme::Mqtt;
+    let row = brenn_lib::messaging::DynamicSubscriptionRow {
+        channel_uuid: entry.uuid,
+        app_slug: "reader".to_string(),
+        push_depth: Depth::Bounded(0),
+        retain_depth: Depth::Bounded(1),
+        noise: brenn_lib::messaging::config::NoiseLevel::Metered,
+        wake_min: brenn_lib::messaging::WakeMin::Never,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let directory = MessagingDirectory::with_entries(vec![entry]);
+    let rows = [row];
+    let exclude = std::collections::HashSet::new();
+
+    let line = line!() + 1;
+    let payload = catch_quietly(|| stored_mqtt_ingress(&rows, &directory, &exclude).len())
+        .expect_err("a corrupt stored address panics");
+    let message = panic_message(&*payload).expect("a text panic");
+    assert!(
+        message.contains("channel-address corruption (host bug)"),
+        "{message}"
+    );
+    assert_eq!(
+        last_quiet_panic_location(),
+        Some((file!().to_string(), line))
     );
 }
 

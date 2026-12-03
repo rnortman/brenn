@@ -952,7 +952,7 @@ async fn boot_live(tree: &Tree, db: Option<brenn_db::Db>) -> Booted {
     booted
 }
 
-/// The motivating shape on the ingress side: an `mqtt_subscription` added to an
+/// The motivating shape on the ingress side: an `mqtt:` subscription added to an
 /// agent by reload is a topic the agent's conversation is positioned on and
 /// receives on, with no restart.
 ///
@@ -1235,7 +1235,7 @@ async fn a_revoked_dynamic_binding_leaves_the_brokers_filter_set() {
     booted.stop_mqtt();
 }
 
-/// **The oracle over an agent's `mqtt_subscription` arriving, and over one
+/// **The oracle over an agent's `mqtt:` subscription arriving, and over one
 /// leaving.**
 ///
 /// The same argument as [`an_mqtt_binding_matches_a_fresh_boot`], on the agent

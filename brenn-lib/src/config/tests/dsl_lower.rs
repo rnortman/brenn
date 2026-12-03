@@ -58,10 +58,9 @@ use crate::messaging::config::{
 };
 use crate::messaging::remote::{RemoteConfigRaw, RemoteSubscribeAclRaw};
 use crate::mqtt::config::{
-    AppMqttIngressSubscriptionRaw, MqttClientConfigRaw, default_backoff_initial,
-    default_backoff_max, default_client_urgency, default_inbound_payload_cap,
-    default_outbound_payload_cap, default_stop_wait, default_subscription_qos,
-    default_tls_version_min,
+    MqttClientConfigRaw, default_backoff_initial, default_backoff_max, default_client_urgency,
+    default_inbound_payload_cap, default_outbound_payload_cap, default_stop_wait,
+    default_subscription_qos, default_tls_version_min,
 };
 use crate::pwa_push::config::PwaPushGlobalConfig;
 use crate::webhook::config::{
@@ -3008,6 +3007,15 @@ new alice: Assistant();
                             noise: None,
                             wake_min: None,
                         },
+                        // An `mqtt:` subscription is a messaging subscription
+                        // carrying its whole canonical address.
+                        MessagingSubscriptionRaw {
+                            channel: "mqtt:broker:alice/lamp".to_string(),
+                            push_depth: Some(Depth::Bounded(2)),
+                            retain_depth: Some(Depth::Bounded(4)),
+                            noise: Some(NoiseLevel::Alarm),
+                            wake_min: None,
+                        },
                     ],
                 }),
                 webhook_subscriptions: vec![AppWebhookSubscriptionRaw {
@@ -3015,13 +3023,6 @@ new alice: Assistant();
                     push_depth: Some(Depth::Bounded(10)),
                     retain_depth: Some(Depth::Bounded(20)),
                     wake_min: Some(WakeMin::Normal),
-                }],
-                mqtt_subscriptions: vec![AppMqttIngressSubscriptionRaw {
-                    channel: "mqtt:broker:alice/lamp".to_string(),
-                    push_depth: Some(Depth::Bounded(2)),
-                    retain_depth: Some(Depth::Bounded(4)),
-                    noise: Some(NoiseLevel::Alarm),
-                    wake_min: None,
                 }],
                 acl: AppAclRaw {
                     brenn_subscribe: vec![ChannelMatcherRaw::Exact("alice.cmd".to_string())],

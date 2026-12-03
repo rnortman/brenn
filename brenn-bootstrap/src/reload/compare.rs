@@ -12,9 +12,8 @@
 //! fields converge in three different ways:
 //!
 //! - **authority** (`grants`, `acl`, `tool_grants`, `messaging`,
-//!   `mqtt_subscriptions`, `webhook_subscriptions`) — every gate reads it per
-//!   call, so it converges the
-//!   instant the resolved map is swapped. This pass ignores these fields
+//!   `webhook_subscriptions`) — every gate reads it per call, so it converges
+//!   the instant the resolved map is swapped. This pass ignores these fields
 //!   entirely: what decides whether the agent's authority moved is the
 //!   comparison of the *resolved* `AppAuthority`, which is why a re-spelled
 //!   grant or a reordered ACL is not a change.
@@ -472,7 +471,6 @@ fn compare_app(
         messaging: _,
         pwa_push,
         webhook_subscriptions: _,
-        mqtt_subscriptions: _,
         grants: _,
         acl: _,
         tool_grants: _,
@@ -526,14 +524,13 @@ fn compare_app(
         messaging: _,
         pwa_push: b_pwa_push,
         webhook_subscriptions: _,
-        mqtt_subscriptions: _,
         grants: _,
         acl: _,
         tool_grants: _,
     } = b;
 
     // Authority — `grants`, `acl`, `tool_grants`, `messaging`,
-    // `mqtt_subscriptions`, `webhook_subscriptions` — is bound to `_` above and
+    // `webhook_subscriptions` — is bound to `_` above and
     // compared nowhere here: the delta compares its resolved form, so two
     // spellings that resolve to the same policy are not a change. A
     // `webhook_subscriptions` edit reaches the delta twice over: as the

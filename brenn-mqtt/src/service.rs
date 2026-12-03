@@ -2,7 +2,7 @@
 //!
 //! Owns the per-client handle registry and the `MqttEventRouter` (set after
 //! startup via `set_router`). Provides the public API called from
-//! `send/` and `mqtt_subscribe.rs` in the server crate.
+//! `send/` and `dynamic_subscribe.rs` in the server crate.
 //!
 //! The `MqttEventRouter` trait is the analogue of `WakeRouter` for messaging:
 //! the library crate defines the trait; the binary crate implements it against

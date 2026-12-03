@@ -61,10 +61,9 @@ use crate::messaging::config::{
 use crate::messaging::remote::{RemoteConfigRaw, RemoteSubscribeAclRaw};
 use crate::messaging::{AttachGrant, ComponentGrant, Urgency, WakeMin};
 use crate::mqtt::config::{
-    AppMqttIngressSubscriptionRaw, MqttClientConfigRaw, default_backoff_initial,
-    default_backoff_max, default_client_urgency, default_inbound_payload_cap,
-    default_outbound_payload_cap, default_stop_wait, default_subscription_qos,
-    default_tls_version_min,
+    MqttClientConfigRaw, default_backoff_initial, default_backoff_max, default_client_urgency,
+    default_inbound_payload_cap, default_outbound_payload_cap, default_stop_wait,
+    default_subscription_qos, default_tls_version_min,
 };
 use crate::mqtt::outbound::MqttLifetime;
 use crate::pwa_push::config::{
@@ -2695,7 +2694,6 @@ fn app(
         // No attr spelling: the per-app push block states a default title.
         pwa_push: None,
         webhook_subscriptions: subs.webhook,
-        mqtt_subscriptions: subs.mqtt,
         grants: authority
             .grants
             .iter()
@@ -2991,17 +2989,16 @@ fn hook_scripts(block: &RHooks, errors: &mut Vec<Diagnostic>) -> (Vec<String>, V
     (host, container)
 }
 
-/// An agent's subscriptions, split into the three raw families they land in.
+/// An agent's subscriptions, split into the two raw families they land in.
 #[derive(Default)]
 struct Subscriptions {
     messaging: Vec<MessagingSubscriptionRaw>,
     webhook: Vec<AppWebhookSubscriptionRaw>,
-    mqtt: Vec<AppMqttIngressSubscriptionRaw>,
 }
 
 /// One `subscribe` statement form, dispatched on the scheme of the address it
 /// names: that is the grammar's own rule, and it is why there is one statement
-/// rather than three.
+/// rather than one per family.
 fn subscriptions(
     resolved: &DslResolved,
     agent: &RAgent,
@@ -3011,7 +3008,7 @@ fn subscriptions(
     for sub in &agent.subs {
         let address = chan_address(resolved, &sub.chan);
         match address.split_once(':') {
-            Some(("brenn" | "ephemeral", _)) => {
+            Some(("brenn" | "ephemeral" | "mqtt", _)) => {
                 out.messaging
                     .push(messaging_subscription(address, sub, errors));
             }
@@ -3020,7 +3017,6 @@ fn subscriptions(
                 out.webhook
                     .push(webhook_subscription(endpoint, sub, errors));
             }
-            Some(("mqtt", _)) => out.mqtt.push(mqtt_subscription(address, sub, errors)),
             // Derivation refuses an agent subscription on a confined channel —
             // there is no local delivery path to a conversation — and every
             // other scheme with it, so reaching here is a parity break between
@@ -3363,23 +3359,6 @@ fn webhook_subscription(
         endpoint,
         push_depth: tail.push_depth,
         retain_depth: tail.retain_depth,
-        wake_min: tail.wake_min,
-    }
-}
-
-/// The channel keeps its whole canonical `mqtt:<client>:<topic>` spelling: the
-/// client segment is what scopes the topic, so the raw config carries both.
-fn mqtt_subscription(
-    channel: String,
-    sub: &RSubscribe,
-    errors: &mut Vec<Diagnostic>,
-) -> AppMqttIngressSubscriptionRaw {
-    let tail = subscribe_tail(&sub.tail, errors);
-    AppMqttIngressSubscriptionRaw {
-        channel,
-        push_depth: tail.push_depth,
-        retain_depth: tail.retain_depth,
-        noise: tail.noise,
         wake_min: tail.wake_min,
     }
 }

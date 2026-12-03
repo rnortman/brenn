@@ -1215,6 +1215,7 @@ pub mod tests {
             .subscribe_dynamic(
                 "graf",
                 &canonical_address("e2e"),
+                None,
                 DynamicSubscribeParams {
                     push_depth: Depth::Bounded(0),
                     retain_depth: Depth::Bounded(2),
@@ -1263,6 +1264,7 @@ pub mod tests {
             .subscribe_dynamic(
                 "graf",
                 &canonical_address("capped"),
+                None,
                 DynamicSubscribeParams {
                     push_depth: Depth::Bounded(0),
                     retain_depth: Depth::Bounded(2),
@@ -2084,6 +2086,7 @@ pub mod tests {
         m.subscribe_dynamic(
             "reader",
             &canonical_address_for("chatter"),
+            None,
             DynamicSubscribeParams {
                 push_depth: Depth::Bounded(0),
                 retain_depth: Depth::Bounded(2),

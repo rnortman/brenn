@@ -73,10 +73,10 @@ impl From<&brenn_lib::mqtt::config::ResolvedMqttIngressChannel> for IngressRoute
     /// diverge in what they carry.
     fn from(channel: &brenn_lib::mqtt::config::ResolvedMqttIngressChannel) -> Self {
         Self {
-            client_slug: channel.client_slug.clone(),
-            topic_filter: channel.topic.clone(),
-            channel_address: channel.channel_address.clone(),
-            channel_uuid: channel.channel_uuid,
+            client_slug: channel.address.client_slug.clone(),
+            topic_filter: channel.address.topic.clone(),
+            channel_address: channel.address.channel_address.clone(),
+            channel_uuid: channel.address.channel_uuid,
             urgency: channel.urgency,
         }
     }
@@ -184,6 +184,19 @@ impl MqttEventRouterImpl {
             .iter()
             .map(|route| route.channel_uuid)
             .collect()
+    }
+
+    /// Every route in the table, in insertion order; empty before `set_state`.
+    #[cfg(test)]
+    pub(crate) fn routes(&self) -> Vec<IngressRoute> {
+        let Some(router_state) = self.inner.get() else {
+            return Vec::new();
+        };
+        router_state
+            .routes
+            .read()
+            .expect("mqtt router routes lock poisoned")
+            .clone()
     }
 
     /// Remove the ingress route for `channel_uuid` at runtime. A dynamic `mqtt:`

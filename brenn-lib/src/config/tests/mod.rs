@@ -149,7 +149,6 @@ fn minimal_app_config_for_budget_test(
         policy: std::sync::Arc::new(crate::access::AppPolicy::default()),
         pwa_push: None,
         webhook_subscriptions: vec![],
-        mqtt_subscriptions: vec![],
         chat_harness_policy: std::sync::Arc::new(crate::access::AppPolicy::default()),
     }
 }

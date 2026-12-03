@@ -732,24 +732,24 @@ mod tests {
         );
 
         // End-to-end: the built policy makes the right ALLOW decisions.
-        assert!(policy.allows_mqtt_dynamic_subscribe("home", "sensors/kitchen/temp"));
-        assert!(policy.allows_brenn_dynamic_subscribe("alerts.high"));
-        assert!(policy.allows_webhook_dynamic_subscribe("github"));
+        assert!(policy.allows_dynamic_subscribe("mqtt:home:sensors/kitchen/temp"));
+        assert!(policy.allows_dynamic_subscribe("brenn:alerts.high"));
+        assert!(policy.allows_dynamic_subscribe("webhook:github"));
         // The ephemeral matcher resolved, but the transport grant is absent, so
         // the ephemeral dynamic-subscribe decision still denies.
-        assert!(!policy.allows_ephemeral_dynamic_subscribe("chatter.room"));
+        assert!(!policy.allows_dynamic_subscribe("ephemeral:chatter.room"));
 
         // ...and the right DENY decisions, so a regression that flips a decision
         // to always-allow (or ignores the client/filter scope) is caught at the
         // resolution-round-trip level, not only in the isolated model tests.
         // Wrong client (matcher is for `home`).
-        assert!(!policy.allows_mqtt_dynamic_subscribe("other", "sensors/kitchen/temp"));
+        assert!(!policy.allows_dynamic_subscribe("mqtt:other:sensors/kitchen/temp"));
         // Requested filter broader than the allowed `sensors/+/temp`.
-        assert!(!policy.allows_mqtt_dynamic_subscribe("home", "sensors/#"));
+        assert!(!policy.allows_dynamic_subscribe("mqtt:home:sensors/#"));
         // Brenn channel matching neither the `alerts.` prefix nor the exact entry.
-        assert!(!policy.allows_brenn_dynamic_subscribe("noalerts.x"));
+        assert!(!policy.allows_dynamic_subscribe("brenn:noalerts.x"));
         // Webhook endpoint with no matcher.
-        assert!(!policy.allows_webhook_dynamic_subscribe("gitlab"));
+        assert!(!policy.allows_dynamic_subscribe("webhook:gitlab"));
     }
 
     #[test]
@@ -759,9 +759,9 @@ mod tests {
         assert!(policy.acls.mqtt_subscribe.is_empty());
         assert!(policy.acls.brenn_subscribe.is_empty());
         // Deny-by-default holds for every transport, not just MQTT.
-        assert!(!policy.allows_mqtt_dynamic_subscribe("home", "sensors/temp"));
-        assert!(!policy.allows_brenn_dynamic_subscribe("anything"));
-        assert!(!policy.allows_webhook_dynamic_subscribe("anything"));
+        assert!(!policy.allows_dynamic_subscribe("mqtt:home:sensors/temp"));
+        assert!(!policy.allows_dynamic_subscribe("brenn:anything"));
+        assert!(!policy.allows_dynamic_subscribe("webhook:anything"));
     }
 
     #[test]

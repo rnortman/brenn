@@ -161,7 +161,6 @@ fn removed_messaging_block_resolves_to_none() {
     config.apps[0].messaging = None;
     let candidate = candidate_apps(&config);
     assert!(candidate["assistant"].messaging.is_none());
-    assert!(candidate["assistant"].mqtt_subscriptions.is_empty());
 }
 
 /// A per-process (class-B) edit moves that field and nothing else.
@@ -263,7 +262,7 @@ fn pwa_push_section_without_grant_is_accepted() {
 }
 
 #[test]
-#[should_panic(expected = "is not a known [[channel]] address")]
+#[should_panic(expected = "names no declared channel")]
 fn subscribe_to_undeclared_channel_panics() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = document(dir.path(), "ch");

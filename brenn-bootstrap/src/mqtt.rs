@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use brenn_envelope::mqtt_connection::{PreviousEnd, PreviousSession};
-use brenn_lib::mqtt::config::{MqttClientConfig, ResolvedMqttIngressChannel};
+use brenn_lib::mqtt::config::{MqttClientConfig, MqttIngressAddress, ResolvedMqttIngressChannel};
 use brenn_mqtt::reader::EgressBus;
 use brenn_mqtt::state::MqttClientHandle;
 use brenn_mqtt::{MqttService, UnspawnedSession, register_client, union_subscriptions};
@@ -38,7 +38,7 @@ pub(crate) struct MqttResult {
 pub(crate) fn boot_ingress(
     static_: &[ResolvedMqttIngressChannel],
     clients: &IndexMap<String, MqttClientConfig>,
-    dynamic: &[brenn_messaging_boot::DynamicMqttIngress],
+    dynamic: &[MqttIngressAddress],
 ) -> Vec<ResolvedMqttIngressChannel> {
     let mut ingress = static_.to_vec();
     for kept in dynamic {
@@ -51,13 +51,7 @@ pub(crate) fn boot_ingress(
             );
             continue;
         };
-        ingress.push(ResolvedMqttIngressChannel {
-            channel_address: kept.channel_address.clone(),
-            channel_uuid: kept.channel_uuid,
-            client_slug: kept.client_slug.clone(),
-            topic: kept.topic.clone(),
-            urgency: client.identity.urgency,
-        });
+        ingress.push(kept.clone().with_urgency(client.identity.urgency));
     }
     ingress
 }
@@ -92,10 +86,10 @@ pub(crate) fn build_mqtt(
     // here; this assert is the tripwire for that invariant.
     for channel in mqtt_ingress_channels {
         assert!(
-            clients.contains_key(&channel.client_slug),
+            clients.contains_key(&channel.address.client_slug),
             "mqtt ingress channel {:?} names client {:?}, which no `[[mqtt_client]]` declares",
-            channel.channel_address,
-            channel.client_slug,
+            channel.address.channel_address,
+            channel.address.client_slug,
         );
     }
 
@@ -286,7 +280,7 @@ pub(crate) async fn start_mqtt_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brenn_lib::messaging::{Urgency, mqtt_channel_uuid_from_address};
+    use brenn_lib::messaging::Urgency;
     use brenn_lib::mqtt::config::parsed_address_canonical;
 
     fn test_client(slug: &str) -> MqttClientConfig {
@@ -301,14 +295,9 @@ mod tests {
     }
 
     fn test_ingress_channel(client: &str, topic: &str) -> ResolvedMqttIngressChannel {
-        let address = parsed_address_canonical(client, topic);
-        ResolvedMqttIngressChannel {
-            channel_uuid: mqtt_channel_uuid_from_address(&address),
-            channel_address: address,
-            client_slug: client.to_string(),
-            topic: topic.to_string(),
-            urgency: Urgency::Normal,
-        }
+        MqttIngressAddress::parse(&parsed_address_canonical(client, topic))
+            .expect("a valid mqtt: address")
+            .with_urgency(Urgency::Normal)
     }
 
     // --- build_mqtt registration ---

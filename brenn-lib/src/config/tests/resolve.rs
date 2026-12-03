@@ -855,56 +855,324 @@ fn pwa_push_enabled_reads_grant_not_section_grant_without_block() {
     assert!(app.pwa_push_enabled());
 }
 
-/// End-to-end through `validate_and_resolve`: an app's
-/// `[[app.mqtt_subscription]]` block must be resolved and stamped onto
-/// `AppConfig::mqtt_subscriptions`. This guards the wiring gap where
-/// `resolve_app_mqtt_subscriptions` existed and was unit-tested but was never
-/// called from the production resolution path, leaving the field `vec![]` and
-/// the MQTT bridge feature silently inert (every `mqtt:` channel got an empty
-/// subscriber set). The per-broker unit tests bypass `validate_and_resolve`
-/// entirely, so only an end-to-end test catches this.
-#[test]
-fn validate_resolves_app_mqtt_subscriptions() {
-    use crate::mqtt::config::AppMqttIngressSubscriptionRaw;
+// --- an agent's static `mqtt:` subscription, through `validate_and_resolve` ---
 
-    let dir = tempfile::tempdir().unwrap();
+use crate::messaging::config::{Depth, MessagingConfigRaw, MessagingSubscriptionRaw};
+
+/// A subscription to `channel` with both depths stated (pull-only, so the
+/// agent need not be a singleton).
+fn mqtt_sub(channel: &str) -> MessagingSubscriptionRaw {
+    MessagingSubscriptionRaw {
+        channel: channel.to_string(),
+        push_depth: Some(Depth::Bounded(0)),
+        retain_depth: Some(Depth::Bounded(4)),
+        noise: None,
+        wake_min: None,
+    }
+}
+
+/// An agent `slug` whose `messaging` block holds only `subs`.
+fn agent_subscribing(
+    dir: &std::path::Path,
+    slug: &str,
+    subs: Vec<MessagingSubscriptionRaw>,
+) -> AppConfigRaw {
+    AppConfigRaw {
+        slug: slug.to_string(),
+        working_dir: Some(dir.to_path_buf()),
+        messaging: Some(MessagingConfigRaw {
+            subscribe: subs,
+            send_budget: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A push-enabled singleton agent with one allowed user.
+fn singleton_agent_subscribing(
+    dir: &std::path::Path,
+    slug: &str,
+    subs: Vec<MessagingSubscriptionRaw>,
+) -> AppConfigRaw {
+    AppConfigRaw {
+        singleton: true,
+        compact_reminder_pct: Some(60),
+        allowed_users: vec!["alice".to_string()],
+        ..agent_subscribing(dir, slug, subs)
+    }
+}
+
+/// Resolve a document of `apps` with the one declared client `ha`.
+fn resolve_with_ha(
+    apps: Vec<AppConfigRaw>,
+) -> std::sync::Arc<indexmap::IndexMap<String, AppConfig>> {
     let config = BrennConfig {
         server: super::test_server_config(),
-        apps: vec![AppConfigRaw {
-            slug: "pa".to_string(),
-            working_dir: Some(dir.path().to_path_buf()),
-            // Pull-only (push_depth = 0) so the consuming app need not be a
-            // singleton (which would require compaction settings) — the
-            // push-enabled singleton path is covered by the mqtt/config unit tests.
-            mqtt_subscriptions: vec![AppMqttIngressSubscriptionRaw {
-                channel: "mqtt:ha:home/+/state".to_string(),
-                push_depth: Some(crate::messaging::config::Depth::Bounded(0)),
-                retain_depth: Some(crate::messaging::config::Depth::Bounded(4)),
-                noise: None,
-                wake_min: None,
-            }],
-            ..Default::default()
-        }],
+        apps,
         mqtt_clients: vec![ingress_test_broker("ha")],
         ..Default::default()
     };
-
     let ResolvedConfig { apps, .. } = validate_and_resolve(
         &config,
         &IntegrationRegistry::new(vec![]),
         super::test_runtime_dir(),
     );
+    apps
+}
+
+/// An agent whose only subscription is `mqtt:` resolves a messaging block
+/// with the default send budget, carrying the canonical address and the
+/// address's deterministic uuid.
+#[test]
+fn an_mqtt_only_agent_resolves_a_messaging_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let apps = resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![mqtt_sub("mqtt:ha:home/+/state")],
+    )]);
     let app = &apps["pa"];
+    let messaging = app
+        .messaging
+        .as_ref()
+        .expect("an mqtt: subscription is messaging");
     assert_eq!(
-        app.mqtt_subscriptions.len(),
-        1,
-        "app.mqtt_subscriptions must be populated from [[app.mqtt_subscription]]"
+        messaging.send_budget,
+        crate::messaging::config::MessagingGlobalConfig::default().default_send_budget
     );
+    assert_eq!(messaging.subscriptions.len(), 1);
+    let sub = &messaging.subscriptions[0];
+    assert_eq!(sub.channel_address, "mqtt:ha:home/+/state");
     assert_eq!(
-        app.mqtt_subscriptions[0].channel_address,
-        "mqtt:ha:home/+/state"
+        sub.channel_uuid,
+        crate::messaging::mqtt_channel_uuid_from_address("mqtt:ha:home/+/state")
     );
-    assert_eq!(app.mqtt_subscriptions[0].client_slug, "ha");
+    assert_eq!(sub.push_depth, Depth::Bounded(0));
+    assert_eq!(sub.retain_depth, Depth::Bounded(4));
+}
+
+/// The subscription's own `wake_min` and depths win over the channel rung;
+/// `noise` inherits it.
+#[test]
+fn an_mqtt_subscription_keeps_its_stated_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sub = mqtt_sub("mqtt:ha:home/+/state");
+    sub.push_depth = Some(Depth::Bounded(8));
+    sub.retain_depth = Some(Depth::Bounded(1));
+    sub.wake_min = Some(crate::messaging::WakeMin::High);
+    let apps = resolve_with_ha(vec![singleton_agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![sub],
+    )]);
+    let resolved = &apps["pa"].messaging.as_ref().unwrap().subscriptions[0];
+    assert_eq!(resolved.push_depth, Depth::Bounded(8));
+    assert_eq!(resolved.retain_depth, Depth::Bounded(1));
+    assert_eq!(resolved.wake_min, crate::messaging::WakeMin::High);
+}
+
+/// Two agents on one filter resolve against the one channel.
+#[test]
+fn two_agents_on_one_filter_resolve_one_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let apps = resolve_with_ha(vec![
+        agent_subscribing(dir.path(), "pa", vec![mqtt_sub("mqtt:ha:home/+/state")]),
+        agent_subscribing(dir.path(), "pb", vec![mqtt_sub("mqtt:ha:home/+/state")]),
+    ]);
+    let uuid_of = |slug: &str| apps[slug].messaging.as_ref().unwrap().subscriptions[0].channel_uuid;
+    assert_eq!(uuid_of("pa"), uuid_of("pb"));
+}
+
+/// A `brenn:` subscription that omits both depths still inherits them from
+/// its channel: the both-depths rule is the ingress family's alone.
+#[test]
+fn a_brenn_subscription_omitting_depths_still_inherits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BrennConfig {
+        server: super::test_server_config(),
+        channels: vec![crate::messaging::config::ChannelConfigRaw {
+            send_rate: None,
+            uuid: Some("1f6c6e3a-1d6e-4f7c-9b6a-12cb7e4a8d32".to_string()),
+            address: Some("brenn:notes".to_string()),
+            address_prefix: None,
+            description: None,
+            push_depth: Some(Depth::Bounded(0)),
+            retain_depth: Some(Depth::Bounded(7)),
+            standing_retain_depth: Some(Depth::Bounded(7)),
+            noise: None,
+            sink: None,
+            wake_min: None,
+            non_text: false,
+            untyped_content_type: None,
+        }],
+        apps: vec![agent_subscribing(
+            dir.path(),
+            "pa",
+            vec![MessagingSubscriptionRaw {
+                push_depth: None,
+                retain_depth: None,
+                ..mqtt_sub("brenn:notes")
+            }],
+        )],
+        ..Default::default()
+    };
+    let ResolvedConfig { apps, .. } = validate_and_resolve(
+        &config,
+        &IntegrationRegistry::new(vec![]),
+        super::test_runtime_dir(),
+    );
+    let sub = &apps["pa"].messaging.as_ref().unwrap().subscriptions[0];
+    assert_eq!(sub.retain_depth, Depth::Bounded(7));
+}
+
+#[test]
+#[should_panic(expected = "duplicate messaging.subscribe entry for \"mqtt:ha:home/+/state\"")]
+fn the_same_filter_twice_in_one_agent_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![
+            mqtt_sub("mqtt:ha:home/+/state"),
+            mqtt_sub("mqtt:ha:home/+/state"),
+        ],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "not declared in any [[mqtt_client]] block")]
+fn an_mqtt_subscription_to_an_undeclared_client_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![mqtt_sub("mqtt:nonexistent:home/+/state")],
+    )]);
+}
+
+#[test]
+#[should_panic(
+    expected = "agent \"pa\": subscribe: mqtt subscription channel \"mqtt:home/x\" is not a valid \
+                mqtt:<client>:<topic-filter> address: invalid mqtt address 'mqtt:home/x': \
+                missing separator"
+)]
+fn an_mqtt_subscription_missing_its_client_segment_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![mqtt_sub("mqtt:home/x")],
+    )]);
+}
+
+#[test]
+#[should_panic(
+    expected = "is not a valid mqtt:<client>:<topic-filter> address: topic filter \
+                \"home/#/extra\" is invalid"
+)]
+fn an_mqtt_subscription_with_an_invalid_filter_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![mqtt_sub("mqtt:ha:home/#/extra")],
+    )]);
+}
+
+/// With both an undeclared client and an invalid filter, the filter is what
+/// is reported.
+#[test]
+#[should_panic(expected = "topic filter \"home/#/extra\" is invalid")]
+fn an_invalid_filter_on_an_undeclared_client_panics_on_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![mqtt_sub("mqtt:nonexistent:home/#/extra")],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "requires both push_depth and retain_depth")]
+fn an_mqtt_subscription_without_push_depth_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![MessagingSubscriptionRaw {
+            push_depth: None,
+            ..mqtt_sub("mqtt:ha:home/+/state")
+        }],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "requires both push_depth and retain_depth")]
+fn an_mqtt_subscription_without_retain_depth_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![MessagingSubscriptionRaw {
+            retain_depth: None,
+            ..mqtt_sub("mqtt:ha:home/+/state")
+        }],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "has noise configured but push_depth = 0")]
+fn noise_on_a_pull_only_mqtt_subscription_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![MessagingSubscriptionRaw {
+            noise: Some(crate::messaging::config::NoiseLevel::Alarm),
+            ..mqtt_sub("mqtt:ha:home/+/state")
+        }],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "has wake_min configured but push_depth = 0")]
+fn wake_min_on_a_pull_only_mqtt_subscription_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![MessagingSubscriptionRaw {
+            wake_min: Some(crate::messaging::WakeMin::High),
+            ..mqtt_sub("mqtt:ha:home/+/state")
+        }],
+    )]);
+}
+
+#[test]
+#[should_panic(expected = "requires `singleton = true`")]
+fn a_push_enabled_mqtt_subscription_on_a_non_singleton_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    resolve_with_ha(vec![agent_subscribing(
+        dir.path(),
+        "pa",
+        vec![MessagingSubscriptionRaw {
+            push_depth: Some(Depth::Bounded(4)),
+            ..mqtt_sub("mqtt:ha:home/+/state")
+        }],
+    )]);
+}
+
+/// A multi-user agent may subscribe pull-only.
+#[test]
+fn a_multi_user_agent_may_subscribe_pull_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let apps = resolve_with_ha(vec![AppConfigRaw {
+        multiuser: true,
+        allowed_users: vec!["alice".to_string(), "bob".to_string()],
+        ..agent_subscribing(dir.path(), "pa", vec![mqtt_sub("mqtt:ha:home/+/state")])
+    }]);
+    let sub = &apps["pa"].messaging.as_ref().unwrap().subscriptions[0];
+    assert_eq!(sub.push_depth, Depth::Bounded(0));
 }
 
 /// WASM-consumer / app slug disjointness: a `[[wasm_consumer]]` must not share its
@@ -972,42 +1240,6 @@ fn validate_wasm_consumer_slug_colliding_with_app_panics() {
         }],
         wasm_consumers: vec![colliding],
         mqtt_clients: vec![ingress_test_broker("ha")],
-        ..Default::default()
-    };
-
-    validate_and_resolve(
-        &config,
-        &IntegrationRegistry::new(vec![]),
-        super::test_runtime_dir(),
-    );
-}
-
-/// End-to-end: an `[[app.mqtt_subscription]]` naming a client that is not a
-/// declared `[[mqtt_client]]` must panic at config-resolve (fail-fast), not be
-/// silently accepted. This exercises the production call into
-/// `resolve_app_mqtt_subscriptions`.
-#[test]
-#[should_panic(expected = "not declared in any [[mqtt_client]] block")]
-fn validate_unknown_client_subscription_panics() {
-    use crate::mqtt::config::AppMqttIngressSubscriptionRaw;
-
-    let dir = tempfile::tempdir().unwrap();
-    let config = BrennConfig {
-        server: super::test_server_config(),
-        apps: vec![AppConfigRaw {
-            slug: "pa".to_string(),
-            working_dir: Some(dir.path().to_path_buf()),
-            // Pull-only so the unknown-client check is what fails (not the
-            // push-enabled singleton requirement).
-            mqtt_subscriptions: vec![AppMqttIngressSubscriptionRaw {
-                channel: "mqtt:nonexistent:home/+/state".to_string(),
-                push_depth: Some(crate::messaging::config::Depth::Bounded(0)),
-                retain_depth: Some(crate::messaging::config::Depth::Bounded(4)),
-                noise: None,
-                wake_min: None,
-            }],
-            ..Default::default()
-        }],
         ..Default::default()
     };
 
@@ -1213,7 +1445,7 @@ fn validate_app_without_grants_resolves_default_deny_policy() {
     let policy = &apps["home"].policy;
     assert!(!policy.has_grant(AppCapability::DynamicSubscribe));
     assert!(policy.acls.mqtt_subscribe.is_empty());
-    assert!(!policy.allows_mqtt_dynamic_subscribe("home", "sensors/temp"));
+    assert!(!policy.allows_dynamic_subscribe("mqtt:home:sensors/temp"));
 }
 
 /// Every LLM app leaves resolution with a harness policy carrying authority over
@@ -1355,11 +1587,11 @@ fn validate_dynamic_subscribe_does_not_reach_the_chat_tree() {
     );
 
     let policy = &apps["home"].policy;
-    assert!(policy.allows_brenn_dynamic_subscribe("alerts.high"));
+    assert!(policy.allows_dynamic_subscribe("brenn:alerts.high"));
     for leaf in [ChatLeaf::In, ChatLeaf::Out] {
         let name = chat_bare_name("chat", "home", leaf, 7);
         assert!(
-            !policy.allows_brenn_dynamic_subscribe(&name),
+            !policy.allows_dynamic_subscribe(&format!("brenn:{name}")),
             "{name} must be out of dynamic-subscribe reach"
         );
     }

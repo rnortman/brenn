@@ -1250,6 +1250,7 @@ mod tests {
         m.subscribe_dynamic(
             APP,
             &address,
+            None,
             crate::subscribe::DynamicSubscribeParams {
                 push_depth: Depth::Bounded(5),
                 retain_depth: Depth::Bounded(0),

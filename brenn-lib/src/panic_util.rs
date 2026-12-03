@@ -9,7 +9,7 @@
 //! payload.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, PanicHookInfo, UnwindSafe};
 use std::pin::Pin;
@@ -45,6 +45,12 @@ thread_local! {
     static UNEXPECTED_PANICS: Cell<u64> = const { Cell::new(0) };
 }
 
+thread_local! {
+    /// `(file, line)` of the last panic raised under [`catch_quietly`]'s quiet
+    /// flag on this thread.
+    static QUIET_PANIC_LOCATION: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+}
+
 static HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
 /// Install the delegating hook once, for the whole process.
@@ -58,12 +64,16 @@ static HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 ///
 /// A panic outside the quiet window is also counted on the panicking thread,
 /// for [`unexpected_panics`]; a quiet-window panic is neither printed nor
-/// counted.
+/// counted; its location is kept for [`last_quiet_panic_location`].
 fn install_hook() {
     HOOK_INSTALLED.get_or_init(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info: &PanicHookInfo<'_>| {
             if SUPPRESS_HOOK.with(Cell::get) {
+                let location = info
+                    .location()
+                    .map(|location| (location.file().to_string(), location.line()));
+                QUIET_PANIC_LOCATION.with(|slot| *slot.borrow_mut() = location);
                 return;
             }
             UNEXPECTED_PANICS.with(|n| n.set(n.get() + 1));
@@ -88,6 +98,13 @@ pub fn catch_quietly<R, F: FnOnce() -> R + UnwindSafe>(f: F) -> Result<R, Box<dy
     let outcome = std::panic::catch_unwind(f);
     SUPPRESS_HOOK.with(|s| s.set(previously_suppressed));
     outcome
+}
+
+/// `(file, line)` the last panic [`catch_quietly`] caught on this thread was
+/// raised at, as the panic hook reports it — the location an operator's alert
+/// carries. `None` before any such panic.
+pub fn last_quiet_panic_location() -> Option<(String, u32)> {
+    QUIET_PANIC_LOCATION.with(|slot| slot.borrow().clone())
 }
 
 /// Panics observed on this thread outside any [`catch_quietly`] window.
@@ -225,6 +242,16 @@ mod tests {
     fn suppression_ends_with_the_call() {
         let _ = catch_quietly(|| panic!("quiet"));
         assert!(!SUPPRESS_HOOK.with(Cell::get));
+    }
+
+    #[test]
+    fn a_quiet_panic_leaves_its_location() {
+        let line = line!() + 1;
+        catch_quietly(|| panic!("located")).unwrap_err();
+        assert_eq!(
+            last_quiet_panic_location(),
+            Some((file!().to_string(), line))
+        );
     }
 
     #[tokio::test]

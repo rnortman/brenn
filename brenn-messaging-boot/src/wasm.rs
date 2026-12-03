@@ -354,7 +354,7 @@ pub(crate) fn resolve_wasm_consumers(
                     "[[wasm_consumer]] {slug:?}: subscription.channel {channel:?} is not a known \
                      channel address (not a [[channel]] or [[webhook_endpoint]] declaration, \
                      nor an mqtt:<client>:<topic> address derived from a [[wasm_consumer]] or \
-                     [[app.mqtt_subscription]] subscription)",
+                     agent subscription)",
                 )
             });
 
@@ -407,6 +407,8 @@ pub(crate) fn resolve_wasm_consumers(
             }
 
             // The whole ladder: sub → the channel's own rung.
+            // TODO(component-ingress-port-depths-inherited): on an ingress-family
+            // channel the rung is a system default the operator did not state.
             let ch = &entry.resolved_channel;
             let depth_context = format!(
                 "[[wasm_consumer]] {slug:?}: {kind} on channel {:?}",
