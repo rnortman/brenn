@@ -193,7 +193,7 @@ fn assert_transportable(address: &str) {
     assert!(
         surface_bindable_address(address),
         "surface binding address {address:?} is not a surface-bindable scheme (brenn:, \
-         ephemeral:, or local:) — resolve_surfaces should have rejected it at boot"
+         ephemeral:, local: or mqtt:) — resolve_surfaces should have rejected it at boot"
     );
     let capabilities =
         channel_capabilities(address).expect("every surface-bindable scheme carries capabilities");
@@ -3271,12 +3271,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "is not a surface-bindable scheme (brenn:, ephemeral:, or local:)")]
+    #[should_panic(
+        expected = "is not a surface-bindable scheme (brenn:, ephemeral:, local: or mqtt:)"
+    )]
     fn build_panics_on_foreign_scheme() {
         let mut r = resolved("deskbar");
         // On the wire subscription: that is what the attachment's authority is
         // lowered from, and a scheme the surface cannot bind must not reach it.
-        r.wire_subscriptions[0].subscription.channel_address = "mqtt:sensors".to_string();
+        r.wire_subscriptions[0].subscription.channel_address = "webhook:sensors".to_string();
         SurfaceRuntime::build(
             r,
             Some(empty_directory_messenger("test")),

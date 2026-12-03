@@ -19,7 +19,7 @@ const LEVEL: &str = "brenn:egress/mqtt/home/port/lamp/level";
 fn state_binding() -> MqttBoundOutput {
     MqttBoundOutput {
         client: CLIENT.to_string(),
-        consumer: "lamp".to_string(),
+        owner: brenn_lib::messaging::PortOwner::Consumer("lamp".to_string()),
         port: "state".to_string(),
         address: STATE.to_string(),
         template: TopicTemplate::parse("devices/{device}/state").unwrap(),
@@ -36,7 +36,7 @@ fn state_binding() -> MqttBoundOutput {
 fn level_binding() -> MqttBoundOutput {
     MqttBoundOutput {
         client: CLIENT.to_string(),
-        consumer: "lamp".to_string(),
+        owner: brenn_lib::messaging::PortOwner::Consumer("lamp".to_string()),
         port: "level".to_string(),
         address: LEVEL.to_string(),
         template: TopicTemplate::parse("lamp/level").unwrap(),

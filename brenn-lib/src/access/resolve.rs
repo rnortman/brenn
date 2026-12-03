@@ -312,25 +312,7 @@ pub fn build_wasm_policy(
     }
 
     let owner = format!("wasm consumer {slug:?}");
-    // One MQTT list resolved into the same `(client, topic_filter)` `MqttMatcher`
-    // the LLM side resolves into: the client slug charset-validated, the filter
-    // validated; `list` names the list in diagnostics. The configured-client
-    // cross-check is a boot validation where the resolved client set is in scope.
-    let mqtt_matchers = |list: &str, raw: &[MqttMatcherRaw]| -> Vec<MqttMatcher> {
-        raw.iter()
-            .map(|m| {
-                assert!(
-                    crate::mqtt::config::is_valid_client_slug(&m.client),
-                    "{owner}: {list} matcher has invalid client slug {:?}",
-                    m.client,
-                );
-                MqttMatcher {
-                    client: m.client.clone(),
-                    topic_filter: validated_topic_filter(&owner, list, &m.topic_filter),
-                }
-            })
-            .collect()
-    };
+    let mqtt_matchers = |list: &str, raw: &[MqttMatcherRaw]| resolve_mqtt(&owner, list, raw);
     let acls = AclSet {
         brenn_subscribe: subscribe_acl
             .iter()
@@ -406,7 +388,7 @@ impl std::fmt::Display for AttachOwner<'_> {
 
 /// Build the resolved `AppPolicy` for an attach-route principal — a
 /// `[[surface]]` or a `[[remote]]` — from its authored [`AttachGrant`] set and
-/// its four channel-matcher ACL lists.
+/// its four channel-matcher ACL lists and its MQTT subscribe list.
 ///
 /// One function for both, because there is one vocabulary for both: a browser
 /// page and a native daemon differ in how they authenticate and in what they
@@ -442,9 +424,12 @@ impl std::fmt::Display for AttachOwner<'_> {
 /// - a duplicate [`AttachGrant`] in the supplied iterator (each grant at most
 ///   once; mirrors `build_wasm_policy`, and this is a `pub` API an out-of-tree
 ///   caller could feed a non-deduplicated iterator),
-/// - any of the four ACL lists containing a channel matcher with an empty exact
-///   value, an empty prefix, or a non-segment-boundary prefix (same
-///   `resolve_channel` validation as every other channel ACL).
+/// - any of the four channel ACL lists containing a matcher with an empty
+///   exact value, an empty prefix, or a non-segment-boundary prefix (same
+///   `resolve_channel` validation as every other channel ACL),
+/// - an `mqtt_subscribe` matcher with an invalid client slug or a malformed
+///   topic filter (the validation `build_wasm_policy` applies; that the client
+///   is declared is boot's to assert).
 ///
 /// `owner` names the principal and prefixes every panic; it is rendered here, so
 /// the one spelling lives with the panics that use it.
@@ -458,6 +443,7 @@ pub fn build_attach_policy(
         publish: publish_acl,
         ephemeral_subscribe: ephemeral_subscribe_acl,
         ephemeral_publish: ephemeral_publish_acl,
+        mqtt_subscribe: mqtt_subscribe_acl,
     } = acls;
     let owner = owner.to_string();
     let owner = owner.as_str();
@@ -495,7 +481,9 @@ pub fn build_attach_policy(
             .iter()
             .map(|m| resolve_channel(owner, "ephemeral_publish_acl", m))
             .collect(),
-        // An attach-route principal has no MQTT or webhook transports.
+        mqtt_subscribe: resolve_mqtt(owner, "mqtt_subscribe_acl", mqtt_subscribe_acl),
+        // An attach-route principal publishes to no broker by an ACL and
+        // receives from no webhook endpoint.
         ..AclSet::default()
     };
 
@@ -504,6 +492,26 @@ pub fn build_attach_policy(
         acls: resolved,
         tool_grants: Default::default(),
     }
+}
+
+/// One MQTT list resolved into the same `(client, topic_filter)` `MqttMatcher`
+/// the LLM side resolves into: the client slug charset-validated, the filter
+/// validated; `list` names the list in diagnostics. The configured-client
+/// cross-check is a boot validation where the resolved client set is in scope.
+fn resolve_mqtt(owner: &str, list: &str, raw: &[MqttMatcherRaw]) -> Vec<MqttMatcher> {
+    raw.iter()
+        .map(|m| {
+            assert!(
+                crate::mqtt::config::is_valid_client_slug(&m.client),
+                "{owner}: {list} matcher has invalid client slug {:?}",
+                m.client,
+            );
+            MqttMatcher {
+                client: m.client.clone(),
+                topic_filter: validated_topic_filter(owner, list, &m.topic_filter),
+            }
+        })
+        .collect()
 }
 
 /// Validate an MQTT matcher's client slug: correct charset **and** names a
@@ -1932,6 +1940,7 @@ mod tests {
                 publish: &[ChannelMatcherRaw::Exact("outbox".to_string())],
                 ephemeral_subscribe: &[ChannelMatcherRaw::Exact("protobar-demo".to_string())],
                 ephemeral_publish: &[ChannelMatcherRaw::Exact("telemetry".to_string())],
+                mqtt_subscribe: &[],
             },
         );
         assert_eq!(
@@ -1950,7 +1959,8 @@ mod tests {
             policy.acls.ephemeral_publish,
             vec![ChannelMatcher::Exact("telemetry".to_string())]
         );
-        // MQTT/webhook transports are absent for a surface.
+        // No MQTT list was written, and an attacher has no MQTT publish or
+        // webhook list at all.
         assert!(policy.acls.mqtt_subscribe.is_empty());
         assert!(policy.acls.mqtt_publish.is_empty());
         assert!(policy.acls.webhook.is_empty());
@@ -1963,6 +1973,65 @@ mod tests {
         assert!(!policy.allows_ephemeral_delivery("other-demo"));
         assert!(policy.allows_ephemeral_publish("telemetry"));
         assert!(!policy.allows_ephemeral_publish("other"));
+    }
+
+    #[test]
+    fn surface_mqtt_subscribe_resolves_and_gates_delivery() {
+        let policy = build_attach_policy(
+            AttachOwner::Surface("deskbar"),
+            [AttachGrant::MqttSubscribe],
+            AttachAclsRaw {
+                mqtt_subscribe: &[MqttMatcherRaw {
+                    client: "home".to_string(),
+                    topic_filter: "lamp/+/state".to_string(),
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(policy.has_grant(AppCapability::MqttSubscribe));
+        assert_eq!(
+            policy.acls.mqtt_subscribe,
+            vec![MqttMatcher {
+                client: "home".to_string(),
+                topic_filter: "lamp/+/state".to_string(),
+            }]
+        );
+        assert!(policy.allows_channel_access("mqtt:home:lamp/+/state"));
+        assert!(!policy.allows_channel_access("mqtt:home:lamp/#"));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "surface \"deskbar\": mqtt_subscribe_acl matcher has invalid client slug"
+    )]
+    fn surface_mqtt_subscribe_bad_client_slug_panics() {
+        build_attach_policy(
+            AttachOwner::Surface("deskbar"),
+            [AttachGrant::MqttSubscribe],
+            AttachAclsRaw {
+                mqtt_subscribe: &[MqttMatcherRaw {
+                    client: "no spaces".to_string(),
+                    topic_filter: "lamp".to_string(),
+                }],
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "mqtt_subscribe_acl")]
+    fn surface_mqtt_subscribe_malformed_filter_panics() {
+        build_attach_policy(
+            AttachOwner::Surface("deskbar"),
+            [AttachGrant::MqttSubscribe],
+            AttachAclsRaw {
+                mqtt_subscribe: &[MqttMatcherRaw {
+                    client: "home".to_string(),
+                    topic_filter: "lamp/#/state".to_string(),
+                }],
+                ..Default::default()
+            },
+        );
     }
 
     #[test]

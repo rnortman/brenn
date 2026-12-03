@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use brenn_envelope::addressing::{PROVIDER_CONCURRENCY_CEILING, PROVIDER_CONCURRENCY_REFUSAL};
+use brenn_envelope::addressing::{
+    PROVIDER_CONCURRENCY_CEILING, PROVIDER_CONCURRENCY_REFUSAL, PortOwner,
+};
 use brenn_envelope::tool_schema::{INPUT_SCHEMA_SHAPE_REFUSAL, check_input_schema};
 use brenn_lib::messaging::config::{
     ActivationPacing, BACKEND_FATAL_NOISE_REFUSAL, DEFAULT_WASM_INPUT_AMPLIFICATION,
@@ -566,7 +568,9 @@ pub(crate) fn resolve_wasm_consumers(
                 );
                 bound_outputs
                     .iter()
-                    .find(|bound| bound.consumer == *slug && bound.port == out.port)
+                    .find(|bound| {
+                        bound.owner == PortOwner::Consumer(slug.clone()) && bound.port == out.port
+                    })
                     .unwrap_or_else(|| {
                         panic!(
                             "[[wasm_consumer]] {slug:?}: {kind} port {:?} is bound to \
@@ -745,15 +749,13 @@ pub(crate) fn resolve_wasm_consumers(
         //      selects the session; a matcher naming an undeclared client would
         //      authorize a publish that has no session to reach — a boot-time config
         //      error, fail-fast (parallel to the LLM-side `validate_mqtt_client`).
-        for matcher in &consumer.mqtt_publish_acl {
-            assert!(
-                mqtt_clients.contains_key(matcher.client.as_str()),
-                "[[wasm_consumer]] {slug:?}: mqtt_publish ACL matcher names mqtt client {:?}, \
-                 but no [[mqtt_client]] with that slug is declared; declare the client or remove \
-                 the matcher",
-                matcher.client,
-            );
-        }
+        let owner = format!("[[wasm_consumer]] {slug:?}");
+        crate::assert_mqtt_matcher_clients_declared(
+            &owner,
+            "mqtt_publish",
+            &consumer.mqtt_publish_acl,
+            mqtt_clients,
+        );
 
         // 2e. Every `mqtt_subscribe` ACL matcher's `client` must name a declared
         //      `[[mqtt_client]]`. The client slug in the subscribed `mqtt:` address
@@ -761,15 +763,12 @@ pub(crate) fn resolve_wasm_consumers(
         //      authorize delivery from a session that has no broker connection to
         //      arrive on — a boot-time config error, fail-fast (parallel to check 2d
         //      for `mqtt_publish` and the LLM-side `validate_mqtt_client`).
-        for matcher in &consumer.mqtt_subscribe_acl {
-            assert!(
-                mqtt_clients.contains_key(matcher.client.as_str()),
-                "[[wasm_consumer]] {slug:?}: mqtt_subscribe ACL matcher names mqtt client {:?}, \
-                 but no [[mqtt_client]] with that slug is declared; declare the client or remove \
-                 the matcher",
-                matcher.client,
-            );
-        }
+        crate::assert_mqtt_matcher_clients_declared(
+            &owner,
+            "mqtt_subscribe",
+            &consumer.mqtt_subscribe_acl,
+            mqtt_clients,
+        );
 
         // 2f. Non-empty `mqtt_publish` ACL but `mqtt` not granted → dead matchers
         //      (same shape as the brenn `publish_acl` + `Ports`-grant check 2c). The
@@ -941,7 +940,7 @@ pub(crate) fn resolve_wasm_consumers(
         // async-tool substrate.
         auto_wiring.inject_wasm_grants(slug, &mut policy);
         for address in &mqtt_port_channels {
-            crate::auto::inject_wasm_publish_grant(slug, address, &mut policy);
+            crate::auto::inject_publish_grant(&format!("wasm:{slug}"), address, &mut policy);
         }
 
         // Ring delivery has no runtime ACL gate, so an uncovered ephemeral:
@@ -1043,7 +1042,9 @@ pub(crate) fn resolve_wasm_consumers(
             .map(|port| {
                 let outcomes = bound_outputs
                     .iter()
-                    .find(|bound| bound.consumer == *slug && bound.port == *port)
+                    .find(|bound| {
+                        bound.owner == PortOwner::Consumer(slug.clone()) && bound.port == *port
+                    })
                     .and_then(|bound| bound.outcomes.as_deref());
                 let outcome_port = outcomes.and_then(|outcomes| {
                     let address = &directory

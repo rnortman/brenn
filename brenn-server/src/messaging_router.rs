@@ -597,11 +597,11 @@ impl WakeRouter for WakeRouterImpl {
                     Err(e) => Err(e),
                 }
             }
-            // Ingress is conversation-targeted by invariant: attachers bind
-            // brenn:/ephemeral: channels, parked subscribers (WASM/system) take
-            // bus tool requests, and neither intersects the webhook:/mqtt:
-            // channels ingress arrives on. A non-conversation target here is a
-            // host-wiring invariant violation.
+            // Ingress is conversation-targeted by invariant: an ingress row is
+            // written for one conversation and targets no attacher and no
+            // parked subscriber, which read a transport channel's rows through
+            // the channel. A non-conversation target here is a host-wiring
+            // invariant violation.
             DeliveryRoute::AttachSessions | DeliveryRoute::Parked | DeliveryRoute::Gone => {
                 panic!(
                     "WakeRouter::deliver_ingress called for non-conversation subscriber {key:?} — \

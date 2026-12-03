@@ -264,6 +264,7 @@ fn surface(slug: &str, grants: Vec<AttachGrant>) -> SurfaceConfigRaw {
         publish_acl: vec![],
         ephemeral_subscribe_acl: vec![],
         ephemeral_publish_acl: vec![],
+        mqtt_subscribe_acl: vec![],
         components: vec![],
         subscriptions: vec![],
         outputs: vec![],
@@ -330,6 +331,7 @@ fn surface_output(instance: &str, port: &str, channel: &str) -> SurfaceOutputRaw
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     }
 }
 
@@ -4034,11 +4036,7 @@ new router: Router {
                         publish_per_activation: None,
                         publish_capacity: None,
                         non_text: false,
-                        qos: None,
-                        retain: None,
-                        lifetime_secs: None,
-                        outcomes: None,
-                        reply_topic: None,
+                        mqtt: Default::default(),
                     },
                     WasmConsumerOutputRaw {
                         port: "outbound".to_string(),
@@ -4047,11 +4045,7 @@ new router: Router {
                         publish_per_activation: Some(2.0),
                         publish_capacity: Some(3.5),
                         non_text: false,
-                        qos: None,
-                        retain: None,
-                        lifetime_secs: None,
-                        outcomes: None,
-                        reply_topic: None,
+                        mqtt: Default::default(),
                     },
                 ],
                 io_ports: vec![
@@ -4331,11 +4325,7 @@ new reserved: Reserved {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
-                    qos: None,
-                    retain: None,
-                    lifetime_secs: None,
-                    outcomes: None,
-                    reply_topic: None,
+                    mqtt: Default::default(),
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.utterance".to_string(),
@@ -4563,11 +4553,7 @@ new fan: Fan {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
-                    qos: None,
-                    retain: None,
-                    lifetime_secs: None,
-                    outcomes: None,
-                    reply_topic: None,
+                    mqtt: Default::default(),
                 }],
                 subscribe_acl: vec![ChannelMatcherRaw::Exact("alice-alerts".to_string())],
                 publish_acl: vec![ChannelMatcherRaw::Exact("alice-digests".to_string())],
@@ -4640,11 +4626,7 @@ new sink: Sink {
                     publish_per_activation: Some(1.0),
                     publish_capacity: Some(1.0),
                     non_text: false,
-                    qos: None,
-                    retain: None,
-                    lifetime_secs: None,
-                    outcomes: None,
-                    reply_topic: None,
+                    mqtt: Default::default(),
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -4699,11 +4681,7 @@ new sink: Sink {
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
-                    qos: None,
-                    retain: None,
-                    lifetime_secs: None,
-                    outcomes: None,
-                    reply_topic: None,
+                    mqtt: Default::default(),
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -5082,6 +5060,7 @@ surface alice_desk {
                 ephemeral_publish_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-desk.presence".to_string(),
                 )],
+                mqtt_subscribe_acl: vec![],
                 components: vec![
                     SurfaceComponentRaw {
                         send_burst: Some(16),
@@ -7018,11 +6997,7 @@ fn the_tool_result_inbox_port_never_reaches_the_lowered_consumer() {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
-            qos: None,
-            retain: None,
-            lifetime_secs: None,
-            outcomes: None,
-            reply_topic: None,
+            mqtt: Default::default(),
         }]
     );
     assert_eq!(consumer.io_ports, vec![]);
@@ -8199,13 +8174,15 @@ fn an_mqtt_output_lowers_its_five_keys_flat() {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: true,
-            qos: Some(1),
-            retain: Some(true),
-            lifetime_secs: Some(crate::mqtt::outbound::MqttLifetime::Seconds(
-                std::num::NonZeroU32::new(3600).unwrap()
-            )),
-            outcomes: Some("brenn:alice-outcomes".to_string()),
-            reply_topic: Some("devices/{device}/reply".to_string()),
+            mqtt: crate::messaging::config::MqttOutputKeysRaw {
+                qos: Some(1),
+                retain: Some(true),
+                lifetime_secs: Some(crate::mqtt::outbound::MqttLifetime::Seconds(
+                    std::num::NonZeroU32::new(3600).unwrap()
+                )),
+                outcomes: Some("brenn:alice-outcomes".to_string()),
+                reply_topic: Some("devices/{device}/reply".to_string()),
+            },
         }
     );
 }
@@ -8216,13 +8193,13 @@ fn an_mqtt_output_lives_forever_when_its_binding_says_so() {
         "    out state -> \"mqtt:broker:devices/{device}\" { qos = 0; lifetime_secs = forever; }\n",
     );
     assert_eq!(
-        output.lifetime_secs,
+        output.mqtt.lifetime_secs,
         Some(crate::mqtt::outbound::MqttLifetime::Forever)
     );
-    assert_eq!(output.qos, Some(0));
-    assert_eq!(output.retain, None);
-    assert_eq!(output.outcomes, None);
-    assert_eq!(output.reply_topic, None);
+    assert_eq!(output.mqtt.qos, Some(0));
+    assert_eq!(output.mqtt.retain, None);
+    assert_eq!(output.mqtt.outcomes, None);
+    assert_eq!(output.mqtt.reply_topic, None);
     assert!(!output.non_text);
 }
 
@@ -8313,6 +8290,120 @@ fn the_mqtt_keys_are_refused_on_a_channel_output() {
         );
     }
     assert_eq!(refusals.len(), 5, "{}", render_all(&refusals));
+}
+
+/// A document with one client, one outcomes channel, and a surface whose
+/// placed `widget` binds as `bindings` states, the surface granting `grants`.
+fn surface_mqtt_document(grants: &str, bindings: &str) -> String {
+    format!(
+        concat!(
+            "mqtt_client broker {{ url = \"mqtts://broker.example.com:8883\"; }}\n",
+            "channel lamp_outcomes at \"brenn:alice-outcomes\" {{\n",
+            "    push_depth = 2;\n    retain_depth = 4;\n    standing_retain_depth = 4;\n}}\n",
+            "component Widget {{\n    {}\n    optional in state;\n    optional out command;\n}}\n",
+            "surface alice_pod {{\n    grants = [{}];\n",
+            "    new widget: Widget {{\n        chrome = true;\n        grants = [ports];\n{}    }}\n}}\n",
+        ),
+        processor_needs!("ports"),
+        grants,
+        bindings,
+    )
+}
+
+#[test]
+fn a_surface_mqtt_output_lowers_its_five_keys_flat() {
+    let config = config_from_dsl(&surface_mqtt_document(
+        "publish",
+        concat!(
+            "        out command -> \"mqtt:broker:home/lamp/set\" {\n",
+            "            qos = 1;\n            retain = true;\n            lifetime_secs = 60;\n",
+            "            outcomes = lamp_outcomes;\n            reply_topic = \"home/lamp/reply\";\n",
+            "        }\n",
+        ),
+    ));
+    let surface = &config.surfaces[0];
+    let [output] = surface.outputs.as_slice() else {
+        panic!("one output: {:?}", surface.outputs);
+    };
+    assert_eq!(
+        *output,
+        SurfaceOutputRaw {
+            instance: "widget".to_string(),
+            port: "command".to_string(),
+            channel: Some("mqtt:broker:home/lamp/set".to_string()),
+            urgency: None,
+            publish_per_activation: None,
+            publish_capacity: None,
+            non_text: false,
+            mqtt: crate::messaging::config::MqttOutputKeysRaw {
+                qos: Some(1),
+                retain: Some(true),
+                lifetime_secs: Some(crate::mqtt::outbound::MqttLifetime::Seconds(
+                    std::num::NonZeroU32::new(60).unwrap()
+                )),
+                outcomes: Some("brenn:alice-outcomes".to_string()),
+                reply_topic: Some("home/lamp/reply".to_string()),
+            },
+        }
+    );
+    // The outcome destination is the surface's one publish entry; the
+    // binding itself lowers none.
+    assert_eq!(
+        surface.publish_acl,
+        [ChannelMatcherRaw::Exact("alice-outcomes".to_string())]
+    );
+    assert_eq!(surface.grants, [AttachGrant::Publish]);
+}
+
+#[test]
+fn a_surface_mqtt_output_states_its_qos_and_its_lifetime() {
+    for (missing, binding) in [
+        (
+            "qos",
+            "        out command -> \"mqtt:broker:home/lamp/set\" { lifetime_secs = 60; }\n",
+        ),
+        (
+            "lifetime_secs",
+            "        out command -> \"mqtt:broker:home/lamp/set\" { qos = 1; }\n",
+        ),
+    ] {
+        let refusal = refusal(&surface_mqtt_document("", binding));
+        assert_eq!(
+            refusal.message,
+            format!(
+                "the `command` port of instance `widget` of surface `alice_pod` is bound to MQTT \
+                 and states no `{missing}`: an `out` port bound to `mqtt:` states its `qos` and \
+                 its `lifetime_secs`, a count of seconds or `forever`"
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_surface_mqtt_input_lowers_to_the_surfaces_subscribe_list() {
+    let config = config_from_dsl(&surface_mqtt_document(
+        "subscribe",
+        concat!(
+            "        in state <- \"mqtt:broker:home/lamp/state\" { push_depth = 1; retain_depth = 1; }\n",
+            "        out command -> \"mqtt:broker:home/lamp/set\" { qos = 0; lifetime_secs = forever; }\n",
+        ),
+    ));
+    let surface = &config.surfaces[0];
+    assert_eq!(surface.grants, [AttachGrant::MqttSubscribe]);
+    assert_eq!(
+        surface.mqtt_subscribe_acl,
+        [MqttMatcherRaw {
+            client: "broker".to_string(),
+            topic_filter: "home/lamp/state".to_string(),
+        }]
+    );
+    let [subscription] = surface.subscriptions.as_slice() else {
+        panic!("one subscription: {:?}", surface.subscriptions);
+    };
+    assert_eq!(
+        subscription.channel.as_deref(),
+        Some("mqtt:broker:home/lamp/state")
+    );
 }
 
 #[test]

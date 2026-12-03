@@ -1008,13 +1008,36 @@ pub fn messaging_configured(config: &BrennConfig) -> bool {
         || !config.webhook_endpoints.is_empty()
 }
 
+/// Every matcher of `owner`'s `list` ACL names a declared `[[mqtt_client]]`:
+/// the client selects the session a publish leaves on or a delivery arrives
+/// on, so a matcher on an undeclared one can never cover anything.
+///
+/// # Panics
+///
+/// On a matcher whose client no `[[mqtt_client]]` declares.
+pub(crate) fn assert_mqtt_matcher_clients_declared<V>(
+    owner: &str,
+    list: &str,
+    matchers: &[brenn_lib::access::raw::MqttMatcherRaw],
+    mqtt_clients: &IndexMap<String, V>,
+) {
+    for matcher in matchers {
+        assert!(
+            mqtt_clients.contains_key(matcher.client.as_str()),
+            "{owner}: {list} ACL matcher names mqtt client {:?}, but no [[mqtt_client]] with \
+             that slug is declared; declare the client or remove the matcher",
+            matcher.client,
+        );
+    }
+}
+
 /// The distinct `mqtt:<client>:<topic>` ingress channels this document mints,
 /// deduplicated by `channel_uuid` in mint order: every
 /// `[[app.mqtt_subscription]]` first, then every `[[wasm_consumer.subscription]]`
-/// naming an `mqtt:` address.
+/// naming an `mqtt:` address, then every `[[surface.subscription]]` naming one.
 ///
-/// Both sources must feed the same channel entry, broker SUBSCRIBE, and
-/// router route: a filter in one but not the other would leave deliveries
+/// Every source must feed the same channel entry, broker SUBSCRIBE, and
+/// router route: a filter in one but not another would leave deliveries
 /// unrouted or the directory with an unknown channel.
 ///
 /// No conflict check is needed: `qos`/`urgency` are connection-level on
@@ -1025,39 +1048,47 @@ pub(crate) fn derive_mqtt_ingress_channels(
     config: &BrennConfig,
     mqtt_clients: &IndexMap<String, brenn_lib::mqtt::config::MqttClientIdentity>,
 ) -> Vec<ResolvedMqttIngressChannel> {
+    let apps = config.apps.iter().flat_map(|app| {
+        app.mqtt_subscriptions.iter().map(|sub| {
+            (
+                sub.channel.as_str(),
+                format!("app {:?}: [[app.mqtt_subscription]]", app.slug),
+            )
+        })
+    });
+    // A free port rides an auto channel, never `mqtt:`, so a binding with no
+    // `channel` is no source.
+    let consumers = config.wasm_consumers.iter().flat_map(|consumer| {
+        consumer.subscriptions.iter().filter_map(|sub| {
+            let address = sub.channel.as_deref()?;
+            Some((address, format!("[[wasm_consumer]] {:?}", consumer.slug)))
+        })
+    });
+    let surfaces = config.surfaces.iter().flat_map(|surface| {
+        surface.subscriptions.iter().filter_map(|sub| {
+            let address = sub.channel.as_deref()?;
+            Some((
+                address,
+                format!(
+                    "[[surface]] {:?} instance {:?} port {:?}",
+                    surface.slug, sub.instance, sub.port
+                ),
+            ))
+        })
+    });
+    let bindings = consumers
+        .chain(surfaces)
+        .filter(|(address, _)| brenn_lib::mqtt::address::is_mqtt_address(address));
     let mut channels: Vec<ResolvedMqttIngressChannel> = Vec::new();
     let mut seen: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
-    for app in &config.apps {
-        for sub in &app.mqtt_subscriptions {
-            let owner_desc = format!("app {:?}: [[app.mqtt_subscription]]", app.slug);
-            let channel = brenn_lib::mqtt::config::resolve_mqtt_ingress_channel(
-                &sub.channel,
-                mqtt_clients,
-                &owner_desc,
-            );
-            if seen.insert(channel.channel_uuid) {
-                channels.push(channel);
-            }
-        }
-    }
-    for consumer in &config.wasm_consumers {
-        for sub in &consumer.subscriptions {
-            // A free port rides an auto channel, never `mqtt:`.
-            let Some(address) = sub.channel.as_deref() else {
-                continue;
-            };
-            if !brenn_lib::mqtt::address::is_mqtt_address(address) {
-                continue;
-            }
-            let owner_desc = format!("[[wasm_consumer]] {:?}", consumer.slug);
-            let channel = brenn_lib::mqtt::config::resolve_mqtt_ingress_channel(
-                address,
-                mqtt_clients,
-                &owner_desc,
-            );
-            if seen.insert(channel.channel_uuid) {
-                channels.push(channel);
-            }
+    for (address, owner_desc) in apps.chain(bindings) {
+        let channel = brenn_lib::mqtt::config::resolve_mqtt_ingress_channel(
+            address,
+            mqtt_clients,
+            &owner_desc,
+        );
+        if seen.insert(channel.channel_uuid) {
+            channels.push(channel);
         }
     }
     channels

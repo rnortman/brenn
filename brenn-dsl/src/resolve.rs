@@ -5811,6 +5811,8 @@ fn resolve_class(
     }
     // A page host does not serve the publish that supplies a port's
     // parameters, so a class declaring any cannot run there.
+    // TODO(surface-parameterized-and-typed-publish): the attach wire's publish
+    // entries carry no parameters.
     if place == Placement::Surface
         && let Some(param) = class.ports.iter().find_map(|port| port.params.first())
     {
@@ -5825,16 +5827,17 @@ fn resolve_class(
         ));
         return None;
     }
-    // A page host does not serve the publish that states MQTT options, nor
-    // binds a port to MQTT at all, so a class declaring a typed port cannot
-    // run there.
+    // A page host does not serve the publish that states MQTT options, so a
+    // class declaring a typed port cannot run there.
+    // TODO(surface-parameterized-and-typed-publish): the attach wire's publish
+    // entries carry no stated options and no message id.
     if place == Placement::Surface
         && let Some(word) = class.ports.iter().find_map(|port| port.on_mqtt.as_ref())
     {
         errors.push(two_site(
             format!(
                 "a surface cannot place `{name}`: it declares a port `on mqtt`, and a page \
-                 binds no port to MQTT"
+                 does not serve the publish that states MQTT options"
             ),
             span,
             "declared here",

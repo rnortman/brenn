@@ -262,6 +262,7 @@ fn surface_with_free_ports(slug: &str) -> SurfaceConfigRaw {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
+            mqtt: Default::default(),
         }],
         ..minimal_surface_raw()
     }
@@ -1659,6 +1660,7 @@ fn surface_io_port_name_colliding_with_a_free_output_panics() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     }];
     let wiring = lower_auto_wiring(&[], &[], &surfaces, &[], &globals());
     resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
@@ -1970,8 +1972,8 @@ fn a_backend_local_channels_non_text_does_not_reach_a_page_ring() {
 #[test]
 #[should_panic(expected = "not brenn:")]
 fn an_injected_publish_grant_on_a_non_brenn_address_panics() {
-    super::auto::inject_wasm_publish_grant(
-        "sensor",
+    super::auto::inject_publish_grant(
+        "wasm:sensor",
         "ephemeral:egress/mqtt/home/port/sensor/state",
         &mut brenn_lib::access::AppPolicy::default(),
     );

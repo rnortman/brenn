@@ -663,7 +663,7 @@ impl MqttEgressHub {
     /// # Panics
     ///
     /// If the hub reads no port channel at `bound`'s address, or one of
-    /// another client, consumer or port.
+    /// another client, owner or port.
     pub fn rebind(&self, bound: MqttBoundOutput) {
         let mut outputs = self.bound.lock().expect(HUB_POISONED);
         let current = outputs.get_mut(&bound.address).unwrap_or_else(|| {
@@ -673,8 +673,8 @@ impl MqttEgressHub {
             )
         });
         assert!(
-            (&current.client, &current.consumer, &current.port)
-                == (&bound.client, &bound.consumer, &bound.port),
+            (&current.client, &current.owner, &current.port)
+                == (&bound.client, &bound.owner, &bound.port),
             "MQTT egress: a rebind of {} names another port",
             bound.address
         );
@@ -1145,7 +1145,9 @@ fn refusal_text(refusal: &DeliveryStatusRefusal) -> String {
     match refusal {
         DeliveryStatusRefusal::ChannelGone => "the channel is no longer declared".to_string(),
         DeliveryStatusRefusal::SenderGone => {
-            "no app with the sender's identity holds the publish grant any more".to_string()
+            "no app, component or surface with the sender's identity holds the publish grant \
+             any more"
+                .to_string()
         }
         DeliveryStatusRefusal::SenderNotPermitted => {
             "the sender's publish ACL no longer admits the channel".to_string()

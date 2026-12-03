@@ -1092,7 +1092,11 @@ new lamp: Lamp {{
 
 /// The address of `lamp`'s `state` port channel on `client`.
 fn lamp_channel(client: &str) -> String {
-    brenn_lib::messaging::mqtt_port_channel_address(client, "lamp", "state")
+    brenn_lib::messaging::mqtt_port_channel_address(
+        client,
+        &brenn_lib::messaging::PortOwner::Consumer("lamp".to_string()),
+        "state",
+    )
 }
 
 /// The uuid of the channel at `address` in the live directory, if it is there.

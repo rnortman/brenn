@@ -990,8 +990,10 @@ mod tests {
     #[test]
     fn rejects_an_unbindable_address_in_the_wire_table() {
         let mut doc = doc();
-        doc.wire_channels.push(wire("mqtt:sensors/kitchen", false));
-        let err = doc.validate().expect_err("mqtt does not bind to a surface");
+        doc.wire_channels.push(wire("webhook:hooks/in", false));
+        let err = doc
+            .validate()
+            .expect_err("webhook does not bind to a surface");
         assert!(err.contains("not a transportable"), "{err}");
     }
 
@@ -1254,9 +1256,21 @@ mod tests {
     #[test]
     fn rejects_an_unbindable_scheme() {
         let mut doc = doc();
-        doc.subscriptions[0].channel = "mqtt:sensors/kitchen".to_string();
-        let err = doc.validate().expect_err("mqtt does not bind to a surface");
+        doc.subscriptions[0].channel = "webhook:hooks/in".to_string();
+        let err = doc
+            .validate()
+            .expect_err("webhook does not bind to a surface");
         assert!(err.contains("not surface-bindable"), "unexpected: {err}");
+    }
+
+    /// An `mqtt:` subscription binds as any wire channel does: with its entry
+    /// in the wire table, the document validates.
+    #[test]
+    fn admits_an_mqtt_subscription() {
+        let mut doc = doc();
+        doc.subscriptions[0].channel = "mqtt:broker:home/lamp/state".to_string();
+        doc.wire_channels = vec![wire("mqtt:broker:home/lamp/state", true)];
+        assert_eq!(doc.validate(), Ok(()));
     }
 
     /// The rule reads outputs too, not just subscriptions: an output on an
@@ -1393,7 +1407,7 @@ mod tests {
     /// documents over the wire, and neither scheme gets there.
     #[test]
     fn rejects_an_unroutable_platform_channel() {
-        for address in ["mqtt:sensors/kitchen", LOCAL_THEME_CHANNEL, "site.bar.geo"] {
+        for address in ["webhook:hooks/geo", LOCAL_THEME_CHANNEL, "site.bar.geo"] {
             let mut doc = doc();
             doc.platform.geometry_channel = address.to_string();
             let err = doc

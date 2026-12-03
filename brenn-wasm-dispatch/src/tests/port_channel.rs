@@ -62,7 +62,7 @@ async fn rig(slug: &str, in_service: bool) -> Rig {
     let plain = durable(&format!("brenn:pc-plain-{slug}"), false, &[]);
     let port_channel = mqtt_port_channel_entry(
         CLIENT,
-        slug,
+        &brenn_lib::messaging::PortOwner::Consumer(slug.to_string()),
         "state",
         &brenn_lib::messaging::config::SystemChannelTuning::default(),
         &MessagingGlobalConfig::default(),

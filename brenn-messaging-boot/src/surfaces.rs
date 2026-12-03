@@ -613,11 +613,15 @@ fn resolve_wire_subscription(
 ///    surface. Instances — not kinds — are unique per surface: one kind may
 ///    back several instances.
 /// 3. A subscription/output `channel` whose scheme is none of `brenn:`,
-///    `ephemeral:`, `local:` — this is the boot-time scheme restriction that
-///    makes the `WakeRouter::deliver_ingress` `Surface` panic arm structurally
-///    unreachable.
+///    `ephemeral:`, `local:`, `mqtt:` — `webhook:` is not bindable on a
+///    surface — or an output naming `mqtt:` for which `bound_outputs` holds no
+///    record.
 /// 4. A transportable binding channel absent from `directory`, or one whose
 ///    entry wears a transport its address does not name.
+///
+/// An output bound to an MQTT topic resolves to its record's port channel:
+/// the surface's policy gains the one exact `brenn_publish` entry on it, and
+/// the wire table carries the output's own `non_text` for it.
 /// 5. A binding naming an undeclared instance; an empty / non-unreserved port;
 ///    a duplicate `(instance, port)` within subscriptions (or within outputs).
 /// 6. A binding the surface's own resolved policy does not authorize
@@ -629,6 +633,8 @@ fn resolve_wire_subscription(
 /// 8. An input binding whose channel retains nothing
 ///    ([`resolve_wire_subscription`]), or whose resolved depths are not both
 ///    bounded.
+/// 9. An `mqtt_subscribe` matcher whose client no `mqtt_clients` entry
+///    declares.
 ///
 /// Two adjacent cases deliberately do **not** panic (recorded design
 /// decisions): a declared component with no port bindings (a purely presentational
@@ -640,6 +646,8 @@ pub(crate) fn resolve_surfaces(
     directory: &MessagingDirectory,
     globals: &MessagingGlobalConfig,
     auto_wiring: &AutoWiring,
+    bound_outputs: &[brenn_messaging::mqtt_outbound::MqttBoundOutput],
+    mqtt_clients: &IndexMap<String, brenn_lib::mqtt::config::MqttClientIdentity>,
 ) -> Vec<ResolvedSurface> {
     use brenn_lib::messaging::config::{
         DEFAULT_SURFACE_PUBLISH_BURST, DEFAULT_SURFACE_PUBLISH_PER_SEC,
@@ -671,6 +679,13 @@ pub(crate) fn resolve_surfaces(
             slug.chars().all(is_unreserved_char),
             "config: [[surface]] slug {slug:?} must consist of RFC 3986 unreserved \
              characters only (A-Za-z0-9._~-)",
+        );
+
+        crate::assert_mqtt_matcher_clients_declared(
+            &format!("config: [[surface]] {slug:?}"),
+            "mqtt_subscribe",
+            &surface.mqtt_subscribe_acl,
+            mqtt_clients,
         );
 
         // Item 7: zero components is dead config.
@@ -889,23 +904,39 @@ pub(crate) fn resolve_surfaces(
                 publish: &surface.publish_acl,
                 ephemeral_subscribe: &surface.ephemeral_subscribe_acl,
                 ephemeral_publish: &surface.ephemeral_publish_acl,
+                mqtt_subscribe: &surface.mqtt_subscribe_acl,
             },
         );
         // Auto-channel grants, injected before the binding coverage checks read
         // the policy: a `link` is the operator's authorization signal, so an
         // endpoint needs no authored ACL for the channel it wires.
         auto_wiring.inject_surface_grants(slug, &mut policy);
+        // The port channels this surface's instances own: binding the port is
+        // the authorization, as a link is.
+        let owned_port_channels: Vec<&brenn_messaging::mqtt_outbound::MqttBoundOutput> =
+            bound_outputs
+                .iter()
+                .filter(|bound| bound.owner.surface() == Some(slug.as_str()))
+                .collect();
+        for bound in &owned_port_channels {
+            crate::auto::inject_publish_grant(
+                &format!("surface:{slug}"),
+                &bound.address,
+                &mut policy,
+            );
+        }
         let policy = policy;
 
         // Items 3–5 shared by both binding directions: component must be
-        // declared, port charset valid, channel scheme restricted to
-        // brenn:/ephemeral:/local: and the referenced channel must exist and
-        // wear the transport its address names. Returns the directory entry's
-        // `non_text` for a transportable channel and `None` for a `local:` one;
-        // each caller re-derives the binding's scheme for its own coverage
-        // check (item 6) after this validation has guaranteed the scheme is one
-        // of the three accepted ones.
+        // declared, port charset valid, channel scheme restricted to the
+        // surface's row of `bindable_schemes` for `plane`, and the referenced
+        // channel must exist and wear the transport its address names. Returns
+        // the directory entry's `non_text` for a transportable channel and
+        // `None` for a `local:` one; each caller re-derives the binding's scheme
+        // for its own coverage check (item 6) after this validation has
+        // guaranteed the scheme is one the row admits.
         let validate_binding = |direction: &str,
+                                plane: Plane,
                                 channel: &str,
                                 instance: &str,
                                 port: &str,
@@ -922,19 +953,26 @@ pub(crate) fn resolve_surfaces(
                 &format!("config: [[surface]] {slug:?}: {direction} port name"),
                 port,
             );
-            // Items 3 + 4: scheme restriction and channel existence. Both
-            // planes give a surface the same row, so one lookup covers a
-            // binding of either direction.
+            // Items 3 + 4: scheme restriction and channel existence, against
+            // the row of the plane the binding is on.
             let split = ChannelScheme::split(channel);
+            let row = bindable_schemes(EntityKind::Surface, plane);
             assert!(
-                split.is_some_and(|(scheme, _)| bindable_schemes(
-                    EntityKind::Surface,
-                    Plane::Subscribe
-                )
-                .contains(&scheme)),
-                "config: [[surface]] {slug:?}: {direction} channel {channel:?} must be a \
-                 brenn:, ephemeral:, or local: address — surfaces bind only those three \
-                 schemes (the scheme restriction that keeps surfaces off ingress paths)",
+                split.is_some_and(|(scheme, _)| row.contains(&scheme)),
+                "config: [[surface]] {slug:?}: {direction} channel {channel:?} must be one of \
+                 {} — a surface binds no other scheme",
+                row.iter()
+                    .map(|s| s.prefix())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            // An output bound to an MQTT topic arrives here as its port
+            // channel's `brenn:` address; an `mqtt:` one is a subscription.
+            assert!(
+                plane == Plane::Subscribe
+                    || !split.is_some_and(|(scheme, _)| scheme == ChannelScheme::Mqtt),
+                "config: [[surface]] {slug:?}: {direction} channel {channel:?} is an mqtt: \
+                 address that resolved to no port channel — host bug",
             );
             // A surface-placed component is a component: the tool substrate's
             // channels are as closed to it as to a backend one.
@@ -943,15 +981,16 @@ pub(crate) fn resolve_surfaces(
                 channel,
             );
             match split {
-                // Both transportable schemes take one lookup in the one
-                // directory. The transport check is defense-in-depth for the
-                // "surfaces off ingress paths" guarantee: an address must
-                // resolve to a channel of its own transport, never an
-                // ingress-fed one wearing a `brenn:` name — if a future change
-                // ever ingress-feeds one, a surface bound to it fails here at
-                // boot rather than reaching the permanent `deliver_ingress`
-                // Surface panic at runtime.
-                Some((scheme @ (ChannelScheme::Ephemeral | ChannelScheme::Brenn), _)) => {
+                // Every transportable scheme takes one lookup in the one
+                // directory, which holds an `mqtt:` subscription's channel
+                // because `derive_mqtt_ingress_channels` mints it from this
+                // binding. An address must resolve to a channel of the
+                // transport it names.
+                Some((
+                    scheme
+                    @ (ChannelScheme::Ephemeral | ChannelScheme::Brenn | ChannelScheme::Mqtt),
+                    _,
+                )) => {
                     let entry = directory.resolve(channel).unwrap_or_else(|| {
                         panic!(
                             "config: [[surface]] {slug:?}: {direction} channel {channel:?} names \
@@ -962,8 +1001,7 @@ pub(crate) fn resolve_surfaces(
                         entry.transport_type == scheme,
                         "config: [[surface]] {slug:?}: {direction} channel {channel:?} resolves \
                          to a {:?}-transport channel — a surface binding's address names the \
-                         transport it binds (the scheme restriction that keeps surfaces off \
-                         ingress paths)",
+                         transport it binds",
                         entry.transport_type,
                     );
                     // A port that states `non_text` asks for a channel that
@@ -1130,9 +1168,14 @@ pub(crate) fn resolve_surfaces(
                 sub.channel.as_deref(),
                 auto_wiring.surface_channel(slug, &sub.instance, &sub.port),
             );
-            if let Some(declared) =
-                validate_binding(direction, &channel, &sub.instance, &sub.port, sub.non_text)
-            {
+            if let Some(declared) = validate_binding(
+                direction,
+                Plane::Subscribe,
+                &channel,
+                &sub.instance,
+                &sub.port,
+                sub.non_text,
+            ) {
                 wire_channel_table
                     .entry(channel.clone())
                     .or_insert((declared, 0));
@@ -1437,9 +1480,52 @@ pub(crate) fn resolve_surfaces(
                 ),
                 &channel,
             );
-            if let Some(declared) =
-                validate_binding(direction, &channel, &out.instance, &out.port, out.non_text)
-            {
+            // An output bound to an MQTT topic publishes into the port channel
+            // the plan's record of its binding names; the checks above judged
+            // what the operator wrote.
+            let mqtt_bound = brenn_lib::mqtt::address::is_mqtt_address(&channel);
+            let channel = if mqtt_bound {
+                assert!(
+                    direction != "io_port"
+                        && !seen_sub_ports.contains(&(out.instance.as_str(), out.port.as_str())),
+                    "config: [[surface]] {slug:?}: {direction} instance {:?} port {:?} is bound \
+                     to {channel:?} in both directions; an io port is one channel, and a topic \
+                     published to is not the filter subscribed from",
+                    out.instance,
+                    out.port,
+                );
+                owned_port_channels
+                    .iter()
+                    .find(|bound| {
+                        matches!(
+                            &bound.owner,
+                            brenn_lib::messaging::PortOwner::Surface { instance, .. }
+                                if *instance == out.instance
+                        ) && bound.port == out.port
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "config: [[surface]] {slug:?}: {direction} instance {:?} port {:?} \
+                             is bound to {channel:?}, and the plan holds no record of the binding",
+                            out.instance, out.port,
+                        )
+                    })
+                    .address
+                    .clone()
+            } else {
+                channel
+            };
+            if let Some(declared) = validate_binding(
+                direction,
+                Plane::Publish,
+                &channel,
+                &out.instance,
+                &out.port,
+                out.non_text,
+            ) {
+                // A port channel carries any body; the port is held to what its
+                // binding states, and a port channel has one bound output.
+                let declared = if mqtt_bound { out.non_text } else { declared };
                 wire_channel_table
                     .entry(channel.clone())
                     .or_insert((declared, 0));

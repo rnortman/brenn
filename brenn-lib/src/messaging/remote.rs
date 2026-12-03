@@ -458,6 +458,13 @@ fn resolve_remote_facts(remote: &RemoteConfigRaw, globals: &MessagingGlobalConfi
         &remote.ephemeral_subscribe_acl,
     );
 
+    // The grant vocabulary is shared with a surface, so raw config can spell
+    // the one right a remote cannot hold.
+    assert!(
+        !remote.grants.contains(&AttachGrant::MqttSubscribe),
+        "config: [[remote]] {slug:?}: grant `mqtt_subscribe` is authored, and a remote holds \
+         no MQTT right; drop the grant",
+    );
     let policy = crate::access::resolve::build_attach_policy(
         crate::access::resolve::AttachOwner::Remote(slug),
         remote.grants.iter().copied(),
@@ -466,6 +473,7 @@ fn resolve_remote_facts(remote: &RemoteConfigRaw, globals: &MessagingGlobalConfi
             publish: &remote.publish_acl,
             ephemeral_subscribe: &ephemeral_subscribe_matchers,
             ephemeral_publish: &remote.ephemeral_publish_acl,
+            mqtt_subscribe: &[],
         },
     );
 
@@ -778,6 +786,15 @@ mod tests {
                 retain_depth: 512
             })
         );
+    }
+
+    /// The grant word a surface holds for MQTT delivery deserializes on a
+    /// remote, which shares the type, and is refused there.
+    #[test]
+    #[should_panic(expected = "a remote holds no MQTT right")]
+    fn an_mqtt_subscribe_grant_is_refused_on_a_remote() {
+        let (raw, _token) = remote("broker-reader", &[AttachGrant::MqttSubscribe]);
+        resolve_one(raw);
     }
 
     #[test]

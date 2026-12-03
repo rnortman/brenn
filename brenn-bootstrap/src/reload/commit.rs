@@ -34,7 +34,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use brenn_lib::messaging::config::{Depth, DormantSubscription};
-use brenn_lib::messaging::{ChannelEntry, ParticipantId, SubscriberEntryKind, mqtt_egress_address};
+use brenn_lib::messaging::{
+    ChannelEntry, ParticipantId, PortOwner, SubscriberEntryKind, mqtt_egress_address,
+};
 use brenn_lib::mqtt::config::MqttClientConfig;
 use brenn_lib::panic_util::join_set_reraising;
 use brenn_lib::wasm_package::Verified;
@@ -787,33 +789,34 @@ async fn retire_egress_readers(env: &ReloadEnv, delta: &PlanDelta) {
     }
 }
 
-/// Take each port channel this reload removes that `slug` publishes on out of
-/// its client's sources while the channel is still in the directory: remove
-/// the participant's subscriber entry, then close the source, which gives up
-/// the position, takes everything the channel held unread or parked, and
-/// reports it `dropped`, `removed`, while the client's reader keeps reading
-/// its other sources. A port channel of a client this reload removes is
-/// closed here too, so the client's `close` settles only its egress channel.
+/// Take each port channel this reload removes that `owns` accepts the owner
+/// of out of its client's sources while the channel is still in the
+/// directory: remove the participant's subscriber entry, then close the
+/// source, which gives up the position, takes everything the channel held
+/// unread or parked, and reports it `dropped`, `removed`, while the client's
+/// reader keeps reading its other sources. A port channel of a client this
+/// reload removes is closed here too, so the client's `close` settles only its
+/// egress channel.
 ///
 /// Called by `retire_consumers` for each departing consumer after its task
-/// has stopped, so the channel's one publisher has stopped and nothing is
-/// committed to it after the take, and before its registration is retired,
-/// so each status is published on the authority of the consumer that sent
-/// the message.
+/// has stopped, and by `retire_surfaces` for each departing surface after its
+/// sessions are quiet, so the channel's one publisher has stopped and nothing
+/// is committed to it after the take; and before the owner's registration is
+/// retired or replaced, so each status is published on the authority of the
+/// owner that sent the message.
 ///
 /// The channel row and what it retains stay, as for every durable channel
 /// that leaves the directory.
-async fn close_port_channels_of(env: &ReloadEnv, delta: &PlanDelta, slug: &str) {
+async fn close_port_channels_of(
+    env: &ReloadEnv,
+    delta: &PlanDelta,
+    owns: impl Fn(&PortOwner) -> bool,
+) {
     // TODO(mqtt-egress-removed-client-rows): nothing reaps a removed binding's
     // port channel row or its retained messages.
     let kind = SubscriberEntryKind::System(MQTT_OUTBOUND_COMPONENT.to_string());
     let live = env.messenger.directory();
-    for bound in delta
-        .mqtt_bound
-        .removed
-        .iter()
-        .filter(|b| b.consumer == slug)
-    {
+    for bound in delta.mqtt_bound.removed.iter().filter(|b| owns(&b.owner)) {
         let address = &bound.address;
         let channel = live.resolve(address).unwrap_or_else(|| {
             panic!(
@@ -1640,6 +1643,8 @@ pub(crate) struct SurfaceCommit<'a> {
 /// the registration, the binding and the budgets go, for a surface that is
 /// leaving for good; a replaced one keeps all three until step 6 overwrites
 /// them, so no window exists in which a publish finds a surface half-wired.
+/// Between the sessions going quiet and the registration going, the port
+/// channels this reload removes that the surface's instances own are closed.
 ///
 /// Every surface is marked and signalled before any of them is waited on.
 /// Nothing orders the departing surfaces against each other, and the whole
@@ -1649,6 +1654,18 @@ pub(crate) struct SurfaceCommit<'a> {
 async fn retire_surfaces(env: &ReloadEnv, delta: &PlanDelta) {
     let live = env.messenger.directory();
     let departing = departing_surfaces(delta);
+    for bound in &delta.mqtt_bound.removed {
+        let Some(surface) = bound.owner.surface() else {
+            continue;
+        };
+        assert!(
+            departing.iter().any(|(s, _)| s.slug == surface),
+            "reload commit: the port channel {:?} is removed but its surface {surface:?} is not \
+             departing — a binding's channel moving changes the surface's resolved outputs, so \
+             this is a host bug",
+            bound.address,
+        );
+    }
 
     for (surface, reason) in &departing {
         let slug = surface.slug.as_str();
@@ -1664,6 +1681,9 @@ async fn retire_surfaces(env: &ReloadEnv, delta: &PlanDelta) {
         let slug = surface.slug.as_str();
         let kind = SubscriberEntryKind::Surface(slug.to_string());
         report_while("surface sessions", slug, sessions_quiet(env, slug, reason)).await;
+        // No page of this surface can publish now, and its registration still
+        // carries the authority the `dropped` statuses are published on.
+        close_port_channels_of(env, delta, |owner| owner.surface() == Some(slug)).await;
 
         if *reason == SurfaceCloseReason::Retired {
             env.router.retire_delivery_binding(&kind);
@@ -1902,12 +1922,15 @@ async fn retire_consumers(
 ) {
     let departing = departing(delta);
     for bound in &delta.mqtt_bound.removed {
+        let PortOwner::Consumer(consumer) = &bound.owner else {
+            continue;
+        };
         assert!(
-            departing.contains(&bound.consumer),
-            "reload commit: the port channel {:?} is removed but its consumer {:?} is not \
-             departing — a binding's channel moving changes its consumer, so this is a host bug",
+            departing.contains(consumer),
+            "reload commit: the port channel {:?} is removed but its consumer {consumer:?} is \
+             not departing — a binding's channel moving changes its consumer, so this is a host \
+             bug",
             bound.address,
-            bound.consumer,
         );
     }
     for slug in departing {
@@ -1940,7 +1963,12 @@ async fn retire_consumers(
             component, handle, ..
         } = running;
         stop_and_report(&slug, handle).await;
-        close_port_channels_of(env, delta, &slug).await;
+        close_port_channels_of(
+            env,
+            delta,
+            |owner| matches!(owner, PortOwner::Consumer(consumer) if *consumer == slug),
+        )
+        .await;
         // The component holds the consumer's KV store open, and the store file
         // admits one holder. Dropping it here — after the task that shares it
         // has joined — is what lets a replacement under the same slug open the

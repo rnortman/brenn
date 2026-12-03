@@ -574,6 +574,12 @@ impl ParticipantId {
         self.0.starts_with("wasm:")
     }
 
+    /// Whether this is a surface's identity (`surface:<slug>`, with or without
+    /// an instance). Never panics, so it serves where any kind can appear.
+    pub fn is_surface(&self) -> bool {
+        self.0.starts_with("surface:")
+    }
+
     /// Returns `true` if `s` is already a structured `ParticipantId` (i.e. uses the
     /// `app:`, `conversation:`, or `wasm:` scheme). Used by the startup
     /// sender-invariant check to detect any pre-migration rows without
@@ -805,6 +811,21 @@ mod tests {
             ParticipantId::for_system("tool-executor"),
         ] {
             assert!(!other.is_wasm(), "{}", other.as_str());
+        }
+    }
+
+    #[test]
+    fn is_surface_answers_for_every_kind_without_panicking() {
+        assert!(ParticipantId::for_surface("deskbar").is_surface());
+        assert!(ParticipantId::for_surface_component("deskbar", "panel").is_surface());
+        for other in [
+            ParticipantId::for_app("my-app", "https://example.com"),
+            ParticipantId::for_conversation(42),
+            ParticipantId::for_wasm("mail-write"),
+            ParticipantId::for_remote("peer"),
+            ParticipantId::for_system("tool-executor"),
+        ] {
+            assert!(!other.is_surface(), "{}", other.as_str());
         }
     }
 

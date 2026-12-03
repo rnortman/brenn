@@ -270,7 +270,7 @@ fn a_surface_holds_no_confined_authority() {
 }
 
 #[test]
-fn a_surface_holds_no_ingress_authority() {
+fn a_surface_holds_no_endpoint_and_no_mqtt_publish_authority() {
     let refusals = derive_refusals(&format!(
         "{}{}",
         INGRESS,
@@ -285,13 +285,30 @@ fn a_surface_holds_no_ingress_authority() {
     let named: Vec<&str> = refusals
         .iter()
         .map(|message| match message {
-            m if m.contains("`mqtt_subscribe`") => "mqtt_subscribe",
             m if m.contains("`mqtt_publish`") => "mqtt_publish",
             m if m.contains("`webhook`") => "webhook",
             m => panic!("{m}"),
         })
         .collect();
-    assert_eq!(named, ["mqtt_subscribe", "webhook", "mqtt_publish"]);
+    assert_eq!(named, ["webhook", "mqtt_publish"]);
+}
+
+/// A surface holds an MQTT subscribe list: what its server's client delivers
+/// to the page is gated on it, as a consumer's is.
+#[test]
+fn a_surface_states_mqtt_subscribe_authority() {
+    let config = derived(&format!(
+        "{INGRESS}{}",
+        panel_surface(
+            "    acl subscribe [topic_filter \"mqtt:bob_hub:alice/status\"];\n",
+            "        in messages <- \"mqtt:bob_hub:alice/status\";\n",
+        ),
+    ));
+    let surface = &config.surfaces[0];
+    let entry = &surface.acl.mqtt_subscribe[0];
+    assert_eq!(entry.client.value(), "bob_hub");
+    assert_eq!(entry.topic_filter.value(), "alice/status");
+    assert_eq!(granted(&surface.grants), ["mqtt_subscribe"]);
 }
 
 #[test]
@@ -319,6 +336,17 @@ fn a_remote_holds_the_two_transportable_planes_and_nothing_else() {
     assert_eq!(refusals.len(), 2, "{refusals:?}");
     assert!(refusals[0].contains("`local_subscribe`"), "{refusals:?}");
     assert!(refusals[1].contains("`webhook`"), "{refusals:?}");
+}
+
+/// A surface holds an MQTT subscribe list; a remote, which shares its grant
+/// vocabulary, does not.
+#[test]
+fn a_remote_holds_no_mqtt_subscribe_authority() {
+    let refusal = derive_refusal(&format!(
+        "{INGRESS}{}",
+        remote("    acl subscribe [topic_filter \"mqtt:bob_hub:alice/status\"];\n"),
+    ));
+    assert!(refusal.contains("`mqtt_subscribe`"), "{refusal}");
 }
 
 #[test]
@@ -1580,28 +1608,10 @@ fn a_position_naming_an_undeclared_ingress_block_is_refused_under_suppression() 
 fn a_position_on_a_scheme_it_cannot_carry_is_refused() {
     for (what, needle, source) in [
         (
-            "mqtt on a surface binding",
-            "surface `alice_desk` can hold no `mqtt_subscribe` authority, so this binding \
-             cannot name `mqtt:`",
-            panel_surface(
-                "",
-                "        in messages <- \"mqtt:bob_hub:alice/status\";\n",
-            ),
-        ),
-        (
             "a webhook on a surface binding",
             "surface `alice_desk` can hold no `webhook` authority, so this binding cannot \
              name `webhook:`",
             panel_surface("", "        in messages <- \"webhook:alice-inbox\";\n"),
-        ),
-        (
-            "mqtt on a surface output",
-            "surface `alice_desk` can hold no `mqtt_publish` authority, so this binding \
-             cannot name `mqtt:`",
-            panel_surface(
-                "",
-                "        out acks -> \"mqtt:bob_hub:alice/acks\" { qos = 1; lifetime_secs = 60; }\n",
-            ),
         ),
         (
             "a confined channel on an agent subscription",
@@ -1979,6 +1989,182 @@ fn an_io_port_bound_to_mqtt_is_refused_with_its_own_message() {
     );
 }
 
+// ── a placed instance's ports on MQTT ────────────────────────────────────────
+//
+// The same two bindings a top-level instance takes. The surface owns the
+// positions: an `in` derives the surface's `mqtt_subscribe` entry, an `out` is
+// authorized by its binding, and every refusal about a binding is the
+// surface's, reported once.
+
+/// A surface granting `grants`, stating `statements`, with one `Panel` granting
+/// `ports` when the bindings send.
+fn mqtt_panel(grants: &str, statements: &str, bindings: &str) -> String {
+    format!(
+        "{INGRESS}{}{}",
+        durable("outcomes", "brenn:alice.outcomes"),
+        panel_surface_with(grants, statements, bindings)
+    )
+}
+
+/// One `out acks` binding to `target`, with the two required MQTT keys and
+/// whatever else `extra` states.
+fn mqtt_acks(target: &str, extra: &str) -> String {
+    format!("        out acks -> \"{target}\" {{ qos = 1; lifetime_secs = 60;{extra} }}\n")
+}
+
+#[test]
+fn a_placed_mqtt_input_derives_the_surfaces_subscribe_entry() {
+    let config = derived(&mqtt_panel(
+        "subscribe",
+        "",
+        "        in messages <- \"mqtt:bob_hub:alice/status\";\n",
+    ));
+    let surface = &config.surfaces[0];
+    let entry = &surface.acl.mqtt_subscribe[0];
+    assert_eq!(
+        (
+            entry.client.value().as_str(),
+            entry.topic_filter.value().as_str()
+        ),
+        ("bob_hub", "alice/status")
+    );
+    assert_eq!(granted(&surface.grants), ["mqtt_subscribe"]);
+    let instance = &config.surface_components[0][0];
+    assert_eq!(instance.acl.mqtt_subscribe.len(), 1);
+}
+
+/// The instance's derived entry is held within its surface's list, so an
+/// explicit surface list that omits the filter refuses the binding here, and
+/// one that names it loads.
+#[test]
+fn a_placed_mqtt_input_answers_to_an_explicit_surface_list() {
+    let binding = "        in messages <- \"mqtt:bob_hub:alice/status\";\n";
+    let refusal = derive_refusal(&mqtt_panel(
+        "subscribe",
+        "    acl subscribe [topic_filter \"mqtt:bob_hub:alice/other\"];\n",
+        binding,
+    ));
+    assert!(
+        refusal.starts_with(
+            "`acl subscribe [topic_filter \"mqtt:bob_hub:alice/status\"]` on component \
+             `alice_desk.p1` reaches beyond its surface `alice_desk`"
+        ),
+        "{refusal}"
+    );
+    let config = derived(&mqtt_panel(
+        "subscribe",
+        "    acl subscribe [topic_filter \"mqtt:bob_hub:alice/status\"];\n",
+        binding,
+    ));
+    assert_eq!(config.surfaces[0].acl.mqtt_subscribe.len(), 1);
+}
+
+#[test]
+fn a_placed_mqtt_output_derives_no_entry() {
+    let config = derived(&mqtt_panel(
+        "subscribe",
+        "    acl subscribe [prefix \"brenn:alice.\"];\n",
+        &mqtt_acks("mqtt:bob_hub:alice/acks", ""),
+    ));
+    for authority in [&config.surfaces[0], &config.surface_components[0][0]] {
+        assert!(authority.acl.mqtt_publish.is_empty());
+        assert!(authority.acl.brenn_publish.is_empty());
+    }
+    assert_eq!(granted(&config.surfaces[0].grants), ["subscribe"]);
+}
+
+/// A surface whose one output is MQTT without `outcomes` states no publish
+/// entry, so a `publish` word there reaches nothing.
+#[test]
+fn a_placed_mqtt_output_alone_gives_publish_nothing_to_authorize() {
+    let refusals = derive_refusals(&mqtt_panel(
+        "subscribe, publish",
+        "    acl subscribe [prefix \"brenn:alice.\"];\n",
+        &mqtt_acks("mqtt:bob_hub:alice/acks", ""),
+    ));
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.contains("grants `publish` and states no publish entry")),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn a_placed_outcome_destination_derives_the_surfaces_publish_entry() {
+    let config = derived(&mqtt_panel(
+        "subscribe, publish",
+        "    acl subscribe [prefix \"brenn:alice.\"];\n",
+        &mqtt_acks("mqtt:bob_hub:alice/acks", " outcomes = outcomes;"),
+    ));
+    assert_eq!(
+        patterns(&config.surfaces[0].acl.brenn_publish),
+        ["alice.outcomes"]
+    );
+}
+
+/// Every refusal about a placed binding is the surface's position, so the
+/// document carries exactly one message for it.
+#[test]
+fn each_fault_of_a_placed_mqtt_binding_is_refused_once() {
+    for (what, bindings, needle) in [
+        (
+            "an undeclared client",
+            mqtt_acks("mqtt:charlie_hub:alice/acks", ""),
+            "no `mqtt_client` is named `charlie_hub`",
+        ),
+        (
+            "an undeclared client on an input",
+            "        in messages <- \"mqtt:charlie_hub:alice/status\";\n".to_string(),
+            "no `mqtt_client` is named `charlie_hub`",
+        ),
+        (
+            "a malformed template",
+            mqtt_acks("mqtt:bob_hub:alice/x{y}", ""),
+            "the level `x{y}` holds a brace",
+        ),
+        (
+            "a placeholder",
+            mqtt_acks("mqtt:bob_hub:alice/{device}", ""),
+            "uses `{device}`, which is no parameter the port declares: it declares no parameters",
+        ),
+        (
+            "a placeholder in the reply topic",
+            mqtt_acks(
+                "mqtt:bob_hub:alice/acks",
+                " reply_topic = \"alice/{device}\";",
+            ),
+            "uses `{device}`, which is no parameter the port declares",
+        ),
+        (
+            "an io port",
+            "        io tick <-> \"mqtt:bob_hub:alice/tick\";\n".to_string(),
+            "binds an `io` port to `mqtt:bob_hub:alice/tick`",
+        ),
+        (
+            "a webhook input",
+            "        in messages <- \"webhook:alice-inbox\";\n".to_string(),
+            "can hold no `webhook` authority, so this binding cannot name `webhook:`",
+        ),
+        (
+            "a webhook output",
+            "        out acks -> \"webhook:alice-inbox\";\n".to_string(),
+            "binding on the publish plane cannot name `webhook:`",
+        ),
+    ] {
+        let refusals = derive_refusals(&mqtt_panel(
+            "subscribe",
+            "    acl subscribe [prefix \"brenn:alice.\"];\n",
+            &bindings,
+        ));
+        let matching = refusals
+            .iter()
+            .filter(|refusal| refusal.contains(needle))
+            .count();
+        assert_eq!(matching, 1, "{what}: {refusals:?}");
+    }
+}
+
 // ── grants: classification, expansion, agreement ─────────────────────────────
 
 /// The tokens an entity's grants came to.
@@ -1989,13 +2175,14 @@ fn granted(grants: &[Spanned<String>]) -> Vec<&str> {
 #[test]
 fn a_plane_word_expands_to_one_token_per_scheme_it_has_entries_on() {
     let config = derived(&format!(
-        "{}{}{}",
+        "{INGRESS}{}{}{}",
         durable("cmd", "brenn:alice.cmd"),
         nondurable("cache", "ephemeral:alice.cache"),
         surface_with(
             "subscribe, publish, alert",
             concat!(
-                "    acl subscribe [exact cmd, exact cache];\n",
+                "    acl subscribe [exact cmd, exact cache, \
+                 topic_filter \"mqtt:bob_hub:alice/status\"];\n",
                 "    acl publish [exact cmd, exact cache];\n",
             ),
         ),
@@ -2005,6 +2192,7 @@ fn a_plane_word_expands_to_one_token_per_scheme_it_has_entries_on() {
         [
             "subscribe",
             "ephemeral_subscribe",
+            "mqtt_subscribe",
             "publish",
             "ephemeral_publish",
             "alert"
@@ -2202,6 +2390,12 @@ fn a_raw_scheme_compound_token_is_refused_by_name() {
         (
             surface_with("ephemeral_subscribe", ""),
             "`ephemeral_subscribe` is how the config this lowers to spells one scheme of one \
+             plane; surface grants name the plane and take their schemes from the entries — write \
+             `subscribe`",
+        ),
+        (
+            surface_with("mqtt_subscribe", ""),
+            "`mqtt_subscribe` is how the config this lowers to spells one scheme of one \
              plane; surface grants name the plane and take their schemes from the entries — write \
              `subscribe`",
         ),
@@ -3098,10 +3292,10 @@ fn an_unbindable_scheme_under_a_placed_instance_is_refused_once() {
     assert_eq!(
         derive_refusal(&placed_panel(
             "",
-            "        in messages <- \"mqtt:bob_hub:alice/status\";\n",
+            "        in messages <- \"webhook:alice-inbox\";\n",
         )),
-        "surface `alice_desk` can hold no `mqtt_subscribe` authority, so this binding cannot \
-         name `mqtt:`: the runtime keeps no such list for a surface"
+        "surface `alice_desk` can hold no `webhook` authority, so this binding cannot \
+         name `webhook:`: the runtime keeps no such list for a surface"
     );
 }
 
@@ -4959,6 +5153,304 @@ fn a_ceiling_whose_publish_filter_differs_is_refused() {
     );
 }
 
+// ── an MQTT binding in packaged text ─────────────────────────────────────────
+//
+// A binding to `mqtt:` reaches a client the deployer declared and did not hand
+// in. An `in` binding derives a subscribe entry the fold already counts; an
+// `out` binding derives no entry, and still stands for publish reach on its
+// client, which the stamp's ceiling must name when an author wrote it.
+
+/// A packaged arrangement whose one top-level instance grants `grants` and
+/// makes `binding`, stamped with `body`.
+fn packaged_mqtt_binding(grants: &str, binding: &str, body: &str) -> String {
+    format!(
+        "{PACKAGED}component Emitter {{\n    {}\n    optional in inbound;\n    \
+         optional out state(device);\n    optional out plain;\n}}\n\
+         \n\
+         assembly Lamp() {{\n\
+         \x20   new emit: Emitter {{ grants = [{grants}]; {binding} }}\n\
+         }}\n{PACKAGED}\
+         {INGRESS}\
+         new demo: Lamp(){body}\n",
+        processor_header(grants),
+    )
+}
+
+/// The refusal an `out` binding's reach earns under a ceiling that does not
+/// name `filter` on `bob_hub`.
+fn mqtt_publish_beyond(filter: &str) -> String {
+    format!(
+        "`acl publish [topic_filter \"mqtt:bob_hub:{filter}\"]` on `demo.emit` reaches beyond \
+         what `Lamp` from `@fixtures` declares or was handed, and the stamp `demo` consents to \
+         none of it — add `acl publish [topic_filter \"mqtt:bob_hub:{filter}\"];` to the stamp \
+         if that reach is wanted"
+    )
+}
+
+const LAMP_SET: &str = "out plain -> \"mqtt:bob_hub:lamp/set\" { qos = 1; lifetime_secs = 60; }";
+
+#[test]
+fn a_packaged_mqtt_output_is_reach_the_ceiling_names() {
+    let refusal = derive_refusal(&packaged_mqtt_binding(
+        "ports",
+        LAMP_SET,
+        " { grants = [ports]; }",
+    ));
+    assert_eq!(refusal, mqtt_publish_beyond("lamp/set"));
+
+    let config = derived(&packaged_mqtt_binding(
+        "ports",
+        LAMP_SET,
+        " { grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:lamp/set\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+    // Consent, not an entry: the binding is still its own authorization and
+    // lowers nothing.
+    assert!(config.consumers[0].acl.mqtt_publish.is_empty());
+}
+
+/// A placeholder level is conferred as `+`, the filter every rendering of
+/// the template matches; a ceiling naming one rendering is narrower and does
+/// not cover it.
+#[test]
+fn a_packaged_mqtt_template_is_conferred_with_each_placeholder_as_a_wildcard() {
+    let binding =
+        "out state -> \"mqtt:bob_hub:devices/{device}/state\" { qos = 1; lifetime_secs = 60; }";
+    let refusal = derive_refusal(&packaged_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:devices/lamp/state\"]; }",
+    ));
+    assert_eq!(refusal, mqtt_publish_beyond("devices/+/state"));
+
+    let config = derived(&packaged_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:devices/+/state\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+}
+
+/// A `reply_topic` is a string sent with the binding's own messages, not a
+/// publish, so the ceiling names the topic alone.
+#[test]
+fn a_packaged_mqtt_reply_topic_confers_nothing() {
+    let config = derived(&packaged_mqtt_binding(
+        "ports",
+        "out plain -> \"mqtt:bob_hub:lamp/set\" { qos = 1; lifetime_secs = 60; \
+         reply_topic = \"lamp/reply\"; }",
+        " { grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:lamp/set\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+}
+
+/// The ceiling line that caps an `out` binding is what the arrangement asked
+/// for, so it is not dead config; one that caps no binding still is.
+#[test]
+fn a_ceiling_line_capping_an_mqtt_output_is_not_dead() {
+    let refusals = derive_refusals(&packaged_mqtt_binding(
+        "",
+        "",
+        " { acl publish [topic_filter \"mqtt:bob_hub:lamp/set\"]; }",
+    ));
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.contains("caps nothing") && refusal.contains("mqtt_publish")),
+        "{refusals:?}"
+    );
+}
+
+/// An `in` binding to an MQTT filter in packaged text is reach the ceiling's
+/// subscribe line names, by the entry the binding derives.
+#[test]
+fn a_packaged_mqtt_input_is_reach_the_ceiling_names() {
+    let binding = "in inbound <- \"mqtt:bob_hub:house/lamp\";";
+    let refusal = derive_refusal(&packaged_mqtt_binding("", binding, ";"));
+    assert_eq!(
+        refusal,
+        "`acl subscribe [topic_filter \"mqtt:bob_hub:house/lamp\"]` on `demo.emit` reaches \
+         beyond what `Lamp` from `@fixtures` declares or was handed, and the stamp `demo` \
+         consents to none of it — add `acl subscribe [topic_filter \"mqtt:bob_hub:house/lamp\"];` \
+         to the stamp if that reach is wanted"
+    );
+    let config = derived(&packaged_mqtt_binding(
+        "",
+        binding,
+        " { acl subscribe [topic_filter \"mqtt:bob_hub:house/lamp\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+    assert_eq!(config.consumers[0].acl.mqtt_subscribe.len(), 1);
+}
+
+/// The deployer's own binding is consent already given: under no stamp, an
+/// `out` binding to MQTT needs no line anywhere.
+#[test]
+fn a_deployer_mqtt_output_needs_no_ceiling_line() {
+    let config = derived(&emitter_with(
+        "ports",
+        &mqtt_state("mqtt:bob_hub:devices/{device}/state", ""),
+    ));
+    assert!(config.resolved.stamps.is_empty());
+    assert!(config.consumers[0].acl.mqtt_publish.is_empty());
+}
+
+/// A packaged arrangement that places one `Lamp` on the deployer's surface
+/// `demo`, binding as `binding` states, stamped with `body`.
+fn placed_mqtt_binding(grants: &str, binding: &str, body: &str) -> String {
+    format!(
+        "{PACKAGED}component Lamp {{\n    {}\n    optional in inbound;\n    \
+         optional out plain;\n}}\n\
+         \n\
+         assembly Place() {{\n\
+         \x20   extend surface \"demo\" {{\n\
+         \x20       new lamp: Lamp {{ grants = [{grants}]; {binding} }}\n\
+         \x20   }}\n\
+         }}\n{PACKAGED}\
+         {INGRESS}\
+         channel feed at \"ephemeral:feed\" {{ push_depth = 1; retain_depth = 1; }}\n\
+         component Tile {{ abi = processor; requires = []; in messages; }}\n\
+         surface demo {{ grants = [subscribe];\n  \
+         new base: Tile {{ chrome = true; grants = []; in messages <- feed; }}\n}}\n\
+         new p: Place(){body}\n",
+        processor_header(grants),
+    )
+}
+
+/// The ceiling half of a placed `out` binding: the instance an author placed
+/// on the deployer's page publishes to a broker only where the stamp says so.
+#[test]
+fn a_placed_packaged_mqtt_output_is_reach_the_ceiling_names() {
+    let binding = "out plain -> \"mqtt:bob_hub:lamp/set\" { qos = 1; lifetime_secs = 60; }";
+    let refusal = derive_refusal(&placed_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; surfaces = [\"demo\"]; }",
+    ));
+    assert!(
+        refusal.starts_with("`acl publish [topic_filter \"mqtt:bob_hub:lamp/set\"]` on `")
+            && refusal.contains("the stamp `p` consents to none of it"),
+        "{refusal}"
+    );
+    let config = derived(&placed_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; surfaces = [\"demo\"]; \
+         acl publish [topic_filter \"mqtt:bob_hub:lamp/set\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+    assert!(config.surfaces[0].acl.mqtt_publish.is_empty());
+}
+
+#[test]
+fn a_placed_packaged_mqtt_input_is_reach_the_ceiling_names() {
+    let binding = "in inbound <- \"mqtt:bob_hub:house/lamp\";";
+    let refusals = derive_refusals(&placed_mqtt_binding(
+        "",
+        binding,
+        " { surfaces = [\"demo\"]; }",
+    ));
+    assert!(
+        refusals.iter().any(|refusal| refusal
+            .starts_with("`acl subscribe [topic_filter \"mqtt:bob_hub:house/lamp\"]` on `")
+            && refusal.contains("the stamp `p` consents to none of it")),
+        "{refusals:?}"
+    );
+    let config = derived(&placed_mqtt_binding(
+        "",
+        binding,
+        " { surfaces = [\"demo\"]; acl subscribe [topic_filter \"mqtt:bob_hub:house/lamp\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
+    assert_eq!(config.surfaces[0].acl.mqtt_subscribe.len(), 1);
+}
+
+// ── a declared `mqtt:` channel beside an MQTT binding ────────────────────────
+//
+// Declaring an `mqtt:` channel is refused, and the pass reads on for more
+// diagnostics. The refused declaration stands for no reach the stamp consents
+// to, so the binding's reach meets the ceiling alone and the document fails
+// with the role refusal rather than a comparison across entry shapes.
+
+const MQTT_DECLARATION: &str = "\x20   channel lamp at \"mqtt:bob_hub:declared/lamp\";\n";
+
+const MQTT_ROLE_REFUSAL: &str = "`mqtt:bob_hub:declared/lamp` is an address the system mints, \
+     so there is nothing to declare; write `channel at \"…\"` without a handle to tune its \
+     depths";
+
+/// `(grants, binding, ceiling lines)`: each direction bound by the declared
+/// handle and by a literal address, under a ceiling naming nothing in the
+/// direction and under one naming another filter there.
+const BESIDE_DECLARED_MQTT: [(&str, &str, &str); 8] = [
+    ("ports", LAMP_SET, "grants = [ports];"),
+    (
+        "ports",
+        LAMP_SET,
+        "grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:lamp/other\"];",
+    ),
+    (
+        "ports",
+        "out plain -> lamp { qos = 1; lifetime_secs = 60; }",
+        "grants = [ports];",
+    ),
+    (
+        "ports",
+        "out plain -> lamp { qos = 1; lifetime_secs = 60; }",
+        "grants = [ports]; acl publish [topic_filter \"mqtt:bob_hub:lamp/other\"];",
+    ),
+    ("", "in inbound <- \"mqtt:bob_hub:house/lamp\";", ""),
+    (
+        "",
+        "in inbound <- \"mqtt:bob_hub:house/lamp\";",
+        "acl subscribe [topic_filter \"mqtt:bob_hub:house/other\"];",
+    ),
+    ("", "in inbound <- lamp;", ""),
+    (
+        "",
+        "in inbound <- lamp;",
+        "acl subscribe [topic_filter \"mqtt:bob_hub:house/other\"];",
+    ),
+];
+
+/// `source` with [`MQTT_DECLARATION`] as the first line of `assembly`'s body.
+fn declaring_mqtt(source: &str, assembly: &str) -> String {
+    let head = format!("assembly {assembly}() {{\n");
+    assert!(source.contains(&head), "{source}");
+    source.replacen(&head, &format!("{head}{MQTT_DECLARATION}"), 1)
+}
+
+fn assert_role_refused(source: &str) {
+    let refusals = derive_refusals(source);
+    assert!(
+        refusals.iter().any(|refusal| refusal == MQTT_ROLE_REFUSAL),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn a_declared_mqtt_channel_beside_a_packaged_mqtt_binding_is_refused_by_role() {
+    for (grants, binding, lines) in BESIDE_DECLARED_MQTT {
+        assert_role_refused(&declaring_mqtt(
+            &packaged_mqtt_binding(grants, binding, &format!(" {{ {lines} }}")),
+            "Lamp",
+        ));
+    }
+}
+
+#[test]
+fn a_declared_mqtt_channel_beside_a_placed_packaged_mqtt_binding_is_refused_by_role() {
+    for (grants, binding, lines) in BESIDE_DECLARED_MQTT {
+        assert_role_refused(&declaring_mqtt(
+            &placed_mqtt_binding(
+                grants,
+                binding,
+                &format!(" {{ surfaces = [\"demo\"]; {lines} }}"),
+            ),
+            "Place",
+        ));
+    }
+}
+
 // ── a client-only publish entry in packaged text ─────────────────────────────
 //
 // Deployment text refuses `client "mqtt:<c>"` on the publish plane. Packaged
@@ -5383,7 +5875,7 @@ fn a_refused_ceiling_word_suppresses_the_fit_check() {
         derive_refusal(&packaged_page(" { grants = [dom, chrome, subscribe]; }")),
         "`chrome` is not a grant word, so it caps nothing; a ceiling names `alert`, \
          `blobs`, `calls`, `config`, `dom`, `dynamic_subscribe`, `ephemeral_publish`, \
-         `ephemeral_subscribe`, `log`, `mqtt`, `mqtt-port`, `page-dom`, `ports`, `provides`, \
+         `ephemeral_subscribe`, `log`, `mqtt`, `mqtt-port`, `mqtt_subscribe`, `page-dom`, `ports`, `provides`, \
          `publish`, `pwa_push`, `store`, `subscribe`, `takeover` or `tools`"
     );
 }

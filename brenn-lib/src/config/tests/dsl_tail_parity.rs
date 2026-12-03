@@ -15,8 +15,9 @@ use brenn_dsl::model::{InTail, IoTail, MountTail, OutTail, SubscribeTail};
 
 use crate::config::repo::MountConfigRaw;
 use crate::messaging::config::{
-    MessagingSubscriptionRaw, SurfaceIoPortRaw, SurfaceOutputRaw, SurfaceSubscriptionRaw,
-    WasmConsumerIoPortRaw, WasmConsumerOutputRaw, WasmConsumerSubscriptionRaw,
+    MessagingSubscriptionRaw, MqttOutputKeysRaw, SurfaceIoPortRaw, SurfaceOutputRaw,
+    SurfaceSubscriptionRaw, WasmConsumerIoPortRaw, WasmConsumerOutputRaw,
+    WasmConsumerSubscriptionRaw,
 };
 use crate::mqtt::config::AppMqttIngressSubscriptionRaw;
 use crate::webhook::config::AppWebhookSubscriptionRaw;
@@ -169,19 +170,34 @@ fn an_in_tail_accounts_for_the_consumer_and_surface_families() {
 
 #[test]
 fn an_out_tail_accounts_for_the_two_output_families() {
-    let consumer = field_names!(WasmConsumerOutputRaw {
-        port,
-        channel,
-        urgency,
-        publish_per_activation,
-        publish_capacity,
-        non_text,
+    // The MQTT keys sit in their own struct on both families; its fields
+    // stand in for the field that holds it.
+    let mqtt = field_names!(MqttOutputKeysRaw {
         qos,
         retain,
         lifetime_secs,
         outcomes,
         reply_topic,
     });
+    let with_mqtt = |fields: &[&'static str]| -> Vec<&'static str> {
+        assert!(fields.contains(&"mqtt"), "{fields:?}");
+        fields
+            .iter()
+            .copied()
+            .filter(|field| *field != "mqtt")
+            .chain(mqtt)
+            .collect()
+    };
+
+    let consumer = with_mqtt(&field_names!(WasmConsumerOutputRaw {
+        port,
+        channel,
+        urgency,
+        publish_per_activation,
+        publish_capacity,
+        non_text,
+        mqtt,
+    }));
     assert_tail_parity(
         "consumer output",
         &consumer,
@@ -190,7 +206,7 @@ fn an_out_tail_accounts_for_the_two_output_families() {
         &[],
     );
 
-    let surface = field_names!(SurfaceOutputRaw {
+    let surface = with_mqtt(&field_names!(SurfaceOutputRaw {
         instance,
         port,
         channel,
@@ -198,15 +214,14 @@ fn an_out_tail_accounts_for_the_two_output_families() {
         publish_per_activation,
         publish_capacity,
         non_text,
-    });
-    // A surface output reaches no broker, so the five MQTT keys are masked
-    // and refused at their own tokens.
+        mqtt,
+    }));
     assert_tail_parity(
         "surface output",
         &surface,
         OutTail::<()>::KEYS,
         &["channel", "instance", "port"],
-        &["qos", "retain", "lifetime_secs", "outcomes", "reply_topic"],
+        &[],
     );
 }
 

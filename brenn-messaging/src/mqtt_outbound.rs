@@ -5,9 +5,10 @@
 //! Every admitted publish to an `mqtt:<client>:<topic>` address is committed
 //! to `<client>`'s durable egress channel, with its MQTT options as the
 //! envelope's `MqttPublish` transport metadata. A port channel,
-//! `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, holds the publishes of
-//! one component port bound to a topic on `<client>`, with no transport
-//! metadata.
+//! `brenn:egress/mqtt/<client>/port/<consumer>/<port>` for a consumer's port or
+//! `brenn:egress/mqtt/<client>/surface/<surface>/<instance>/<port>` for a
+//! surface instance's, holds the publishes of one component port bound to a
+//! topic on `<client>`, with no transport metadata.
 //!
 //! The participant is derived in every plan, with no client too, and its
 //! policy is one prefix matcher over the whole family, so it is the same for
@@ -21,7 +22,7 @@ use crate::config::{
 };
 use crate::system::SystemParticipantSpec;
 use crate::{
-    ChannelEntry, ChannelScheme, MQTT_EGRESS_PREFIX, ParticipantId, egress_channel_uuid,
+    ChannelEntry, ChannelScheme, MQTT_EGRESS_PREFIX, ParticipantId, PortOwner, egress_channel_uuid,
     mqtt_egress_address, mqtt_port_channel_address,
 };
 use brenn_envelope::grants::AppCapability;
@@ -63,23 +64,22 @@ pub fn mqtt_egress_entry(
     )
 }
 
-/// The directory entry for the port channel of `consumer`'s `out` port
-/// `port` bound to an MQTT topic on `client`,
-/// `brenn:egress/mqtt/<client>/port/<consumer>/<port>`: an egress-family
-/// channel exactly as [`mqtt_egress_entry`]'s, its messages carrying no
-/// transport metadata.
+/// The directory entry for the port channel of `owner`'s `out` port `port`
+/// bound to an MQTT topic on `client` ([`mqtt_port_channel_address`]): an
+/// egress-family channel exactly as [`mqtt_egress_entry`]'s, its messages
+/// carrying no transport metadata.
 pub fn mqtt_port_channel_entry(
     client: &str,
-    consumer: &str,
+    owner: &PortOwner,
     port: &str,
     tuning: &SystemChannelTuning,
     defaults: &MessagingGlobalConfig,
 ) -> ChannelEntry {
     egress_family_entry(
-        mqtt_port_channel_address(client, consumer, port),
+        mqtt_port_channel_address(client, owner, port),
         format!(
-            "Publishes of `{consumer}`'s port `{port}`, sent through the MQTT client `{client}` \
-             with its binding's options"
+            "Publishes of {owner}'s port `{port}`, sent through the MQTT client `{client}` with \
+             its binding's options"
         ),
         tuning,
         defaults,
@@ -114,11 +114,11 @@ fn egress_family_entry(
 pub struct MqttBoundOutput {
     /// The `[[mqtt_client]]` slug the binding names.
     pub client: String,
-    /// The consumer's slug.
-    pub consumer: String,
+    /// The publisher the port channel was created for.
+    pub owner: PortOwner,
     /// The bound port's name.
     pub port: String,
-    /// The port channel, `brenn:egress/mqtt/<client>/port/<consumer>/<port>`.
+    /// The port channel ([`mqtt_port_channel_address`]).
     pub address: String,
     /// The topic each message is sent to, its placeholders filled from the
     /// message's parameters.
@@ -194,7 +194,7 @@ mod tests {
     fn a_port_channel_entry_is_an_egress_channel_at_its_address() {
         let entry = mqtt_port_channel_entry(
             "home",
-            "etl",
+            &PortOwner::Consumer("etl".to_owned()),
             "out",
             &SystemChannelTuning::default(),
             &MessagingGlobalConfig::default(),
@@ -214,6 +214,37 @@ mod tests {
         assert!(
             spec.policy
                 .allows_brenn_delivery("egress/mqtt/home/port/etl/out")
+        );
+    }
+
+    #[test]
+    fn a_surface_port_channel_entry_names_its_instance() {
+        let owner = PortOwner::Surface {
+            surface: "desk".to_owned(),
+            instance: "lamp".to_owned(),
+        };
+        let entry = mqtt_port_channel_entry(
+            "home",
+            &owner,
+            "command",
+            &SystemChannelTuning::default(),
+            &MessagingGlobalConfig::default(),
+        );
+        let address = "brenn:egress/mqtt/home/surface/desk/lamp/command";
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.uuid, egress_channel_uuid(address));
+        assert!(entry.resolved_channel.non_text);
+        assert_eq!(
+            entry.description.as_deref(),
+            Some(
+                "Publishes of [[surface]] \"desk\" instance \"lamp\"'s port `command`, sent \
+                 through the MQTT client `home` with its binding's options"
+            )
+        );
+        let spec = mqtt_outbound_spec([], &[]);
+        assert!(
+            spec.policy
+                .allows_brenn_delivery("egress/mqtt/home/surface/desk/lamp/command")
         );
     }
 

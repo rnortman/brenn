@@ -45,6 +45,8 @@ fn resolve_surfaces(
         directory,
         globals,
         &super::auto::AutoWiring::default(),
+        &[],
+        &crate::test_fixtures::home_mqtt_clients(),
     )
 }
 
@@ -345,6 +347,7 @@ fn valid_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
+            mqtt: Default::default(),
         }],
         ..minimal_surface_raw()
     }
@@ -2426,12 +2429,289 @@ fn surface_bad_port_charset_panics() {
 }
 
 #[test]
-#[should_panic(expected = "must be a brenn:, ephemeral:, or local: address")]
+#[should_panic(expected = "must be one of brenn:, ephemeral:, local:, mqtt: — a surface binds")]
 fn surface_wrong_scheme_channel_panics() {
     let dir = surface_dir();
     let mut raw = valid_surface_raw();
-    raw.subscriptions[0].channel = Some("mqtt:client:topic".to_string());
+    raw.subscriptions[0].channel = Some("webhook:alice-inbox".to_string());
     resolve_surfaces(&[raw], &dir, &test_globals());
+}
+
+/// The `mqtt:` channel `derive_mqtt_ingress_channels` mints for
+/// `mqtt:home:lamp/state`, as boot enters it in the directory: `non_text`, its
+/// own transport, bounded depths.
+fn mqtt_lamp_state_entry() -> brenn_lib::messaging::ChannelEntry {
+    let mut entry = brenn_entry_with(
+        "mqtt:home:lamp/state",
+        Depth::Bounded(16),
+        Depth::Bounded(8),
+        NoiseLevel::Silent,
+    );
+    entry.uuid = brenn_lib::messaging::mqtt_channel_uuid_from_address("mqtt:home:lamp/state");
+    entry.resolved_channel.non_text = true;
+    entry.transport_type = brenn_lib::messaging::ChannelScheme::Mqtt;
+    entry
+}
+
+/// [`valid_surface_raw`] with a second subscription, `protobar`'s `state` port
+/// on `mqtt:home:lamp/state`, authorized by the `mqtt_subscribe` grant and a
+/// covering matcher.
+fn surface_raw_with_mqtt_input() -> brenn_lib::messaging::config::SurfaceConfigRaw {
+    use brenn_lib::access::raw::MqttMatcherRaw;
+    use brenn_lib::messaging::AttachGrant;
+    let mut raw = valid_surface_raw();
+    raw.grants.push(AttachGrant::MqttSubscribe);
+    raw.mqtt_subscribe_acl = vec![MqttMatcherRaw {
+        client: "home".to_string(),
+        topic_filter: "lamp/state".to_string(),
+    }];
+    raw.subscriptions
+        .push(surface_sub_raw("mqtt:home:lamp/state", "protobar", "state"));
+    raw
+}
+
+/// A surface subscription on an `mqtt:` address resolves against the channel
+/// boot minted for it: a wire subscription on that channel, and a wire-table
+/// row carrying the channel's `non_text`.
+#[test]
+fn a_surface_mqtt_subscription_resolves_onto_its_ingress_channel() {
+    let dir = dir_of(vec![
+        brenn_entry("brenn:alerts"),
+        ephem("protobar-demo"),
+        mqtt_lamp_state_entry(),
+    ]);
+    let resolved = resolve_surfaces(&[surface_raw_with_mqtt_input()], &dir, &test_globals());
+    assert!(
+        resolved[0]
+            .wire_subscriptions
+            .iter()
+            .any(|w| w.subscription.channel_address == "mqtt:home:lamp/state"),
+        "the mqtt: binding resolves a wire subscription on its channel"
+    );
+    assert!(
+        resolved[0]
+            .wire_channels
+            .iter()
+            .any(|w| w.address == "mqtt:home:lamp/state" && w.non_text),
+        "the wire table carries the mqtt: channel as non_text"
+    );
+}
+
+/// Delivery on an `mqtt:` subscription is gated on the surface's
+/// `mqtt_subscribe` list, so a list that does not cover the filter is dead
+/// config.
+#[test]
+#[should_panic(expected = "does not authorize delivery there")]
+fn a_surface_mqtt_subscription_its_list_does_not_cover_panics() {
+    use brenn_lib::access::raw::MqttMatcherRaw;
+    let dir = dir_of(vec![
+        brenn_entry("brenn:alerts"),
+        ephem("protobar-demo"),
+        mqtt_lamp_state_entry(),
+    ]);
+    let mut raw = surface_raw_with_mqtt_input();
+    raw.mqtt_subscribe_acl = vec![MqttMatcherRaw {
+        client: "home".to_string(),
+        topic_filter: "lamp/other".to_string(),
+    }];
+    resolve_surfaces(&[raw], &dir, &test_globals());
+}
+
+/// An `mqtt:` address that names no channel boot minted is refused, as any
+/// undeclared channel is.
+#[test]
+#[should_panic(expected = "names no declared [[channel]]")]
+fn a_surface_mqtt_subscription_with_no_channel_panics() {
+    resolve_surfaces(
+        &[surface_raw_with_mqtt_input()],
+        &surface_dir(),
+        &test_globals(),
+    );
+}
+
+/// [`valid_surface_raw`] with `protobar`'s `out` port bound to the topic
+/// `lamp/set` on the client `home`, stating `qos`, `lifetime_secs` and
+/// `non_text` as given.
+fn surface_raw_with_mqtt_output(non_text: bool) -> brenn_lib::messaging::config::SurfaceConfigRaw {
+    let mut raw = valid_surface_raw();
+    let out = &mut raw.outputs[0];
+    out.channel = Some("mqtt:home:lamp/set".to_string());
+    out.mqtt.qos = Some(1);
+    out.mqtt.lifetime_secs = Some(brenn_lib::mqtt::outbound::MqttLifetime::Seconds(
+        std::num::NonZeroU32::new(60).unwrap(),
+    ));
+    out.non_text = non_text;
+    raw
+}
+
+const LAMP_PORT_CHANNEL: &str = "brenn:egress/mqtt/home/surface/deskbar/protobar/out";
+
+/// Resolve `raw` as the plan does: its bound-output records built for the
+/// declared client `home`, and the directory holding each record's port
+/// channel beside [`surface_dir`]'s entries.
+fn resolve_with_bound(raw: brenn_lib::messaging::config::SurfaceConfigRaw) -> ResolvedSurface {
+    let raw = raw.implying_component_vocabularies();
+    let clients = brenn_lib::mqtt::config::resolve_client_identities(&[
+        crate::test_fixtures::minimal_mqtt_client("home"),
+    ]);
+    let records =
+        crate::mqtt_bound::mqtt_bound_outputs(&[], std::slice::from_ref(&raw), &clients, 64 * 1024);
+    let mut entries = vec![brenn_entry("brenn:alerts"), ephem("protobar-demo")];
+    entries.extend(records.iter().map(|bound| {
+        brenn_messaging::mqtt_outbound::mqtt_port_channel_entry(
+            &bound.client,
+            &bound.owner,
+            &bound.port,
+            &Default::default(),
+            &test_globals(),
+        )
+    }));
+    let mut resolved = super::resolve_surfaces(
+        &[raw],
+        &dir_of(entries),
+        &test_globals(),
+        &super::auto::AutoWiring::default(),
+        &records,
+        &clients,
+    );
+    resolved.remove(0)
+}
+
+/// A surface output bound to an MQTT topic resolves to its instance's port
+/// channel, which the surface's policy admits by one exact entry and no
+/// other surface's port channel by it.
+#[test]
+fn a_surface_mqtt_output_resolves_to_its_port_channel() {
+    let surface = resolve_with_bound(surface_raw_with_mqtt_output(false));
+    assert_eq!(surface.outputs[0].channel_address, LAMP_PORT_CHANNEL);
+    assert!(
+        surface
+            .policy
+            .acls
+            .brenn_publish
+            .contains(&brenn_lib::access::acl::ChannelMatcher::Exact(
+                "egress/mqtt/home/surface/deskbar/protobar/out".to_string()
+            )),
+        "{:?}",
+        surface.policy.acls.brenn_publish
+    );
+    assert!(
+        surface
+            .policy
+            .grants
+            .has(brenn_envelope::grants::AppCapability::MessagingPublish)
+    );
+    assert!(
+        surface
+            .policy
+            .allows_brenn_publish("egress/mqtt/home/surface/deskbar/protobar/out")
+    );
+    assert!(
+        !surface
+            .policy
+            .allows_brenn_publish("egress/mqtt/home/surface/other/protobar/out")
+    );
+    assert!(!surface.policy.allows_brenn_publish("egress/mqtt/home"));
+}
+
+/// A port channel is `non_text` in the directory; the wire table carries
+/// what the output binding states, so the kernel holds the port to it.
+#[test]
+fn a_surface_port_channels_wire_row_carries_the_bindings_non_text() {
+    for stated in [false, true] {
+        let surface = resolve_with_bound(surface_raw_with_mqtt_output(stated));
+        let row = surface
+            .wire_channels
+            .iter()
+            .find(|w| w.address == LAMP_PORT_CHANNEL)
+            .expect("the port channel is in the wire table");
+        assert_eq!(row.non_text, stated);
+    }
+}
+
+/// The resolved surface carries the port channel's address and nothing of
+/// the binding's options, so a retune leaves it unchanged.
+#[test]
+fn a_surface_mqtt_outputs_options_are_not_in_the_resolved_surface() {
+    let before = resolve_with_bound(surface_raw_with_mqtt_output(false));
+    let mut retuned = surface_raw_with_mqtt_output(false);
+    retuned.outputs[0].mqtt.qos = Some(2);
+    retuned.outputs[0].mqtt.retain = Some(true);
+    retuned.outputs[0].channel = Some("mqtt:home:lamp/other".to_string());
+    retuned.outputs[0].mqtt.reply_topic = Some("lamp/reply".to_string());
+    assert!(before == resolve_with_bound(retuned));
+}
+
+/// An `mqtt:` output with no record in the plan is a host bug.
+#[test]
+#[should_panic(expected = "the plan holds no record of the binding")]
+fn a_surface_mqtt_output_with_no_record_panics() {
+    let raw = surface_raw_with_mqtt_output(false).implying_component_vocabularies();
+    super::resolve_surfaces(
+        &[raw],
+        &surface_dir(),
+        &test_globals(),
+        &super::auto::AutoWiring::default(),
+        &[],
+        &crate::test_fixtures::home_mqtt_clients(),
+    );
+}
+
+/// One port bound to an MQTT filter and an MQTT topic is an `io` port on
+/// `mqtt:`, which a topic published to cannot be.
+#[test]
+#[should_panic(expected = "in both directions")]
+fn a_surface_port_bound_to_mqtt_both_ways_panics() {
+    let mut raw = surface_raw_with_mqtt_output(false);
+    raw.grants
+        .push(brenn_lib::messaging::AttachGrant::MqttSubscribe);
+    raw.mqtt_subscribe_acl = vec![brenn_lib::access::raw::MqttMatcherRaw {
+        client: "home".to_string(),
+        topic_filter: "lamp/state".to_string(),
+    }];
+    raw.subscriptions
+        .push(surface_sub_raw("mqtt:home:lamp/state", "protobar", "out"));
+    let raw = raw.implying_component_vocabularies();
+    let clients = brenn_lib::mqtt::config::resolve_client_identities(&[
+        crate::test_fixtures::minimal_mqtt_client("home"),
+    ]);
+    let records =
+        crate::mqtt_bound::mqtt_bound_outputs(&[], std::slice::from_ref(&raw), &clients, 65536);
+    let mut entries = vec![
+        brenn_entry("brenn:alerts"),
+        ephem("protobar-demo"),
+        mqtt_lamp_state_entry(),
+    ];
+    entries.push(brenn_messaging::mqtt_outbound::mqtt_port_channel_entry(
+        "home",
+        &records[0].owner,
+        "out",
+        &Default::default(),
+        &test_globals(),
+    ));
+    super::resolve_surfaces(
+        &[raw],
+        &dir_of(entries),
+        &test_globals(),
+        &super::auto::AutoWiring::default(),
+        &records,
+        &clients,
+    );
+}
+
+/// A surface's `mqtt_subscribe` matcher names a declared client.
+#[test]
+#[should_panic(
+    expected = "config: [[surface]] \"deskbar\": mqtt_subscribe ACL matcher names mqtt client \"away\""
+)]
+fn a_surface_mqtt_matcher_on_an_undeclared_client_panics() {
+    use brenn_lib::access::raw::MqttMatcherRaw;
+    let mut raw = surface_raw_with_mqtt_input();
+    raw.mqtt_subscribe_acl.push(MqttMatcherRaw {
+        client: "away".to_string(),
+        topic_filter: "lamp/state".to_string(),
+    });
+    resolve_surfaces(&[raw], &surface_dir(), &test_globals());
 }
 
 #[test]
@@ -2452,11 +2732,8 @@ fn surface_unknown_brenn_channel_panics() {
 }
 
 /// The other half of the transportable arm: the address names a declared
-/// channel, but that channel wears a transport its scheme does not name. This is
-/// the boot-time enforcement of the "surfaces off ingress paths" guarantee — the
-/// check that makes the `deliver_ingress` `Surface` panic arm unreachable — so it
-/// is pinned per scheme, on the one directory that now holds every scheme's
-/// entries.
+/// channel, but that channel wears a transport its scheme does not name. Pinned
+/// per scheme, on the one directory that holds every scheme's entries.
 #[test]
 #[should_panic(expected = "-transport channel")]
 fn surface_ephemeral_channel_wearing_another_transport_panics() {
@@ -2464,6 +2741,19 @@ fn surface_ephemeral_channel_wearing_another_transport_panics() {
     eph.transport_type = brenn_lib::messaging::ChannelScheme::Mqtt;
     let dir = dir_of(vec![brenn_entry("brenn:alerts"), eph]);
     resolve_surfaces(&[valid_surface_raw()], &dir, &test_globals());
+}
+
+#[test]
+#[should_panic(expected = "-transport channel")]
+fn surface_mqtt_channel_wearing_another_transport_panics() {
+    let mut state = mqtt_lamp_state_entry();
+    state.transport_type = brenn_lib::messaging::ChannelScheme::Brenn;
+    let dir = dir_of(vec![
+        brenn_entry("brenn:alerts"),
+        ephem("protobar-demo"),
+        state,
+    ]);
+    resolve_surfaces(&[surface_raw_with_mqtt_input()], &dir, &test_globals());
 }
 
 #[test]
@@ -2545,6 +2835,7 @@ fn surface_output_to_error_channel_covered_by_injected_grant() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     });
     let mut resolved = resolve_surfaces(&[raw], &dir, &test_globals());
     inject_surface_error_grant(&mut resolved, "surface-errors");
@@ -2576,6 +2867,7 @@ fn finish_surface_policies_injects_before_it_asserts_coverage() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     });
     let mut resolved = resolve_surfaces(&[raw], &dir, &test_globals());
 
@@ -2618,6 +2910,7 @@ fn surface_duplicate_output_port_panics() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     });
     resolve_surfaces(&[raw], &dir, &test_globals());
 }
@@ -2704,6 +2997,7 @@ fn local_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
                 publish_per_activation: None,
                 publish_capacity: None,
                 non_text: false,
+                mqtt: Default::default(),
             },
             SurfaceOutputRaw {
                 instance: "protobar".to_string(),
@@ -2713,6 +3007,7 @@ fn local_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
                 publish_per_activation: None,
                 publish_capacity: None,
                 non_text: false,
+                mqtt: Default::default(),
             },
         ],
         ..minimal_surface_raw()
@@ -2805,6 +3100,7 @@ fn a_local_channel_is_non_text_iff_any_binding_on_it_says_so() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: true,
+        mqtt: Default::default(),
     });
     let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
     let facts: Vec<(&str, bool)> = resolved[0]
@@ -3068,6 +3364,7 @@ fn a_takeover_output_binding_without_the_grant_panics() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     }];
     resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
 }
@@ -3088,6 +3385,7 @@ fn a_takeover_output_binding_with_the_grant_resolves() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     }];
     let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
     assert_eq!(
@@ -3122,6 +3420,7 @@ fn local_output_to_a_kernel_only_plane_panics() {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
+        mqtt: Default::default(),
     }];
     resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
 }

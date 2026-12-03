@@ -23,7 +23,10 @@ package brenn:processor@0.4.0;
 /// the binding's options.
 ///
 /// Served by the backend host. Not served on a surface: a component that
-/// imports it is refused there, and a surface binds no port to `mqtt:`.
+/// imports it is refused there, and a class that declares a port `on mqtt`
+/// is not placed on one. A component placed on a surface may still bind its
+/// ports to `mqtt:` and publish on them through `ports.publish` and
+/// `blobs.publish`, with the binding's options.
 ///
 /// NOT YET STABLE. The shapes in this file may change until this interface is
 /// declared stable; a change before then is announced in `CHANGELOG.md`.

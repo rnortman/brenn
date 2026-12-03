@@ -298,7 +298,12 @@ reported `rejected` and not sent. For MQTT the binding is an `out` port's
 `mqtt:` target (`docs/config-dsl.md`, "Instances and bindings"): the port's
 messages go to a channel the binding creates, and the client's reader sends
 each with the binding's QoS, retain flag and lifetime on the topic its
-template renders from the message's parameters. The function took `open-request`'s route: no
+template renders from the message's parameters. A component placed on a
+surface binds an `out` port to an `mqtt:` topic, and an `in` port to an
+`mqtt:` filter, as a backend one does, and publishes there through
+`ports.publish` and `blobs.publish`; what a page does not serve is this
+function and `mqtt-port.publish`, so its topic is one topic and its options
+are the binding's. The function took `open-request`'s route: no
 package version bump and no new grant word; it needs `ports` and `blobs`, as
 `publish` does. A component that does not call it imports nothing new. The
 surface host does not serve it, and a surface cannot place a class that

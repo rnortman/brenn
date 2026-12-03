@@ -1069,3 +1069,162 @@ async fn a_failed_read_of_the_compared_blob_appends_the_replay() {
     assert!(logs_contain(id.as_str()));
     std::fs::remove_dir(&path).unwrap();
 }
+
+// --- The attach feed ---
+
+/// An `mqtt:` messenger whose channel's one subscriber is the surface `wall`,
+/// registered with a policy that covers delivery on the channel.
+async fn build_surface_mqtt_messenger() -> (Arc<Messenger>, Arc<ChannelEntry>, Arc<CountingRouter>)
+{
+    let db = init_db_memory();
+    let channel_uuid = mqtt_channel_uuid_from_address(MQTT_ADDRESS);
+    let entry = Arc::new(ChannelEntry {
+        uuid: channel_uuid,
+        address: MQTT_ADDRESS.to_string(),
+        description: None,
+        resolved_channel: ResolvedChannel {
+            send_rate: Default::default(),
+            push_depth: Depth::Bounded(8),
+            retain_depth: Depth::Bounded(8),
+            standing_retain_depth: Depth::Bounded(8),
+            noise: NoiseLevel::Silent,
+            sink: Sink::Drop,
+            wake_min: WakeMin::Normal,
+            non_text: true,
+            untyped_content_type: None,
+        },
+        subscribers: vec![SubscriberEntry {
+            kind: SubscriberEntryKind::Surface("wall".to_string()),
+            push_depth: Depth::Bounded(8),
+            retain_depth: Depth::Bounded(8),
+            noise: NoiseLevel::Silent,
+            wake_min: None,
+        }],
+        transport_type: ChannelScheme::Mqtt,
+        mount: None,
+    });
+    {
+        let conn = db.lock().await;
+        upsert_channels(&conn, std::slice::from_ref(&*entry));
+    }
+    let mut policy = brenn_lib::access::AppPolicy::default();
+    policy
+        .grants
+        .insert(brenn_envelope::grants::AppCapability::MqttSubscribe);
+    policy
+        .acls
+        .mqtt_subscribe
+        .push(brenn_lib::access::acl::MqttMatcher {
+            client: "homeassistant".to_string(),
+            topic_filter: "home/+/state".to_string(),
+        });
+    let router = Arc::new(CountingRouter::default());
+    let messenger = Messenger::new(
+        db,
+        Arc::new(MessagingDirectory::with_entries(vec![(*entry).clone()])),
+        Arc::from("mqtt-test"),
+        Arc::new(IndexMap::new()),
+        Arc::clone(&router) as Arc<dyn WakeRouter>,
+        MessagingGlobalConfig::default(),
+    )
+    .with_subscriber_registrations(crate::testutils::surface_registrations(
+        [("wall".to_string(), policy)].into_iter().collect(),
+    ));
+    (messenger, entry, router)
+}
+
+/// A committed `mqtt:` row reaches the attached surface session when it
+/// arrives, as the row a subscriber reads back out of retention: same id,
+/// body, sender, scheme and transport metadata.
+#[tokio::test]
+async fn an_ingress_row_is_fed_to_an_attached_surface_session() {
+    let (messenger, channel, router) = build_surface_mqtt_messenger().await;
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
+    let outcome = publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+    assert_eq!(outcome, IngressOutcome::Appended);
+
+    let fed = router.fed.lock().await.clone();
+    assert_eq!(fed.len(), 1, "one row, fed once");
+    let stored = stored_envelopes(&messenger, &channel).await;
+    assert_eq!(stored.len(), 1);
+    let (fed, stored) = (&fed[0], &stored[0]);
+    assert_eq!(fed.message_id, stored.message_id);
+    assert_eq!(fed.channel, MQTT_ADDRESS);
+    assert_eq!(fed.sender, stored.sender);
+    assert_eq!(fed.source, stored.source);
+    assert_eq!(fed.body, stored.body);
+    assert_eq!(fed.envelope_type, ChannelScheme::Mqtt);
+    assert_eq!(fed.transport, Some(mqtt_transport()));
+    assert_eq!(fed.transport, stored.transport);
+    assert_eq!(fed.attachments, stored.attachments);
+}
+
+/// An over-cap payload is fed with its `payload` attachment, which opens to
+/// the published bytes.
+#[tokio::test]
+async fn an_over_cap_ingress_payload_is_fed_with_its_attachment() {
+    let (messenger, channel, router) = build_surface_mqtt_messenger().await;
+    let (messenger, _dir) = install_blob_store(messenger).await;
+    let bytes: Vec<u8> = (0..messenger.max_body_bytes() + 100)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let payload = messenger
+        .ingress_payload(Some("application/octet-stream"), bytes.clone())
+        .unwrap();
+    let outcome = publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+    assert_eq!(outcome, IngressOutcome::Appended);
+
+    let fed = router.fed.lock().await.clone();
+    assert_eq!(fed.len(), 1);
+    assert_eq!(fed[0].transport, Some(mqtt_transport()));
+    assert_eq!(payload_blob_bytes(&messenger, &fed[0]).await, bytes);
+}
+
+/// With no attached session holding the channel, nothing is fed; the row is
+/// in retention for the next subscribe.
+#[tokio::test]
+async fn an_ingress_row_with_no_attached_session_is_not_fed() {
+    let (messenger, channel, router) = build_surface_mqtt_messenger().await;
+    router.no_attached_session.store(true, Ordering::SeqCst);
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
+    publish_mqtt(&messenger, &channel, &payload, crate::IngressAppend::Always).await;
+    assert!(router.fed.lock().await.is_empty());
+    assert_eq!(retained_message_count(&messenger).await, 1);
+}
+
+/// A replay that repeats the newest row writes nothing and feeds nothing.
+#[tokio::test]
+async fn a_repeated_ingress_row_is_not_fed_again() {
+    let (messenger, channel, router) = build_surface_mqtt_messenger().await;
+    let payload = messenger.ingress_payload(None, b"22.5").unwrap();
+    let append = crate::IngressAppend::UnlessRepeatsNewestForTopic;
+    assert_eq!(
+        publish_mqtt(&messenger, &channel, &payload, append).await,
+        IngressOutcome::Appended
+    );
+    assert_eq!(
+        publish_mqtt(&messenger, &channel, &payload, append).await,
+        IngressOutcome::Repeat
+    );
+    assert_eq!(router.fed.lock().await.len(), 1);
+}
+
+/// A webhook channel's subscribers are conversations and components, none an
+/// attacher, so its ingress feeds nothing.
+#[tokio::test]
+async fn a_webhook_ingress_row_feeds_no_attacher() {
+    let (messenger, channel, _db, router) = build_webhook_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"{}").unwrap();
+    messenger
+        .publish_transport_ingress(
+            channel,
+            "webhook:wh-test",
+            "key1",
+            &payload,
+            webhook_transport(),
+            Urgency::Normal,
+            crate::IngressAppend::Always,
+        )
+        .await;
+    assert!(router.fed.lock().await.is_empty());
+}

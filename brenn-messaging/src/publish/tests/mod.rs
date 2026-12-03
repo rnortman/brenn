@@ -13,6 +13,7 @@ mod mqtt_edit;
 mod publish_core;
 mod scheme_parity;
 mod surface;
+mod surface_port_channel;
 mod system;
 mod text_only_backstop;
 mod transport_ingress;
@@ -59,6 +60,9 @@ pub(super) struct CountingRouter {
     pub(super) deliver_returns: AtomicU64,
     pub(super) eager_wakes: AtomicU64,
     pub(super) alarms: AtomicU64,
+    /// When set, no attached session holds any channel, so every attach feed
+    /// finds no target.
+    pub(super) no_attached_session: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -118,6 +122,14 @@ impl WakeRouter for CountingRouter {
 
     fn alarm(&self, _channel: &str, _subscriber: &ParticipantId, _count: u64) {
         self.alarms.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn any_attach_session_subscribed(
+        &self,
+        _channel: &str,
+        _targets: &[crate::store::targets::AttachFeedTarget],
+    ) -> bool {
+        !self.no_attached_session.load(Ordering::SeqCst)
     }
 }
 

@@ -361,8 +361,8 @@ pub struct CallBinding {
 ///
 /// This is the only scheme question that is genuinely surface-local. It is
 /// orthogonal to capabilities ([`ChannelScheme::capabilities`], which is
-/// bus-wide knowledge): `mqtt:` and `webhook:` are durable and transportable
-/// yet not surface transports, and `pwa_push:` is egress-only. Deciding both
+/// bus-wide knowledge): `webhook:` is durable and transportable yet not a
+/// surface transport, and `pwa_push:` is egress-only. Deciding both
 /// questions from one enum would be a parallel taxonomy — the exact drift the
 /// One True Enum exists to prevent.
 ///
@@ -370,8 +370,11 @@ pub struct CallBinding {
 /// answering "does this bind to a surface?".
 pub fn surface_bindable(scheme: ChannelScheme) -> bool {
     match scheme {
-        ChannelScheme::Brenn | ChannelScheme::Ephemeral | ChannelScheme::Local => true,
-        ChannelScheme::Mqtt | ChannelScheme::Webhook | ChannelScheme::PwaPush => false,
+        ChannelScheme::Brenn
+        | ChannelScheme::Ephemeral
+        | ChannelScheme::Local
+        | ChannelScheme::Mqtt => true,
+        ChannelScheme::Webhook | ChannelScheme::PwaPush => false,
     }
 }
 
@@ -383,8 +386,8 @@ pub fn surface_bindable(scheme: ChannelScheme) -> bool {
 /// channel class *does* — retention, transportability — is the bus's question,
 /// answered by [`channel_capabilities`](brenn_envelope::channel_capabilities);
 /// whether a surface may bind it at all is this one, and the two compose rather
-/// than fusing. Fusing them would answer `None` for `mqtt:`, which is a durable
-/// transportable channel that simply is not a surface transport.
+/// than fusing. Fusing them would answer `None` for `webhook:`, which is a
+/// durable transportable channel that simply is not a surface transport.
 pub fn surface_bindable_address(channel: &str) -> bool {
     ChannelScheme::of(channel).is_some_and(surface_bindable)
 }
@@ -841,7 +844,7 @@ mod tests {
             ("brenn:orders", true),
             ("ephemeral:protobar", true),
             ("local:brenn/theme", true),
-            ("mqtt:topic", false),
+            ("mqtt:topic", true),
             ("webhook:hook", false),
             ("pwa_push:target", false),
             ("bare", false),
@@ -855,26 +858,25 @@ mod tests {
         }
     }
 
-    /// `mqtt:`/`webhook:` are durable and transportable on the bus yet do not
-    /// bind to a surface: the two questions are independent, which is why the
+    /// `webhook:` is durable and transportable on the bus yet does not bind
+    /// to a surface: the two questions are independent, which is why the
     /// surface keeps only the bindability predicate and defers capabilities to
     /// the envelope crate. A single fused taxonomy could not express this row.
     #[test]
     fn bindability_is_independent_of_capabilities() {
-        for scheme in [ChannelScheme::Mqtt, ChannelScheme::Webhook] {
-            assert!(!surface_bindable(scheme));
-            assert_eq!(
-                scheme.capabilities(),
-                Some(ChannelCapabilities::DURABLE_TRANSPORTABLE)
-            );
-            // The bus answers what the channel does; the surface answers
-            // whether it may bind it. A gate site composes the two.
-            assert!(!surface_bindable_address(scheme.prefix()));
-            assert_eq!(
-                brenn_envelope::channel_capabilities(scheme.prefix()),
-                Some(ChannelCapabilities::DURABLE_TRANSPORTABLE)
-            );
-        }
+        let scheme = ChannelScheme::Webhook;
+        assert!(!surface_bindable(scheme));
+        assert_eq!(
+            scheme.capabilities(),
+            Some(ChannelCapabilities::DURABLE_TRANSPORTABLE)
+        );
+        // The bus answers what the channel does; the surface answers
+        // whether it may bind it. A gate site composes the two.
+        assert!(!surface_bindable_address(scheme.prefix()));
+        assert_eq!(
+            brenn_envelope::channel_capabilities(scheme.prefix()),
+            Some(ChannelCapabilities::DURABLE_TRANSPORTABLE)
+        );
     }
 
     #[test]

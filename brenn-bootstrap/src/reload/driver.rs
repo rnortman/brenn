@@ -9919,7 +9919,7 @@ channel spill at "ephemeral:spill" {
     /// The index is in [`document`] already, so it is not repeated here; the
     /// kind pair is emitted once per kind and a caller declaring two surfaces
     /// of one kind passes it an empty kind list for the second.
-    fn description_channels(slug: &str, kinds: &[&str]) -> String {
+    pub(crate) fn description_channels(slug: &str, kinds: &[&str]) -> String {
         let mut text = String::new();
         for kind in kinds {
             for family in ["help", "schema"] {

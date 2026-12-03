@@ -176,7 +176,7 @@ impl Fixture {
         for output in channels {
             let mut port = mqtt_port_channel_entry(
                 &output.client,
-                &output.consumer,
+                &output.owner,
                 &output.port,
                 &SystemChannelTuning::default(),
                 &MessagingGlobalConfig::default(),

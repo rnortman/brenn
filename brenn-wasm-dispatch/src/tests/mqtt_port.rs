@@ -69,7 +69,7 @@ async fn rig(slug: &str, outcomes_read: bool) -> Rig {
     );
     let port_channel = mqtt_port_channel_entry(
         CLIENT,
-        slug,
+        &brenn_lib::messaging::PortOwner::Consumer(slug.to_string()),
         "session",
         &brenn_lib::messaging::config::SystemChannelTuning::default(),
         &MessagingGlobalConfig::default(),

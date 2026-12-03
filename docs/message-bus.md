@@ -129,10 +129,11 @@ for any other attribute.
 ### 2.1.1 Which schemes each placement may bind
 
 The two component placements — a top-level WASM consumer on the backend, and a
-page-placed instance on a surface — bind the same three pub/sub schemes. A
-backend consumer can also bind an `out` port to an MQTT topic, which a page
-cannot. A component's specification says nothing about schemes, and both hosts
-honour that:
+page-placed instance on a surface — bind the same three pub/sub schemes, and
+both bind `mqtt:`: an `in` port to a filter and an `out` port to a topic. A page
+reaches no broker; it reaches the server, which holds the binding, the client
+and the broker session, as it does for every wire channel. A component's
+specification says nothing about schemes, and both hosts honour that:
 
 | Scheme | Backend consumer | Surface instance |
 |---|---|---|
@@ -140,7 +141,7 @@ honour that:
 | `ephemeral:` | subscribe + publish, server-side ring | subscribe + publish, over the wire onto that same ring |
 | `local:` | subscribe + publish, server-side ring in the **server** realm | subscribe + publish, the page's own store in the **page** realm |
 | `webhook:` | subscribe only — it is ingress | not bindable: a page reaches no endpoint |
-| `mqtt:` | subscribe on an `in` port; publish on an `out` port, into a channel the binding creates that the client's reader sends from (§2.7.3); not on an `io` port | not bindable: a page reaches no broker |
+| `mqtt:` | subscribe on an `in` port; publish on an `out` port, into a channel the binding creates that the client's reader sends from (§2.7.3); not on an `io` port | the same, over the wire: the server holds the binding, the channel and the client; one topic per binding, since a class that declares port parameters or a port `on mqtt` is not placed on a page |
 | `pwa_push:` | an egress adapter, not a channel | not bindable, same reason |
 
 `local:` is two disjoint namespaces sharing one scheme, and that is deliberate:
@@ -210,10 +211,10 @@ Who is shown the content type today:
 | Query API (`Messenger::query`), host code | text and type | bytes and type | `MessageEnvelope.transport` |
 | A conversation (pushed batches, `MessageChannelGet`, `BrennPendingList`, `BrennMessageEdit`) | `"body": "…"`, then `"content_type": "…"` | `"body": {"binary": true, "content_type": "…", "size": N}` — a placeholder, never the bytes | after `envelope_type` |
 | The eviction archive | `"body"`, then `"content_type"` | `"body_base64"` (standard padded base64), then `"content_type"` | after `envelope_type` |
-| 0.2.0 components (`bus.envelope`, `bus.deferred-entry`) | text and type, on the backend and on a page, whether the row arrived over the page's wire or stayed on the page | bytes and type on the backend; on a page, at rest on any channel declared `non_text`, page-local or wire-bound (shown on the node rig; `e2e/tests/bytes.spec.ts` runs the publish, the read-back and the delivery in Chromium, and an SDK-built kind's binary state on a page-local `io` port), and in a sync call or reply | in the header, on the backend; no page binds an ingress channel |
+| 0.2.0 components (`bus.envelope`, `bus.deferred-entry`) | text and type, on the backend and on a page, whether the row arrived over the page's wire or stayed on the page | bytes and type on the backend; on a page, at rest on any channel declared `non_text`, page-local or wire-bound (shown on the node rig; `e2e/tests/bytes.spec.ts` runs the publish, the read-back and the delivery in Chromium, and an SDK-built kind's binary state on a page-local `io` port), and in a sync call or reply | in the header, on the backend and on a page bound to an `mqtt:` channel |
 | 0.1.0 components (`envelope-json`, `deferred-entry.payload`) | bare text, **no type** | never bound: refused at boot and at reload, on the backend and on a page | never: an ingress channel is `non_text`, so no 0.1.0 component binds one |
 | Attach v4 sessions (`Deliver`, `DeferredView`), served to remotes only | bare text, **no type** | never bound: a remote's subscribe is answered `Unavailable`; left out of a deferred view | never: no session binds an ingress channel |
-| Attach v5 and v6 sessions (`Deliver`, `DeferredView`): a remote's, and every surface page's (v6) | text and type | bytes and type | never: no session binds an ingress channel |
+| Attach v5 and v6 sessions (`Deliver`, `DeferredView`): a remote's, and every surface page's (v6) | text and type | bytes and type | on a surface page's session bound to an `mqtt:` channel, in the delivered row as stored; never on a remote's, which binds no ingress channel |
 
 The last column is the one envelope key a message a transport adaptor
 published on its ingress channel (§2.7.1) carries beyond the others: an
@@ -2088,12 +2089,17 @@ in an ACL, and the general publish entry refuses both by their address.
   to it, each with the options its publisher stated, and no publish ACL,
   component output or surface output may name it. A component's `in` port may
   read a declared client's channel.
-- A **port channel**: every consumer `out` port bound to an MQTT topic
-  (`docs/config-dsl.md`, *Instances and bindings*) has one,
-  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, minted by the plan with
-  the binding and by a reload that adds the binding. Its one publisher is that
-  consumer, through the ordinary port publish, on the one `exact` entry boot
-  writes into its policy for it; its messages carry no transport metadata.
+- A **port channel**: every `out` port bound to an MQTT topic
+  (`docs/config-dsl.md`, *Instances and bindings*) has one, minted by the plan
+  with the binding and by a reload that adds the binding:
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>` for a top-level
+  consumer's port, `brenn:egress/mqtt/<client>/surface/<surface>/<instance>/<port>`
+  for the port of an instance placed on a surface. Its one publisher is its
+  owner, through the ordinary port publish, on the one `exact` entry boot
+  writes into the owner's policy for it — the consumer's, or the surface's,
+  whose sessions publish there under the instance's attribution; the attach
+  publish entries admit such a name only on that surface's own sessions. Its
+  messages carry no transport metadata.
   The client is in the address, so a binding moved to another client is
   another channel and nothing queued for one broker is read for another. *A
   port bound to MQTT*, below, says how its messages are sent.
@@ -2380,7 +2386,7 @@ unsendable: the grammar a publish's values are held to (`docs/component-packages
 a wildcard, and never a `$` topic the template did not spell.
 
 A component's publish on a bound port, its deferral, cancel and edit are a
-port's: the deferred window is the port channel's, so it holds that port's
+port's, on the backend and on a page alike: the deferred window is the port channel's, so it holds that port's
 parked messages and no others, the deferred cap is that channel's, and an edit
 of a parked message is what is sent at its release. The reader does not see a
 parked message until its release.
@@ -2405,27 +2411,31 @@ client drops the oldest of them even while the client is connected. A retune
 needs a restart:
 a reload that changes an egress channel's tuning is refused. The channel is
 durable and the cursor survives, so the restart loses nothing. A port channel
-is sized the same way: the prefix block covers it, and an exact block
-`channel at "brenn:egress/mqtt/<client>/port/<consumer>/<port>" { … }` must name
-a binding the document states. Its window is the outage to survive in that
+is sized the same way: the prefix block covers it, and an exact block naming
+a port channel's address, of either owner, must name a binding the document
+states. Its window is the outage to survive in that
 port's publishes, and every source's window bounds the client's in-flight
 limit.
 
 **A binding added, removed or changed by reload.** A reload that adds a
 binding mints its port channel, gives the reader a position on it and folds
-the reader's subscriber entry onto it before its consumer starts; a client
-added with it opens it with its other sources. One that removes a binding, or
-moves it to another client, closes its port channel while its consumer is
-being retired — after the consumer has stopped and before its registration
-goes — in one step with respect to commits, parks and releases: the position
-is dropped, and everything the channel held unread or parked is taken and
-reported `dropped`, `removed` to the binding's `outcomes`, on the consumer's
+the reader's subscriber entry onto it before its owner starts — before its
+consumer starts, or before its surface's runtime is installed and its pages
+reattach; a client added with it opens it with its other sources. One that
+removes a binding, or moves it to another client, closes its port channel
+while its owner is being retired — after the consumer has stopped, or after
+the surface's last page has left, and before the owner's registration goes or
+is replaced — in one step with respect to commits, parks and releases: the
+position is dropped, and everything the channel held unread or parked is taken
+and reported `dropped`, `removed` to the binding's `outcomes`, on the owner's
 authority, or by count to the operator. A reader pass that had read one of
 those messages and not yet handed it does not send it; when it named
 `outcomes`, a `handed` may precede the `dropped`. The client's reader and its
 other sources are untouched. A reload that changes only a binding's options
-moves no channel, consumer or client, and the reader's next read sends under
-the new ones. A changed client's successor resumes its position on every
+moves no channel, consumer, surface or client, and the reader's next read
+sends under the new ones; on a surface, one that changes the binding's
+`outcomes` or its `non_text` changes the surface's policy or its bindings
+document, and its pages reload once. A changed client's successor resumes its position on every
 source.
 
 **Reload.** A reload that adds a client mints its channel, gives the reader a
@@ -2455,8 +2465,8 @@ channel's stored row and retained messages stay in the database
 (`TODO(mqtt-egress-removed-client-rows)`). One that changes a client keeps the
 channel and the cursor and starts a reader on the successor session. A client
 cannot be removed while a binding names it, so a reload that removes it changes
-every consumer bound to it, and their port channels are closed as those
-consumers are retired (*A binding added, removed or changed by reload*,
+every consumer and surface bound to it, and their port channels are closed as
+those owners are retired (*A binding added, removed or changed by reload*,
 above), before the client's reader is; the client's own close then settles
 its client channel. A binding removed or moved while the server is down leaves
 its port channel as a client deleted then leaves its channel: unreported, its
@@ -2759,10 +2769,12 @@ counted and alerted as *status not published*, naming the marker.
   readers owe before the process exits.
 
 **When a status is not published.** A status is published at report time on
-the sender's authority as it stands then: the app or the live component whose
-identity is the stored sender must still exist, hold `publish`, and admit the
-channel in its `brenn_publish` ACL — a retired component's statuses are
-refused; the channel must still exist; the channel's send rate
+the sender's authority as it stands then: the app, the live component, or
+the registered surface whose identity is the stored sender — a page's message
+is sent as `surface:<slug>#<instance>` and judged by its surface's policy —
+must still exist, hold `publish`, and admit the channel in its `brenn_publish`
+ACL — a retired component's statuses are refused, and so are a removed
+surface's from its retirement on; the channel must still exist; the channel's send rate
 and body cap apply. A status refused for any of these is never retried and
 never holds a message back: the operator is told (*status not published*,
 above), and the outcome of a failure whose status was refused is alerted as
@@ -2772,7 +2784,8 @@ the end, so every status reported between the two about that component's
 messages is refused, as a removed component's are
 (`TODO(mqtt-outcome-lost-across-consumer-restart)`); the losses are listed
 under *Silences*, above. An app's statuses are not affected: its table is
-swapped in one step.
+swapped in one step. Nor are a surface's: a reconfigured surface keeps its
+registration until its successor replaces it.
 
 A sender that matches statuses to its publishes by `message_id` therefore
 never waits without bound for one. The end of a message's lifetime bounds the

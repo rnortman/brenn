@@ -225,6 +225,9 @@ rust_test(
         "//brenn-wasm:fixture_processor_blobs_test",
         "//brenn-wasm:fixture_processor_mqtt_port_test",
         "//brenn-wasm:fixture_processor_params_test",
+        # The surface cases place a kind built from it, so an instance on a
+        # page can bind `mqtt:`, which only the byte-carrying contract reads.
+        "//brenn-wasm:fixture_processor_bytes_test",
         "//brenn-wasm:fixture_replay",
         "//bazel/tools:mosquitto",
     ],

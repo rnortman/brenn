@@ -1820,8 +1820,9 @@ funds in further publishes (`docs/security-posture.md` §8.2). The `broker`
 binding is how the component settles a `handed` with no outcome. A status port
 bound `out` to a channel another participant reads is equally legal.
 
-**An `out` port bound to MQTT.** A consumer's `out` port may name an MQTT topic
-on a declared client instead of a channel. The component publishes on the
+**An `out` port bound to MQTT.** A component's `out` port may name an MQTT
+topic on a declared client instead of a channel, whether the instance is a
+top-level consumer or placed on a surface (Surfaces, below). The component publishes on the
 port as on any port — with its urgency, `deliver_after`, attachments, deferred
 window, cancel and edit — and its code does not know where the port goes:
 
@@ -1884,25 +1885,27 @@ new lamp: Lamp {
   the binding. Every other publish on a typed port sends with the binding's
   options, as on a generic port.
 - Refused: an `io` port naming `mqtt:` (one channel in both directions, and a
-  topic published to is not the filter subscribed from); an `out` port of a
-  surface or of a component placed on one (a page reaches no broker); a
+  topic published to is not the filter subscribed from); a
   template or `reply_topic` whose longest rendering (its literal bytes plus
   128 per placeholder) is over the MQTT topic limit; and, with `outcomes`, a status
   about such a topic that would not fit `[messaging] max_body_bytes`.
-- **Authority.** The binding is its own authorization, as a link is: it
-  derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
-  nor has to, and it needs no `mqtt` grant. It needs `ports`, as every `out`
-  does. `outcomes` derives one `brenn_publish` entry for its channel, since a
-  status is published on the component's authority; under an explicit
-  `acl publish` that channel must be covered, as any binding's must
-  (Authority, below).
-- **The port channel.** The binding creates a durable channel
-  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, which the port
-  publishes into and the client's reader reads (`docs/message-bus.md`
-  §2.7.3). No document can declare it, bind to it or name it in an ACL. Its
-  window is 256 by default; an exact block
-  `channel at "brenn:egress/mqtt/<client>/port/<consumer>/<port>" { … }` or the
-  prefix block on `brenn:egress/mqtt/` tunes it, as a client's egress channel
+- **Authority.** In the deployer's own text the binding is its own
+  authorization, as a link is: it derives no `mqtt_publish` entry, an
+  explicit `acl publish` neither covers it nor has to, and it needs no `mqtt`
+  grant. It needs `ports`, as every `out` does. `outcomes` derives one
+  `brenn_publish` entry for its channel, since a status is published on the
+  component's authority — on a placed instance, the surface's; under an
+  explicit `acl publish` that channel must be covered, as any binding's must
+  (Authority, below). In a stamped packaged assembly the binding is reach the
+  stamp's ceiling must name (Authority, below).
+- **The port channel.** The binding creates a durable channel, which the
+  port publishes into and the client's reader reads (`docs/message-bus.md`
+  §2.7.3): `brenn:egress/mqtt/<client>/port/<consumer>/<port>` for a top-level
+  consumer, `brenn:egress/mqtt/<client>/surface/<surface>/<instance>/<port>`
+  for an instance placed on a surface. No document can declare it, bind to it
+  or name it in an ACL. Its window is 256 by default; an exact block
+  `channel at "<its address>" { … }` or the prefix block on
+  `brenn:egress/mqtt/` tunes it, as a client's egress channel
   is tuned, and a retune needs a restart. A binding moved to another client is
   another channel.
 - **Options are read at hand-off.** The reader takes QoS, retain, lifetime,
@@ -2161,6 +2164,56 @@ surface bar {
   }
 }
 ```
+
+#### A surface bound to MQTT
+
+An instance placed on a surface binds `mqtt:` as a top-level one does, by the
+same text and options, and its component's code does not change. The page
+reaches no broker: it reaches the server, which holds the binding, the client
+and the broker session.
+
+```
+surface desk {
+  grants = [subscribe, publish];
+  new lamp: LampPanel {
+    grants = [ports, log];
+    in  state   <- "mqtt:broker:home/lamp/state" { push_depth = 1; retain_depth = 1; }
+    in  reports <- lamp_outcomes;
+    out command -> "mqtt:broker:home/lamp/set" {
+      qos = 1;
+      lifetime_secs = 60;
+      outcomes = lamp_outcomes;
+    }
+  }
+}
+```
+
+- An `in` port bound to `mqtt:<client>:<filter>` takes the tail keys any
+  surface input takes (`wake_min` stays refused). It derives a
+  `topic_filter "mqtt:<client>:<filter>"` entry on the surface's subscribe
+  list, which `subscribe` covers; under an explicit `acl subscribe` the entry
+  must be written there. The channel is `non_text`, so only an instance whose
+  kind is built against `brenn:processor@0.2.0` or later may read it. Its
+  window is by count over the channel, not per topic: with
+  `retain_depth = 1` on a filter matching many topics, the page keeps the
+  newest message of any of them; bind one filter per state to keep, or size
+  the window.
+- An `out` port bound to `mqtt:<client>:<topic>` takes the five keys of
+  *An `out` port bound to MQTT* (Instances and bindings, above), required and
+  defaulted the same way, beside the keys any surface output takes. The topic
+  is one topic: a placeholder must be a parameter the port declares, and a
+  class that declares a port parameter is not placed on a surface.
+- `outcomes` derives one `brenn_publish` entry on the surface for its channel,
+  so the surface states `publish`; a surface whose only output is an MQTT
+  binding without `outcomes` derives no publish entry and writes no `publish`.
+- Still refused on a surface, each with its own diagnostic: an `io` port
+  naming `mqtt:`; `webhook:` in either direction; a class with port
+  parameters or with a port `on mqtt`; the grants `mqtt` and `mqtt-port`.
+  A page serves neither `publish-parameterized` nor `mqtt-port.publish`
+  (`TODO(surface-parameterized-and-typed-publish)`).
+- A reload that retunes only the output's QoS, retain flag, lifetime, topic
+  or `reply_topic` reloads no page; one that changes its `outcomes` or its
+  `non_text` reloads the surface's pages once.
 
 #### Extending a surface
 
@@ -2612,7 +2665,9 @@ A `surface` or a `remote` — the two attach-route entities, a browser page and
 a native daemon — writes **plane** words instead: `subscribe`, `publish`, and
 `alert`. A plane is one word here and one right per address scheme in the config
 it lowers to, so `subscribe` covers the durable and the ephemeral scheme at
-once. The scheme-compound spellings that lowered config uses
+once, and on a surface whose instances bind an `in` port to MQTT, the MQTT
+scheme too (*A surface bound to MQTT*, above); a remote reaches no MQTT
+scheme. The scheme-compound spellings that lowered config uses
 (`ephemeral_publish`, `mqtt_subscribe`, …) are refused by name, pointing at the
 plane word to write instead. An agent states the two planes plus
 `dynamic_subscribe` and `pwa_push`. What a page's components may do *within* the
@@ -2674,8 +2729,17 @@ publish entry is refused too, and so is a tail on a ceiling's publish line: a
 ceiling caps reach, and a budget is the arrangement's own.
 
 An `out` port bound to an MQTT topic (*Instances and bindings*, above) needs no
-publish entry: the binding is its own authorization, as a link's is. It
-derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
+publish entry in the deployer's own text: there the binding is its own
+authorization, as a link's is, because the deployer wrote its client and topic.
+In a stamped packaged assembly, top-level or placed on a surface with
+`extend surface`, it is reach the stamp's ceiling must name: the binding
+confers publish reach on its client for the topic its template spells, each
+`{name}` level written `+`, and the stamp is refused unless its ceiling, or
+the principal it is under, holds `acl publish [topic_filter
+"mqtt:<client>:<filter>"]` for it, compared literally as ceilings compare
+topic filters; such a ceiling line is not dead. `reply_topic` confers
+nothing. An `in` port bound to a filter confers its derived subscribe entry
+the same way. In either text, the binding derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
 nor has to, and it does not pair with the `mqtt` grant, which reaches only the
 `mqtt` functions' publisher-stated topics. Its `outcomes` channel is the
 exception: a delivery status is published on the component's authority, so
@@ -3235,6 +3299,11 @@ What converges is components, surfaces and their wiring:
   did not move — and the body still carries `kinds_changed`, so the install that
   swapped the tree in has the retained evidence that the new bytes are the ones
   being served.
+  An instance's `out` port bound to MQTT changes its surface when the binding
+  is added, removed or moved to another client, or when its `outcomes` or
+  `non_text` changes; a retune of its QoS, retain flag, lifetime, topic or
+  `reply_topic` alone leaves the surface unchanged and reloads no page, and
+  the next message goes out under the new options.
 - `agent` blocks — compared **field by field**, not whole. An agent's grants,
   ACLs, tool grants, `subscribe` lines, `mqtt_subscription`s,
   `webhook_subscription`s, `send_budget`, and

@@ -345,6 +345,13 @@ pub fn minimal_mqtt_client(slug: &str) -> brenn_lib::mqtt::config::MqttClientCon
     brenn_lib::mqtt::config::MqttClientConfigRaw::minimal(slug, "mqtts://broker.invalid:8883")
 }
 
+/// The resolved identities of one [`minimal_mqtt_client`], `home`: the
+/// client every surface fixture's `mqtt:` binding and matcher names.
+pub fn home_mqtt_clients() -> indexmap::IndexMap<String, brenn_lib::mqtt::config::MqttClientIdentity>
+{
+    brenn_lib::mqtt::config::resolve_client_identities(&[minimal_mqtt_client("home")])
+}
+
 /// An `[[app]]` block whose only messaging content is one
 /// `[[app.mqtt_subscription]]` on `channel` — the shape that mints an
 /// `mqtt:<client>:<topic>` ingress channel from the app side.
@@ -442,11 +449,7 @@ pub(super) fn out_raw(port: &str, channel: &str) -> WasmConsumerOutputRaw {
         publish_per_activation: None,
         publish_capacity: None,
         non_text: false,
-        qos: None,
-        retain: None,
-        lifetime_secs: None,
-        outcomes: None,
-        reply_topic: None,
+        mqtt: Default::default(),
     }
 }
 
@@ -514,6 +517,7 @@ pub fn minimal_surface_raw() -> SurfaceConfigRaw {
         publish_acl: vec![],
         ephemeral_subscribe_acl: vec![],
         ephemeral_publish_acl: vec![],
+        mqtt_subscribe_acl: vec![],
         components: vec![
             SurfaceComponentRaw {
                 grants: vec![ComponentGrant::Ports],
@@ -573,7 +577,7 @@ pub(super) fn resolve_surfaces_with_auto(
         .cloned()
         .map(brenn_lib::messaging::config::SurfaceConfigRaw::implying_component_vocabularies)
         .collect();
-    super::resolve_surfaces(&raw, dir, globals, auto)
+    super::resolve_surfaces(&raw, dir, globals, auto, &[], &home_mqtt_clients())
 }
 
 #[cfg(test)]

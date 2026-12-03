@@ -1403,11 +1403,7 @@ fn link_config() -> brenn_lib::config::BrennConfig {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
-            qos: None,
-            retain: None,
-            lifetime_secs: None,
-            outcomes: None,
-            reply_topic: None,
+            mqtt: Default::default(),
         }],
         ..demo_consumer_raw("producer")
     }
@@ -1767,11 +1763,7 @@ fn recycler_config(store_path: &std::path::Path) -> brenn_lib::config::BrennConf
                     publish_per_activation: None,
                     publish_capacity: None,
                     non_text: false,
-                    qos: None,
-                    retain: None,
-                    lifetime_secs: None,
-                    outcomes: None,
-                    reply_topic: None,
+                    mqtt: Default::default(),
                 }],
                 subscribe_acl: vec![
                     ChannelMatcherRaw::Exact("recycler-e2e.utterance".to_string()),

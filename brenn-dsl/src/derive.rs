@@ -888,10 +888,13 @@ impl Family {
             Self::LocalPublish => {
                 matches!(kind, EntityKind::Agent | EntityKind::Component(_))
             }
-            // A broker and an endpoint are the backend host's: the page
-            // implements neither, which is the same fact the capability
-            // legality table states as `store`/`mqtt` being backend-only.
-            Self::MqttSubscribe | Self::MqttPublish | Self::Webhook => matches!(
+            // A page reaches a broker through its server, which holds the
+            // binding and delivers each message the surface's list admits.
+            Self::MqttSubscribe => !matches!(kind, EntityKind::Remote),
+            // A publish list and an endpoint are the backend host's. A page's
+            // MQTT output is authorized by its binding, as a top-level one is,
+            // and an endpoint's channel has one declared owner.
+            Self::MqttPublish | Self::Webhook => matches!(
                 kind,
                 EntityKind::Agent | EntityKind::Component(ComponentHost::TopLevel)
             ),
@@ -1274,6 +1277,12 @@ struct Stated {
     /// rule is about at either placement — a send is a right to send whether or
     /// not an entry was ever filed for it.
     output: Option<Span>,
+    /// The publish reach each `out` binding to `mqtt:` stands for: the client
+    /// and the filter its topic template spells. Held apart from `entries`
+    /// because the binding is its own authorization and lowers no entry; it is
+    /// read only by the ceiling fold, which holds text a stamp brought in to
+    /// what the stamp consents to.
+    bound_reach: Vec<DEntry>,
     /// Whether anything this entity wrote was refused.
     ///
     /// Agreement asks whether the words and the lists say the same thing, and a
@@ -1440,11 +1449,15 @@ fn derive_authorities(
     for (subject, held) in subjects.iter().zip(stated) {
         let grants = derive_grants(subject, &held, errors);
         if subject.stamp.is_some() {
+            let bound = held
+                .bound_reach
+                .iter()
+                .map(|entry| (Family::MqttPublish, entry.clone(), Origin::Binding));
             entities.push(Conferral {
                 stamp: subject.stamp,
                 label: subject.label.clone(),
                 words: grants.words,
-                entries: held.entries.clone(),
+                entries: held.entries.iter().cloned().chain(bound).collect(),
             });
         }
         let tokens = grants.tokens;
@@ -1584,7 +1597,8 @@ struct Conferral {
     label: String,
     /// Its grant words, in the ceiling's spelling.
     words: Vec<Spanned<String>>,
-    /// Its reach, with where each entry came from.
+    /// Its reach, with where each entry came from: its lists, and the publish
+    /// reach its `out` bindings to `mqtt:` stand for, which no list holds.
     entries: Vec<(Family, DEntry, Origin)>,
 }
 
@@ -2846,14 +2860,15 @@ fn derive_bounds(
     // surface and its instance both attach through earns one message.
     //
     // Dropping the non-owner's copy is sound only while the owner reaches the
-    // same refusal, which rests on two tables: `bindable` admits the same
-    // schemes to a surface and to a component placed on it, and `bound_entry`
-    // and the `mqtt:` output check are infallible or unreached for every family
-    // those schemes reach (their fallible arms are mqtt and webhook, which
-    // `bindable` keeps off a surface; the `mqtt:` output check is reached only
-    // by a top-level component, which owns its bindings). Widening either
-    // table — lifting `mqtt` onto a page, say — must come with a pass that
-    // reports here, or a refused document would carry no message at all.
+    // same refusal. It does: `bindable` admits the same schemes to a surface
+    // and to a component placed on it, and `surface_bounds` builds the
+    // surface's positions with `binding_bounds` from the same instances, so
+    // the surface, which owns the bindings, reaches every refusal its instance
+    // would — `bound_entry`'s, `mqtt_output`'s and the `io`-on-`mqtt:` one —
+    // with the same port, parameters and `outcomes`. Widening one row of
+    // `bindable` and not the other, or building the surface's positions any
+    // other way, must come with a pass that reports here, or a refused
+    // document would carry no message at all.
     let mut shared = Vec::new();
     for bound in &subject.bounds {
         let Some((scheme, bare)) = bound_address(bound, kind, label, refs, &mut shared) else {
@@ -2907,12 +2922,15 @@ fn derive_bounds(
                 stated.refused = true;
                 continue;
             };
-            // An `mqtt:` output is authorized by its binding: the operator
-            // wrote the client and the topic template there, so it derives no
-            // entry and asks no cover. It is still a send, recorded above.
+            // An `mqtt:` output is authorized by its binding: whoever wrote
+            // the binding wrote the client and the topic template there, so it
+            // derives no entry and asks no cover. It is still a send, recorded
+            // above, and still reach a stamp's ceiling must name when the
+            // binding is text the stamp brought in.
             if family == Family::MqttPublish {
-                if !mqtt_output(bound, &bare, refs, &mut shared) {
-                    stated.refused = true;
+                match mqtt_output(bound, &bare, refs, &mut shared) {
+                    Some(reach) => stated.bound_reach.push(reach),
+                    None => stated.refused = true,
                 }
                 continue;
             }
@@ -2979,12 +2997,17 @@ fn derive_bounds(
 /// client and a well-formed template whose every placeholder is a parameter
 /// the port's declaration names, and that its `reply_topic`, when stated, is
 /// a template that meets the same two rules.
+///
+/// Answers the publish reach the binding stands for: the client, and the
+/// filter that is the template with each placeholder level written `+`. The
+/// `reply_topic` adds none: it is a string sent with the binding's own
+/// messages and authorizes no publish.
 fn mqtt_output(
     bound: &Bound<'_>,
     bare: &str,
     refs: &Refs<'_>,
     errors: &mut Vec<Diagnostic>,
-) -> bool {
+) -> Option<DEntry> {
     let Some((port, params)) = bound.port else {
         unreachable!("an `mqtt:` publish position is an `out` binding");
     };
@@ -2997,10 +3020,10 @@ fn mqtt_output(
             ),
             bound.span.clone(),
         ));
-        return false;
+        return None;
     };
     if !refs.client(client, &bound.span, errors) {
-        return false;
+        return None;
     }
     let target = template_declared(
         template,
@@ -3019,13 +3042,21 @@ fn mqtt_output(
             span,
             errors,
         )
+        .is_some()
     });
-    target && reply
+    let target = target.filter(|_| reply)?;
+    Some(DEntry::MqttPub(DMqttPub {
+        client: Spanned::new(client.to_string(), bound.span.clone()),
+        topic_filter: Spanned::new(target.covering_filter(), bound.span.clone()),
+        publish_per_activation: None,
+        publish_capacity: None,
+    }))
 }
 
-/// That `text` parses as a topic template and that every placeholder in it is
-/// a parameter the port's declaration names, each refusal at `span`. `stated`
-/// introduces a parse refusal; `whose` names the template in a placeholder's.
+/// `text` parsed as a topic template whose every placeholder is a parameter
+/// the port's declaration names, or `None` with each refusal at `span`.
+/// `stated` introduces a parse refusal; `whose` names the template in a
+/// placeholder's.
 fn template_declared(
     text: &str,
     params: &[Spanned<String>],
@@ -3033,12 +3064,12 @@ fn template_declared(
     whose: &str,
     span: &Span,
     errors: &mut Vec<Diagnostic>,
-) -> bool {
+) -> Option<TopicTemplate> {
     let template = match TopicTemplate::parse(text) {
         Ok(template) => template,
         Err(why) => {
             errors.push(Diagnostic::at(format!("{stated}: {why}"), span.clone()));
-            return false;
+            return None;
         }
     };
     let mut fine = true;
@@ -3066,7 +3097,7 @@ fn template_declared(
         ));
         fine = false;
     }
-    fine
+    fine.then_some(template)
 }
 
 /// The refusal for a position on a scheme the entity cannot attach to there.
@@ -4891,7 +4922,12 @@ fn default_reach(config: &ResolvedConfig) -> HashMap<StampId, Vec<(Family, DEntr
 /// One declared channel as the exact entries that reach it, on both planes.
 ///
 /// A confined channel is absent: it reaches the one component that binds it,
-/// authorized by the host that serves it, and no ceiling caps it.
+/// authorized by the host that serves it, and no ceiling caps it. So is a
+/// family no exact name is written in (`mqtt:`, `webhook:`): its entries are
+/// topic filters or endpoints, which an exact name is never compared against,
+/// and a channel declared on those schemes is refused by
+/// [`check_channel_roles`] in a document this pass is still reading for more
+/// diagnostics.
 fn exact_entries(channel: &RChannel) -> Vec<(Family, DEntry)> {
     let Some((scheme, bare)) = split_spellable(channel.address.value()) else {
         return Vec::new();
@@ -4899,7 +4935,7 @@ fn exact_entries(channel: &RChannel) -> Vec<(Family, DEntry)> {
     Plane::ALL
         .into_iter()
         .filter_map(|plane| Family::of(scheme, plane))
-        .filter(|family| !family.confined())
+        .filter(|family| !family.confined() && family.admits(MatcherKind::Exact))
         .map(|family| {
             (
                 family,

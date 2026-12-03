@@ -1420,9 +1420,8 @@ fn a_class_carries_its_typed_ports() {
     assert!(state.doctype.is_some(), "and before the doctype");
 }
 
-/// A page host binds no port to MQTT and does not serve the publish that
-/// states MQTT options, so a class that declares a typed port is refused where
-/// a surface places it.
+/// A page host does not serve the publish that states MQTT options, so a class
+/// that declares a typed port is refused where a surface places it.
 #[test]
 fn a_surface_cannot_place_a_class_with_a_typed_port() {
     assert_eq!(
@@ -1430,8 +1429,8 @@ fn a_surface_cannot_place_a_class_with_a_typed_port() {
             "    abi = processor; requires = [ports];\n    optional out reading on mqtt;\n",
             "",
         )),
-        "a surface cannot place `Panel`: it declares a port `on mqtt`, and a page binds no \
-         port to MQTT"
+        "a surface cannot place `Panel`: it declares a port `on mqtt`, and a page does not \
+         serve the publish that states MQTT options"
     );
 }
 

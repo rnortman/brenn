@@ -278,6 +278,7 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
             publish_acl,
             ephemeral_subscribe_acl,
             ephemeral_publish_acl,
+            mqtt_subscribe_acl,
             components: _,
             subscriptions: _,
             outputs: _,
@@ -293,6 +294,7 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
         publish_acl.sort_unstable();
         ephemeral_subscribe_acl.sort_unstable();
         ephemeral_publish_acl.sort_unstable();
+        mqtt_subscribe_acl.sort_unstable();
     }
     for consumer in &mut config.wasm_consumers {
         let crate::messaging::config::WasmConsumerConfigRaw {

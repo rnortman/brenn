@@ -220,6 +220,9 @@ impl Messenger {
     /// insert's transaction; a blob payload's stored bytes are read with the
     /// database lock released, and the newest row re-read under it.
     ///
+    /// An appended row is handed to every attached session subscribed to the
+    /// channel before this returns, as a publish's committed row is.
+    ///
     /// Returns once the durable DB insert of the message commits. Panics on
     /// any DB error (fail-fast; axum's per-task panic handler converts this to
     /// a 500 for the HTTP caller).
@@ -328,7 +331,7 @@ impl Messenger {
         };
 
         let publish_ts_ns = db::utc_to_ns(Utc::now());
-        {
+        let inserted = {
             let conn = self.db.lock().await;
             let tx = conn
                 .unchecked_transaction()
@@ -346,7 +349,7 @@ impl Messenger {
                 tx.commit().expect("messaging: commit transport ingress tx");
                 return IngressOutcome::Repeat;
             }
-            self.insert_message(
+            let inserted = self.insert_message(
                 &tx,
                 &channel,
                 &MessageRow {
@@ -367,8 +370,42 @@ impl Messenger {
                 },
             );
             tx.commit().expect("messaging: commit transport ingress tx");
-        }
+            inserted
+        };
         attachments.confirm_adopted();
+
+        // An attached session holding the channel gets the committed row now,
+        // as from every other commit into retention; one attached later reads
+        // it from the window at its next subscribe.
+        let retained_seq = inserted.retained_seq.unwrap_or_else(|| {
+            panic!(
+                "publish_transport_ingress: an immediate row on channel '{}' was assigned no \
+                 retention position",
+                channel.address
+            )
+        });
+        let feed_targets = self.attached_feed_targets(&channel);
+        if !feed_targets.is_empty() {
+            let envelope = Arc::new(super::surface_feed_envelope(
+                inserted.uuid,
+                source.to_owned(),
+                channel.address.clone(),
+                sender.to_owned(),
+                inserted.publish_ts_ns,
+                body,
+                None,
+                None,
+                None,
+                None,
+                urgency,
+                scheme,
+                Some(transport),
+                attachments.refs().clone(),
+                PublishParameters::new(),
+            ));
+            self.fan_out_attach_feed(&feed_targets, envelope, retained_seq)
+                .await;
+        }
 
         // All dispatch is off-stack.
         self.dispatch_kick();

@@ -83,12 +83,12 @@ pub struct WebhookMatcherRaw {
     pub endpoint: String,
 }
 
-/// Borrowed view of an attach-route principal's four ACL lists, passed as one
+/// Borrowed view of an attach-route principal's five ACL lists, passed as one
 /// argument to
 /// [`build_attach_policy`](crate::access::resolve::build_attach_policy).
 ///
-/// Named fields prevent transposing the same-typed slices: all four are
-/// `&[ChannelMatcherRaw]`, so a positional swap would silently exchange
+/// Named fields prevent transposing the same-typed slices: the four channel
+/// lists are all `&[ChannelMatcherRaw]`, so a positional swap would silently exchange
 /// subscribe with publish — the direction that decides what a page or a daemon
 /// may put on the wire. [`Default`] yields all-empty lists, so a caller
 /// populates only the lists it has.
@@ -102,6 +102,9 @@ pub struct AttachAclsRaw<'a> {
     pub ephemeral_subscribe: &'a [ChannelMatcherRaw],
     /// `ephemeral:` publish matchers.
     pub ephemeral_publish: &'a [ChannelMatcherRaw],
+    /// MQTT subscribe matchers: `(client, topic_filter)` pairs. A surface's
+    /// only; a remote holds no MQTT list.
+    pub mqtt_subscribe: &'a [MqttMatcherRaw],
 }
 
 /// Borrowed view of a WASM consumer's ACL lists, passed as one argument to

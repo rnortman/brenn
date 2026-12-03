@@ -191,6 +191,7 @@ fn an_attachers_acl_view_holds_exactly_its_families() {
         publish,
         ephemeral_subscribe,
         ephemeral_publish,
+        mqtt_subscribe,
     });
     assert_all_fields_are_lists("attach acl view", &fields, EntityKind::Surface, Shape::View);
 }
@@ -301,6 +302,7 @@ fn a_surfaces_config_holds_exactly_its_families() {
         publish_acl,
         ephemeral_subscribe_acl,
         ephemeral_publish_acl,
+        mqtt_subscribe_acl,
         components,
         subscriptions,
         outputs,

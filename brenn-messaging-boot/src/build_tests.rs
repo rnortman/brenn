@@ -1700,11 +1700,7 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
-            qos: None,
-            retain: None,
-            lifetime_secs: None,
-            outcomes: None,
-            reply_topic: None,
+            mqtt: Default::default(),
         }],
         io_ports: vec![],
         config: None,
@@ -5075,6 +5071,127 @@ fn one_filter_declared_twice_mints_one_channel() {
     );
     let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
     assert_eq!(channels.len(), 1);
+}
+
+/// A `[[surface]]` whose `protobar` instance reads `address` on its `state`
+/// port, authorized by the `mqtt_subscribe` grant and a matcher for the
+/// filter; the binding states bounded depths, which a surface binding must
+/// resolve to.
+fn surface_reading_mqtt(address: &str) -> brenn_lib::messaging::config::SurfaceConfigRaw {
+    use brenn_lib::access::raw::MqttMatcherRaw;
+    use brenn_lib::messaging::AttachGrant;
+    use brenn_lib::messaging::config::{SurfaceConfigRaw, SurfaceSubscriptionRaw};
+    let (client, filter) = address
+        .strip_prefix("mqtt:")
+        .and_then(|rest| rest.split_once(':'))
+        .expect("an mqtt:<client>:<filter> address");
+    SurfaceConfigRaw {
+        grants: vec![AttachGrant::MqttSubscribe],
+        mqtt_subscribe_acl: vec![MqttMatcherRaw {
+            client: client.to_string(),
+            topic_filter: filter.to_string(),
+        }],
+        subscriptions: vec![SurfaceSubscriptionRaw {
+            push_depth: Some(Depth::Bounded(4)),
+            retain_depth: Some(Depth::Bounded(4)),
+            ..surface_sub_raw(address, "protobar", "state")
+        }],
+        ..minimal_surface_raw()
+    }
+}
+
+/// A `[[surface.subscription]]` naming an `mqtt:` address mints its ingress
+/// channel, as a consumer's does.
+#[test]
+fn a_surface_subscription_mints_its_ingress_channel() {
+    let mut config = ingress_document(&["ha"], vec![], vec![]);
+    config.surfaces = vec![surface_reading_mqtt("mqtt:ha:home/lamp/state")];
+    let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].channel_address, "mqtt:ha:home/lamp/state");
+    assert_eq!(channels[0].client_slug, "ha");
+}
+
+/// A surface and a consumer on one filter share one channel.
+#[test]
+fn a_surface_and_a_consumer_on_one_filter_mint_one_channel() {
+    let mut config = ingress_document(
+        &["ha"],
+        vec![],
+        vec![
+            brenn_lib::messaging::config::WasmConsumerConfigRaw::minimal(
+                "consume",
+                "consume",
+                &["mqtt:ha:home/lamp/state"],
+            ),
+        ],
+    );
+    config.surfaces = vec![surface_reading_mqtt("mqtt:ha:home/lamp/state")];
+    let channels = derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
+    assert_eq!(channels.len(), 1);
+}
+
+/// A surface's filter on an undeclared client is refused, naming the binding.
+#[test]
+#[should_panic(expected = "[[surface]] \"deskbar\" instance \"protobar\" port \"state\"")]
+fn a_surface_filter_on_an_undeclared_client_is_refused() {
+    let mut config = ingress_document(&["ha"], vec![], vec![]);
+    config.surfaces = vec![surface_reading_mqtt("mqtt:away:home/lamp/state")];
+    derive_mqtt_ingress_channels(&config, &ingress_identities(&config));
+}
+
+/// A surface subscription bound to `mqtt:` boots: the channel is derived into
+/// the directory, the surface is its subscriber, and the surface's policy
+/// covers delivery on it.
+#[tokio::test]
+async fn a_surface_mqtt_subscription_boots_as_the_channels_subscriber() {
+    use brenn_lib::messaging::{SubscriberEntryKind, mqtt_channel_uuid_from_address};
+    use brenn_server::test_support::init_db_memory;
+    use indexmap::IndexMap as IM;
+
+    let address = "mqtt:home:lamp/state";
+    let mut config = brenn_lib::config::BrennConfig {
+        mqtt_clients: vec![MqttClientConfigRaw::minimal("home", "mqtts://127.0.0.1:1")],
+        surfaces: vec![surface_reading_mqtt(address)],
+        ..brenn_lib::config::BrennConfig::default()
+    };
+    config.channels.extend(surface_description_channels(
+        "deskbar",
+        &["protobar", "chrome"],
+    ));
+
+    let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
+    let (alert_dispatcher, _alert_join) = AlertDispatcher::noop();
+    let result = boot_messaging_with(
+        &config,
+        init_db_memory(),
+        &apps,
+        alert_dispatcher,
+        "brenn://test",
+    )
+    .await;
+
+    let messenger = result
+        .messenger
+        .as_ref()
+        .expect("a surface mqtt subscription with a covering matcher must boot");
+    let channel = messenger
+        .directory()
+        .by_uuid(&mqtt_channel_uuid_from_address(address))
+        .expect("the mqtt: channel is derived into the directory");
+    assert!(
+        channel
+            .subscribers
+            .iter()
+            .any(|s| matches!(&s.kind, SubscriberEntryKind::Surface(slug) if slug == "deskbar")),
+        "the surface is a subscriber on the derived mqtt: channel"
+    );
+    let surface = result
+        .surfaces
+        .iter()
+        .find(|s| s.slug == "deskbar")
+        .expect("the surface resolves");
+    assert!(surface.policy.allows_channel_access(address));
 }
 
 /// One topic on two clients is two channels: the client segment disambiguates.

@@ -213,17 +213,25 @@ In rough order of severity if compromised:
   `brenn:egress/mqtt/` holds messages bound off the bus, and whoever writes it
   reaches a broker. A client channel, `brenn:egress/mqtt/<client>`, is written
   only by the host's admission, after the sender's `acl publish` entries
-  admitted the topic. A port channel,
-  `brenn:egress/mqtt/<client>/port/<consumer>/<port>`, exists only as the
-  product of a top-level consumer's `out` binding to an MQTT topic, and its one
-  writer is that consumer: boot writes the one `exact` entry for it into the
-  consumer's policy, and `AppPolicy::allows_brenn_publish` admits a name in the
-  namespace only for a port channel and only by an `exact` entry equal to it,
-  never by a `prefix` entry. No document can declare a channel there, bind to
-  one or write a matcher reaching into it, and the general publish entry
-  refuses any name containing `/`, which is every path a conversation, a
-  surface and a remote publishes by, so no operator configuration attaches a
-  channel a remote or a page can write onto a broker. The binding is the
+  admitted the topic. A port channel exists only as the product of an `out`
+  binding to an MQTT topic, and has one owner:
+  `brenn:egress/mqtt/<client>/port/<consumer>/<port>` is a top-level
+  consumer's, written only by that consumer;
+  `brenn:egress/mqtt/<client>/surface/<surface>/<instance>/<port>` is an
+  instance's placed on a surface, written only by that surface's sessions
+  under that instance's attribution. Boot writes the one `exact` entry for it
+  into the owner's policy — the consumer's, or the surface's — and
+  `AppPolicy::allows_brenn_publish` admits a name in the namespace only for a
+  port channel and only by an `exact` entry equal to it, never by a `prefix`
+  entry. No document can declare a channel there, bind to one or write a
+  matcher reaching into it. The general publish entry refuses any name
+  containing `/`, which is every path a conversation and a remote publishes
+  by; the attach publish entries admit one exception, a port channel whose
+  owner is an instance on the surface whose session is publishing, so no
+  operator configuration attaches a channel a *remote* can write onto a
+  broker, and a page writes a port channel only where the operator bound an
+  `out` port of an instance placed on that page's surface to an MQTT topic.
+  The binding is the
   operator's authorization of its client, topic template and `reply_topic`,
   as a link's is: it derives no `mqtt_publish` entry and needs no `mqtt`
   grant, the topics the consumer reaches are the ones its template renders,
@@ -244,6 +252,31 @@ In rough order of severity if compromised:
   destination remain the operator's, and the port's binding must be `mqtt:`,
   so a component cannot state options for a message bound anywhere else. The
   stated options ride the port channel's row, which only that consumer writes.
+- **A page bound to MQTT.** An instance placed on a surface may bind an `in`
+  port to an MQTT filter and an `out` port to one MQTT topic. The page reaches
+  no broker: it reaches the server, which holds the binding, the client and
+  the broker session. What the operator fixes and the page cannot change is
+  the client, the one topic, QoS, retain, lifetime, the Response Topic and the
+  outcome destination; the page supplies the payload, its content type,
+  urgency and a release time, and no topic level and no option — a class that
+  declares a port parameter or a port `on mqtt` is refused on a surface
+  (`TODO(surface-parameterized-and-typed-publish)`). The authority is the
+  session, and a session may publish under any instance its surface declares,
+  so what one page can send to a broker is the union of its surface's MQTT
+  bindings, whatever component is supposed to send it — the existing rule for
+  every surface output, now reaching a broker. A page's publishes to a port
+  channel are metered as its publishes to any durable channel are (the
+  per-connection bucket, the instance's attach send budget, the body cap;
+  §6.3); the port channel is a window, so a flood displaces the oldest unsent
+  messages of that one binding and reaches no other binding's channel, while
+  the client's in-flight limit is shared by its sources. A page bound to a
+  filter receives every message the broker delivers on it, payload and
+  properties, and may open an over-cap payload through its blob door (§6.6);
+  the operator authorizes it by the binding and the `mqtt_subscribe` entry it
+  derives on the surface, and delivery is gated on that entry at every send,
+  as for any wire channel. A remote holds no MQTT right in either direction:
+  `mqtt_subscribe` in a remote's grants is a boot panic, and no egress name is
+  publishable on a remote's session.
 - **Cross-user and cross-app isolation.** Conversation history, per-app data,
   per-app filesystem scope, per-component WASM storage. One user or one app must
   not reach another's data.
@@ -626,6 +659,11 @@ publish **writes to SQLite** (a message row + per-subscriber pending-push rows).
   that point durable surface publish needs a budget keyed on authenticated
   identity (a cross-restart send budget in front of `publish_from_surface`, per
   parent D7's "additive gate" note), not just the per-connection bucket.
+- **A durable surface publish may be bound for a broker.** Where the operator
+  bound an instance's `out` port to an MQTT topic, its port channel is a
+  durable channel like any other here, and what the loop above drives is also
+  publishes to that topic (§3, "A page bound to MQTT"). The bound is the same,
+  plus the port channel's own window.
 
 ### 6.4 Malformed chat commands are outside fail2ban's perimeter, deliberately
 
@@ -2116,6 +2154,13 @@ character moving in the operator's file.
 - **The chain bottoms out at the operator.** A principal's authority is written,
   not inherited from an ambient root, so every word and every reach entry a chain
   will ever delegate appears in the deployer's own text.
+- **A binding to a deployment's broker is reach the stamp consents to.** An
+  `out` port bound to an MQTT topic by a stamped instance, top-level or placed
+  on a surface, confers publish reach on that client for the topic its
+  template spells (each `{name}` level as `+`), and an `in` port bound to a
+  filter confers subscribe reach on it; the stamp's ceiling must name each as
+  a `topic_filter`. The same binding in the deployer's own text is its own
+  authorization and needs no ceiling line.
 - **Authority a bundle grows is authority the deployer re-consents to.** A pin
   bump that adds a grant word or an ACL statement to an arrangement turns the next
   config check into a refusal naming the new word and the stamp — before any host

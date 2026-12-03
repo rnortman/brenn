@@ -153,7 +153,7 @@ async fn attach_at_version(
     max_body_bytes: usize,
     version: u32,
 ) -> (AttachSessionCtx, FrameRx) {
-    let entries = build_channel_entries(
+    let mut entries = build_channel_entries(
         &[
             channel_raw(OUT_BARE),
             channel_raw(ERRORS_BARE),
@@ -165,6 +165,18 @@ async fn attach_at_version(
         ],
         &MessagingGlobalConfig::default(),
     );
+    // The sub-identity's port channel, as boot mints it for an `out` port
+    // bound to an MQTT topic.
+    entries.push(brenn_messaging::mqtt_outbound::mqtt_port_channel_entry(
+        "home",
+        &brenn_lib::messaging::PortOwner::Surface {
+            surface: ATTACHER.to_string(),
+            instance: SUB.to_string(),
+        },
+        "command",
+        &Default::default(),
+        &MessagingGlobalConfig::default(),
+    ));
     {
         let conn = db.lock().await;
         brenn_messaging_store::db::upsert_channels(&conn, &entries);
@@ -185,6 +197,7 @@ async fn attach_at_version(
             ChannelMatcher::Exact(OUT_BARE.to_string()),
             ChannelMatcher::Exact(ERRORS_BARE.to_string()),
             ChannelMatcher::Exact(FRAMES_BARE.to_string()),
+            ChannelMatcher::Exact(OWN_PORT.strip_prefix("brenn:").unwrap().to_string()),
         ];
         policy.acls.ephemeral_publish = vec![ChannelMatcher::Exact(EPH_BARE.to_string())];
     }
@@ -211,6 +224,7 @@ async fn attach_at_version(
         AttachScope::surface(ATTACHER),
         vec![(None, budget), (Some(SUB.to_string()), budget)],
     ));
+    brenn_messaging::testutils::attach_egress_reader_at(&messenger, OWN_PORT).await;
 
     AttachCtxBuilder::new(profile)
         .messenger(messenger)
@@ -372,6 +386,113 @@ async fn a_granted_but_malformed_channel_is_a_violation_on_both_paths() {
         panic!("a malformed batch entry must kill the connection");
     };
     assert!(detail.contains("malformed channel"), "{detail}");
+}
+
+/// The port channel the fixture's sub-identity owns on its own surface.
+const OWN_PORT: &str = "brenn:egress/mqtt/home/surface/deskbar/protobar/command";
+
+/// Every egress name a surface's session may not spell: another surface's
+/// port channel, a consumer's, and a client channel.
+const FOREIGN_EGRESS: [&str; 3] = [
+    "brenn:egress/mqtt/home/surface/hall/protobar/command",
+    "brenn:egress/mqtt/home/port/protobar/command",
+    "brenn:egress/mqtt/home",
+];
+
+/// [`profile`] granting `channels` to the sub-identity and the bare identity
+/// alike, answering an absent channel as a race so the shape gate is the only
+/// thing a batch can be refused by.
+fn egress_profile(channels: &[&str], kind: brenn_lib::messaging::AttachKind) -> TestProfile {
+    let mut profile = profile();
+    for set in profile.publishable.values_mut() {
+        set.extend(channels.iter().map(|c| c.to_string()));
+    }
+    profile.missing_channel_posture = MissingChannelPosture::Race;
+    profile.kind = kind;
+    profile
+}
+
+/// A surface's session passes the shape gate naming its own instance's port
+/// channel, by a single frame and by a batch entry.
+#[tokio::test]
+async fn a_surface_names_its_own_port_channel_on_both_paths() {
+    let db = brenn_messaging_store::db::init_db_memory();
+    let profile = egress_profile(&[OWN_PORT], brenn_lib::messaging::AttachKind::Surface);
+    let (ctx, mut rx) = attach_with(&db, profile, true, 8).await;
+
+    let mut counters = SessionCounters::default();
+    let outcome = handle_publish(
+        &ctx,
+        &mut wide_bucket(),
+        request(OWN_PORT, Some(SUB), &"{}".into()),
+        &mut counters,
+    )
+    .await;
+    assert!(matches!(outcome, FrameOutcome::Continue));
+    assert_eq!(published_outcome(&mut rx), PublishOutcome::Ok);
+
+    let publishes = [entry(OWN_PORT, "{}", None)];
+    let outcome =
+        handle_publish_batch(&ctx, batch(Some(SUB), &publishes, &[]), &mut counters).await;
+    assert!(matches!(outcome, FrameOutcome::Continue));
+    assert!(
+        matches!(batch_outcome(&mut rx), PublishBatchOutcome::Ok),
+        "the batch entry lands"
+    );
+}
+
+/// Every other egress name is a malformed channel to a surface's session, on
+/// both paths, even where the profile grants it.
+#[tokio::test]
+async fn a_surface_naming_a_foreign_egress_channel_is_a_violation() {
+    for foreign in FOREIGN_EGRESS {
+        let db = brenn_messaging_store::db::init_db_memory();
+        let profile = egress_profile(&[foreign], brenn_lib::messaging::AttachKind::Surface);
+        let (ctx, _rx) = attach_with(&db, profile, true, 8).await;
+        let mut counters = SessionCounters::default();
+        let outcome = handle_publish(
+            &ctx,
+            &mut wide_bucket(),
+            request(foreign, Some(SUB), &"{}".into()),
+            &mut counters,
+        )
+        .await;
+        let FrameOutcome::Violation(detail) = outcome else {
+            panic!("{foreign}: a foreign egress name must kill the connection");
+        };
+        assert!(detail.contains("malformed channel"), "{detail}");
+
+        let publishes = [entry(foreign, "{}", None)];
+        let outcome =
+            handle_publish_batch(&ctx, batch(Some(SUB), &publishes, &[]), &mut counters).await;
+        let FrameOutcome::Violation(detail) = outcome else {
+            panic!("{foreign}: a foreign batch entry must kill the connection");
+        };
+        assert!(detail.contains("malformed channel"), "{detail}");
+    }
+}
+
+/// A remote's session names no egress channel at all: the surface-shaped
+/// name its own slug would spell is as malformed to it as any other.
+#[tokio::test]
+async fn a_remote_naming_any_egress_channel_is_a_violation() {
+    for name in std::iter::once(OWN_PORT).chain(FOREIGN_EGRESS) {
+        let db = brenn_messaging_store::db::init_db_memory();
+        let profile = egress_profile(&[name], brenn_lib::messaging::AttachKind::Remote);
+        let (ctx, _rx) = attach_with(&db, profile, true, 8).await;
+        let mut counters = SessionCounters::default();
+        let outcome = handle_publish(
+            &ctx,
+            &mut wide_bucket(),
+            request(name, None, &"{}".into()),
+            &mut counters,
+        )
+        .await;
+        let FrameOutcome::Violation(detail) = outcome else {
+            panic!("{name}: a remote naming an egress channel must kill the connection");
+        };
+        assert!(detail.contains("malformed channel"), "{detail}");
+    }
 }
 
 /// The happy path: the message reaches the bus under the sub-identity's own

@@ -52,11 +52,11 @@ use brenn_dsl::{Span, Spanned};
 use crate::access::raw::{AppAclRaw, ChannelMatcherRaw, MqttMatcherRaw, WebhookMatcherRaw};
 use crate::messaging::config::{
     BACKEND_FATAL_NOISE_REFUSAL, ChannelConfigRaw, Depth, LinkConfigRaw, LinkEndpointRaw,
-    LinkHostRaw, MessagingConfigRaw, MessagingGlobalConfig, MessagingSubscriptionRaw, NoiseLevel,
-    ProvidedToolDecl, SendRate, SurfaceCallRaw, SurfaceComponentRaw, SurfaceConfigRaw,
-    SurfaceIoPortRaw, SurfaceOutputRaw, SurfaceSubscriptionRaw, WasmConsumerCallRaw,
-    WasmConsumerConfigRaw, WasmConsumerIoPortRaw, WasmConsumerMqttOutputRaw, WasmConsumerOutputRaw,
-    WasmConsumerSubscriptionRaw,
+    LinkHostRaw, MessagingConfigRaw, MessagingGlobalConfig, MessagingSubscriptionRaw,
+    MqttOutputKeysRaw, NoiseLevel, ProvidedToolDecl, SendRate, SurfaceCallRaw, SurfaceComponentRaw,
+    SurfaceConfigRaw, SurfaceIoPortRaw, SurfaceOutputRaw, SurfaceSubscriptionRaw,
+    WasmConsumerCallRaw, WasmConsumerConfigRaw, WasmConsumerIoPortRaw, WasmConsumerMqttOutputRaw,
+    WasmConsumerOutputRaw, WasmConsumerSubscriptionRaw,
 };
 use crate::messaging::remote::{RemoteConfigRaw, RemoteSubscribeAclRaw};
 use crate::messaging::{AttachGrant, ComponentGrant, Urgency, WakeMin};
@@ -3155,13 +3155,21 @@ fn refuse_mqtt_out_keys(tail: &OutTail<RVal>, what: &str, errors: &mut Vec<Diagn
     }
 }
 
-/// The lowered MQTT keys of an `out` binding to `mqtt:`.
-struct LoweredMqttOut {
-    qos: Option<u8>,
-    retain: Option<bool>,
-    lifetime_secs: Option<MqttLifetime>,
-    outcomes: Option<String>,
-    reply_topic: Option<String>,
+/// The MQTT keys of an `out` binding at either placement: lowered when its
+/// target is `mqtt:`, and otherwise refused at each token that states one.
+fn out_mqtt_keys(
+    resolved: &DslResolved,
+    channel: Option<&str>,
+    tail: &OutTail<RVal>,
+    port: &Spanned<String>,
+    what: &str,
+    errors: &mut Vec<Diagnostic>,
+) -> MqttOutputKeysRaw {
+    if channel.is_some_and(crate::mqtt::address::is_mqtt_address) {
+        return mqtt_out_tail(resolved, tail, port, what, errors);
+    }
+    refuse_mqtt_out_keys(tail, what, errors);
+    MqttOutputKeysRaw::default()
 }
 
 /// The five MQTT keys of an `out` binding whose target is `mqtt:`. `qos` and
@@ -3173,7 +3181,7 @@ fn mqtt_out_tail(
     port: &Spanned<String>,
     what: &str,
     errors: &mut Vec<Diagnostic>,
-) -> LoweredMqttOut {
+) -> MqttOutputKeysRaw {
     let qos = opt_int::<u8>(tail.qos.as_ref(), "qos", errors);
     if let (Some(qos), Some(attr)) = (qos, &tail.qos)
         && qos > 2
@@ -3208,7 +3216,7 @@ fn mqtt_out_tail(
         };
         chan_address(resolved, chan)
     });
-    LoweredMqttOut {
+    MqttOutputKeysRaw {
         qos,
         retain: opt_bool(tail.retain.as_ref(), "retain", errors),
         lifetime_secs,
@@ -3578,21 +3586,14 @@ fn wasm_bindings(
             RTail::Out(written) => {
                 let tail = out_tail(written, errors);
                 let what = format!("the `{port}` port of {owner}");
-                let mqtt = if channel
-                    .as_deref()
-                    .is_some_and(crate::mqtt::address::is_mqtt_address)
-                {
-                    mqtt_out_tail(resolved, written, &binding.port, &what, errors)
-                } else {
-                    refuse_mqtt_out_keys(written, &what, errors);
-                    LoweredMqttOut {
-                        qos: None,
-                        retain: None,
-                        lifetime_secs: None,
-                        outcomes: None,
-                        reply_topic: None,
-                    }
-                };
+                let mqtt = out_mqtt_keys(
+                    resolved,
+                    channel.as_deref(),
+                    written,
+                    &binding.port,
+                    &what,
+                    errors,
+                );
                 link_endpoint(
                     endpoints,
                     binding.chan.as_ref(),
@@ -3611,11 +3612,7 @@ fn wasm_bindings(
                     publish_per_activation: tail.publish_per_activation,
                     publish_capacity: tail.publish_capacity,
                     non_text: tail.non_text,
-                    qos: mqtt.qos,
-                    retain: mqtt.retain,
-                    lifetime_secs: mqtt.lifetime_secs,
-                    outcomes: mqtt.outcomes,
-                    reply_topic: mqtt.reply_topic,
+                    mqtt,
                 });
             }
             RTail::Io(tail) => {
@@ -3650,11 +3647,7 @@ fn wasm_bindings(
                             publish_per_activation: tail.publish_per_activation,
                             publish_capacity: tail.publish_capacity,
                             non_text: tail.non_text,
-                            qos: None,
-                            retain: None,
-                            lifetime_secs: None,
-                            outcomes: None,
-                            reply_topic: None,
+                            mqtt: Default::default(),
                         });
                     }
                     IoShape::Port(channel) => {
@@ -3862,19 +3855,19 @@ fn surface(
     let label = surface.slug.value().clone();
     let (components, bindings) =
         surface_components(resolved, surface, kinds, placed, &label, endpoints, errors);
-    // The raw struct has neither a local, an mqtt nor a webhook family: a
-    // surface's `local:` frames are authorized by the page it is served to, and
-    // it reaches neither a broker nor a webhook endpoint. Derivation holds the
-    // same rule; a non-empty list here means the two crates disagree.
+    // The raw struct has no local, mqtt publish or webhook family: a surface's
+    // `local:` frames are authorized by the page it is served to, its MQTT
+    // outputs by their bindings, and an endpoint's channel has one declared
+    // owner. Derivation holds the same rule; a non-empty list here means the
+    // two crates disagree.
     let acl = &authority.acl;
     assert!(
         acl.local_subscribe.is_empty()
             && acl.local_publish.is_empty()
-            && acl.mqtt_subscribe.is_empty()
             && acl.mqtt_publish.is_empty()
             && acl.webhook.is_empty(),
-        "a surface has only the durable and ephemeral families, and `{label}` derived entries \
-         outside them"
+        "a surface has only the durable, ephemeral and mqtt subscribe families, and `{label}` \
+         derived entries outside them"
     );
     SurfaceConfigRaw {
         slug: label.clone(),
@@ -3887,6 +3880,7 @@ fn surface(
         publish_acl: channel_matchers(&acl.brenn_publish),
         ephemeral_subscribe_acl: channel_matchers(&acl.ephemeral_subscribe),
         ephemeral_publish_acl: channel_matchers(&acl.ephemeral_publish),
+        mqtt_subscribe_acl: mqtt_sub_matchers(&acl.mqtt_subscribe),
         components,
         subscriptions: bindings.subscriptions,
         outputs: bindings.outputs,
@@ -4070,7 +4064,14 @@ fn surface_bindings(
                 });
             }
             RTail::Out(tail) => {
-                refuse_mqtt_out_keys(tail, &what, errors);
+                let mqtt = out_mqtt_keys(
+                    resolved,
+                    channel.as_deref(),
+                    tail,
+                    &binding.port,
+                    &what,
+                    errors,
+                );
                 let lowered = out_tail(tail, errors);
                 let non_text = surface_non_text(
                     tail.non_text.as_ref(),
@@ -4100,6 +4101,7 @@ fn surface_bindings(
                     publish_per_activation: tail.publish_per_activation,
                     publish_capacity: tail.publish_capacity,
                     non_text,
+                    mqtt,
                 });
             }
             RTail::Io(tail) => {
@@ -4153,6 +4155,7 @@ fn surface_bindings(
                             publish_per_activation: tail.publish_per_activation,
                             publish_capacity: tail.publish_capacity,
                             non_text,
+                            mqtt: Default::default(),
                         });
                     }
                     IoShape::Port(channel) => {

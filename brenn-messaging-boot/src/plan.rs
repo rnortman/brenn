@@ -364,18 +364,19 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         )
     });
 
-    // One port channel per consumer `out` port bound to an MQTT topic, minted
-    // beside the client channels so the output resolves to it against
-    // `pre_directory`.
+    // One port channel per consumer or surface `out` port bound to an MQTT
+    // topic, minted beside the client channels so the output resolves to it
+    // against `pre_directory`.
     let mqtt_bound_outputs = crate::mqtt_bound::mqtt_bound_outputs(
         &config.wasm_consumers,
+        &config.surfaces,
         mqtt_clients,
         global_defaults.max_body_bytes,
     );
     let mqtt_port_channel_entries = mqtt_bound_outputs.iter().map(|bound| {
         brenn_messaging::mqtt_outbound::mqtt_port_channel_entry(
             &bound.client,
-            &bound.consumer,
+            &bound.owner,
             &bound.port,
             &system_channel_tuning,
             global_defaults,
@@ -443,6 +444,8 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         &pre_directory,
         global_defaults,
         &auto_wiring,
+        &mqtt_bound_outputs,
+        mqtt_clients,
     );
 
     // Gates 1–5 of every `[[remote]]`, which are facts about the document. Gate

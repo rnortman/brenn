@@ -99,7 +99,11 @@ const FILL_MT: u64 = 1_000_000_000;
 /// The schemes a surface-placed component may bind that this adapter does not
 /// drive. Every one of them is transportable, which is the whole reason: their
 /// authority is the peer this adapter does not have.
-const EXCLUDED: &[ChannelScheme] = &[ChannelScheme::Brenn, ChannelScheme::Ephemeral];
+const EXCLUDED: &[ChannelScheme] = &[
+    ChannelScheme::Brenn,
+    ChannelScheme::Ephemeral,
+    ChannelScheme::Mqtt,
+];
 
 /// The channel a port is bound to, in the given scheme. The scheme is threaded
 /// rather than spelled `local:` here so that the scheme a spec names is the

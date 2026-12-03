@@ -47,8 +47,8 @@ use crate::logic::GrantSet;
 /// delivery paths are allowed to make. Every channel the kernel routes came
 /// from boot-validated bindings or the reserved table, so an address the surface
 /// cannot bind at all is a kernel bug rather than a tolerated input — and that
-/// gate is what keeps a `mqtt:` address (durable and transportable on the bus,
-/// never a surface transport) fatal here instead of silently routed onto the
+/// gate is what keeps a `webhook:` address (durable and transportable on the
+/// bus, never a surface transport) fatal here instead of silently routed onto the
 /// wire. Past the gate every remaining scheme carries capabilities, so the
 /// derivation itself cannot come up empty.
 pub(crate) fn channel_is_transportable(channel: &str) -> bool {

@@ -288,8 +288,7 @@ pub const EGRESS_SEGMENT: &str = "egress";
 /// The namespace the host mints its outbound channels into; a channel here
 /// holds messages bound off the bus. A client's egress channel is written only
 /// by the host's admission; a port channel ([`mqtt_port_channel_address`]) only
-/// by the consumer whose binding created it, through the ordinary port
-/// publish. No operator-written access policy, component output or surface
+/// by the owner whose binding created it, through the ordinary port publish. No operator-written access policy, component output or surface
 /// output may name either as a publish target.
 pub const EGRESS_NAMESPACE: &str = "egress/";
 
@@ -312,40 +311,112 @@ pub fn mqtt_egress_client(bare: &str) -> Option<&str> {
         .filter(|client| !client.is_empty() && !client.contains('/'))
 }
 
-/// The segment between a client and a consumer in a port channel's name.
+/// The segment between a client and a consumer in a consumer's port channel's
+/// name.
 const MQTT_PORT_SEGMENT: &str = "port";
 
+/// The segment between a client and a surface in a surface instance's port
+/// channel's name.
+const MQTT_SURFACE_PORT_SEGMENT: &str = "surface";
+
+/// The one publisher a port channel was created for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PortOwner {
+    /// A `[[wasm_consumer]]`, by slug.
+    Consumer(String),
+    /// One component instance placed on one surface.
+    Surface { surface: String, instance: String },
+}
+
+impl PortOwner {
+    /// The surface slug of a surface-placed owner, `None` for a consumer.
+    pub fn surface(&self) -> Option<&str> {
+        match self {
+            Self::Consumer(_) => None,
+            Self::Surface { surface, .. } => Some(surface),
+        }
+    }
+}
+
+impl std::fmt::Display for PortOwner {
+    /// The owner as config names it: `[[wasm_consumer]] "etl"` or
+    /// `[[surface]] "desk" instance "lamp"`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Consumer(slug) => write!(f, "[[wasm_consumer]] {slug:?}"),
+            Self::Surface { surface, instance } => {
+                write!(f, "[[surface]] {surface:?} instance {instance:?}")
+            }
+        }
+    }
+}
+
 /// Canonical address of the port channel an `out` port bound to MQTT
-/// publishes into: `brenn:egress/mqtt/<client>/port/<consumer>/<port>`.
+/// publishes into: `brenn:egress/mqtt/<client>/port/<consumer>/<port>` for a
+/// consumer's port, `brenn:egress/mqtt/<client>/surface/<surface>/<instance>/<port>`
+/// for a surface instance's.
 ///
 /// The client's reader reads it beside the client's own egress channel; its
-/// one publisher is `consumer`. Panics when a part is empty or contains `/`:
-/// the three are slugs and a port name, none of which can, and the address is
+/// one publisher is `owner`. The segment word and the part count tell the two
+/// forms apart. Panics when a part is empty or contains `/`: each is a slug,
+/// an instance id or a port name, none of which can, and the address is
 /// injective in them only because of that.
-pub fn mqtt_port_channel_address(client: &str, consumer: &str, port: &str) -> String {
-    for (what, part) in [("client", client), ("consumer", consumer), ("port", port)] {
+pub fn mqtt_port_channel_address(client: &str, owner: &PortOwner, port: &str) -> String {
+    let middle = match owner {
+        PortOwner::Consumer(consumer) => {
+            assert_port_channel_parts(&[
+                ("client", client),
+                ("consumer", consumer),
+                ("port", port),
+            ]);
+            format!("{MQTT_PORT_SEGMENT}/{consumer}")
+        }
+        PortOwner::Surface { surface, instance } => {
+            assert_port_channel_parts(&[
+                ("client", client),
+                ("surface", surface),
+                ("instance", instance),
+                ("port", port),
+            ]);
+            format!("{MQTT_SURFACE_PORT_SEGMENT}/{surface}/{instance}")
+        }
+    };
+    canonical_address(&format!("{MQTT_EGRESS_PREFIX}{client}/{middle}/{port}"))
+}
+
+fn assert_port_channel_parts(parts: &[(&str, &str)]) {
+    for (what, part) in parts {
         assert!(
             !part.is_empty() && !part.contains('/'),
             "MQTT port channel: {what} {part:?} is empty or contains `/`"
         );
     }
-    canonical_address(&format!(
-        "{MQTT_EGRESS_PREFIX}{client}/{MQTT_PORT_SEGMENT}/{consumer}/{port}"
-    ))
 }
 
-/// The `(client, consumer, port)` of a bare port channel name
-/// (`egress/mqtt/<client>/port/<consumer>/<port>`), `None` for any other name,
-/// a client's own egress channel included.
-pub fn mqtt_port_channel(bare: &str) -> Option<(&str, &str, &str)> {
+/// The `(client, owner, port)` of a bare port channel name
+/// (`egress/mqtt/<client>/port/<consumer>/<port>` or
+/// `egress/mqtt/<client>/surface/<surface>/<instance>/<port>`), `None` for any
+/// other name, a client's own egress channel included.
+pub fn mqtt_port_channel(bare: &str) -> Option<(&str, PortOwner, &str)> {
     let rest = bare.strip_prefix(MQTT_EGRESS_PREFIX)?;
-    let mut parts = rest.split('/');
-    let (client, segment, consumer, port) =
-        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    (parts.next().is_none()
-        && segment == MQTT_PORT_SEGMENT
-        && [client, consumer, port].iter().all(|p| !p.is_empty()))
-    .then_some((client, consumer, port))
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    match parts.as_slice() {
+        [client, MQTT_PORT_SEGMENT, consumer, port] => {
+            Some((client, PortOwner::Consumer((*consumer).to_owned()), port))
+        }
+        [client, MQTT_SURFACE_PORT_SEGMENT, surface, instance, port] => Some((
+            client,
+            PortOwner::Surface {
+                surface: (*surface).to_owned(),
+                instance: (*instance).to_owned(),
+            },
+            port,
+        )),
+        _ => None,
+    }
 }
 
 /// Why no tuning of a system-minted family other than ingress takes
@@ -765,16 +836,36 @@ mod tests {
         }
     }
 
+    fn consumer(slug: &str) -> PortOwner {
+        PortOwner::Consumer(slug.to_owned())
+    }
+
+    fn placed(surface: &str, instance: &str) -> PortOwner {
+        PortOwner::Surface {
+            surface: surface.to_owned(),
+            instance: instance.to_owned(),
+        }
+    }
+
     #[test]
     fn mqtt_port_channel_names_round_trip() {
         assert_eq!(
-            mqtt_port_channel_address("home", "etl", "out"),
+            mqtt_port_channel_address("home", &consumer("etl"), "out"),
             "brenn:egress/mqtt/home/port/etl/out"
         );
-        for (client, consumer, port) in [("home", "etl", "out"), ("a.b_c~d-1", "x-y", "p_q")] {
-            let address = mqtt_port_channel_address(client, consumer, port);
+        assert_eq!(
+            mqtt_port_channel_address("home", &placed("desk", "lamp"), "command"),
+            "brenn:egress/mqtt/home/surface/desk/lamp/command"
+        );
+        for (client, owner, port) in [
+            ("home", consumer("etl"), "out"),
+            ("a.b_c~d-1", consumer("x-y"), "p_q"),
+            ("home", placed("desk", "lamp"), "command"),
+            ("a.b_c~d-1", placed("x.y~z", "a-1"), "p_q"),
+        ] {
+            let address = mqtt_port_channel_address(client, &owner, port);
             let bare = address.strip_prefix(BRENN_ADDRESS_PREFIX).unwrap();
-            assert_eq!(mqtt_port_channel(bare), Some((client, consumer, port)));
+            assert_eq!(mqtt_port_channel(bare), Some((client, owner, port)));
             assert!(in_the_egress_namespace(bare));
             assert_eq!(mqtt_egress_client(bare), None);
         }
@@ -787,16 +878,56 @@ mod tests {
             "egress/mqtt/home/port//out",
             "egress/mqtt/home/port/etl/",
             "egress/other/home/port/etl/out",
+            "egress/mqtt/home/surface/desk/out",
+            "egress/mqtt/home/surface/desk/lamp/out/more",
+            "egress/mqtt/home/surface//lamp/out",
+            "egress/mqtt/home/surface/desk/lamp/",
+            "egress/mqtt/home/port/desk/lamp/out",
             "",
         ] {
             assert_eq!(mqtt_port_channel(bare), None, "{bare:?}");
         }
     }
 
+    /// A consumer whose slug is the surface segment word and a surface owner
+    /// differ in part count, so each parses to its own owner.
+    #[test]
+    fn a_consumer_named_surface_and_a_surface_owner_do_not_collide() {
+        let by_consumer = mqtt_port_channel_address("home", &consumer("surface"), "out");
+        let by_surface = mqtt_port_channel_address("home", &placed("desk", "lamp"), "out");
+        assert_ne!(by_consumer, by_surface);
+        let bare = |a: &str| a.strip_prefix(BRENN_ADDRESS_PREFIX).unwrap().to_owned();
+        assert_eq!(
+            mqtt_port_channel(&bare(&by_consumer)).map(|(_, owner, _)| owner),
+            Some(consumer("surface"))
+        );
+        assert_eq!(
+            mqtt_port_channel(&bare(&by_surface)).map(|(_, owner, _)| owner),
+            Some(placed("desk", "lamp"))
+        );
+    }
+
     #[test]
     #[should_panic(expected = "contains `/`")]
     fn a_port_channel_part_with_a_slash_panics() {
-        mqtt_port_channel_address("home", "a/b", "out");
+        mqtt_port_channel_address("home", &consumer("a/b"), "out");
+    }
+
+    #[test]
+    #[should_panic(expected = "instance \"a/b\" is empty or contains `/`")]
+    fn a_surface_port_channel_instance_with_a_slash_panics() {
+        mqtt_port_channel_address("home", &placed("desk", "a/b"), "out");
+    }
+
+    #[test]
+    fn a_port_owner_names_itself_as_config_does() {
+        assert_eq!(consumer("etl").to_string(), "[[wasm_consumer]] \"etl\"");
+        assert_eq!(
+            placed("desk", "lamp").to_string(),
+            "[[surface]] \"desk\" instance \"lamp\""
+        );
+        assert_eq!(placed("desk", "lamp").surface(), Some("desk"));
+        assert_eq!(consumer("etl").surface(), None);
     }
 
     #[test]

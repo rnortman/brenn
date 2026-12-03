@@ -27,8 +27,8 @@ pub mod test_support;
 
 pub use brenn_envelope::addressing::{
     APP_TOOL_RESULTS_NAMESPACE, AUTO_CHANNEL_SEGMENT, DEVICE_LOCATION_PREFIX, EGRESS_NAMESPACE,
-    MQTT_CONNECTION_PREFIX, MQTT_EGRESS_PREFIX, TOOL_RESULTS_NAMESPACE, auto_channel_cid,
-    auto_channel_name, canonical_address, canonicalize_channel_address,
+    MQTT_CONNECTION_PREFIX, MQTT_EGRESS_PREFIX, PortOwner, TOOL_RESULTS_NAMESPACE,
+    auto_channel_cid, auto_channel_name, canonical_address, canonicalize_channel_address,
     chat_channel_uuid_from_address, device_location_address, device_location_channel_uuid,
     device_location_user, durable_auto_channel_uuid, egress_channel_uuid, ends_at_matcher_boundary,
     ends_at_tuning_boundary, ephemeral_channel_uuid_from_name, in_a_tool_namespace,

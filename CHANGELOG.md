@@ -4,6 +4,40 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New for operators: a component placed on a surface binds MQTT.** An
+  instance on a surface may now bind an `in` port to an MQTT filter
+  (`in state <- "mqtt:broker:home/lamp/state" { … }`) and an `out` port to
+  an MQTT topic (`out command -> "mqtt:broker:home/lamp/set" { qos = 1;
+  lifetime_secs = 60; … }`), with the same text and options as a top-level
+  instance, and the component's code does not change. The page reaches no
+  broker: the server holds the binding, the client and the session. An MQTT
+  message reaches an attached page when it arrives, with its MQTT metadata in
+  the header's `transport`; a page's publish on its bound output is sent with
+  the binding's options, and the binding's `outcomes` channel is told what
+  became of it. The surface's `subscribe` word covers the MQTT filter; an
+  explicit `acl subscribe` on the surface must list it as a `topic_filter`.
+  - Still refused on a surface: an `io` port on `mqtt:`, `webhook:` in either
+    direction, a class with port parameters or a port `on mqtt`, and the
+    grants `mqtt` and `mqtt-port`. A page's topic is one topic, and its
+    options are the binding's.
+  - A remote gains no MQTT right; `mqtt_subscribe` in a remote's raw grants
+    refuses the boot.
+- **Changed for operators: a stamped packaged assembly's MQTT binding needs
+  the stamp's consent.** An instance of a stamped packaged assembly, at the
+  top level or placed with `extend surface`, whose `out` port is bound to an
+  MQTT topic now confers publish reach on that topic, and the stamp is
+  refused unless its ceiling (or principal) holds
+  `acl publish [topic_filter "mqtt:<client>:<topic>"]` — a template's
+  `{name}` levels written `+`. The refusal names the line to add. The same
+  binding in the deployment's own text needs nothing new.
+- **For out-of-tree host-side Rust code: type changes.**
+  `mqtt_port_channel_address` and `mqtt_port_channel` take and answer a
+  `PortOwner` (`Consumer` or `Surface { surface, instance }`), and
+  `MqttBoundOutput.consumer` is now `owner: PortOwner`. `SurfaceOutputRaw`
+  gains `qos`, `retain`, `lifetime_secs`, `outcomes` and `reply_topic`;
+  `SurfaceConfigRaw` gains `mqtt_subscribe_acl`; `AttachAclsRaw` gains
+  `mqtt_subscribe`; `AttachGrant` gains `MqttSubscribe`.
+
 - **New for component authors: ports typed to MQTT.** A WASM component's
   class may now declare an output port as MQTT-only, e.g.
   `out state(device) on mqtt;`. Such a port must be bound to an `mqtt:`

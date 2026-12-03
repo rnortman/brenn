@@ -1591,11 +1591,7 @@ mod tests {
             publish_per_activation: None,
             publish_capacity: None,
             non_text: false,
-            qos: None,
-            retain: None,
-            lifetime_secs: None,
-            outcomes: None,
-            reply_topic: None,
+            mqtt: Default::default(),
         }];
         let mut reader = consumer("reader", &[]);
         reader.subscriptions = vec![WasmConsumerSubscriptionRaw {

@@ -28,10 +28,11 @@ pub enum DeliveryStatusPublish {
 pub enum DeliveryStatusRefusal {
     /// The channel is no longer in the directory.
     ChannelGone,
-    /// Neither an app in the current table nor a live WASM consumer has the
-    /// message's sender as its identity and holds `MessagingPublish`: the app
-    /// was removed, lost the grant, or the server's source changed across a
-    /// restart; or the consumer was retired, or lost the grant.
+    /// No app in the current table, live WASM consumer or registered surface
+    /// has the message's sender as its identity and holds `MessagingPublish`:
+    /// the app was removed, lost the grant, or the server's source changed
+    /// across a restart; or the consumer or the surface was retired, or lost
+    /// the grant.
     SenderGone,
     /// The sender's `brenn:` publish ACL no longer covers the channel.
     SenderNotPermitted,

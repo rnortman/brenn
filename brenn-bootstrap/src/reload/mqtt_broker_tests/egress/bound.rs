@@ -16,7 +16,7 @@ use rumqttc::mqttbytes::QoS;
 use uuid::Uuid;
 
 use brenn_envelope::delivery::{DeliveryDropCause, DeliveryKind};
-use brenn_lib::messaging::{MessageEnvelope, mqtt_port_channel_address};
+use brenn_lib::messaging::{MessageEnvelope, PortOwner, mqtt_port_channel_address};
 use brenn_messaging::config_reload::Outcome;
 use brenn_mqtt::broker_gate;
 use brenn_mqtt::test_support::{BrokerHarness, log_records_publish_from, session_client_id};
@@ -26,8 +26,8 @@ use super::super::super::driver::tests::{Booted, Tree};
 use super::super::{BROKER_WAIT_SECS, trusted_ca};
 use super::{
     TOPIC_PREFIX, activation_failures, await_received, await_statuses, boot_connected, closed_port,
-    egress_document_with, kinds, next_publish, sender_conversation, status_channel, statuses,
-    subscriber, wake, whole_seconds_from_now, window,
+    egress_document_with, expiry_of, kinds, next_publish, sender_conversation, status_channel,
+    statuses, subscriber, wake, whole_seconds_from_now, window,
 };
 
 /// The consumer every case here declares.
@@ -243,16 +243,11 @@ fn returned_id(result: &str) -> Uuid {
 
 /// The rows of [`BOUND`]'s port channel for `port` on `ha`, oldest first.
 async fn port_channel_rows(booted: &Booted, port: &str) -> Vec<MessageEnvelope> {
-    window(booted, &mqtt_port_channel_address("ha", BOUND, port)).await
-}
-
-/// The Message Expiry Interval `publish` carried.
-fn expiry_of(publish: &rumqttc::mqttbytes::v5::Publish) -> u32 {
-    publish
-        .properties
-        .as_ref()
-        .and_then(|props| props.message_expiry_interval)
-        .expect("a bound lifetime is sent as a Message Expiry Interval")
+    window(
+        booted,
+        &mqtt_port_channel_address("ha", &PortOwner::Consumer(BOUND.to_string()), port),
+    )
+    .await
 }
 
 /// A publish on a bound port arrives on the topic its parameter renders, with
@@ -488,7 +483,8 @@ async fn a_reload_removing_the_client_retires_the_bound_consumer_first() {
     let mut booted =
         boot_connected(&tree, components.path(), "brenn_processor_params_test.wasm").await;
     let conversation = sender_conversation(&booted).await;
-    let port_channel = mqtt_port_channel_address("ha", BOUND, "state");
+    let port_channel =
+        mqtt_port_channel_address("ha", &PortOwner::Consumer(BOUND.to_string()), "state");
 
     let release_at = whole_seconds_from_now(600);
     wake_bound(

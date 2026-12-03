@@ -355,8 +355,11 @@ impl ComponentGrant {
             (ComponentHost::Surface, Self::Mqtt) => Some(
                 "`mqtt` is backend-only in v1; a surface-hosted component cannot be granted it",
             ),
+            // TODO(surface-parameterized-and-typed-publish): the page host
+            // serves neither function, and the attach wire carries no stated
+            // options.
             (ComponentHost::Surface, Self::MqttPort) => Some(
-                "`mqtt-port` is backend-only: a surface-hosted component binds no port to `mqtt:`",
+                "`mqtt-port` is backend-only: a page serves no publish that states MQTT options",
             ),
             (ComponentHost::Surface, Self::Tools) => {
                 Some("`tools` is backend-only in v1: the surface host links no tools interface")
@@ -437,9 +440,10 @@ impl ComponentGrant {
 /// is written.
 ///
 /// The vocabulary is shared by `[[surface]]` and `[[remote]]`. Both are
-/// attach-route principals holding rights over the same two schemes, and the
-/// rights a wire can carry do not depend on whether a browser or a daemon is at
-/// the other end. Nothing page-shaped belongs here: what a page's components may
+/// attach-route principals, and the rights a wire can carry do not depend on
+/// whether a browser or a daemon is at the other end. Which of them a principal
+/// may hold is its own: `MqttSubscribe` is a surface's only, because a remote
+/// holds no MQTT right, and a remote's resolution refuses it. Nothing page-shaped belongs here: what a page's components may
 /// do *within* the page is a [`ComponentGrant`] on the component, not a right
 /// over the wire.
 ///
@@ -456,6 +460,9 @@ pub enum AttachGrant {
     EphemeralSubscribe,
     /// Ephemeral (`ephemeral:`) publish from the attacher.
     EphemeralPublish,
+    /// MQTT (`mqtt:`) delivery to the attacher, from a filter its server's
+    /// client subscribes on its behalf.
+    MqttSubscribe,
     /// Alert (phone/operator paging) emission from the attacher.
     Alert,
 }
@@ -463,11 +470,12 @@ pub enum AttachGrant {
 impl AttachGrant {
     /// Every transport right an attacher may be granted, in the order they are
     /// listed.
-    pub const ALL: [AttachGrant; 5] = [
+    pub const ALL: [AttachGrant; 6] = [
         AttachGrant::Subscribe,
         AttachGrant::Publish,
         AttachGrant::EphemeralSubscribe,
         AttachGrant::EphemeralPublish,
+        AttachGrant::MqttSubscribe,
         AttachGrant::Alert,
     ];
 
@@ -478,6 +486,7 @@ impl AttachGrant {
             Self::Publish => "publish",
             Self::EphemeralSubscribe => "ephemeral_subscribe",
             Self::EphemeralPublish => "ephemeral_publish",
+            Self::MqttSubscribe => "mqtt_subscribe",
             Self::Alert => "alert",
         }
     }
@@ -497,6 +506,7 @@ impl AttachGrant {
             Self::Publish => (Plane::Publish, ChannelScheme::Brenn),
             Self::EphemeralSubscribe => (Plane::Subscribe, ChannelScheme::Ephemeral),
             Self::EphemeralPublish => (Plane::Publish, ChannelScheme::Ephemeral),
+            Self::MqttSubscribe => (Plane::Subscribe, ChannelScheme::Mqtt),
             Self::Alert => return None,
         })
     }
@@ -509,6 +519,7 @@ impl AttachGrant {
             Self::Publish => AppCapability::MessagingPublish,
             Self::EphemeralSubscribe => AppCapability::EphemeralSubscribe,
             Self::EphemeralPublish => AppCapability::EphemeralPublish,
+            Self::MqttSubscribe => AppCapability::MqttSubscribe,
             Self::Alert => AppCapability::SurfaceAlert,
         }
     }
@@ -588,19 +599,25 @@ impl EntityKind {
 ///
 /// - a surface may bind a `local:` channel although it holds no local family —
 ///   the page it is served to authorizes those frames, out of band;
-/// - a top-level component's `mqtt:` output is authorized by the binding itself
-///   and derives no `mqtt_publish` entry: the binding names the client and the
-///   topic template, and boot mints the channel the port publishes into;
+/// - a component's `mqtt:` output, at either placement, and a surface's that
+///   its placed instance contributes, are authorized by the binding itself and
+///   derive no `mqtt_publish` entry: the binding names the client and the topic
+///   template, and boot mints the channel the port publishes into;
 /// - an agent holds publish families but states no outbound position at all — it
 ///   publishes through the tools its grants admit.
 ///
 /// Everywhere else this is the family table read through the plane.
 pub fn bindable_schemes(kind: EntityKind, plane: Plane) -> &'static [ChannelScheme] {
     match (kind, plane) {
-        (EntityKind::Surface, _) => &[
+        // The page reaches the server, which holds every wire binding, MQTT's
+        // included. `webhook:` stays out: an endpoint's channel has one
+        // declared owner. The two surface rows are equal, which the front end
+        // relies on to report a refused binding once.
+        (EntityKind::Surface, _) | (EntityKind::Component(ComponentHost::Surface), _) => &[
             ChannelScheme::Brenn,
             ChannelScheme::Ephemeral,
             ChannelScheme::Local,
+            ChannelScheme::Mqtt,
         ],
         (EntityKind::Component(ComponentHost::TopLevel), Plane::Subscribe) => &[
             ChannelScheme::Brenn,
@@ -614,13 +631,6 @@ pub fn bindable_schemes(kind: EntityKind, plane: Plane) -> &'static [ChannelSche
             ChannelScheme::Ephemeral,
             ChannelScheme::Local,
             ChannelScheme::Mqtt,
-        ],
-        // A surface-placed instance attaches through the page, which reaches no
-        // broker and no endpoint.
-        (EntityKind::Component(ComponentHost::Surface), _) => &[
-            ChannelScheme::Brenn,
-            ChannelScheme::Ephemeral,
-            ChannelScheme::Local,
         ],
         (EntityKind::Agent, Plane::Subscribe) => &[
             ChannelScheme::Brenn,
@@ -981,6 +991,7 @@ mod tests {
             | AttachGrant::Publish
             | AttachGrant::EphemeralSubscribe
             | AttachGrant::EphemeralPublish
+            | AttachGrant::MqttSubscribe
             | AttachGrant::Alert => {}
         }
         assert!(
@@ -1121,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn four_attach_grants_are_transport_shaped() {
+    fn five_attach_grants_are_transport_shaped() {
         let shaped: Vec<(&str, &str, ChannelScheme)> = AttachGrant::ALL
             .iter()
             .filter_map(|grant| {
@@ -1137,6 +1148,7 @@ mod tests {
                 ("publish", "publish", ChannelScheme::Brenn),
                 ("ephemeral_subscribe", "subscribe", ChannelScheme::Ephemeral),
                 ("ephemeral_publish", "publish", ChannelScheme::Ephemeral),
+                ("mqtt_subscribe", "subscribe", ChannelScheme::Mqtt),
             ]
         );
         assert_eq!(AttachGrant::Alert.transport(), None);
@@ -1447,12 +1459,12 @@ mod tests {
     #[test]
     fn bindable_rows_are_what_each_kind_attaches_through() {
         use ChannelScheme::{Brenn, Ephemeral, Local, Mqtt, Webhook};
-        let pubsub: &[ChannelScheme] = &[Brenn, Ephemeral, Local];
+        let page: &[ChannelScheme] = &[Brenn, Ephemeral, Local, Mqtt];
         for plane in Plane::ALL {
-            assert_eq!(bindable_schemes(EntityKind::Surface, plane), pubsub);
+            assert_eq!(bindable_schemes(EntityKind::Surface, plane), page);
             assert_eq!(
                 bindable_schemes(EntityKind::Component(ComponentHost::Surface), plane),
-                pubsub,
+                page,
             );
             assert_eq!(
                 bindable_schemes(EntityKind::Remote, plane),
@@ -1484,28 +1496,22 @@ mod tests {
     }
 
     /// The three deviations the table's doc names, asserted rather than
-    /// described: a surface binds `local:` with no local family; a top-level
-    /// consumer names an `mqtt:` output and a surface-placed one does not; an
-    /// agent binds nothing outbound at all.
+    /// described: a surface binds `local:` with no local family; a component at
+    /// either placement, and the surface it is placed on, name an `mqtt:` output
+    /// with no family that lowers an entry for it; an agent binds nothing
+    /// outbound at all.
     #[test]
     fn the_three_deviations_from_the_family_table_hold() {
         assert!(
             bindable_schemes(EntityKind::Surface, Plane::Subscribe).contains(&ChannelScheme::Local)
         );
-        assert!(
-            bindable_schemes(
-                EntityKind::Component(ComponentHost::TopLevel),
-                Plane::Publish
-            )
-            .contains(&ChannelScheme::Mqtt)
-        );
-        assert!(
-            !bindable_schemes(
-                EntityKind::Component(ComponentHost::Surface),
-                Plane::Publish
-            )
-            .contains(&ChannelScheme::Mqtt)
-        );
+        for kind in [
+            EntityKind::Surface,
+            EntityKind::Component(ComponentHost::Surface),
+            EntityKind::Component(ComponentHost::TopLevel),
+        ] {
+            assert!(bindable_schemes(kind, Plane::Publish).contains(&ChannelScheme::Mqtt));
+        }
         assert!(bindable_schemes(EntityKind::Agent, Plane::Publish).is_empty());
     }
 

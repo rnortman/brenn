@@ -8,6 +8,7 @@
 mod bound;
 mod connection_state;
 mod stop;
+mod surface;
 mod tracked;
 
 use std::time::Duration;
@@ -440,6 +441,15 @@ async fn next_publish(
         .await
         .unwrap_or_else(|_| panic!("{what}: nothing arrived within {BROKER_WAIT_SECS}s"))
         .unwrap_or_else(|| panic!("{what}: the witness stopped"))
+}
+
+/// The Message Expiry Interval `publish` carried.
+fn expiry_of(publish: &rumqttc::mqttbytes::v5::Publish) -> u32 {
+    publish
+        .properties
+        .as_ref()
+        .and_then(|props| props.message_expiry_interval)
+        .expect("a bound lifetime is sent as a Message Expiry Interval")
 }
 
 /// The retained sequences on `client`'s egress channel, oldest first.

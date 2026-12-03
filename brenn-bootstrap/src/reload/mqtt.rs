@@ -904,9 +904,13 @@ mod tests {
     fn bound(client: &str, port: &str, qos: u8) -> MqttBoundOutput {
         MqttBoundOutput {
             client: client.to_string(),
-            consumer: "lamp".to_string(),
+            owner: brenn_lib::messaging::PortOwner::Consumer("lamp".to_string()),
             port: port.to_string(),
-            address: brenn_lib::messaging::mqtt_port_channel_address(client, "lamp", port),
+            address: brenn_lib::messaging::mqtt_port_channel_address(
+                client,
+                &brenn_lib::messaging::PortOwner::Consumer("lamp".to_string()),
+                port,
+            ),
             template: brenn_envelope::topic_template::TopicTemplate::parse("lamp/{device}")
                 .unwrap(),
             qos,

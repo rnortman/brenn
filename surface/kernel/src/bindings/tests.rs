@@ -506,3 +506,85 @@ fn applied_with_blob(non_text: bool) -> AppliedBindings {
     document.local_channels.push(local("local:page/notes"));
     applied(&document)
 }
+
+/// A component bound to MQTT in both directions: its input reads an `mqtt:`
+/// channel, which the server declares `non_text`, and its output writes the
+/// port channel its binding owns, declared as the binding states. The document
+/// applies; the input is subscribed on the wire; the output resolves to the
+/// port channel; and a byte body is carried on the input and refused on a
+/// text-only output, as on any wire channel.
+#[test]
+fn a_component_bound_to_mqtt_both_ways_applies_and_is_held_to_its_declarations() {
+    const STATE: &str = "mqtt:ha:home/lamp/state";
+    const COMMAND: &str = "brenn:egress/mqtt/ha/surface/bar/lamp/command";
+    use super::channel_carries;
+    use brenn_envelope::MessageBody;
+
+    let declared_with = |command_non_text: bool| {
+        let mut document = doc();
+        document.components.push(component("lamp"));
+        document
+            .subscriptions
+            .push(subscription("lamp", "state", STATE, 1, 4));
+        document.outputs.push(output("lamp", "command", COMMAND));
+        document
+            .wire_channels
+            .push(brenn_surface_schema::WireChannel {
+                channel: STATE.to_string(),
+                non_text: true,
+                fetch_bytes: 0,
+            });
+        document
+            .wire_channels
+            .push(brenn_surface_schema::WireChannel {
+                channel: COMMAND.to_string(),
+                non_text: command_non_text,
+                fetch_bytes: 0,
+            });
+        applied(&imply_vocabularies(document))
+    };
+    let binary = MessageBody::from_parts(Some("image/jpeg"), &[0xff, 0xd8]).expect("binary");
+
+    let text_only = declared_with(false);
+    assert_eq!(
+        text_only
+            .wire_depths(STATE)
+            .map(|d| (d.push_depth, d.retain_depth)),
+        Some((1, 4)),
+        "the MQTT input is subscribed on the wire"
+    );
+    assert_eq!(
+        text_only
+            .output("lamp", "command")
+            .map(|o| o.channel.as_str()),
+        Some(COMMAND)
+    );
+    assert!(text_only.carries_non_text(STATE));
+    assert!(channel_carries(text_only.carries_non_text(STATE), &binary));
+    assert!(!text_only.carries_non_text(COMMAND));
+    assert!(
+        !channel_carries(text_only.carries_non_text(COMMAND), &binary),
+        "a text-only MQTT output refuses a byte body"
+    );
+
+    let bytes = declared_with(true);
+    assert!(channel_carries(bytes.carries_non_text(COMMAND), &binary));
+    assert!(
+        !text_only.same_wiring_as(&bytes),
+        "the output's declaration is part of the wiring"
+    );
+}
+
+/// `webhook:` stays unbindable on a page in either direction.
+#[test]
+fn a_webhook_binding_is_refused_either_way() {
+    const HOOK: &str = "webhook:deploys";
+    let mut subscribed = doc();
+    subscribed
+        .subscriptions
+        .push(subscription("p1", "hook", HOOK, 1, 1));
+    assert!(!refusal(&imply_vocabularies(subscribed)).is_empty());
+    let mut published = doc();
+    published.outputs.push(output("p1", "hook", HOOK));
+    assert!(!refusal(&imply_vocabularies(published)).is_empty());
+}

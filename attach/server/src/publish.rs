@@ -21,7 +21,7 @@ use brenn_attach_proto::{
     PublishBatchOutcome, PublishOutcome, ServerFrame, Urgency,
 };
 use brenn_budget::{MAX_PUBLISH_BYTES_PER_ACTIVATION, MAX_PUBLISHES_PER_ACTIVATION};
-use brenn_lib::messaging::gates::well_formed_name;
+use brenn_lib::messaging::gates::attach_publishable_name;
 use brenn_lib::messaging::{ChannelScheme, ParticipantId, utc_from_epoch_ms};
 use brenn_lib::token_bucket::{TokenBucket, TokenBucketOutcome};
 use brenn_messaging::{
@@ -888,8 +888,11 @@ fn assert_publishable(
         "attach session: publishable channel {channel} is page-local — a profile's publishable \
          sets must exclude local addresses, which never cross the wire"
     );
+    // A surface's session may also name a port channel one of its own
+    // instances owns; the profile has already held the instance to its set.
+    let scope = ctx.profile.attach_scope();
     let well_formed = ChannelScheme::of(channel)
-        .is_some_and(|scheme| well_formed_name(channel, scheme).is_some());
+        .is_some_and(|scheme| attach_publishable_name(channel, scheme, Some(scope)).is_some());
     if !well_formed {
         return Err(ctx.violation(format!(
             "{what} names malformed channel {}",

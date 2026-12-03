@@ -9,9 +9,10 @@ use brenn_envelope::grants::AppCapability;
 use brenn_lib::access::acl::ChannelMatcher;
 use brenn_lib::config::BrennConfig;
 use brenn_lib::messaging::config::{
-    Depth, NoiseLevel, WasmConsumerConfigRaw, WasmConsumerOutputRaw,
+    Depth, MqttOutputKeysRaw, NoiseLevel, SurfaceConfigRaw, SurfaceOutputRaw,
+    WasmConsumerConfigRaw, WasmConsumerOutputRaw,
 };
-use brenn_lib::messaging::{ComponentGrant, SubscriberEntryKind, egress_channel_uuid};
+use brenn_lib::messaging::{ComponentGrant, PortOwner, SubscriberEntryKind, egress_channel_uuid};
 use brenn_lib::mqtt::config::{MqttClientIdentity, resolve_client_identities};
 use brenn_lib::mqtt::outbound::MqttLifetime;
 use brenn_messaging::mqtt_outbound::{MQTT_OUTBOUND_COMPONENT, mqtt_port_channel_entry};
@@ -30,14 +31,31 @@ fn clients(slugs: &[&str]) -> IndexMap<String, MqttClientIdentity> {
     resolve_client_identities(&raw)
 }
 
+/// `out` with its MQTT keys as `state` leaves them.
+fn stating(
+    mut out: WasmConsumerOutputRaw,
+    state: impl FnOnce(&mut MqttOutputKeysRaw),
+) -> WasmConsumerOutputRaw {
+    state(&mut out.mqtt);
+    out
+}
+
+/// `out` with its MQTT keys as `state` leaves them.
+fn surface_stating(
+    mut out: SurfaceOutputRaw,
+    state: impl FnOnce(&mut MqttOutputKeysRaw),
+) -> SurfaceOutputRaw {
+    state(&mut out.mqtt);
+    out
+}
+
 /// An `out state(device)` port bound to `channel` with `qos = 1` and a one-hour
 /// lifetime, on a consumer subscribed to `brenn:in`.
 fn bound_out(channel: &str) -> WasmConsumerOutputRaw {
-    WasmConsumerOutputRaw {
-        qos: Some(1),
-        lifetime_secs: Some(MqttLifetime::Seconds(NonZeroU32::new(3600).unwrap())),
-        ..out_raw("state", channel)
-    }
+    stating(out_raw("state", channel), |k| {
+        k.qos = Some(1);
+        k.lifetime_secs = Some(MqttLifetime::Seconds(NonZeroU32::new(3600).unwrap()));
+    })
 }
 
 fn sensor(out: WasmConsumerOutputRaw) -> WasmConsumerConfigRaw {
@@ -56,7 +74,7 @@ fn resolve_bound(
     consumers: &[WasmConsumerConfigRaw],
     dir: &brenn_lib::messaging::MessagingDirectory,
 ) -> Vec<crate::ResolvedWasmConsumer> {
-    let records = mqtt_bound_outputs(consumers, &clients(&["home"]), 64 * 1024);
+    let records = mqtt_bound_outputs(consumers, &[], &clients(&["home"]), 64 * 1024);
     crate::resolve_wasm_consumers(
         consumers,
         dir,
@@ -68,19 +86,19 @@ fn resolve_bound(
 }
 
 fn records_of(out: WasmConsumerOutputRaw) -> Vec<brenn_messaging::mqtt_outbound::MqttBoundOutput> {
-    mqtt_bound_outputs(&[sensor(out)], &clients(&["home"]), 64 * 1024)
+    mqtt_bound_outputs(&[sensor(out)], &[], &clients(&["home"]), 64 * 1024)
 }
 
 #[test]
 fn a_bound_output_records_what_its_binding_states() {
-    let [record] = records_of(WasmConsumerOutputRaw {
-        outcomes: Some("brenn:outcomes".to_string()),
-        ..bound_out("mqtt:home:devices/{device}/state")
-    })
+    let [record] = records_of(stating(
+        bound_out("mqtt:home:devices/{device}/state"),
+        |k| k.outcomes = Some("brenn:outcomes".to_string()),
+    ))
     .try_into()
     .unwrap();
     assert_eq!(record.client, "home");
-    assert_eq!(record.consumer, "sensor");
+    assert_eq!(record.owner, PortOwner::Consumer("sensor".to_string()));
     assert_eq!(record.port, "state");
     assert_eq!(record.address, PORT_CHANNEL);
     assert_eq!(record.template.placeholders(), BTreeSet::from(["device"]),);
@@ -103,10 +121,10 @@ fn a_bound_output_records_what_its_binding_states() {
 
 #[test]
 fn a_bound_output_records_its_reply_topic_as_a_template() {
-    let [record] = records_of(WasmConsumerOutputRaw {
-        reply_topic: Some("devices/{device}/reply".to_string()),
-        ..bound_out("mqtt:home:devices/{device}/state")
-    })
+    let [record] = records_of(stating(
+        bound_out("mqtt:home:devices/{device}/state"),
+        |k| k.reply_topic = Some("devices/{device}/reply".to_string()),
+    ))
     .try_into()
     .unwrap();
     let reply = record.reply_topic.expect("the binding states one");
@@ -125,47 +143,26 @@ fn an_output_bound_to_a_channel_has_no_record() {
         outputs: vec![out_raw("state", "brenn:state")],
         ..sensor(bound_out("mqtt:home:t"))
     };
-    assert!(mqtt_bound_outputs(&[consumer], &clients(&["home"]), 64 * 1024).is_empty());
+    assert!(mqtt_bound_outputs(&[consumer], &[], &clients(&["home"]), 64 * 1024).is_empty());
 }
 
 #[test]
 fn an_mqtt_key_on_a_channel_output_panics() {
     let channel = || out_raw("state", "brenn:state");
     let cases = [
-        (
-            "qos",
-            WasmConsumerOutputRaw {
-                qos: Some(0),
-                ..channel()
-            },
-        ),
-        (
-            "retain",
-            WasmConsumerOutputRaw {
-                retain: Some(true),
-                ..channel()
-            },
-        ),
+        ("qos", stating(channel(), |k| k.qos = Some(0))),
+        ("retain", stating(channel(), |k| k.retain = Some(true))),
         (
             "lifetime_secs",
-            WasmConsumerOutputRaw {
-                lifetime_secs: Some(MqttLifetime::Forever),
-                ..channel()
-            },
+            stating(channel(), |k| k.lifetime_secs = Some(MqttLifetime::Forever)),
         ),
         (
             "outcomes",
-            WasmConsumerOutputRaw {
-                outcomes: Some("brenn:x".to_string()),
-                ..channel()
-            },
+            stating(channel(), |k| k.outcomes = Some("brenn:x".to_string())),
         ),
         (
             "reply_topic",
-            WasmConsumerOutputRaw {
-                reply_topic: Some("r".to_string()),
-                ..channel()
-            },
+            stating(channel(), |k| k.reply_topic = Some("r".to_string())),
         ),
     ];
     for (key, out) in cases {
@@ -196,24 +193,15 @@ fn a_binding_boot_cannot_honour_panics() {
             "uses `{room}`, which is no parameter",
         ),
         (
-            WasmConsumerOutputRaw {
-                qos: None,
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| k.qos = None),
             "states no `qos`",
         ),
         (
-            WasmConsumerOutputRaw {
-                qos: Some(3),
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| k.qos = Some(3)),
             "MQTT QoS is 0, 1 or 2",
         ),
         (
-            WasmConsumerOutputRaw {
-                lifetime_secs: None,
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| k.lifetime_secs = None),
             "states no `lifetime_secs`",
         ),
         (
@@ -221,31 +209,27 @@ fn a_binding_boot_cannot_honour_panics() {
             "over MQTT's 65535",
         ),
         (
-            WasmConsumerOutputRaw {
-                outcomes: Some("ephemeral:outcomes".to_string()),
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| {
+                k.outcomes = Some("ephemeral:outcomes".to_string())
+            }),
             "delivery statuses are published to a brenn: channel",
         ),
         (
-            WasmConsumerOutputRaw {
-                reply_topic: Some("r/#".to_string()),
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| {
+                k.reply_topic = Some("r/#".to_string())
+            }),
             "reply_topic = \"r/#\": the topic template contains `+` or `#`",
         ),
         (
-            WasmConsumerOutputRaw {
-                reply_topic: Some("r/{room}".to_string()),
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| {
+                k.reply_topic = Some("r/{room}".to_string())
+            }),
             "the `reply_topic` uses `{room}`, which is no parameter",
         ),
         (
-            WasmConsumerOutputRaw {
-                reply_topic: Some(format!("{long}/{{device}}")),
-                ..bound_out("mqtt:home:t")
-            },
+            stating(bound_out("mqtt:home:t"), |k| {
+                k.reply_topic = Some(format!("{long}/{{device}}"))
+            }),
             "the `reply_topic` can render a topic of",
         ),
     ];
@@ -261,18 +245,19 @@ fn a_binding_boot_cannot_honour_panics() {
 /// body cap is refused, sized by the widest value a placeholder can take.
 #[test]
 fn a_status_over_the_body_cap_panics_and_one_within_it_does_not() {
-    let out = || WasmConsumerOutputRaw {
-        outcomes: Some("brenn:outcomes".to_string()),
-        ..bound_out("mqtt:home:devices/{device}/state")
+    let out = || {
+        stating(bound_out("mqtt:home:devices/{device}/state"), |k| {
+            k.outcomes = Some("brenn:outcomes".to_string())
+        })
     };
     let widest = brenn_envelope::delivery::max_encoded_len(
         "home",
         &format!("devices/{}/state", "\\".repeat(128)),
     );
     let consumers = [sensor(out())];
-    mqtt_bound_outputs(&consumers, &clients(&["home"]), widest);
+    mqtt_bound_outputs(&consumers, &[], &clients(&["home"]), widest);
     let refused = std::panic::catch_unwind(|| {
-        mqtt_bound_outputs(&consumers, &clients(&["home"]), widest - 1)
+        mqtt_bound_outputs(&consumers, &[], &clients(&["home"]), widest - 1)
     })
     .expect_err("one byte under the widest status");
     let message = refused.downcast::<String>().expect("a formatted panic");
@@ -284,10 +269,9 @@ fn a_status_over_the_body_cap_panics_and_one_within_it_does_not() {
 
 #[test]
 fn an_undeclared_outcomes_channel_panics_and_a_declared_one_passes() {
-    let records = records_of(WasmConsumerOutputRaw {
-        outcomes: Some("brenn:outcomes".to_string()),
-        ..bound_out("mqtt:home:t")
-    });
+    let records = records_of(stating(bound_out("mqtt:home:t"), |k| {
+        k.outcomes = Some("brenn:outcomes".to_string())
+    }));
     assert_outcomes_channels_exist(&records, &dir_of(vec![brenn_entry("brenn:outcomes")]));
     let refused = std::panic::catch_unwind(|| {
         assert_outcomes_channels_exist(&records, &dir_of(vec![brenn_entry("brenn:other")]))
@@ -308,7 +292,7 @@ fn an_undeclared_outcomes_channel_panics_and_a_declared_one_passes() {
 fn a_bound_output_resolves_to_its_port_channel_with_an_injected_grant() {
     let entry = mqtt_port_channel_entry(
         "home",
-        "sensor",
+        &PortOwner::Consumer("sensor".to_string()),
         "state",
         &Default::default(),
         &Default::default(),
@@ -355,10 +339,10 @@ fn a_bound_output_resolves_to_its_port_channel_with_an_injected_grant() {
 #[test]
 fn two_consumers_with_a_port_of_one_name_resolve_to_their_own_port_channels() {
     let lamp_channel = "brenn:egress/mqtt/home/port/lamp/state";
-    let entry = |consumer| {
+    let entry = |consumer: &str| {
         mqtt_port_channel_entry(
             "home",
-            consumer,
+            &PortOwner::Consumer(consumer.to_string()),
             "state",
             &Default::default(),
             &Default::default(),
@@ -403,7 +387,7 @@ fn a_bound_output_with_no_record_panics() {
         brenn_entry("brenn:in"),
         mqtt_port_channel_entry(
             "home",
-            "sensor",
+            &PortOwner::Consumer("sensor".to_string()),
             "state",
             &Default::default(),
             &Default::default(),
@@ -426,7 +410,7 @@ fn a_bound_output_with_no_record_panics() {
 fn an_output_written_at_a_port_channel_address_panics() {
     let entry = mqtt_port_channel_entry(
         "home",
-        "sensor",
+        &PortOwner::Consumer("sensor".to_string()),
         "state",
         &Default::default(),
         &Default::default(),
@@ -442,7 +426,7 @@ fn an_output_written_at_a_port_channel_address_panics() {
 fn an_input_and_output_of_one_name_on_mqtt_panic() {
     let entry = mqtt_port_channel_entry(
         "home",
-        "sensor",
+        &PortOwner::Consumer("sensor".to_string()),
         "state",
         &Default::default(),
         &Default::default(),
@@ -562,10 +546,9 @@ fn an_exact_tuning_block_sizes_a_port_channel_and_one_naming_none_panics() {
 #[test]
 #[should_panic(expected = "which is not a declared channel")]
 fn a_plan_with_an_undeclared_outcomes_channel_panics() {
-    plan_of(&document(WasmConsumerOutputRaw {
-        outcomes: Some("brenn:outcomes".to_string()),
-        ..bound_out("mqtt:home:t")
-    }));
+    plan_of(&document(stating(bound_out("mqtt:home:t"), |k| {
+        k.outcomes = Some("brenn:outcomes".to_string())
+    })));
 }
 
 /// `sensor`, its `state` port declared `on mqtt`.
@@ -581,6 +564,7 @@ fn typed_sensor(out: WasmConsumerOutputRaw) -> WasmConsumerConfigRaw {
 fn a_typed_port_bound_off_mqtt_panics() {
     mqtt_bound_outputs(
         &[typed_sensor(out_raw("state", "brenn:state"))],
+        &[],
         &clients(&["home"]),
         64 * 1024,
     );
@@ -625,7 +609,7 @@ fn a_typed_name_that_is_also_an_input_panics() {
 fn port_channel_entry() -> brenn_lib::messaging::ChannelEntry {
     mqtt_port_channel_entry(
         "home",
-        "sensor",
+        &PortOwner::Consumer("sensor".to_string()),
         "state",
         &Default::default(),
         &Default::default(),
@@ -646,10 +630,9 @@ fn outcome_ports(consumer: WasmConsumerConfigRaw) -> BTreeMap<String, Option<Str
 }
 
 fn reporting_to(outcomes: Option<&str>) -> WasmConsumerOutputRaw {
-    WasmConsumerOutputRaw {
-        outcomes: outcomes.map(str::to_string),
-        ..bound_out("mqtt:home:devices/{device}/state")
-    }
+    stating(bound_out("mqtt:home:devices/{device}/state"), |k| {
+        k.outcomes = outcomes.map(str::to_string)
+    })
 }
 
 /// A typed port's outcome port is the input bound to its `outcomes` channel,
@@ -690,5 +673,190 @@ fn the_outcome_port_is_the_input_bound_to_the_outcomes_channel() {
         outcome_ports(with_io),
         BTreeMap::from([("state".to_string(), Some("acks".to_string()))]),
         "an `io` port bound to the outcomes channel",
+    );
+}
+
+const SURFACE_PORT_CHANNEL: &str = "brenn:egress/mqtt/home/surface/deskbar/protobar/command";
+
+/// `protobar`'s `command` port on the surface `deskbar`, bound to `channel`
+/// with `qos = 1` and a one-minute lifetime.
+fn surface_bound_out(channel: &str) -> SurfaceOutputRaw {
+    SurfaceOutputRaw {
+        instance: "protobar".to_string(),
+        port: "command".to_string(),
+        channel: Some(channel.to_string()),
+        urgency: None,
+        publish_per_activation: None,
+        publish_capacity: None,
+        non_text: false,
+        mqtt: MqttOutputKeysRaw {
+            qos: Some(1),
+            retain: None,
+            lifetime_secs: Some(MqttLifetime::Seconds(NonZeroU32::new(60).unwrap())),
+            outcomes: None,
+            reply_topic: None,
+        },
+    }
+}
+
+fn desk(out: SurfaceOutputRaw) -> SurfaceConfigRaw {
+    SurfaceConfigRaw {
+        outputs: vec![out],
+        ..crate::test_fixtures::minimal_surface_raw()
+    }
+}
+
+fn surface_records_of(
+    out: SurfaceOutputRaw,
+) -> Vec<brenn_messaging::mqtt_outbound::MqttBoundOutput> {
+    mqtt_bound_outputs(&[], &[desk(out)], &clients(&["home"]), 64 * 1024)
+}
+
+/// A surface output bound to an MQTT topic yields a record owned by its
+/// instance, after every consumer's.
+#[test]
+fn a_surface_bound_output_records_what_its_binding_states() {
+    let records = mqtt_bound_outputs(
+        &[sensor(bound_out("mqtt:home:devices/{device}/state"))],
+        &[desk(surface_stating(
+            surface_bound_out("mqtt:home:lamp/set"),
+            |k| {
+                k.retain = Some(true);
+                k.outcomes = Some("brenn:outcomes".to_string());
+                k.reply_topic = Some("lamp/reply".to_string());
+            },
+        ))],
+        &clients(&["home"]),
+        64 * 1024,
+    );
+    let [consumer, surface] = records.as_slice() else {
+        panic!("two records: {records:?}");
+    };
+    assert_eq!(consumer.address, PORT_CHANNEL);
+    assert_eq!(
+        surface.owner,
+        PortOwner::Surface {
+            surface: "deskbar".to_string(),
+            instance: "protobar".to_string(),
+        }
+    );
+    assert_eq!(surface.address, SURFACE_PORT_CHANNEL);
+    assert_eq!(surface.client, "home");
+    assert_eq!(surface.port, "command");
+    assert_eq!(surface.qos, 1);
+    assert!(surface.retain);
+    assert_eq!(surface.outcomes.as_deref(), Some("brenn:outcomes"));
+    assert!(surface.template.placeholders().is_empty());
+    assert!(surface.reply_topic.is_some());
+}
+
+/// Each refusal of a binding boot cannot honour fires for a surface output,
+/// naming the surface and the instance; a placeholder is refused because a
+/// placed port declares no parameter.
+#[test]
+fn a_surface_binding_boot_cannot_honour_panics() {
+    let cases: Vec<(SurfaceOutputRaw, &str)> = vec![
+        (
+            surface_bound_out("mqtt:ghost:t"),
+            "no [[mqtt_client]] \"ghost\"",
+        ),
+        (
+            surface_bound_out("mqtt:home:a/{device}"),
+            "uses `{device}`, which is no parameter the port declares (it declares None)",
+        ),
+        (
+            surface_stating(surface_bound_out("mqtt:home:t"), |k| k.qos = None),
+            "states no `qos`",
+        ),
+        (
+            surface_stating(surface_bound_out("mqtt:home:t"), |k| k.lifetime_secs = None),
+            "states no `lifetime_secs`",
+        ),
+        (
+            surface_stating(surface_bound_out("mqtt:home:t"), |k| {
+                k.reply_topic = Some("r/{room}".to_string())
+            }),
+            "the `reply_topic` uses `{room}`",
+        ),
+        (
+            surface_stating(surface_bound_out("mqtt:home:t"), |k| {
+                k.outcomes = Some("ephemeral:outcomes".to_string())
+            }),
+            "delivery statuses are published to a brenn: channel",
+        ),
+        (
+            surface_bound_out("brenn:state"),
+            "states `qos`, but its channel Some(\"brenn:state\") is not an `mqtt:` address",
+        ),
+    ];
+    for (out, expected) in cases {
+        let channel = out.channel.clone();
+        let refused = std::panic::catch_unwind(|| surface_records_of(out)).expect_err(expected);
+        let message = refused.downcast::<String>().expect("a formatted panic");
+        assert!(message.contains(expected), "{channel:?}: {message}");
+        assert!(
+            message
+                .contains("[[surface]] \"deskbar\": output instance \"protobar\" port \"command\""),
+            "{message}"
+        );
+    }
+}
+
+/// A surface output on a channel, stating none of the five keys, has no
+/// record.
+#[test]
+fn a_surface_output_bound_to_a_channel_has_no_record() {
+    let out = surface_stating(surface_bound_out("brenn:state"), |k| {
+        k.qos = None;
+        k.lifetime_secs = None;
+    });
+    assert!(surface_records_of(out).is_empty());
+}
+
+/// The plan mints a surface instance's port channel with the egress reader
+/// subscribed, resolves the output to it, and admits the surface's publish
+/// there by the injected entry.
+#[test]
+fn a_plan_mints_a_surface_port_channel_with_the_reader_subscribed() {
+    let mut surface = desk(surface_bound_out("mqtt:home:lamp/set"));
+    surface.grants = vec![brenn_lib::messaging::AttachGrant::Publish];
+    let config = BrennConfig {
+        channels: crate::test_fixtures::surface_description_channels(
+            "deskbar",
+            &["protobar", "chrome"],
+        ),
+        mqtt_clients: vec![minimal_mqtt_client("home")],
+        surfaces: vec![surface.implying_component_vocabularies()],
+        ..BrennConfig::default()
+    };
+    let plan = plan_of(&config);
+
+    let entry = plan
+        .directory
+        .resolve(SURFACE_PORT_CHANNEL)
+        .expect("the port channel is minted");
+    assert_eq!(entry.uuid, egress_channel_uuid(SURFACE_PORT_CHANNEL));
+    assert!(entry.resolved_channel.non_text);
+    let participant = SubscriberEntryKind::System(MQTT_OUTBOUND_COMPONENT.to_string());
+    assert!(entry.subscribers.iter().any(|s| s.kind == participant));
+    let spec = plan
+        .system_participants
+        .iter()
+        .find(|spec| spec.component == MQTT_OUTBOUND_COMPONENT)
+        .expect("the reader is declared");
+    assert_eq!(
+        spec.subscriptions,
+        ["brenn:egress/mqtt/home", SURFACE_PORT_CHANNEL]
+    );
+    let [record] = plan.mqtt_bound_outputs.as_slice() else {
+        panic!("one record");
+    };
+    assert_eq!(record.address, SURFACE_PORT_CHANNEL);
+    let surface = &plan.surfaces[0];
+    assert_eq!(surface.outputs[0].channel_address, SURFACE_PORT_CHANNEL);
+    assert!(
+        surface
+            .policy
+            .allows_brenn_publish("egress/mqtt/home/surface/deskbar/protobar/command")
     );
 }

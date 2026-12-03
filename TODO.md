@@ -1212,6 +1212,26 @@ is refused, and a test shows a clean stop overlapping a reload is read as
 (`TODO(shutdown-does-not-quiesce-reload)`): the `join_mqtt` call in
 `serve_until_shutdown`, `brenn-bootstrap/src/shutdown.rs`.
 
+## `surface-parameterized-and-typed-publish`
+
+A component placed on a surface cannot use `blobs.publish-parameterized` or
+`mqtt-port.publish`: a class that declares a port parameter or a port
+`on mqtt` is refused on a surface. So a surface-placed component cannot
+compute a topic per message, state QoS, retain or lifetime per message, or
+learn the id of a message it published, and cannot match a delivery status
+to a publish. The attach wire's publish entries carry none of the three
+(parameters, stated MQTT options, a publisher-minted message id).
+
+The work: a new attach protocol version whose publish entries carry them;
+the page kernel's buffer and the glue serving both functions; the server
+holding page-supplied parameter values to the port-parameter grammar and to
+the port's declaration, since the page is not trusted to; the surface host's
+import and member lists; and what a page may state for a message bound to a
+broker, which is a security-posture decision. Needs a design. Done = a class
+with port parameters and a class with a typed port load on a surface and
+behave as on the backend, and the two placement refusals and the `mqtt-port`
+surface refusal are gone.
+
 ## `tool-provide-attachment-count`
 
 A tool declaring `accepts_attachments` is sent up to

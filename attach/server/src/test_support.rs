@@ -17,7 +17,9 @@ use brenn_lib::access::AppPolicy;
 use brenn_lib::messaging::config::{
     ChannelConfigRaw, Depth, MessagingGlobalConfig, build_channel_entries,
 };
-use brenn_lib::messaging::{AttachScope, MessagingDirectory, ParticipantId, SubscriberEntry};
+use brenn_lib::messaging::{
+    AttachKind, AttachScope, MessagingDirectory, ParticipantId, SubscriberEntry,
+};
 use brenn_messaging::query::NoopWakeRouter;
 use brenn_messaging::{Messenger, MissingChannelPosture, WakeRouter};
 use brenn_obs::alerting::AlertDispatcher;
@@ -91,6 +93,9 @@ pub struct TestProfile {
     /// attachments on. `None` is the remote's answer, attach anywhere; a suite
     /// exercising the attach rule states the sets.
     pub attachable: Option<HashMap<Option<String>, HashSet<String>>>,
+    /// The route the attacher came through: a surface unless a suite says
+    /// otherwise.
+    pub kind: AttachKind,
 }
 
 impl Default for TestProfile {
@@ -126,6 +131,7 @@ impl TestProfile {
             runtime_entry: None,
             blob_grant: None,
             attachable: None,
+            kind: AttachKind::Surface,
         }
     }
 }
@@ -163,7 +169,10 @@ impl AttachProfile for TestProfile {
     }
 
     fn attach_scope(&self) -> AttachScope<'_> {
-        AttachScope::surface(&self.slug)
+        AttachScope {
+            kind: self.kind,
+            slug: &self.slug,
+        }
     }
 
     fn missing_channel_posture(&self) -> MissingChannelPosture {

@@ -96,6 +96,21 @@ impl TopicTemplate {
             .collect()
     }
 
+    /// The topic filter every rendering of this template matches: the
+    /// template with each placeholder level written `+`, and the topic itself
+    /// for a template with no placeholder. A parameter value is one level with
+    /// no wildcard, so this filter matches no topic the template cannot render.
+    pub fn covering_filter(&self) -> String {
+        self.levels
+            .iter()
+            .map(|level| match level {
+                TopicLevel::Literal(text) => text.as_str(),
+                TopicLevel::Placeholder(_) => "+",
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     /// The longest topic this template can render, in bytes: its literal bytes
     /// and separators, and the longest legal parameter value per placeholder.
     pub fn max_rendered_len(&self) -> usize {
@@ -189,6 +204,23 @@ mod tests {
     fn a_template_displays_as_written() {
         for text in ["devices/{device}/state", "home/lights", "{a}", "/x//{b}/"] {
             assert_eq!(TopicTemplate::parse(text).unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_templates_covering_filter_writes_each_placeholder_as_plus() {
+        for (text, filter) in [
+            ("devices/{device}/state", "devices/+/state"),
+            ("home/lights", "home/lights"),
+            ("{a}", "+"),
+            ("{a}/{b}", "+/+"),
+            ("/x//{b}/", "/x//+/"),
+        ] {
+            assert_eq!(
+                TopicTemplate::parse(text).unwrap().covering_filter(),
+                filter,
+                "{text}"
+            );
         }
     }
 

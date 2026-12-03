@@ -139,7 +139,7 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
     let status = test_channel_entry("light-status", vec![]);
     let port = mqtt_port_channel_entry(
         CLIENT,
-        COMPONENT,
+        &crate::PortOwner::Consumer(COMPONENT.to_string()),
         "state",
         &SystemChannelTuning::default(),
         &MessagingGlobalConfig::default(),

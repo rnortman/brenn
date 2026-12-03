@@ -19,7 +19,8 @@ use super::db::{
 use brenn_lib::mqtt::{MqttPublishOptions, parse_topic_name};
 
 use super::gates::{
-    check_body_size, publish_acl_allows, reply_to_visible, resolve_publish_sender, well_formed_name,
+    attach_publishable_name, check_body_size, publish_acl_allows, reply_to_visible,
+    resolve_publish_sender, well_formed_name,
 };
 use super::mqtt_outbound::mqtt_outbound_participant;
 use super::store::AttachFeedTarget;
@@ -1202,7 +1203,14 @@ impl Messenger {
                     _ => return Err(PublishResult::MalformedAddress(addr.to_string())),
                 }
             } else {
-                match well_formed_name(addr, scheme) {
+                // A surface's session may also name a port channel one of its
+                // own instances owns; every other attacher, and every other
+                // name with a `/`, is held to the plain shape.
+                let attacher = match principal {
+                    PublishPrincipal::Attach { scope, .. } => Some(scope),
+                    _ => None,
+                };
+                match attach_publishable_name(addr, scheme, attacher) {
                     Some(name) => name,
                     None => return Err(PublishResult::MalformedAddress(addr.to_string())),
                 }
@@ -1337,11 +1345,20 @@ impl Messenger {
                     .map(|(_, app)| Arc::clone(&app.policy))
                     .or_else(|| {
                         let sender = ParticipantId::from_stored(concerning.to_owned());
-                        if !sender.is_wasm() {
-                            return None;
+                        if sender.is_wasm() {
+                            return self.targets.policy(&SubscriberEntryKind::Wasm(
+                                sender.as_wasm_slug().to_owned(),
+                            ));
                         }
-                        self.targets
-                            .policy(&SubscriberEntryKind::Wasm(sender.as_wasm_slug().to_owned()))
+                        // A page's message names its instance; the authority is
+                        // the surface's, at the grain every surface publish is
+                        // judged.
+                        if sender.is_surface() {
+                            return self.targets.policy(&SubscriberEntryKind::Surface(
+                                sender.as_surface_slug().to_owned(),
+                            ));
+                        }
+                        None
                     })
                     .filter(|p| p.has_grant(grant))
                 {
@@ -1676,6 +1693,17 @@ impl Messenger {
 
         let publish_ts_ns = db::utc_to_ns(Utc::now());
         let is_mqtt = mqtt_admitted.is_some();
+        // An attacher's publish into the egress namespace is a page's into a
+        // port channel its own instance owns (the shape gate admits no other),
+        // and lands only while the egress reader holds its position there,
+        // checked with the write: a page publishing into a port channel is
+        // retired before its reader gives the position up, so a missing one
+        // is a host bug.
+        let attach_into_port_channel = matches!(principal, PublishPrincipal::Attach { .. })
+            && matches!(
+                ChannelScheme::split(addr),
+                Some((ChannelScheme::Brenn, name)) if super::in_the_egress_namespace(name)
+            );
         // An MQTT publish's lifetime counts from when it may first be sent: its
         // release time when parked, its commit otherwise. Final here, so a
         // release rewrites nothing.
@@ -1724,6 +1752,17 @@ impl Messenger {
                             return PublishResult::UnknownChannel(addr.to_string());
                         }
                     }
+                } else if attach_into_port_channel {
+                    let reader = mqtt_outbound_participant();
+                    store
+                        .park_while_attached(message, release_at, &reader)
+                        .await
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "publish_core: an attacher's park into {addr:?}, whose egress \
+                                 reader holds no position on it — host bug"
+                            )
+                        })
                 } else {
                     store.park(message, release_at).await
                 };
@@ -1753,6 +1792,17 @@ impl Messenger {
                             return PublishResult::UnknownChannel(addr.to_string());
                         }
                     }
+                } else if attach_into_port_channel {
+                    let reader = mqtt_outbound_participant();
+                    store
+                        .append_while_attached(message, &reader)
+                        .await
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "publish_core: an attacher's commit into {addr:?}, whose egress \
+                                 reader holds no position on it — host bug"
+                            )
+                        })
                 } else {
                     store.append(message).await
                 };
@@ -2826,13 +2876,14 @@ impl Messenger {
             for (publish, channel) in &durable {
                 let addr = publish.channel_address;
                 let cached = targets_cache.entry(addr).or_insert_with(|| {
-                    let name = well_formed_name(addr, ChannelScheme::Brenn).unwrap_or_else(|| {
-                        panic!(
-                            "publish_batch_from_attacher: bound output {addr:?} of {route} \
-                                     {slug:?} is not a well-formed brenn: address — the caller \
-                                     admitted it, so this is a broken boot invariant"
-                        )
-                    });
+                    let name = attach_publishable_name(addr, ChannelScheme::Brenn, Some(scope))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "publish_batch_from_attacher: bound output {addr:?} of {route} \
+                                 {slug:?} is not a well-formed brenn: address — the caller \
+                                 admitted it, so this is a broken boot invariant"
+                            )
+                        });
                     assert!(
                         publish_acl_allows(policy, ChannelScheme::Brenn, name),
                         "publish_batch_from_attacher: {route} {slug:?} has no brenn_publish ACL \
@@ -2849,6 +2900,19 @@ impl Messenger {
                             ),
                         }
                     };
+                    // A port channel's row is read and reported only from the
+                    // egress reader's position, which it holds from before a
+                    // page can publish until after the page has stopped.
+                    if super::in_the_egress_namespace(name) {
+                        assert!(
+                            db::load_subscriber_cursor(&tx, ch.uuid, &mqtt_outbound_participant())
+                                .is_some(),
+                            "publish_batch_from_attacher: entry for {addr:?} of {route} {slug:?}, \
+                             whose egress reader holds no position on it; a surface publishing \
+                             into a port channel is retired before its reader gives the position \
+                             up"
+                        );
+                    }
                     Some(self.resolve_attach_feed_targets(&ch.address, ch.subscribers.as_slice()))
                 });
                 let Some(feed_targets) = cached else {

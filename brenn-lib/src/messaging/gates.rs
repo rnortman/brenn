@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 
 use crate::access::AppPolicy;
 use crate::config::AppConfig;
-use crate::messaging::{ChannelScheme, MessageBody, is_unreserved_name};
+use crate::messaging::{AttachKind, AttachScope, ChannelScheme, MessageBody, is_unreserved_name};
 use brenn_envelope::grants::AppCapability;
 
 /// Strip `scheme`'s prefix from `addr` and validate the bare name: the prefix
@@ -22,6 +22,52 @@ pub fn well_formed_name(addr: &str, scheme: ChannelScheme) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+/// The bare name of `addr` as `attacher` may publish it: a well-formed name
+/// ([`well_formed_name`]), or, for a surface's session, the name of a port
+/// channel one of that surface's instances owns, every part of it
+/// well-formed. A remote's session, and a publisher that is no attacher
+/// (`None`), get [`well_formed_name`]'s answer.
+///
+/// The one exception to the attach plane's shape gate: every other name with
+/// a `/` stays refused, so no attacher reaches another surface's port channel,
+/// a consumer's, or a client's egress channel by spelling it.
+pub fn attach_publishable_name<'a>(
+    addr: &'a str,
+    scheme: ChannelScheme,
+    attacher: Option<AttachScope<'_>>,
+) -> Option<&'a str> {
+    if let Some(name) = well_formed_name(addr, scheme) {
+        return Some(name);
+    }
+    let surface = match attacher? {
+        AttachScope {
+            kind: AttachKind::Surface,
+            slug,
+        } => slug,
+        AttachScope {
+            kind: AttachKind::Remote,
+            ..
+        } => return None,
+    };
+    let name = addr.strip_prefix(ChannelScheme::Brenn.prefix())?;
+    if scheme != ChannelScheme::Brenn {
+        return None;
+    }
+    let (client, owner, port) = crate::messaging::mqtt_port_channel(name)?;
+    let crate::messaging::PortOwner::Surface {
+        surface: owner_surface,
+        instance,
+    } = &owner
+    else {
+        return None;
+    };
+    (owner_surface == surface
+        && [client, owner_surface.as_str(), instance.as_str(), port]
+            .iter()
+            .all(|part| is_unreserved_name(part)))
+    .then_some(name)
 }
 
 /// Layer-1 sender gate: the app named `slug` must exist and hold `grant`.
@@ -149,6 +195,56 @@ mod tests {
     fn address_scheme_prefix() {
         assert_eq!(ChannelScheme::Brenn.prefix(), "brenn:");
         assert_eq!(ChannelScheme::Ephemeral.prefix(), "ephemeral:");
+    }
+
+    #[test]
+    fn an_attacher_publishes_its_own_surfaces_port_channel_only() {
+        let own = "brenn:egress/mqtt/home/surface/desk/lamp/command";
+        let brenn = ChannelScheme::Brenn;
+        assert_eq!(
+            attach_publishable_name(own, brenn, Some(AttachScope::surface("desk"))),
+            Some("egress/mqtt/home/surface/desk/lamp/command")
+        );
+        assert_eq!(
+            attach_publishable_name(own, brenn, Some(AttachScope::surface("hall"))),
+            None
+        );
+        assert_eq!(attach_publishable_name(own, brenn, None), None);
+        assert_eq!(
+            attach_publishable_name(own, brenn, Some(AttachScope::remote("desk"))),
+            None
+        );
+        for refused in [
+            "brenn:egress/mqtt/home/port/desk/command",
+            "brenn:egress/mqtt/home",
+            "brenn:egress/mqtt/home/surface/desk/la mp/command",
+            "brenn:egress/mqtt/home/surface/desk/lamp/command\n",
+            "brenn:a/b",
+        ] {
+            assert_eq!(
+                attach_publishable_name(refused, brenn, Some(AttachScope::surface("desk"))),
+                None,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            attach_publishable_name(
+                "ephemeral:egress/mqtt/home/surface/desk/lamp/command",
+                ChannelScheme::Ephemeral,
+                Some(AttachScope::surface("desk"))
+            ),
+            None
+        );
+        for attacher in [
+            None,
+            Some(AttachScope::remote("peer")),
+            Some(AttachScope::surface("desk")),
+        ] {
+            assert_eq!(
+                attach_publishable_name("brenn:orders", brenn, attacher),
+                Some("orders")
+            );
+        }
     }
 
     fn app_with_policy(slug: &str, policy: AppPolicy) -> (String, AppConfig) {

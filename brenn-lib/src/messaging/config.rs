@@ -928,22 +928,30 @@ pub struct WasmConsumerOutputRaw {
     /// Whether the port needs a channel that may carry non-text bodies. Same
     /// semantics as [`WasmConsumerSubscriptionRaw::non_text`].
     pub non_text: bool,
+    /// The MQTT keys; all absent unless `channel` is an `mqtt:` address.
+    pub mqtt: MqttOutputKeysRaw,
+}
+
+/// The five keys an output binding to an `mqtt:` address states, on a
+/// `[[wasm_consumer]]` output and a `[[surface]]` output alike. The default
+/// states none, as every output not bound to `mqtt:` must.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MqttOutputKeysRaw {
     /// The QoS each message is handed to the broker with, 0 to 2. Set exactly
-    /// when `channel` is an `mqtt:` address, which requires it.
+    /// when the output is bound to `mqtt:`, which requires it.
     pub qos: Option<u8>,
-    /// Whether the broker retains each message; `None` is `false`. Set only
-    /// when `channel` is an `mqtt:` address.
+    /// Whether the broker retains each message; `None` is `false`.
     pub retain: Option<bool>,
     /// How long a message may wait to be handed to the broker, counted from
-    /// when it may first be sent. Set exactly when `channel` is an `mqtt:`
-    /// address, which requires it.
+    /// when it may first be sent. Set exactly when the output is bound to
+    /// `mqtt:`, which requires it.
     pub lifetime_secs: Option<crate::mqtt::outbound::MqttLifetime>,
     /// The `brenn:` channel the host reports what became of each message on.
-    /// Set only when `channel` is an `mqtt:` address.
     pub outcomes: Option<String>,
     /// The topic template, on the binding's client, each message is sent
     /// with as its MQTT 5 Response Topic, its placeholders the port's
-    /// parameters. Set only when `channel` is an `mqtt:` address.
+    /// parameters. A surface-placed port declares no parameters, so on a
+    /// surface it has no placeholder.
     pub reply_topic: Option<String>,
 }
 
@@ -1118,6 +1126,9 @@ pub struct SurfaceConfigRaw {
     pub ephemeral_subscribe_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
     /// Ephemeral (`ephemeral:`) publish ACL — bare channel names, no scheme.
     pub ephemeral_publish_acl: Vec<crate::access::raw::ChannelMatcherRaw>,
+    /// MQTT subscribe ACL — `(client, topic_filter)` pairs. What the server's
+    /// client delivers to the surface's sessions is gated on it.
+    pub mqtt_subscribe_acl: Vec<crate::access::raw::MqttMatcherRaw>,
     /// Component modules to mount on this surface (`[[surface.component]]`).
     pub components: Vec<SurfaceComponentRaw>,
     /// Static channel→port input bindings (`[[surface.subscription]]`).
@@ -1542,6 +1553,8 @@ pub struct SurfaceOutputRaw {
     /// semantics as [`WasmConsumerOutputRaw::non_text`]; legal only where the
     /// port's channel is page-local.
     pub non_text: bool,
+    /// The MQTT keys; all absent unless `channel` is an `mqtt:` address.
+    pub mqtt: MqttOutputKeysRaw,
 }
 
 /// A combined input+output port on a surface-hosted component
