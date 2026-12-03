@@ -1061,6 +1061,14 @@ backlog. Separating them means **activation policy and visibility policy are
 tuned against different pressures** — activation against the node's processing
 cost and coalescing tolerance, visibility against the node's analytic needs.
 
+A conversation's pushed batch is one delivery across every push-enabled
+subscription it holds, whatever their schemes: a conversation subscribed to a
+`brenn:` channel and an `mqtt:` one (or a `webhook:`, `ephemeral:` or `local:`
+one) is handed the new entries of all of them as one JSON array, in publish
+order across the channels. Nothing in that text is batch-wide: each message
+states its own `channel`, `envelope_type` and, on an ingress message,
+`transport`, in the conversation shape of §2.1.2 (the reader table there).
+
 **Attach is a delivery point.** A subscription coming into existence is owed up
 to `push_depth` of the channel's retained window, immediately, as unseen. There
 is one priming and no parameter to choose another. Nothing in the bus

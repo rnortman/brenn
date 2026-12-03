@@ -1393,14 +1393,12 @@ mod tests {
     /// → subscribing conversation drains the message → asserts:
     ///   1. HTTP status 204.
     ///   2. Owed to the subscribing conversation on the webhook channel.
-    ///   3. Rendered text starts with `[Webhook message]` (not `[Event]`).
-    ///   4. The body is the request body and the `webhook` transport carries
+    ///   3. The body is the request body and the `webhook` transport carries
     ///      the metadata, with the credential header masked.
     #[tokio::test]
     async fn e2e_real_post_real_router_drains_as_the_payload_with_its_transport() {
         use crate::webhook_router::WebhookEventRouterImpl;
         use brenn_lib::messaging::{ParticipantId, TransportMeta};
-        use brenn_messaging::format::{WEBHOOK_SINGLE_HEADING, format_messaging_event_single};
 
         // Use TEST_APP_SLUG ("pa-alice") — phonebuddy_endpoint() hardcodes it as owning_app_slug.
         let (mut state, db, _user_id) = crate::test_support::state::test_state_with_user_and_app(
@@ -1559,14 +1557,6 @@ mod tests {
             envelope.channel,
             format!("webhook:{}", TEST_SLUG),
             "channel must be webhook:<slug> with the correct slug"
-        );
-
-        // Assert rendering uses [Webhook message] heading, not [Event] / [Brenn message].
-        let rendered = format_messaging_event_single(envelope);
-        assert!(
-            rendered.starts_with(WEBHOOK_SINGLE_HEADING),
-            "rendered text must start with {WEBHOOK_SINGLE_HEADING:?}; got: {:?}",
-            &rendered[..rendered.len().min(80)]
         );
 
         // The body is the request body, typed with the endpoint's content type.

@@ -181,42 +181,28 @@ async fn drain_fixture(
     // Single ChannelEntry binding shared between the DB upsert and the in-memory
     // MessagingDirectory — UUID mismatch between them would cause
     // load_pending_ingress_for_drain to silently return zero rows (FK JOIN miss).
-    let channel_entry = brenn_lib::messaging::ChannelEntry {
-        uuid: DRAIN_TEST_CHANNEL_UUID,
-        address: brenn_lib::messaging::canonical_address("test-drain-channel"),
-        description: None,
-        resolved_channel: brenn_lib::messaging::config::ResolvedChannel {
-            send_rate: Default::default(),
-            push_depth: brenn_lib::messaging::config::Depth::Unbounded,
-            retain_depth: brenn_lib::messaging::config::Depth::Unbounded,
-            standing_retain_depth: brenn_lib::messaging::config::Depth::Unbounded,
-            noise: brenn_lib::messaging::config::NoiseLevel::Silent,
-            sink: brenn_lib::messaging::config::Sink::Drop,
-            wake_min: brenn_lib::messaging::WakeMin::Normal,
-            non_text: false,
-            untyped_content_type: None,
-        },
-        subscribers: vec![brenn_lib::messaging::SubscriberEntry {
-            kind: brenn_lib::messaging::SubscriberEntryKind::App("testapp".to_string()),
-            push_depth: brenn_lib::messaging::config::Depth::Unbounded,
-            retain_depth: brenn_lib::messaging::config::Depth::Unbounded,
-            noise: brenn_lib::messaging::config::NoiseLevel::Silent,
-            wake_min: Some(brenn_lib::messaging::WakeMin::Normal),
-        }],
-        transport_type: brenn_lib::messaging::ChannelScheme::Brenn,
-        mount: None,
-    };
+    let channel_entry = drain_channel(
+        DRAIN_TEST_CHANNEL_UUID,
+        brenn_lib::messaging::canonical_address("test-drain-channel"),
+        brenn_lib::messaging::ChannelScheme::Brenn,
+    );
+
+    let mqtt_entry = drain_mqtt_channel();
 
     let (user_id, conv_id) = {
         let conn = db.lock().await;
         let uid = brenn_db::auth::user::create_user(&conn, "drain-test-user", "$argon2id$fake");
         let cid = conversation::create_conversation(&conn, uid, "testapp", false);
-        // Upsert channel row — required FK for messaging_messages.
-        brenn_messaging_store::db::upsert_channels(&conn, std::slice::from_ref(&channel_entry));
+        // Upsert channel rows — required FK for messaging_messages.
+        brenn_messaging_store::db::upsert_channels(
+            &conn,
+            &[channel_entry.clone(), mqtt_entry.clone()],
+        );
         (uid, cid)
     };
 
-    let dir = brenn_lib::messaging::MessagingDirectory::with_entries(vec![channel_entry.clone()]);
+    let dir =
+        brenn_lib::messaging::MessagingDirectory::with_entries(vec![channel_entry, mqtt_entry]);
     // The conversation's delivery state resolves through the app: the drain
     // reads the position held by `testapp`'s singleton conversation, so the
     // apps map must carry the app whose allowed user owns it.
@@ -263,9 +249,47 @@ async fn drain_fixture(
     (bridge, broadcast_rx)
 }
 
+/// The client and topic of [`drain_mqtt_channel`].
+pub(super) const DRAIN_TEST_MQTT_CLIENT: &str = "broker";
+pub(super) const DRAIN_TEST_MQTT_TOPIC: &str = "sensors/temp";
+
+/// The drain fixtures' second channel, an `mqtt:` one `testapp` also
+/// subscribes to, so one delivery can span two schemes.
+pub(super) fn drain_mqtt_channel() -> brenn_lib::messaging::ChannelEntry {
+    drain_channel(
+        DRAIN_TEST_MQTT_CHANNEL_UUID,
+        format!("mqtt:{DRAIN_TEST_MQTT_CLIENT}:{DRAIN_TEST_MQTT_TOPIC}"),
+        brenn_lib::messaging::ChannelScheme::Mqtt,
+    )
+}
+
+/// A channel of the drain fixtures: unbounded, silent and at `Normal` wake,
+/// subscribed by `testapp` with the same depths and wake, so every drain
+/// channel runs under one policy whatever its scheme.
+fn drain_channel(
+    uuid: uuid::Uuid,
+    address: String,
+    transport_type: brenn_lib::messaging::ChannelScheme,
+) -> brenn_lib::messaging::ChannelEntry {
+    use brenn_lib::messaging::config::{Depth, NoiseLevel};
+    let testapp = brenn_lib::messaging::SubscriberEntry {
+        kind: brenn_lib::messaging::SubscriberEntryKind::App("testapp".to_string()),
+        push_depth: Depth::Unbounded,
+        retain_depth: Depth::Unbounded,
+        noise: NoiseLevel::Silent,
+        wake_min: Some(brenn_lib::messaging::WakeMin::Normal),
+    };
+    brenn_lib::messaging::ChannelEntry {
+        uuid,
+        address,
+        transport_type,
+        ..brenn_messaging::testutils::test_channel_entry("", vec![testapp])
+    }
+}
+
 /// The app whose singleton conversation the drain fixtures deliver to:
-/// `allowed_user` owns it, and the policy covers `test-drain-channel` so the
-/// delivery-time ACL gate passes.
+/// `allowed_user` owns it, and the policy covers `test-drain-channel` and
+/// [`drain_mqtt_channel`] so the delivery-time ACL gate passes on both.
 fn drain_test_app_config(allowed_user: &str) -> brenn_lib::config::AppConfig {
     let mut app = crate::test_support::app_config::minimal_app_config("testapp", None, vec![]);
     app.singleton = true;
@@ -279,6 +303,16 @@ fn drain_test_app_config(allowed_user: &str) -> brenn_lib::config::AppConfig {
         .push(brenn_lib::access::acl::ChannelMatcher::Prefix(
             "test-drain-channel".to_string(),
         ));
+    app.policy_mut()
+        .grants
+        .insert(brenn_envelope::grants::AppCapability::MqttSubscribe);
+    app.policy_mut()
+        .acls
+        .mqtt_subscribe
+        .push(brenn_lib::access::acl::MqttMatcher {
+            client: DRAIN_TEST_MQTT_CLIENT.to_string(),
+            topic_filter: DRAIN_TEST_MQTT_TOPIC.to_string(),
+        });
     app
 }
 
@@ -287,6 +321,11 @@ fn drain_test_app_config(allowed_user: &str) -> brenn_lib::config::AppConfig {
 /// JOIN in `load_pending_ingress_for_drain`.
 const DRAIN_TEST_CHANNEL_UUID: uuid::Uuid = uuid::Uuid::from_bytes([
     0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+]);
+
+/// Fixed channel UUID of [`drain_mqtt_channel`].
+const DRAIN_TEST_MQTT_CHANNEL_UUID: uuid::Uuid = uuid::Uuid::from_bytes([
+    0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
 ]);
 
 /// Insert one `messaging_messages` row + one `messaging_pending_pushes` row

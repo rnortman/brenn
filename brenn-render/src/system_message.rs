@@ -57,14 +57,9 @@ pub fn render_messages_received(envelopes: &[MessageEnvelope]) -> Option<SystemM
     if envelopes.is_empty() {
         return None;
     }
-    let raw = brenn_messaging::format::format_messaging_event_batch(envelopes)
-        .expect("non-empty envelopes: format_messaging_event_batch must produce text");
-    // Drop the transport-appropriate heading preamble — the `<brenn-messages>` tag provides
-    // framing. Use the same heading the formatter selected so webhook envelopes
-    // strip `[Webhook messages]` rather than the brenn constant.
-    let heading = brenn_messaging::format::batch_heading(envelopes);
-    let body = strip_messaging_preamble(&raw, heading);
-    let text = wrap_cc_text("brenn-messages", body);
+    let body = brenn_messaging::format::conversation_batch_json(envelopes)
+        .expect("non-empty envelopes: conversation_batch_json must produce text");
+    let text = wrap_cc_text("brenn-messages", &body);
     let messaging_card_html = render_messaging_card_html(envelopes);
 
     let n = envelopes.len();
@@ -140,19 +135,13 @@ pub fn render_combined_drain(
             // loud in release builds — see CLAUDE.md "fail fast".
             let event_raw = brenn_messaging::format_event_batch(events)
                 .expect("non-empty events: format_event_batch must produce text");
-            let msg_raw = brenn_messaging::format::format_messaging_event_batch(envelopes)
-                .expect("non-empty envelopes: format_messaging_event_batch must produce text");
-
-            // Drop the transport-appropriate heading preamble from the message block.
-            // Use the same heading the formatter selected (webhook vs brenn) so the
-            // strip never mismatches when the first envelope is a webhook message.
-            let msg_heading = brenn_messaging::format::batch_heading(envelopes);
-            let msg_body = strip_messaging_preamble(&msg_raw, msg_heading);
+            let msg_body = brenn_messaging::format::conversation_batch_json(envelopes)
+                .expect("non-empty envelopes: conversation_batch_json must produce text");
 
             // Wrap each section in its own tag; wrap both in <brenn-queue-drain>.
             // Order: events first, then messages (matches today's concatenation order).
             let events_tagged = wrap_cc_text("brenn-system-events", &event_raw);
-            let msgs_tagged = wrap_cc_text("brenn-messages", msg_body);
+            let msgs_tagged = wrap_cc_text("brenn-messages", &msg_body);
             // The outer <brenn-queue-drain> envelope is assembled via format! rather
             // than wrap_cc_text because both children are already sealed by their own
             // wrap_cc_text calls — any `<brenn-` sequences in the body content were
@@ -884,25 +873,6 @@ fn wrap_cc_text(tag: &str, body: &str) -> String {
     format!("<{tag}>\n{safe_body}\n</{tag}>")
 }
 
-/// Strip `{heading}\n\n` from the beginning of `raw`, panicking if the prefix
-/// is absent. The `\n\n` separator matches the format used by
-/// `format_messaging_event_single` and `format_messaging_event_batch`.
-///
-/// Single chokepoint for the messaging-preamble strip so the three call sites
-/// that do this share the same separator constant.
-///
-fn strip_messaging_preamble<'a>(raw: &'a str, heading: &str) -> &'a str {
-    raw.strip_prefix(heading)
-        .and_then(|s| s.strip_prefix(brenn_messaging::format::MESSAGING_HEADING_SEPARATOR))
-        .unwrap_or_else(|| {
-            panic!(
-                "messaging formatter output must start with `{heading}{sep}`; got: {:?}",
-                &raw[..raw.len().min(80)],
-                sep = brenn_messaging::format::MESSAGING_HEADING_SEPARATOR,
-            )
-        })
-}
-
 /// Wrap a body in a `<details class="brenn-system {extra_class}">` block.
 ///
 /// Set `open` to `true` to include the HTML `open` attribute, making the card
@@ -927,10 +897,14 @@ mod tests {
 
     fn fake_envelope(body: &str, channel: &str, sender: &str) -> MessageEnvelope {
         use brenn_lib::messaging::ChannelScheme;
-        let envelope_type = if channel.starts_with("webhook:") {
-            ChannelScheme::Webhook
+        let (envelope_type, transport) = if channel.starts_with("webhook:") {
+            (ChannelScheme::Webhook, None)
+        } else if let Some(rest) = channel.strip_prefix("mqtt:") {
+            let (client_slug, topic) = rest.split_once(':').expect("mqtt:<client>:<topic>");
+            let transport = brenn_messaging::testutils::mqtt_transport(client_slug, topic);
+            (ChannelScheme::Mqtt, Some(transport))
         } else {
-            ChannelScheme::Brenn
+            (ChannelScheme::Brenn, None)
         };
         MessageEnvelope {
             message_id: Uuid::new_v4(),
@@ -946,7 +920,7 @@ mod tests {
             impetus: None,
             urgency: Urgency::Normal,
             envelope_type,
-            transport: None,
+            transport,
             attachments: Default::default(),
             parameters: Default::default(),
         }
@@ -966,8 +940,8 @@ mod tests {
     // ── Category 1 ───────────────────────────────────────────────────────────
 
     /// `render_messages_received` with a single-element slice uses a JSON-array
-    /// body inside `<brenn-messages>` — even for one message. No `[Brenn messages]`
-    /// preamble; the tag provides framing. Keeps the drain path structurally uniform.
+    /// body inside `<brenn-messages>` — even for one message; the tag provides
+    /// framing. Keeps the drain path structurally uniform.
     #[test]
     fn render_messages_received_one_element_batch() {
         let env = fake_envelope("**hello**", "brenn:ch", "alice");
@@ -984,7 +958,76 @@ mod tests {
         assert!(r.text.ends_with("\n</brenn-messages>"));
         assert!(r.text.contains("\"body\":\"**hello**\""));
         assert!(r.text.contains("\"sender\":\"alice\""));
-        assert!(!r.text.contains("[Brenn messages]"));
+    }
+
+    /// The JSON array inside the `<brenn-messages>` tag of `text`.
+    fn messages_array(text: &str) -> Vec<serde_json::Value> {
+        let start = text
+            .find("<brenn-messages>\n")
+            .expect("<brenn-messages> tag")
+            + "<brenn-messages>\n".len();
+        let end = text
+            .find("\n</brenn-messages>")
+            .expect("</brenn-messages> tag");
+        let json: serde_json::Value = serde_json::from_str(&text[start..end]).unwrap();
+        json.as_array().unwrap().clone()
+    }
+
+    /// The card HTML of a `brenn:` + `mqtt:` delivery: one message block per
+    /// envelope, the transport line on the MQTT one only.
+    fn assert_mixed_card(html: &str) {
+        assert_eq!(html.matches("brenn-message-recv").count(), 2, "{html}");
+        assert_eq!(html.matches("brenn-msg-transport").count(), 1, "{html}");
+        let transport = html.find("brenn-msg-transport").unwrap();
+        let mqtt_block = html.find("mqtt:broker:sensors/temp").unwrap();
+        let brenn_block = html.find("brenn:ch").unwrap();
+        assert!(brenn_block < mqtt_block && mqtt_block < transport, "{html}");
+        assert!(html.contains("mqtt broker sensors/temp qos 0"), "{html}");
+    }
+
+    /// One delivery spanning a `brenn:` and an `mqtt:` subscription renders as
+    /// one array, each element with its own envelope type.
+    #[test]
+    fn render_messages_received_mixed_transport_batch() {
+        let envs = vec![
+            fake_envelope("from brenn", "brenn:ch", "alice"),
+            fake_envelope("21.5", "mqtt:broker:sensors/temp", "mqtt"),
+        ];
+        let r = render_messages_received(&envs).unwrap();
+        assert!(r.text.starts_with("<brenn-messages>\n[{"), "{}", r.text);
+        assert!(r.text.ends_with("}]\n</brenn-messages>"), "{}", r.text);
+        let array = messages_array(&r.text);
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["envelope_type"], "brenn");
+        assert_eq!(array[0]["body"], "from brenn");
+        assert!(array[0].get("transport").is_none());
+        assert_eq!(array[1]["envelope_type"], "mqtt");
+        assert_eq!(array[1]["body"], "21.5");
+        assert_eq!(array[1]["transport"]["mqtt"]["topic"], "sensors/temp");
+        assert!(r.rendered_html.contains("Brenn messages received (2)"));
+        assert_mixed_card(&r.rendered_html);
+        assert_mixed_card(r.messaging_card_html.as_deref().unwrap());
+    }
+
+    /// The same mixed delivery beside queued events.
+    #[test]
+    fn render_combined_drain_mixed_transport_batch() {
+        let events = vec![fake_event("cron:test", "test event")];
+        let envs = vec![
+            fake_envelope("from brenn", "brenn:ch", "alice"),
+            fake_envelope("21.5", "mqtt:broker:sensors/temp", "mqtt"),
+        ];
+        let r = render_combined_drain(&events, &envs).unwrap();
+        assert_eq!(r.category, SystemMessageCategory::EventDrain);
+        assert!(r.text.contains("<brenn-messages>\n[{"), "{}", r.text);
+        assert!(r.text.contains("}]\n</brenn-messages>"), "{}", r.text);
+        let array = messages_array(&r.text);
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["envelope_type"], "brenn");
+        assert_eq!(array[1]["envelope_type"], "mqtt");
+        assert_eq!(array[1]["transport"]["mqtt"]["client_slug"], "broker");
+        assert_mixed_card(&r.rendered_html);
+        assert_mixed_card(r.messaging_card_html.as_deref().unwrap());
     }
 
     #[test]
@@ -1093,8 +1136,7 @@ mod tests {
         assert!(r.text.find("<brenn-system-events>") < r.text.find("<brenn-messages>"));
         // Event heading still present inside the events tag.
         assert!(r.text.contains("[Events while you were away]"));
-        // No messaging preamble.
-        assert!(!r.text.contains("[Brenn messages]"));
+        assert!(r.text.contains("<brenn-messages>\n[{"));
     }
 
     #[test]
@@ -1538,9 +1580,9 @@ mod tests {
         assert!(r.text.contains("</brenn-system-events>"));
         assert!(r.text.contains("</brenn-messages>"));
 
-        // Event heading present inside events tag; no message preamble.
+        // Event heading present inside events tag.
         assert!(r.text.contains("[Events while you were away]"));
-        assert!(!r.text.contains("[Brenn messages]"));
+        assert!(r.text.contains("<brenn-messages>\n[{"));
     }
 
     /// `wrap_cc_text` escapes embedded `</brenn-` close-tag sequences.

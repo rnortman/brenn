@@ -1,8 +1,5 @@
-//! Pure LLM-facing text formatters for messaging.
-//!
-//! These are used in two places:
-//! - immediate single-message delivery (active bridge)
-//! - multi-message wake drain
+//! The conversation shape — how a message is shown to an LLM conversation —
+//! and its serializers.
 //!
 //! The browser-facing HTML formatter lives in `brenn-render`
 //! (`brenn-render/src/tools/messaging.rs`) because it depends on its markdown
@@ -11,62 +8,8 @@
 use serde::Serialize;
 use serde::ser::SerializeStruct;
 
-use super::{ChannelScheme, MessageEnvelope};
+use super::MessageEnvelope;
 use brenn_lib::messaging::{Attachments, EnvelopeShape, MessageBody, write_attachment_metadata};
-
-/// Heading line that introduces the messaging sub-block in a wake drain.
-pub const MESSAGING_BATCH_HEADING: &str = "[Brenn messages]";
-
-/// Heading line that introduces a single immediate-delivery message.
-pub const MESSAGING_SINGLE_HEADING: &str = "[Brenn message]";
-
-/// Heading line for a batch of `webhook:` transport messages.
-pub const WEBHOOK_BATCH_HEADING: &str = "[Webhook messages]";
-
-/// Heading line for a single immediate `webhook:` transport message.
-pub const WEBHOOK_SINGLE_HEADING: &str = "[Webhook message]";
-
-/// Heading line for a batch of `mqtt:` transport messages.
-pub const MQTT_BATCH_HEADING: &str = "[MQTT messages]";
-
-/// Heading line for a single immediate `mqtt:` transport message.
-pub const MQTT_SINGLE_HEADING: &str = "[MQTT message]";
-
-/// Separator between the heading line and the JSON body in messaging event text.
-pub const MESSAGING_HEADING_SEPARATOR: &str = "\n\n";
-
-pub fn single_heading(env: &MessageEnvelope) -> &'static str {
-    match env.envelope_type {
-        ChannelScheme::Webhook => WEBHOOK_SINGLE_HEADING,
-        ChannelScheme::Mqtt => MQTT_SINGLE_HEADING,
-        _ => MESSAGING_SINGLE_HEADING,
-    }
-}
-
-pub fn batch_heading(envelopes: &[MessageEnvelope]) -> &'static str {
-    let heading = match envelopes.first() {
-        Some(env) if env.envelope_type == ChannelScheme::Webhook => WEBHOOK_BATCH_HEADING,
-        Some(env) if env.envelope_type == ChannelScheme::Mqtt => MQTT_BATCH_HEADING,
-        _ => MESSAGING_BATCH_HEADING,
-    };
-    // Assert that all envelopes in the batch share the same transport type.
-    // Mixed-transport batches are not currently possible (a subscriber is
-    // subscribed to channels of one transport type at a time), so a mismatch
-    // indicates an invariant violation — fail fast rather than silently
-    // mislabel the LLM-facing output.
-    debug_assert!(
-        envelopes
-            .iter()
-            .all(|e| e.envelope_type == envelopes.first().unwrap().envelope_type),
-        "batch_heading: mixed-transport batch detected — all envelopes must share the same \
-         envelope_type; got: {:?}",
-        envelopes
-            .iter()
-            .map(|e| e.envelope_type)
-            .collect::<Vec<_>>()
-    );
-    heading
-}
 
 /// The conversation shape: how a conversation is shown a message.
 ///
@@ -148,51 +91,27 @@ impl Serialize for ConversationEnvelopes<'_> {
     }
 }
 
-/// Format a single envelope as the LLM-facing single-message text.
-/// Used by the immediate dispatch path when the target bridge is active.
+/// A conversation's delivery as text: one JSON array in the conversation
+/// shape, in the order given. `None` for an empty slice.
 ///
-/// Output shape:
-///
-/// ```text
-/// [Brenn message]
-///
-/// {"message_id":"...","channel":"brenn:...", ...}
-/// ```
-pub fn format_messaging_event_single(env: &MessageEnvelope) -> String {
-    let heading = single_heading(env);
-    let json = serde_json::to_string(&env.shaped::<ConversationShape>())
-        .expect("the conversation shape serializes every body");
-    format!("{heading}{MESSAGING_HEADING_SEPARATOR}{json}")
-}
-
-/// Format a list of envelopes as the LLM-facing batch sub-block. Returns
-/// `None` if the list is empty (so the drain path can skip emission).
-///
-/// Output shape:
-///
-/// ```text
-/// [Brenn messages]
-///
-/// [{...}, {...}]
-/// ```
-///
-/// Single-message drains use the batch heading with a one-element JSON array —
-/// keeping the LLM-facing structure uniform regardless of message count, per the
-/// MVP requirement for single-batch multi-message delivery.
-pub fn format_messaging_event_batch(envelopes: &[MessageEnvelope]) -> Option<String> {
+/// The slice is one delivery and may span every scheme the conversation
+/// subscribes to. Nothing in the text is batch-wide: each element carries its
+/// own `channel`, `envelope_type` and, where the message came through a
+/// transport, `transport`. A one-message delivery is a one-element array.
+pub fn conversation_batch_json(envelopes: &[MessageEnvelope]) -> Option<String> {
     if envelopes.is_empty() {
         return None;
     }
-    let heading = batch_heading(envelopes);
-    let json = serde_json::to_string(&ConversationEnvelopes(envelopes))
-        .expect("the conversation shape serializes every body");
-    Some(format!("{heading}{MESSAGING_HEADING_SEPARATOR}{json}"))
+    Some(
+        serde_json::to_string(&ConversationEnvelopes(envelopes))
+            .expect("the conversation shape serializes every body"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Urgency;
+    use crate::{ChannelScheme, Urgency};
     use chrono::Utc;
     use uuid::Uuid;
 
@@ -217,104 +136,97 @@ mod tests {
         }
     }
 
-    #[test]
-    fn single_event_has_heading() {
-        let text = format_messaging_event_single(&env("hi"));
-        assert!(text.starts_with(MESSAGING_SINGLE_HEADING));
-        // JSON contains body.
-        assert!(text.contains("\"body\":\"hi\""));
+    /// One envelope in the conversation shape.
+    fn shown(e: &MessageEnvelope) -> String {
+        serde_json::to_string(&e.shaped::<ConversationShape>()).unwrap()
     }
 
     #[test]
     fn batch_empty_returns_none() {
-        assert!(format_messaging_event_batch(&[]).is_none());
+        assert!(conversation_batch_json(&[]).is_none());
     }
 
     #[test]
     fn batch_with_two_messages() {
-        let text = format_messaging_event_batch(&[env("first"), env("second")]).unwrap();
-        assert!(text.starts_with(MESSAGING_BATCH_HEADING));
-        // Compact JSON array, both bodies present.
-        assert!(text.contains("\"first\""));
-        assert!(text.contains("\"second\""));
-        // Array form, not pretty-printed.
-        assert!(text.contains("[{"));
+        let text = conversation_batch_json(&[env("first"), env("second")]).unwrap();
+        assert!(text.starts_with("[{"), "{text}");
+        assert!(text.ends_with("}]"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json[0]["body"], "first");
+        assert_eq!(json[1]["body"], "second");
     }
 
     #[test]
     fn batch_single_message_uses_array_form() {
-        let text = format_messaging_event_batch(&[env("only")]).unwrap();
-        assert!(text.contains("[{"));
+        let text = conversation_batch_json(&[env("only")]).unwrap();
+        assert!(text.starts_with("[{"), "{text}");
+        assert!(text.ends_with("}]"), "{text}");
     }
 
-    fn webhook_env(body: &str) -> MessageEnvelope {
-        MessageEnvelope {
+    /// One delivery spanning `brenn:`, `mqtt:`, `webhook:` and `ephemeral:`
+    /// subscriptions is one array in the given order, each element stating
+    /// its own channel, envelope type and, on an ingress message, transport.
+    #[test]
+    fn a_batch_spanning_schemes_is_one_array_of_self_describing_messages() {
+        let brenn = env("from brenn");
+        let mqtt = MessageEnvelope {
+            channel: "mqtt:broker:cam/front".into(),
+            envelope_type: ChannelScheme::Mqtt,
+            transport: Some(crate::testutils::mqtt_transport("broker", "cam/front")),
+            body: MessageBody::from_parts(Some("image/jpeg"), &[0xff, 0xd8, b'Z', b'Q']).unwrap(),
+            ..env("")
+        };
+        let webhook = MessageEnvelope {
             channel: "webhook:my-ep".into(),
             envelope_type: ChannelScheme::Webhook,
-            ..env(body)
+            transport: Some(crate::TransportMeta::Webhook(crate::WebhookTransport {
+                headers: Vec::new(),
+                key_id: "k1".into(),
+                client_ip: "192.0.2.1".into(),
+                received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                endpoint_slug: "my-ep".into(),
+            })),
+            ..env("from webhook")
+        };
+        let ephemeral = MessageEnvelope {
+            channel: "ephemeral:presence".into(),
+            envelope_type: ChannelScheme::Ephemeral,
+            ..env("from ephemeral")
+        };
+        let batch = [brenn, mqtt, webhook, ephemeral];
+
+        let text = conversation_batch_json(&batch).unwrap();
+        let elements: Vec<String> = batch.iter().map(shown).collect();
+        assert_eq!(text, format!("[{}]", elements.join(",")));
+        assert!(!text.contains("ZQ"), "{text}");
+
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let json = json.as_array().unwrap();
+        assert_eq!(json.len(), 4);
+        let expected = [
+            ("brenn:test", "brenn", None),
+            ("mqtt:broker:cam/front", "mqtt", Some("mqtt")),
+            ("webhook:my-ep", "webhook", Some("webhook")),
+            ("ephemeral:presence", "ephemeral", None),
+        ];
+        for (element, (channel, envelope_type, transport)) in json.iter().zip(expected) {
+            assert_eq!(element["channel"], channel, "{element}");
+            assert_eq!(element["envelope_type"], envelope_type, "{element}");
+            let keys: Option<Vec<&String>> = element
+                .get("transport")
+                .map(|t| t.as_object().unwrap().keys().collect());
+            match transport {
+                Some(kind) => assert_eq!(keys.unwrap(), [kind], "{element}"),
+                None => assert!(keys.is_none(), "{element}"),
+            }
         }
-    }
-
-    /// A webhook-channel envelope renders with the `[Webhook message]` heading
-    /// (not the brenn heading). Regression guard: a prefix-check removal or
-    /// string typo would produce `[Brenn message]` silently.
-    #[test]
-    fn webhook_single_uses_webhook_heading() {
-        let text = format_messaging_event_single(&webhook_env("payload"));
-        assert!(
-            text.starts_with(WEBHOOK_SINGLE_HEADING),
-            "expected `{WEBHOOK_SINGLE_HEADING}` prefix, got: {:?}",
-            &text[..text.len().min(60)]
+        assert_eq!(json[0]["body"], "from brenn");
+        assert_eq!(
+            json[1]["body"],
+            serde_json::json!({"binary": true, "content_type": "image/jpeg", "size": 4})
         );
-        assert!(!text.starts_with(MESSAGING_SINGLE_HEADING));
-        assert!(text.contains("\"body\":\"payload\""));
-    }
-
-    /// A webhook-channel batch renders with the `[Webhook messages]` heading.
-    #[test]
-    fn webhook_batch_uses_webhook_heading() {
-        let text = format_messaging_event_batch(&[webhook_env("a"), webhook_env("b")]).unwrap();
-        assert!(
-            text.starts_with(WEBHOOK_BATCH_HEADING),
-            "expected `{WEBHOOK_BATCH_HEADING}` prefix, got: {:?}",
-            &text[..text.len().min(60)]
-        );
-        assert!(!text.starts_with(MESSAGING_BATCH_HEADING));
-    }
-
-    fn mqtt_env(body: &str) -> MessageEnvelope {
-        MessageEnvelope {
-            channel: "mqtt:ha-sensors".into(),
-            envelope_type: ChannelScheme::Mqtt,
-            ..env(body)
-        }
-    }
-
-    /// An mqtt-channel envelope renders with the `[MQTT message]` heading (not
-    /// the brenn heading). Regression guard: a missing match arm would silently
-    /// produce `[Brenn message]`.
-    #[test]
-    fn mqtt_single_uses_mqtt_heading() {
-        let text = format_messaging_event_single(&mqtt_env("payload"));
-        assert!(
-            text.starts_with(MQTT_SINGLE_HEADING),
-            "expected `{MQTT_SINGLE_HEADING}` prefix, got: {:?}",
-            &text[..text.len().min(60)]
-        );
-        assert!(!text.starts_with(MESSAGING_SINGLE_HEADING));
-        assert!(text.contains("\"body\":\"payload\""));
-    }
-
-    /// An mqtt-channel batch renders with the `[MQTT messages]` heading.
-    #[test]
-    fn mqtt_batch_uses_mqtt_heading() {
-        let text = format_messaging_event_batch(&[mqtt_env("a"), mqtt_env("b")]).unwrap();
-        assert!(
-            text.starts_with(MQTT_BATCH_HEADING),
-            "expected `{MQTT_BATCH_HEADING}` prefix, got: {:?}",
-            &text[..text.len().min(60)]
-        );
-        assert!(!text.starts_with(MESSAGING_BATCH_HEADING));
+        assert_eq!(json[2]["body"], "from webhook");
+        assert_eq!(json[3]["body"], "from ephemeral");
     }
 
     fn fixed(body: MessageBody) -> MessageEnvelope {
@@ -329,44 +241,39 @@ mod tests {
     const FIXED_HEAD: &str = r#"{"message_id":"00000000-0000-0000-0000-000000000000","source":"src","channel":"brenn:test","sender":"alice","publish_ts":"2023-11-14T22:13:20Z","#;
     const FIXED_TAIL: &str = r#""urgency":"normal","envelope_type":"brenn"}"#;
 
-    /// An untyped text body is shown exactly as the text shape writes it, by
-    /// both formatters.
+    /// An untyped text body is shown exactly as the text shape writes it, alone
+    /// and in a batch.
     #[test]
     fn an_untyped_text_body_is_the_text_shape() {
         let e = fixed(MessageBody::text("hi"));
         let json = format!(r#"{FIXED_HEAD}"body":"hi",{FIXED_TAIL}"#);
         assert_eq!(e.to_envelope_json(), json);
+        assert_eq!(shown(&e), json);
         assert_eq!(
-            format_messaging_event_single(&e),
-            format!("{MESSAGING_SINGLE_HEADING}\n\n{json}")
-        );
-        assert_eq!(
-            format_messaging_event_batch(std::slice::from_ref(&e)).unwrap(),
-            format!("{MESSAGING_BATCH_HEADING}\n\n[{json}]")
+            conversation_batch_json(std::slice::from_ref(&e)).unwrap(),
+            format!("[{json}]")
         );
     }
 
     #[test]
     fn a_typed_text_body_carries_its_content_type() {
         let body = MessageBody::from_parts(Some("text/markdown"), b"# hi").unwrap();
-        let text = format_messaging_event_single(&fixed(body));
-        assert!(
-            text.ends_with(&format!(
-                r##"{FIXED_HEAD}"body":"# hi","content_type":"text/markdown",{FIXED_TAIL}"##
-            )),
-            "{text}"
+        let text = shown(&fixed(body));
+        assert_eq!(
+            text,
+            format!(r##"{FIXED_HEAD}"body":"# hi","content_type":"text/markdown",{FIXED_TAIL}"##)
         );
     }
 
     #[test]
     fn a_non_text_body_is_a_placeholder_without_its_bytes() {
         let body = MessageBody::from_parts(Some("image/jpeg"), &[0xff, 0xd8, b'Z', b'Q']).unwrap();
-        let batch = format_messaging_event_batch(&[fixed(body)]).unwrap();
-        assert!(
-            batch.ends_with(&format!(
+        let batch = conversation_batch_json(&[fixed(body)]).unwrap();
+        assert_eq!(
+            batch,
+            format!(
                 r#"[{FIXED_HEAD}"body":{{"binary":true,"content_type":"image/jpeg","size":4}},{FIXED_TAIL}]"#
-            )),
-            "{batch}"
+            )
         );
         assert!(!batch.contains("ZQ"), "{batch}");
     }
@@ -375,10 +282,8 @@ mod tests {
     #[test]
     fn a_text_body_cannot_forge_the_placeholder() {
         let forged = r#"{"binary":true,"content_type":"image/jpeg","size":4}"#;
-        let text = format_messaging_event_single(&fixed(MessageBody::text(forged)));
-        let json: serde_json::Value =
-            serde_json::from_str(text.strip_prefix(MESSAGING_SINGLE_HEADING).unwrap().trim())
-                .unwrap();
+        let text = shown(&fixed(MessageBody::text(forged)));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["body"], serde_json::Value::String(forged.to_string()));
     }
 
@@ -390,20 +295,10 @@ mod tests {
         let e = MessageEnvelope {
             channel: "mqtt:broker:cam/front".into(),
             envelope_type: ChannelScheme::Mqtt,
-            transport: Some(crate::TransportMeta::Mqtt(crate::MqttTransport {
-                client_slug: "broker".into(),
-                topic: "cam/front".into(),
-                qos: 0,
-                received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-                retained: false,
-                response_topic: None,
-                correlation_data_base64: None,
-                user_properties: Vec::new(),
-            })),
+            transport: Some(crate::testutils::mqtt_transport("broker", "cam/front")),
             ..fixed(body)
         };
-        let text = format_messaging_event_single(&e);
-        assert!(text.starts_with(MQTT_SINGLE_HEADING), "{text}");
+        let text = shown(&e);
         assert!(
             text.ends_with(concat!(
                 r#""body":{"binary":true,"content_type":"image/jpeg","size":3},"#,
@@ -446,19 +341,16 @@ mod tests {
     );
 
     /// A conversation is shown each attachment's name, size and content type,
-    /// last, and never the blob's id — in the single and the batch text.
+    /// last, and never the blob's id — alone and in a batch.
     #[test]
     fn attachments_are_shown_by_name_size_and_content_type_without_the_id() {
         let e = with_attachments(MessageBody::text("see attached"));
         let tail = &FIXED_TAIL[..FIXED_TAIL.len() - 1];
         let json = format!(r#"{FIXED_HEAD}"body":"see attached",{tail},{ATTACHMENT_METADATA}}}"#);
-        let single = format_messaging_event_single(&e);
-        assert_eq!(single, format!("{MESSAGING_SINGLE_HEADING}\n\n{json}"));
-        let batch = format_messaging_event_batch(&[e.clone(), e]).unwrap();
-        assert_eq!(
-            batch,
-            format!("{MESSAGING_BATCH_HEADING}\n\n[{json},{json}]")
-        );
+        let single = shown(&e);
+        assert_eq!(single, json);
+        let batch = conversation_batch_json(&[e.clone(), e]).unwrap();
+        assert_eq!(batch, format!("[{json},{json}]"));
         for text in [&single, &batch] {
             assert!(!text.contains("5f0c5f0c"), "{text}");
             assert!(!text.contains("9e1d9e1d"), "{text}");
@@ -493,7 +385,7 @@ mod tests {
     /// Without attachments the conversation text has no `attachments` key.
     #[test]
     fn no_attachments_writes_no_key() {
-        let text = format_messaging_event_single(&fixed(MessageBody::text("hi")));
+        let text = shown(&fixed(MessageBody::text("hi")));
         assert!(!text.contains("attachments"), "{text}");
     }
 }

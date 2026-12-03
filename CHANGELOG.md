@@ -286,6 +286,12 @@ All notable changes to Brenn are documented here.
   that is actually queued spends a token. When a call has several faults, the
   error reported follows that routine's order. Signatures and success
   behaviour of `brenn:processor/mqtt@0.1.0` are unchanged.
+- **Fixed:** a conversation subscribed across schemes — a `brenn:` channel
+  with an `mqtt:`, `webhook:`, `ephemeral:` or `local:` one — panicked a
+  build with debug assertions (the dev server, `make check`) on a delivery
+  that spanned them. Such a delivery is now one JSON array in publish order,
+  each message stating its own `channel`, `envelope_type` and `transport`; the
+  text the conversation receives is unchanged.
 
 ## [0.39.0] — 2026-11-24
 

@@ -16,8 +16,9 @@ use super::super::super::test_support::{
 };
 use super::super::*;
 use super::{
-    bridge_with_messenger_for_drain, bridge_with_messenger_for_drain_at_ceiling,
-    bridge_with_unspawned_event_loop, enqueue_ingress, pending_ingress_count, seed_pending_push,
+    DRAIN_TEST_MQTT_CLIENT, DRAIN_TEST_MQTT_TOPIC, bridge_with_messenger_for_drain,
+    bridge_with_messenger_for_drain_at_ceiling, bridge_with_unspawned_event_loop,
+    drain_mqtt_channel, enqueue_ingress, pending_ingress_count, seed_pending_push,
     seed_pending_push_from, seed_pending_push_with_impetus,
 };
 
@@ -882,6 +883,95 @@ async fn live_delivery_serves_the_backlog_once() {
         !owed_on_the_bus(&bridge).await,
         "the advance moved the position past both messages"
     );
+}
+
+// -----------------------------------------------------------------------
+// One delivery spanning a `brenn:` and an `mqtt:` subscription
+// -----------------------------------------------------------------------
+
+/// Owe the bridge's conversation one MQTT ingress message on the fixture's
+/// `mqtt:` channel and then one message on `test-drain-channel`. The directory
+/// lists `test-drain-channel` first, so publish order is the reverse of the
+/// order the subscriptions are walked in.
+async fn seed_mqtt_then_brenn(bridge: &ActiveBridge) {
+    let messenger = bridge
+        .messenger()
+        .expect("the drain fixtures wire a messenger");
+    let transport =
+        brenn_messaging::testutils::mqtt_transport(DRAIN_TEST_MQTT_CLIENT, DRAIN_TEST_MQTT_TOPIC);
+    brenn_messaging::testutils::insert_ingress_message(
+        messenger.as_ref(),
+        &drain_mqtt_channel(),
+        &brenn_lib::messaging::MessageBody::text("mqtt-body"),
+        &transport,
+    )
+    .await;
+    seed_pending_push(bridge, "brenn-body").await;
+}
+
+/// The one system message sent to CC carries both messages in one array, in
+/// publish order rather than subscription walk order, each with its own
+/// envelope type, and the MQTT one with its transport; afterwards nothing is
+/// owed on either channel.
+async fn assert_one_mixed_delivery(
+    bridge: &ActiveBridge,
+    cc_rx: &mut tokio::sync::mpsc::Receiver<brenn_cc::session::OutgoingEnvelope>,
+) {
+    let sent = cc_rx.try_recv().expect("the delivery reaches CC");
+    assert!(
+        cc_rx.try_recv().is_err(),
+        "one system message carries the whole delivery"
+    );
+    let text = crate::active_bridge::test_support::user_text(&sent);
+    let start =
+        text.find("<brenn-messages>\n").expect("the messages tag") + "<brenn-messages>\n".len();
+    let end = text.find("\n</brenn-messages>").expect("the closing tag");
+    let array: serde_json::Value =
+        serde_json::from_str(&text[start..end]).expect("the delivery is one JSON array");
+    let array = array.as_array().expect("an array");
+    assert_eq!(array.len(), 2, "{text}");
+    assert_eq!(array[0]["body"], "mqtt-body", "{text}");
+    assert_eq!(array[0]["envelope_type"], "mqtt", "{text}");
+    assert_eq!(
+        array[0]["channel"],
+        drain_mqtt_channel().address.as_str(),
+        "{text}"
+    );
+    assert_eq!(
+        array[0]["transport"]["mqtt"]["topic"], DRAIN_TEST_MQTT_TOPIC,
+        "{text}"
+    );
+    assert_eq!(array[1]["body"], "brenn-body", "{text}");
+    assert_eq!(array[1]["envelope_type"], "brenn", "{text}");
+    assert!(array[1].get("transport").is_none(), "{text}");
+    assert!(
+        !owed_on_the_bus(bridge).await,
+        "the advance moved past both channels' messages"
+    );
+}
+
+#[tokio::test]
+async fn the_drain_delivers_a_batch_spanning_brenn_and_mqtt_as_one_message() {
+    let (bridge, _broadcast_rx) = bridge_with_messenger_for_drain().await;
+    seed_mqtt_then_brenn(&bridge).await;
+    let mut cc_rx = bridge.install_recording_session_for_test().await;
+
+    drain_pending_events(&bridge).await;
+
+    assert_one_mixed_delivery(&bridge, &mut cc_rx).await;
+}
+
+#[tokio::test]
+async fn the_live_delivery_serves_a_batch_spanning_brenn_and_mqtt_as_one_message() {
+    let (bridge, _broadcast_rx) = bridge_with_messenger_for_drain().await;
+    seed_mqtt_then_brenn(&bridge).await;
+    let mut cc_rx = bridge.install_recording_session_for_test().await;
+
+    crate::active_bridge::deliver_conversation_backlog(&bridge)
+        .await
+        .expect("recording session accepts the send");
+
+    assert_one_mixed_delivery(&bridge, &mut cc_rx).await;
 }
 
 // -----------------------------------------------------------------------

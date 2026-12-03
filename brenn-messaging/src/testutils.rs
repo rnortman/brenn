@@ -533,6 +533,22 @@ pub async fn insert_ingress_message(
     inserted.uuid
 }
 
+/// The transport of an MQTT ingress message from `client` on `topic`: QoS 0,
+/// not retained, no publisher properties, received at a fixed instant.
+pub fn mqtt_transport(client: &str, topic: &str) -> brenn_lib::messaging::TransportMeta {
+    brenn_lib::messaging::TransportMeta::Mqtt(brenn_lib::messaging::MqttTransport {
+        client_slug: client.to_string(),
+        topic: topic.to_string(),
+        qos: 0,
+        received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+            .expect("a fixed in-range timestamp"),
+        retained: false,
+        response_topic: None,
+        correlation_data_base64: None,
+        user_properties: Vec::new(),
+    })
+}
+
 /// Insert one bus message on `channel` at the current wall-clock time and return
 /// its uuid.
 ///

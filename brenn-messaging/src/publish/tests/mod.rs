@@ -73,10 +73,10 @@ impl WakeRouter for CountingRouter {
         envelope: &Arc<crate::MessageEnvelope>,
         _retained_seq: i64,
     ) -> Result<bool, String> {
-        use crate::format::format_messaging_event_single;
+        use crate::format::ConversationShape;
         self.deliveries.lock().await.push((
             ParticipantId::for_surface(key.slug()),
-            format_messaging_event_single(envelope),
+            serde_json::to_string(&envelope.shaped::<ConversationShape>()).unwrap(),
         ));
         self.fed.lock().await.push(Arc::clone(envelope));
         match self.deliver_returns.load(Ordering::SeqCst) {

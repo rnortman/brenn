@@ -677,7 +677,13 @@ mod tests {
     }
 
     /// [`publish`] with the sender named, for the cases that turn on who spoke.
+    /// Each row is stored with its channel's own scheme.
     async fn publish_from(m: &Messenger, channel_uuid: Uuid, sender: &str, body: &str) {
+        let envelope_type = m
+            .directory
+            .by_uuid(&channel_uuid)
+            .expect("the case declares the channel")
+            .transport_type;
         let conn = m.db.lock().await;
         insert_message(
             &conn,
@@ -686,7 +692,7 @@ mod tests {
             sender,
             &body.into(),
             Urgency::Normal,
-            ChannelScheme::Brenn,
+            envelope_type,
             None,
             None,
             None,

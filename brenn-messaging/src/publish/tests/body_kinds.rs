@@ -6,7 +6,7 @@
 use super::super::*;
 use super::{CountingRouter, test_app_config};
 use crate::config::{MessagingGlobalConfig, ResolvedMessagingConfig};
-use crate::format::format_messaging_event_single;
+use crate::format::ConversationShape;
 use crate::query::MessageQuery;
 use crate::store::RingStores;
 use crate::testutils::{declared_non_text, ephemeral_channel_entry, test_channel_entry};
@@ -171,7 +171,7 @@ async fn assert_read_back(m: &Messenger, addr: &str, binary_id: Uuid, markdown_i
         "search finds the markdown body and never the binary one on {addr}"
     );
 
-    let shown = format_messaging_event_single(markdown);
+    let shown = serde_json::to_string(&markdown.shaped::<ConversationShape>()).unwrap();
     assert!(
         shown.contains(r#""content_type":"text/markdown""#),
         "a typed text body is shown with its type: {shown}"
@@ -180,7 +180,7 @@ async fn assert_read_back(m: &Messenger, addr: &str, binary_id: Uuid, markdown_i
         shown.contains("walrus"),
         "a typed text body is shown as its text: {shown}"
     );
-    let shown = format_messaging_event_single(binary);
+    let shown = serde_json::to_string(&binary.shaped::<ConversationShape>()).unwrap();
     assert!(
         shown.contains(
             r#""body":{"binary":true,"content_type":"application/octet-stream","size":6}"#
