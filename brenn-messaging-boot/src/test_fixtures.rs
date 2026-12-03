@@ -212,6 +212,7 @@ pub fn minimal_wasm_consumer() -> WasmConsumerConfigRaw {
         spec_sha256: String::new(),
         declared_out_ports: vec![],
         port_parameters: Default::default(),
+        mqtt_typed_ports: Default::default(),
         sync_ports: vec![],
         call_ports: vec![],
         provides: vec![],
@@ -445,6 +446,7 @@ pub(super) fn out_raw(port: &str, channel: &str) -> WasmConsumerOutputRaw {
         retain: None,
         lifetime_secs: None,
         outcomes: None,
+        reply_topic: None,
     }
 }
 

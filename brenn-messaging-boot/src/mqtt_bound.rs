@@ -5,6 +5,8 @@
 //! The config front end refuses the same things; these asserts are what holds
 //! a hand-built or mis-lowered config to them.
 
+use std::collections::BTreeSet;
+
 use brenn_envelope::delivery;
 use brenn_envelope::port_parameters::MAX_PORT_PARAMETER_VALUE_BYTES;
 use brenn_envelope::topic_template::{MAX_TOPIC_BYTES, TopicTemplate};
@@ -23,13 +25,15 @@ use indexmap::IndexMap;
 ///
 /// # Panics
 ///
-/// On an output that is not bound to `mqtt:` and states any of `qos`,
-/// `retain`, `lifetime_secs` or `outcomes`; and, for a bound output, on a
-/// malformed address, an undeclared client, a malformed template, a
-/// placeholder the port does not declare as a parameter, a missing or
-/// out-of-range `qos`, a missing `lifetime_secs`, a template whose longest
-/// rendering is over the MQTT topic limit, an `outcomes` channel that is not
-/// `brenn:`, or a status that would not fit `max_body_bytes`.
+/// On an output that is not bound to `mqtt:` and whose port the class
+/// declares `on mqtt`, or that states any of `qos`,
+/// `retain`, `lifetime_secs`, `outcomes` or `reply_topic`; and, for a bound
+/// output, on a malformed address, an undeclared client, a malformed template
+/// or `reply_topic`, a placeholder of either the port does not declare as a
+/// parameter, a missing or out-of-range `qos`, a missing `lifetime_secs`, a
+/// template or `reply_topic` whose longest rendering is over the MQTT topic
+/// limit, an `outcomes` channel that is not `brenn:`, or a status that would
+/// not fit `max_body_bytes`.
 pub(crate) fn mqtt_bound_outputs(
     consumers: &[WasmConsumerConfigRaw],
     mqtt_clients: &IndexMap<String, MqttClientIdentity>,
@@ -51,7 +55,15 @@ pub(crate) fn mqtt_bound_outputs(
                     mqtt_clients,
                     max_body_bytes,
                 )),
-                None => assert_no_mqtt_keys(&context, out),
+                None => {
+                    assert!(
+                        !consumer.mqtt_typed_ports.contains(&out.port),
+                        "{context} is declared `on mqtt` and bound to {:?}; a typed port is \
+                         bound to an `mqtt:` address",
+                        out.channel,
+                    );
+                    assert_no_mqtt_keys(&context, out);
+                }
             }
         }
     }
@@ -89,6 +101,7 @@ fn assert_no_mqtt_keys(context: &str, out: &WasmConsumerOutputRaw) {
         ("retain", out.retain.is_some()),
         ("lifetime_secs", out.lifetime_secs.is_some()),
         ("outcomes", out.outcomes.is_some()),
+        ("reply_topic", out.reply_topic.is_some()),
     ] {
         assert!(
             !set,
@@ -117,13 +130,13 @@ fn bound_output(
     let template = TopicTemplate::parse(&parsed.topic)
         .unwrap_or_else(|why| panic!("{context} is bound to {address:?}: {why}"));
     let declared = consumer.port_parameters.get(&out.port);
-    for name in template.placeholders() {
-        assert!(
-            declared.is_some_and(|params| params.contains(name)),
-            "{context}: the topic template uses `{{{name}}}`, which is no parameter the port \
-             declares (it declares {declared:?})",
-        );
-    }
+    assert_template(context, "the topic template", &template, declared);
+    let reply_topic = out.reply_topic.as_deref().map(|text| {
+        let reply = TopicTemplate::parse(text)
+            .unwrap_or_else(|why| panic!("{context}: reply_topic = {text:?}: {why}"));
+        assert_template(context, "the `reply_topic`", &reply, declared);
+        reply
+    });
     let qos = out
         .qos
         .unwrap_or_else(|| panic!("{context} is bound to {address:?} and states no `qos`"));
@@ -131,12 +144,6 @@ fn bound_output(
     let lifetime = out.lifetime_secs.unwrap_or_else(|| {
         panic!("{context} is bound to {address:?} and states no `lifetime_secs`")
     });
-    let longest = template.max_rendered_len();
-    assert!(
-        longest <= MAX_TOPIC_BYTES,
-        "{context}: the topic template can render a topic of {longest} bytes (its text and \
-         {MAX_PORT_PARAMETER_VALUE_BYTES} per placeholder), over MQTT's {MAX_TOPIC_BYTES}",
-    );
     if let Some(outcomes) = out.outcomes.as_deref() {
         assert_eq!(
             ChannelScheme::of(outcomes),
@@ -162,7 +169,31 @@ fn bound_output(
         retain: out.retain.unwrap_or(false),
         lifetime,
         outcomes: out.outcomes.clone(),
+        reply_topic,
     }
+}
+
+/// That every placeholder of `template` is a parameter in `declared`, and that
+/// its longest rendering fits an MQTT topic. `which` names the template.
+fn assert_template(
+    context: &str,
+    which: &str,
+    template: &TopicTemplate,
+    declared: Option<&BTreeSet<String>>,
+) {
+    for name in template.placeholders() {
+        assert!(
+            declared.is_some_and(|params| params.contains(name)),
+            "{context}: {which} uses `{{{name}}}`, which is no parameter the port declares (it \
+             declares {declared:?})",
+        );
+    }
+    let longest = template.max_rendered_len();
+    assert!(
+        longest <= MAX_TOPIC_BYTES,
+        "{context}: {which} can render a topic of {longest} bytes (its text and \
+         {MAX_PORT_PARAMETER_VALUE_BYTES} per placeholder), over MQTT's {MAX_TOPIC_BYTES}",
+    );
 }
 
 /// The topic whose delivery status is longest: every placeholder filled with

@@ -186,7 +186,7 @@ impl Tracked<'_> {
 fn admitted_publish(publishes: &[ProcessorPublish]) -> (&ProcessorPublish, Uuid) {
     assert_eq!(publishes.len(), 3, "{publishes:?}");
     let entry = &publishes[0];
-    assert!(entry.mqtt.is_some(), "{entry:?}");
+    assert!(entry.mqtt_publish().is_some(), "{entry:?}");
     let reported = publishes[1]
         .body
         .as_text()
@@ -220,7 +220,7 @@ fn a_tracked_publish_returns_the_id_its_entry_is_buffered_under() {
 
     let publishes = ok_publishes(comp.handle(common::host_activation(inbound(&body))));
     let (entry, id) = admitted_publish(&publishes);
-    let mqtt = entry.mqtt.as_ref().expect("an mqtt entry");
+    let mqtt = entry.mqtt_publish().expect("an mqtt entry");
     let props = MqttPublishProps {
         content_type: Some("text/plain".to_string()),
         qos: 1,
@@ -251,7 +251,7 @@ fn a_forever_publish_states_no_status_channel_and_ids_are_distinct() {
 
     let first = ok_publishes(comp.handle(common::host_activation(inbound(&body))));
     let (entry, first_id) = admitted_publish(&first);
-    let mqtt = entry.mqtt.as_ref().expect("an mqtt entry");
+    let mqtt = entry.mqtt_publish().expect("an mqtt entry");
     assert_eq!(mqtt.props.lifetime, MqttPublishLifetime::Forever);
     assert_eq!(mqtt.props.status_to, None);
     assert_eq!(mqtt.props.reply_topic, None);
@@ -276,7 +276,7 @@ fn an_unwired_status_port_admits_with_no_status_channel() {
 
     let publishes = ok_publishes(comp.handle(common::host_activation(inbound(&body))));
     let (entry, _) = admitted_publish(&publishes);
-    assert_eq!(entry.mqtt.as_ref().expect("mqtt").props.status_to, None);
+    assert_eq!(entry.mqtt_publish().expect("mqtt").props.status_to, None);
     assert_eq!(publisher.seen().len(), 1);
 }
 

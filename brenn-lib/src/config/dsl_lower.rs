@@ -3117,7 +3117,7 @@ fn in_tail(tail: &InTail<RVal>, errors: &mut Vec<Diagnostic>) -> LoweredIn {
 
 /// The lowered values of an `out` binding tail.
 ///
-/// The four MQTT keys are the caller's to read or refuse, by the address the
+/// The five MQTT keys are the caller's to read or refuse, by the address the
 /// binding names: [`mqtt_out_tail`] lowers them, and [`refuse_mqtt_out_keys`]
 /// refuses them where the target is not `mqtt:`.
 struct LoweredOut {
@@ -3128,14 +3128,14 @@ struct LoweredOut {
 }
 
 /// The `out` tail keys that only an `out` binding to `mqtt:` reads.
-const MQTT_OUT_KEYS: [&str; 4] = ["qos", "retain", "lifetime_secs", "outcomes"];
+const MQTT_OUT_KEYS: [&str; 5] = ["qos", "retain", "lifetime_secs", "outcomes", "reply_topic"];
 
 /// The `out` tail keys a binding to anything but `mqtt:` reads, for the
 /// refusal that says one of [`MQTT_OUT_KEYS`] is not one of them.
 static CHANNEL_OUT_KEYS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| keys_without(OutTail::<()>::KEYS, &MQTT_OUT_KEYS));
 
-/// Each of the four MQTT keys the tail states, refused at its own token.
+/// Each of the five MQTT keys the tail states, refused at its own token.
 fn refuse_mqtt_out_keys(tail: &OutTail<RVal>, what: &str, errors: &mut Vec<Diagnostic>) {
     let spans = [
         tail.qos.as_ref().map(|attr| attr.value.span().clone()),
@@ -3144,6 +3144,9 @@ fn refuse_mqtt_out_keys(tail: &OutTail<RVal>, what: &str, errors: &mut Vec<Diagn
             .as_ref()
             .map(|attr| attr.value.span().clone()),
         tail.outcomes.as_ref().map(|attr| attr.value.span().clone()),
+        tail.reply_topic
+            .as_ref()
+            .map(|attr| attr.value.span().clone()),
     ];
     for (key, span) in MQTT_OUT_KEYS.iter().zip(spans) {
         if let Some(span) = span {
@@ -3158,9 +3161,10 @@ struct LoweredMqttOut {
     retain: Option<bool>,
     lifetime_secs: Option<MqttLifetime>,
     outcomes: Option<String>,
+    reply_topic: Option<String>,
 }
 
-/// The four MQTT keys of an `out` binding whose target is `mqtt:`. `qos` and
+/// The five MQTT keys of an `out` binding whose target is `mqtt:`. `qos` and
 /// `lifetime_secs` are required: the binding states every option a broker is
 /// handed a message with, and a lifetime has no default.
 fn mqtt_out_tail(
@@ -3209,6 +3213,7 @@ fn mqtt_out_tail(
         retain: opt_bool(tail.retain.as_ref(), "retain", errors),
         lifetime_secs,
         outcomes,
+        reply_topic: opt_str(tail.reply_topic.as_ref(), "reply_topic", errors),
     }
 }
 
@@ -3244,6 +3249,7 @@ fn out_tail(tail: &OutTail<RVal>, errors: &mut Vec<Diagnostic>) -> LoweredOut {
         retain: _,
         lifetime_secs: _,
         outcomes: _,
+        reply_topic: _,
     } = tail;
     LoweredOut {
         urgency: opt_token(urgency.as_ref(), "urgency", errors),
@@ -3433,6 +3439,7 @@ fn consumer(
         // them, and the configuration carries no fact without a reader.
         declared_out_ports: instance.class.outbound_ports(),
         port_parameters: instance.class.port_parameters(),
+        mqtt_typed_ports: instance.class.mqtt_typed_ports(),
         sync_ports: instance.class.sync_ports(),
         call_ports: instance.class.call_ports(),
         calls: instance
@@ -3583,6 +3590,7 @@ fn wasm_bindings(
                         retain: None,
                         lifetime_secs: None,
                         outcomes: None,
+                        reply_topic: None,
                     }
                 };
                 link_endpoint(
@@ -3607,6 +3615,7 @@ fn wasm_bindings(
                     retain: mqtt.retain,
                     lifetime_secs: mqtt.lifetime_secs,
                     outcomes: mqtt.outcomes,
+                    reply_topic: mqtt.reply_topic,
                 });
             }
             RTail::Io(tail) => {
@@ -3645,6 +3654,7 @@ fn wasm_bindings(
                             retain: None,
                             lifetime_secs: None,
                             outcomes: None,
+                            reply_topic: None,
                         });
                     }
                     IoShape::Port(channel) => {

@@ -28,6 +28,9 @@ pub mod provider;
 #[path = "corpus/scaffold/parameterized.rs"]
 pub mod parameterized;
 
+#[path = "corpus/scaffold/typed.rs"]
+pub mod typed;
+
 /// The payload binding the generated publish handles exist for, exercised in
 /// both shapes a guest writes.
 ///
@@ -120,5 +123,64 @@ pub mod parameterized_binding {
 
     pub fn parameterless(text: &str) -> Result<(), brenn_guest::Error> {
         parameterized::beats().publish(&Body { text })
+    }
+}
+
+/// The handle a port typed to MQTT gets, with and without parameters, stating
+/// options through the SDK's `mqtt_port::PublishOptions` and asking for its
+/// outcome port.
+pub mod typed_binding {
+    use core::num::NonZeroU32;
+
+    use super::typed;
+    use brenn_guest::mqtt_port::{Lifetime, PublishOptions};
+
+    #[derive(brenn_guest::serde::Serialize)]
+    #[serde(crate = "brenn_guest::serde")]
+    pub struct Owned {
+        pub on: bool,
+    }
+
+    #[derive(brenn_guest::serde::Serialize)]
+    #[serde(crate = "brenn_guest::serde")]
+    pub struct Body<'a> {
+        pub text: &'a str,
+    }
+
+    impl typed::StatePayload for Owned {}
+    impl typed::EndedPayload for Body<'_> {}
+    impl typed::BeatsPayload for Body<'_> {}
+
+    pub const STATE: typed::StateOutPort<Owned> = typed::state();
+
+    pub fn owned(device: &str) -> Result<brenn_guest::uuid::Uuid, brenn_guest::Error> {
+        Ok(STATE.publish(
+            &Owned { on: true },
+            typed::StateParameters { device },
+            PublishOptions {
+                qos: Some(1),
+                retain: Some(true),
+                lifetime: NonZeroU32::new(3600).map(Lifetime::Seconds),
+                ..PublishOptions::default()
+            },
+        )?)
+    }
+
+    pub fn borrowed(text: &str) -> Result<Option<brenn_guest::uuid::Uuid>, brenn_guest::Error> {
+        let ended = typed::ended();
+        if ended.outcome_port().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ended.publish(
+            &Body { text },
+            PublishOptions {
+                lifetime: Some(Lifetime::Forever),
+                ..PublishOptions::default()
+            },
+        )?))
+    }
+
+    pub fn untyped_beside(text: &str) -> Result<(), brenn_guest::Error> {
+        typed::beats().publish(&Body { text })
     }
 }

@@ -224,9 +224,11 @@ In rough order of severity if compromised:
   refuses any name containing `/`, which is every path a conversation, a
   surface and a remote publishes by, so no operator configuration attaches a
   channel a remote or a page can write onto a broker. The binding is the
-  operator's authorization of its client and topic template, as a link's is:
-  it derives no `mqtt_publish` entry and needs no `mqtt` grant, and the topics
-  the consumer reaches are the ones its template renders. A parameter value
+  operator's authorization of its client, topic template and `reply_topic`,
+  as a link's is: it derives no `mqtt_publish` entry and needs no `mqtt`
+  grant, the topics the consumer reaches are the ones its template renders,
+  and the Response Topic its messages carry is the one its `reply_topic`
+  renders, which the component cannot state or change. A parameter value
   fills one level and can never be empty, hold `/`, `+`, `#` or a control
   character, or begin with `$`, so a component cannot render a wildcard, a
   deeper topic or a `$` topic the template did not spell. Its output is
@@ -235,7 +237,13 @@ In rough order of severity if compromised:
   sent in part. Its delivery statuses go to the binding's `outcomes`, on the
   consumer's authority (above); a reload that restarts the consumer refuses
   those reported until its successor starts, and the operator is told
-  (`TODO(mqtt-outcome-lost-across-consumer-restart)`).
+  (`TODO(mqtt-outcome-lost-across-consumer-restart)`). On a port its class
+  declares `on mqtt` the component also states QoS, retain and lifetime per
+  message, through the `mqtt-port` grant, with no operator ceiling on what it
+  states; the client, the topic template, the reply topic and the outcome
+  destination remain the operator's, and the port's binding must be `mqtt:`,
+  so a component cannot state options for a message bound anywhere else. The
+  stated options ride the port channel's row, which only that consumer writes.
 - **Cross-user and cross-app isolation.** Conversation history, per-app data,
   per-app filesystem scope, per-component WASM storage. One user or one app must
   not reach another's data.

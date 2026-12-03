@@ -1,0 +1,12 @@
+/// A component with two `out` ports typed to MQTT — one declaring a parameter
+/// and a doctype, one declaring none — beside a plain `out` port. A typed
+/// port's handle publishes through the `mqtt-port` interface, so the class
+/// requires it.
+component ScaffoldTyped {
+  abi = processor;
+  requires = [ports, blobs, mqtt-port];
+  in delivery;
+  out state(device) on mqtt: "brenn.scaffold.state@1";
+  out ended on mqtt;
+  out beats;
+}

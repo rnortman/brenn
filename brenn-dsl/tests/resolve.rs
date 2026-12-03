@@ -1357,6 +1357,84 @@ fn a_surface_cannot_place_a_class_with_port_parameters() {
     );
 }
 
+/// Only a port a component publishes on through a binding is typed, so the
+/// transport clause is refused on every other direction.
+#[test]
+fn only_an_out_port_declares_a_transport() {
+    for (dir, port) in [
+        ("in", "messages"),
+        ("io", "state"),
+        ("sync", "press"),
+        ("call", "lookup"),
+    ] {
+        assert_eq!(
+            refusal(&format!(
+                "component Lone {{ abi = processor; requires = [ports]; {dir} {port} on mqtt; }}\n"
+            )),
+            format!(
+                "port `{port}` is `{dir}` and declares a transport; only an `out` port is typed, \
+                 because the clause is what its binding is to and what its publisher may state"
+            ),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn mqtt_is_the_one_transport_a_port_is_typed_to() {
+    for word in ["brenn", "ephemeral", "local", "webhook"] {
+        assert_eq!(
+            refusal(&format!(
+                "component Lone {{ abi = processor; requires = [ports]; out state on {word}; }}\n"
+            )),
+            format!("`{word}` is not a transport a port is typed to; expected `mqtt`"),
+        );
+    }
+}
+
+/// The typed set is the class's fact: every `out` port declared `on mqtt`,
+/// parameterized or not, optional or not, and nothing else.
+#[test]
+fn a_class_carries_its_typed_ports() {
+    let config = resolved(&format!(
+        "{PACKAGED}component Lone {{ abi = processor; requires = [ports]; \
+         optional out state(device) on mqtt: \"acme.state@1\"; optional out alarm on mqtt; \
+         optional out plain; optional in commands; }}\n{PACKAGED}\
+         new lone: Lone {{ grants = [ports]; }}\n"
+    ));
+    let class = &config.consumers[0].class;
+    assert_eq!(
+        class.mqtt_typed_ports(),
+        ["alarm", "state"].map(String::from).into()
+    );
+    let state = class
+        .ports
+        .iter()
+        .find(|port| port.name.value() == "state")
+        .expect("state is declared");
+    assert_eq!(
+        state.params.len(),
+        1,
+        "the clause sits after the parameters"
+    );
+    assert!(state.doctype.is_some(), "and before the doctype");
+}
+
+/// A page host binds no port to MQTT and does not serve the publish that
+/// states MQTT options, so a class that declares a typed port is refused where
+/// a surface places it.
+#[test]
+fn a_surface_cannot_place_a_class_with_a_typed_port() {
+    assert_eq!(
+        refusal(&surface_doc(
+            "    abi = processor; requires = [ports];\n    optional out reading on mqtt;\n",
+            "",
+        )),
+        "a surface cannot place `Panel`: it declares a port `on mqtt`, and a page binds no \
+         port to MQTT"
+    );
+}
+
 /// One name, one port, whatever the two classes are: a sync port sharing a name
 /// with a bound input would put two windows with one name in an activation, and
 /// the duplicate-declaration rule is what refuses it.
@@ -2421,8 +2499,8 @@ fn a_need_names_a_capability() {
         refusal("component Panel {\n    abi = processor; requires = [frobnicate];\n}\n"),
         "`frobnicate` is not a capability a component holds; a spec's `requires` names \
          the same words a `grants` list does: `ports`, `store`, `log`, `alert`, \
-         `config`, `mqtt`, `tools`, `calls`, `provides`, `blobs`, `takeover`, `dom` or \
-         `page-dom`"
+         `config`, `mqtt`, `tools`, `calls`, `provides`, `blobs`, `mqtt-port`, `takeover`, \
+         `dom` or `page-dom`"
     );
     assert!(
         refusal(

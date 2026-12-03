@@ -582,6 +582,11 @@ pub struct WasmConsumerConfigRaw {
     /// through lowering so the host can hold each publish on the port to
     /// exactly that set.
     pub port_parameters: BTreeMap<String, BTreeSet<String>>,
+    /// Every port in `declared_out_ports` the class declares `on mqtt`. Not a
+    /// body key: the class's fact, carried through lowering so boot can hold
+    /// each such port's binding to an `mqtt:` address and the host can hold
+    /// the publish that states MQTT options to exactly this set.
+    pub mqtt_typed_ports: BTreeSet<String>,
     /// Every port name this instance's class declares `sync`, sorted and
     /// duplicate-free — the complete vocabulary of names a caller may raise a
     /// sync-call activation of this component on. Not a body key: the class's
@@ -783,6 +788,7 @@ impl WasmConsumerConfigRaw {
             spec_sha256: String::new(),
             declared_out_ports: vec![],
             port_parameters: Default::default(),
+            mqtt_typed_ports: Default::default(),
             sync_ports: vec![],
             call_ports: vec![],
             calls: vec![],
@@ -935,6 +941,10 @@ pub struct WasmConsumerOutputRaw {
     /// The `brenn:` channel the host reports what became of each message on.
     /// Set only when `channel` is an `mqtt:` address.
     pub outcomes: Option<String>,
+    /// The topic template, on the binding's client, each message is sent
+    /// with as its MQTT 5 Response Topic, its placeholders the port's
+    /// parameters. Set only when `channel` is an `mqtt:` address.
+    pub reply_topic: Option<String>,
 }
 
 /// A combined input+output port on a `[[wasm_consumer]]`
@@ -1754,6 +1764,17 @@ pub struct ResolvedWasmConsumer {
     /// names it declares. A publish on such a port names exactly that set; one
     /// naming another set, or a parameterless publish, traps the activation.
     pub port_parameters: BTreeMap<String, BTreeSet<String>>,
+    /// Every `out` port the class declares `on mqtt`. Each is bound to an
+    /// `mqtt:` address or left unwired. The publish that states MQTT options,
+    /// and the query of a port's outcome destination, name a port in this map;
+    /// naming any other traps the activation.
+    ///
+    /// Each maps to its outcome port: when its binding names an `outcomes`
+    /// channel this consumer also reads, the name of the `in` or `io` port
+    /// bound to that channel, where the reports about the port's messages
+    /// arrive. A typed port that is unwired, names no `outcomes`, or names a
+    /// channel no input of this consumer is bound to maps to `None`.
+    pub mqtt_typed_ports: BTreeMap<String, Option<String>>,
     /// Every port name the class declares `sync`: the complete vocabulary of
     /// names a caller may raise a sync-call activation of this consumer on. A
     /// caller naming anything else is a caller bug, and the host says so

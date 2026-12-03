@@ -615,10 +615,11 @@ describe a broker refusal or rejection as an outcome of the publish. The
 private ops annex moves its deploy pin to the release and corrects the
 comment in the prod switcher configuration that claims a refused publish
 traps the activation, false from that release. The components
-repository may also move its usage-proxy publishes to
-`mqtt-publish-tracked`, to state a lifetime and to hear of a publish lost
-after commit; until it does it stays on `mqtt-publish` and
-`mqtt-publish-expiring`, which keep working. Its tests that implement
+repository may also move its usage-proxy publishes to ports its class
+declares `on mqtt`, published on through `brenn:processor/mqtt-port@0.4.0`,
+to state a lifetime and to hear of a publish lost after commit; until it
+does it stays on `mqtt-publish` and `mqtt-publish-expiring`, which keep
+working. Its tests that implement
 `MqttPublisher` or build `MqttPublishProps` follow the shapes of the
 release. Done = both repositories
 are on the release with those changes. The comment sits at
@@ -827,17 +828,25 @@ site (`TODO(mqtt-inbound-acked-before-routed)`): the drop-time log in
 
 ## `mqtt-legacy-publish-functions-retire`
 
-`brenn:processor/mqtt@0.1.0` keeps `mqtt-publish` and `mqtt-publish-expiring`
-beside `mqtt-publish-tracked`, the function that states a lifetime, a status
-port and a reply topic. `mqtt-publish` gives its message a lifetime of forever
-that the component never stated, and neither function can ask for a delivery
-status, so a component on them is never told of a message lost after commit.
-Removing them is a breaking change to a published interface: a new version of
-`mqtt` served beside `@0.1.0` through an announced removal period, begun only
-after the owner has decided the out-of-tree components have moved. Done when
-the two functions are removed under such a period, or this is closed as not
-wanted. Code site (`TODO(mqtt-legacy-publish-functions-retire)`): above
-`mqtt-publish` in `brenn-wasm/wit/processor.wit`.
+`brenn:processor/mqtt@0.1.0` keeps `mqtt-publish`,
+`mqtt-publish-expiring` and `mqtt-publish-tracked`, which name a client
+and a topic themselves and go round the port binding. A port a class
+declares `on mqtt`, published on through
+`brenn:processor/mqtt-port@0.4.0`, states what they state: QoS, retain
+and lifetime per publish, a topic computed per message through the port's
+parameters, and the binding's `reply_topic` and `outcomes`; it can also
+defer a message and send an attachment, which they cannot. It does not
+express a topic whose number of levels varies per message. The three
+functions are ready to remove once the components that call them have
+moved to ports; the one known caller is `usage-proxy` in the owner's
+private components repository. Removing them is a breaking change to a
+published interface: `mqtt@0.1.0` stops being served after an announced
+removal period, begun only after the owner has decided the out-of-tree
+components have moved. Done when the interface is removed under such a
+period, with the `mqtt` grant word and what only it uses, or this is
+closed as not wanted. Code site
+(`TODO(mqtt-legacy-publish-functions-retire)`): above `mqtt-publish` in
+`brenn-wasm/wit/processor.wit`.
 
 ## `mqtt-lost-events-incoming-test-flaky`
 
@@ -914,13 +923,35 @@ changes a component loses no delivery status about its messages, with a
 test over a real reload for each of the three cases above, for a publish
 through the `mqtt` functions and for a bound port; and the sentences in
 `docs/message-bus.md`, `docs/config-dsl.md`, `docs/component-packages.md`,
-`docs/security-posture.md` and the `publish-parameterized` comment in
-`brenn-wasm/wit/processor-0.3.wit` that name this entry are removed. For a
+`docs/security-posture.md`, the `publish-parameterized` comment in
+`brenn-wasm/wit/processor-0.3.wit` and the `outcome-port` comment in
+`brenn-wasm/wit/processor-0.4.wit` that name this entry are removed. For a
 component the reload removes outright, Done = the statuses reported during
 that reload's commit are published under the authority it held, or that
 half is closed as not wanted and the documents keep saying so. Code site
 (`TODO(mqtt-outcome-lost-across-consumer-restart)`): the `MissingSender`
 return of the delivery-status arm in `publish_core`.
+
+## `mqtt-port-declare-stable`
+
+`brenn:processor/mqtt-port@0.4.0` is served but not declared stable: its
+header in `brenn-wasm/wit/processor-0.4.wit` says its shapes may change,
+with a change announced in `CHANGELOG.md`. An out-of-tree component
+cannot build on an interface whose shapes may change indefinitely, so
+the interface is to be declared stable. It was left undeclared because
+no deployed component had published through it when it was added; it is
+ready to declare once one does (the first expected is `usage-proxy` in
+the owner's private components repository, moving off the `mqtt@0.1.0`
+functions), with whatever that first use showed wrong in the shapes
+changed first. Declaring it: the header's not-yet-stable statement is
+replaced by the STABLE paragraph of `blobs@0.3.0`'s header in
+`brenn-wasm/wit/processor-0.3.wit`, in those words with the interface's
+name; the paragraph of `docs/component-packages.md` that says the
+interface is not yet declared stable says it is; and `CHANGELOG.md`
+announces it. Done when the header carries that promise, no document
+says the interface is not stable, and the release notes say so. Code
+site (`TODO(mqtt-port-declare-stable)`): the header of the `mqtt-port`
+interface in `brenn-wasm/wit/processor-0.4.wit`.
 
 ## `mqtt-publish-acl-ops-config`
 

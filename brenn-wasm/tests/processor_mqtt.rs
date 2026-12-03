@@ -118,7 +118,7 @@ fn publish_to(
 fn only_mqtt_entry(publishes: &[ProcessorPublish]) -> (&ProcessorPublish, &ProcessorMqttPublish) {
     assert_eq!(publishes.len(), 1, "{publishes:?}");
     let entry = &publishes[0];
-    (entry, entry.mqtt.as_ref().expect("an mqtt entry"))
+    (entry, entry.mqtt_publish().expect("an mqtt entry"))
 }
 
 // ── what an admitted publish buffers ─────────────────────────────────────────
@@ -225,7 +225,7 @@ fn mqtt_entries_keep_call_order_with_port_publishes() {
     assert_eq!(publishes[0].body.as_text(), Some("before"));
     let egress = mqtt_egress_address("test-client");
     for (i, entry) in publishes[1..=INTERLEAVE_CALLS].iter().enumerate() {
-        assert!(entry.mqtt.is_some(), "entry {i}");
+        assert!(entry.mqtt_publish().is_some(), "entry {i}");
         assert_eq!(entry.channel_address, egress);
         assert_eq!(entry.body.as_text(), Some(i.to_string().as_str()));
     }
@@ -358,7 +358,7 @@ fn spellings_of_one_client_share_one_bucket() {
     );
     let homes = publishes
         .iter()
-        .filter(|p| p.mqtt.as_ref().is_some_and(|m| m.target.client == "home"))
+        .filter(|p| p.mqtt_publish().is_some_and(|m| m.target.client == "home"))
         .count();
     assert_eq!(homes, 5);
 }

@@ -5,6 +5,7 @@
 // lints that fire at the pinned toolchain (1.95.0) + wasmtime 48 are
 // suppressed with targeted #[allow(...)]. Blanket -A clippy::all is not used.
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -47,7 +48,9 @@ use brenn_activation::sync::CallDisposition;
 use brenn_common::sanitize_untrusted_str;
 use brenn_envelope::addressing::PROVIDER_CONCURRENCY_CEILING;
 use brenn_envelope::port_parameters::port_parameter_value_fault;
-use brenn_envelope::{GuestBody, MessageBody, MessageEnvelope, PublishParameters};
+use brenn_envelope::{
+    GuestBody, MessageBody, MessageEnvelope, MqttLifetime, MqttPortOptions, PublishParameters,
+};
 /// The blobs a completion or a published message carries, named in the
 /// [`ProvidesHost`] and [`ProcessorPublish`] seams.
 pub use brenn_messaging_store::blob::{BlobHold, HeldAttachments};
@@ -756,6 +759,46 @@ mod processor_v0_3_bindings {
     });
 }
 
+// Bindgen for the `brenn:processor@0.4.0` world, which is the 0.3.0 world
+// with `mqtt-port` imported. Every other interface is mapped onto the modules
+// above, so only `mqtt-port` is generated here; a 0.2.0 artifact that imports
+// it is instantiated through the 0.2.0 `ProcessorPre`, as one importing
+// `blobs` is.
+#[allow(dead_code)]
+mod processor_v0_4_bindings {
+    wasmtime::component::bindgen!({
+        world: "brenn:processor/processor@0.4.0",
+        path: [
+            "wit/processor.wit",
+            "wit/processor-0.2.wit",
+            "wit/processor-0.3.wit",
+            "wit/processor-0.4.wit",
+        ],
+        with: {
+            "brenn:processor/types@0.1.0": crate::processor_bindings::brenn::processor::types,
+            "brenn:processor/store@0.1.0": crate::processor_bindings::brenn::processor::store,
+            "brenn:processor/log@0.1.0": crate::processor_bindings::brenn::processor::log,
+            "brenn:processor/alert@0.1.0": crate::processor_bindings::brenn::processor::alert,
+            "brenn:processor/config@0.1.0": crate::processor_bindings::brenn::processor::config,
+            "brenn:processor/mqtt@0.1.0": crate::processor_bindings::brenn::processor::mqtt,
+            "brenn:processor/tools@0.1.0": crate::processor_bindings::brenn::processor::tools,
+            "brenn:processor/provides@0.1.0": crate::processor_bindings::brenn::processor::provides,
+            "brenn:processor/dom@0.1.0": crate::processor_bindings::brenn::processor::dom,
+            "brenn:processor/page-dom@0.1.0": crate::processor_bindings::brenn::processor::page_dom,
+            "brenn:processor/bus@0.2.0": crate::processor_v0_2_bindings::brenn::processor0_2_0::bus,
+            "brenn:processor/ports@0.2.0": crate::processor_v0_2_bindings::brenn::processor0_2_0::ports,
+            "brenn:processor/calls@0.2.0": crate::processor_v0_2_bindings::brenn::processor0_2_0::calls,
+            "brenn:processor/blobs@0.3.0": crate::processor_v0_3_bindings::brenn::processor0_3_0::blobs,
+        },
+        // `publish` and `outcome-port` trap on a port not declared `on mqtt`.
+        imports: {
+            "brenn:processor/mqtt-port@0.4.0": trappable,
+        },
+    });
+}
+
+mod mqtt_port;
+
 pub use blobs::{BlobHost, BlobHostFn};
 use processor_bindings::ProcessorPre;
 use processor_bindings::brenn::processor::calls::CallError as CallWitError;
@@ -772,6 +815,7 @@ use processor_bindings::brenn::processor::tools::ToolError as ToolWitError;
 use processor_v0_2_bindings::brenn::processor0_2_0::bus as bus_v0_2;
 use processor_v0_2_bindings::brenn::processor0_2_0::calls as calls_v0_2;
 use processor_v0_2_bindings::brenn::processor0_2_0::ports as ports_v0_2;
+use processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port as mqtt_port_wit;
 
 // Re-export the receive-error type so callers can match on `ProcessorOutcome::Err(e)`.
 pub use processor_bindings::brenn::processor::types::ReceiveError as ProcessorReceiveError;
@@ -944,6 +988,10 @@ pub type MqttPublishFn = Arc<dyn MqttPublisher>;
 /// Port name → the parameter names its declaration lists, for each declared
 /// port that lists any.
 pub type PortParameters = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The ports a class declares `on mqtt`, each with the input port its
+/// reports arrive on, where one does.
+pub type MqttTypedPorts = std::collections::BTreeMap<String, Option<String>>;
 
 /// Failure modes returned across the `ToolHost` seam.
 ///
@@ -1714,9 +1762,38 @@ pub struct ProcessorPublish {
     /// The per-publish parameters, name to value; empty for a publish that
     /// gave none.
     pub parameters: PublishParameters,
-    /// `Some` for an `mqtt` publish: where it goes and how. `channel_address`
-    /// is then the client's egress channel and `port` a log label.
-    pub mqtt: Option<ProcessorMqttPublish>,
+    /// `Some` for an `mqtt` publish, and for a publish on a port typed to
+    /// MQTT that stated an option; `None` for every other publish.
+    pub mqtt: Option<ProcessorMqtt>,
+}
+
+impl ProcessorPublish {
+    /// The `mqtt` publish this entry is, if it is one.
+    pub fn mqtt_publish(&self) -> Option<&ProcessorMqttPublish> {
+        match &self.mqtt {
+            Some(ProcessorMqtt::Publish(mqtt)) => Some(mqtt),
+            Some(ProcessorMqtt::Port(_)) | None => None,
+        }
+    }
+
+    /// The options its publisher stated on a port typed to MQTT, if any.
+    pub fn mqtt_port_options(&self) -> Option<&MqttPortOptions> {
+        match &self.mqtt {
+            Some(ProcessorMqtt::Port(options)) => Some(options),
+            Some(ProcessorMqtt::Publish(_)) | None => None,
+        }
+    }
+}
+
+/// What a buffered publish states about MQTT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessorMqtt {
+    /// An `mqtt` publish: where it goes and how. `channel_address` is then
+    /// the client's egress channel and `port` a log label.
+    Publish(ProcessorMqttPublish),
+    /// The options a publisher on a port typed to MQTT stated, at least one.
+    /// `channel_address` is then the port's channel.
+    Port(MqttPortOptions),
 }
 
 /// Where a buffered `mqtt` publish goes and with what MQTT properties.
@@ -2003,6 +2080,9 @@ struct ProcessorData {
     /// Port name → the parameters its declaration names, for each declared
     /// port that names any. A port absent here declares none.
     port_parameters: Arc<PortParameters>,
+    /// The ports the class declares `on mqtt`, the only ports `mqtt-port`
+    /// accepts, each with its `outcome-port` answer.
+    mqtt_typed_ports: Arc<MqttTypedPorts>,
     config: Arc<HashMap<String, String>>,
     slug: Arc<str>,
     /// The shared per-activation gate: the payload cap, the per-sink millitoken
@@ -2163,6 +2243,9 @@ enum PublishRefusal {
     StatusChannelRefused,
     /// A port parameter's value outside the grammar; the diagnostic.
     InvalidParameter(String),
+    /// An MQTT option a publisher stated on a typed port outside its range;
+    /// the diagnostic. Only `mqtt-port.publish` states options.
+    InvalidOption(String),
 }
 
 impl PublishRefusal {
@@ -2186,7 +2269,8 @@ impl PublishRefusal {
             | Self::TooManyAttachments
             | Self::ReplyTopicNotPermitted
             | Self::StatusChannelRefused
-            | Self::InvalidParameter(_) => self.port_publish_cannot_draw(),
+            | Self::InvalidParameter(_)
+            | Self::InvalidOption(_) => self.port_publish_cannot_draw(),
         }
     }
 
@@ -2207,7 +2291,8 @@ impl PublishRefusal {
             | Self::TooManyAttachments
             | Self::ReplyTopicNotPermitted
             | Self::StatusChannelRefused
-            | Self::InvalidParameter(_) => self.port_publish_cannot_draw(),
+            | Self::InvalidParameter(_)
+            | Self::InvalidOption(_) => self.port_publish_cannot_draw(),
         }
     }
 
@@ -2231,7 +2316,8 @@ impl PublishRefusal {
             | Self::InvalidAttachmentName(_)
             | Self::DuplicateAttachmentName(_)
             | Self::TooManyAttachments
-            | Self::InvalidParameter(_) => self.mqtt_publish_cannot_draw(),
+            | Self::InvalidParameter(_)
+            | Self::InvalidOption(_) => self.mqtt_publish_cannot_draw(),
         }
     }
 
@@ -2252,21 +2338,22 @@ impl PublishRefusal {
             | Self::InvalidAttachmentName(_)
             | Self::DuplicateAttachmentName(_)
             | Self::TooManyAttachments
-            | Self::InvalidParameter(_) => self.mqtt_publish_cannot_draw(),
+            | Self::InvalidParameter(_)
+            | Self::InvalidOption(_) => self.mqtt_publish_cannot_draw(),
         }
     }
 
     fn port_publish_cannot_draw(&self) -> ! {
         panic!(
             "host invariant: a `ports` publish drew {self:?}, and it carries no attachments, \
-             gives no parameters and names no MQTT topic"
+             gives no parameters, states no MQTT option and names no MQTT topic"
         )
     }
 
     fn mqtt_publish_cannot_draw(&self) -> ! {
         panic!(
             "host invariant: an mqtt publish drew {self:?}; its body is the payload, never \
-             text-only, and it carries no attachments and no parameters"
+             text-only, and it carries no attachments, no parameters and no port options"
         )
     }
 }
@@ -2418,15 +2505,59 @@ struct GuestEdit {
     deliver_after: Option<u64>,
 }
 
+/// The MQTT options a guest stated on `mqtt-port.publish`, before any check
+/// has run; a lifetime of zero seconds is refused at the publish.
+#[derive(Debug, Clone, Copy, Default)]
+struct GuestMqttPortOptions {
+    qos: Option<u8>,
+    retain: Option<bool>,
+    lifetime: Option<mqtt_port_wit::MessageLifetime>,
+}
+
+impl GuestMqttPortOptions {
+    /// The options as the row carries them, or the diagnostic of the first
+    /// out of range: `qos`, then `lifetime`.
+    fn checked(self) -> Result<MqttPortOptions, PublishRefusal> {
+        if let Some(qos) = self.qos
+            && qos > 2
+        {
+            return Err(PublishRefusal::InvalidOption(format!(
+                "qos {qos} is not 0, 1 or 2"
+            )));
+        }
+        let lifetime = match self.lifetime {
+            None => None,
+            Some(mqtt_port_wit::MessageLifetime::Forever) => Some(MqttLifetime::Forever),
+            Some(mqtt_port_wit::MessageLifetime::Seconds(seconds)) => {
+                match NonZeroU32::new(seconds) {
+                    Some(seconds) => Some(MqttLifetime::Seconds(seconds)),
+                    None => {
+                        return Err(PublishRefusal::InvalidOption(
+                            "lifetime of zero seconds".to_string(),
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(MqttPortOptions {
+            qos: self.qos,
+            retain: self.retain,
+            lifetime,
+        })
+    }
+}
+
 /// Where a component's publish goes, with its payload as the guest handed it.
 enum GuestPublishTo {
     /// An output port, by the guest's name. `parameters` is `None` for a
     /// parameterless publish and the guest's `(name, value)` list for
-    /// `publish-parameterized`.
+    /// `publish-parameterized` and `mqtt-port.publish`. `mqtt_port` is the
+    /// options `mqtt-port.publish` stated, and `None` for every other publish.
     Port {
         port: String,
         body: GuestBody,
         parameters: Option<Vec<(String, String)>>,
+        mqtt_port: Option<GuestMqttPortOptions>,
     },
     /// A topic the guest names on a client, with the MQTT options it states:
     /// the destination of the three `mqtt` functions.
@@ -2444,6 +2575,7 @@ impl GuestPublishTo {
             port,
             body,
             parameters: None,
+            mqtt_port: None,
         }
     }
 
@@ -2452,6 +2584,21 @@ impl GuestPublishTo {
             port,
             body,
             parameters: Some(parameters),
+            mqtt_port: None,
+        }
+    }
+
+    fn mqtt_port(
+        port: String,
+        body: GuestBody,
+        parameters: Vec<(String, String)>,
+        options: GuestMqttPortOptions,
+    ) -> Self {
+        Self::Port {
+            port,
+            body,
+            parameters: Some(parameters),
+            mqtt_port: Some(options),
         }
     }
 }
@@ -2465,6 +2612,7 @@ enum ResolvedPublishTo<'a> {
         spec: &'a OutputPortSpec,
         parameters: PublishParameters,
         message_id: Option<Uuid>,
+        mqtt_port: MqttPortOptions,
     },
     Mqtt {
         publisher: Arc<dyn MqttPublisher>,
@@ -2485,6 +2633,7 @@ enum AdmittedPublishTo<'a> {
         spec: &'a OutputPortSpec,
         parameters: PublishParameters,
         message_id: Option<Uuid>,
+        mqtt_port: MqttPortOptions,
     },
     Mqtt(ProcessorMqttPublish),
 }
@@ -2500,8 +2649,8 @@ impl AdmittedPublishTo<'_> {
 }
 
 impl ProcessorData {
-    /// The one publish routine: the `ports` publishes, `blobs.publish` and the
-    /// three `mqtt` functions all run it.
+    /// The one publish routine: the `ports` publishes, `blobs.publish`,
+    /// `mqtt-port.publish` and the three `mqtt` functions all run it.
     ///
     /// `guest_urgency` is `Some(u)` for an explicit guest-supplied urgency (from
     /// `publish-with-urgency`) or `None` for the default: the port's configured
@@ -2529,8 +2678,14 @@ impl ProcessorData {
     /// the grammar is `invalid-parameter`. Both are judged on a bound and on
     /// an unwired port alike.
     ///
-    /// Order: the call ceiling; the destination; a port's parameters, names
-    /// then values; the output ACL, for a port; the body and the text-only
+    /// MQTT options stated on a port (`mqtt-port.publish`) need a port the
+    /// class declares `on mqtt`: any other port traps. A QoS above 2 or a
+    /// lifetime of zero seconds is `invalid-option`, judged on a bound and on
+    /// an unwired port alike, after the parameters.
+    ///
+    /// Order: the call ceiling; the destination, and for stated options that
+    /// it is typed; a port's parameters, names then values; stated options,
+    /// `qos` then `lifetime`; the output ACL, for a port; the body and the text-only
     /// rule; the attachments, whose names are checked and whose blobs are held
     /// from the buffering on; the host's MQTT admission, for an MQTT
     /// destination; then the gate — body cap, `deliver-after`
@@ -2564,15 +2719,24 @@ impl ProcessorData {
                 port,
                 body,
                 parameters,
+                mqtt_port,
             } => {
                 let spec = output_ports.get(&port);
                 if spec.is_none() && !self.declared_out_ports.contains(&port) {
                     return Err(undeclared_port_trap(&self.slug, &port));
                 }
+                if mqtt_port.is_some() {
+                    self.typed_port(&port, "publish")?;
+                }
                 let parameterized = parameters.is_some();
                 let parameters = match self.port_parameters_given(&port, parameters)? {
                     Ok(parameters) => parameters,
                     Err(refusal) => return Ok(Err(refusal)),
+                };
+                let mqtt_port = match mqtt_port.map(GuestMqttPortOptions::checked) {
+                    None => MqttPortOptions::default(),
+                    Some(Ok(options)) => options,
+                    Some(Err(refusal)) => return Ok(Err(refusal)),
                 };
                 // A parameterized publish answers the id its message is
                 // committed under, on every kind of port.
@@ -2616,6 +2780,7 @@ impl ProcessorData {
                         spec,
                         parameters,
                         message_id,
+                        mqtt_port,
                     },
                     body,
                 )
@@ -2689,11 +2854,13 @@ impl ProcessorData {
                 spec,
                 parameters,
                 message_id,
+                mqtt_port,
             } => AdmittedPublishTo::Port {
                 port,
                 spec,
                 parameters,
                 message_id,
+                mqtt_port,
             },
             ResolvedPublishTo::Mqtt {
                 publisher,
@@ -2746,13 +2913,14 @@ impl ProcessorData {
                 spec,
                 parameters,
                 message_id,
+                mqtt_port,
             } => (
                 port,
                 spec.channel_address.clone(),
                 guest_urgency.unwrap_or(spec.default_urgency),
                 message_id,
                 parameters,
-                None,
+                (!mqtt_port.is_empty()).then_some(ProcessorMqtt::Port(mqtt_port)),
             ),
             AdmittedPublishTo::Mqtt(mqtt) => (
                 MQTT_PUBLISH_LOG_PORT.to_string(),
@@ -2760,7 +2928,7 @@ impl ProcessorData {
                 guest_urgency.unwrap_or(ProcessorUrgency::Normal),
                 Some(Uuid::new_v4()),
                 PublishParameters::new(),
-                Some(mqtt),
+                Some(ProcessorMqtt::Publish(mqtt)),
             ),
         };
         self.publish_buffer.push(ProcessorPublish {
@@ -2776,6 +2944,21 @@ impl ProcessorData {
             mqtt,
         });
         Ok(Ok(message_id))
+    }
+
+    /// Trap unless the class declares `port` `on mqtt`: a component naming
+    /// any other port to `mqtt-port.<call>` contradicts its own specification.
+    /// The port name is guest-controlled and capped for the diagnostic.
+    fn typed_port(&self, port: &str, call: &str) -> wasmtime::Result<()> {
+        if self.mqtt_typed_ports.contains_key(port) {
+            return Ok(());
+        }
+        Err(wasmtime::Error::msg(format!(
+            "processor {}: mqtt-port.{call} named port {} — not declared `on mqtt` by the \
+             component's specification",
+            self.slug,
+            cap_guest_for_log(port),
+        )))
     }
 
     /// The parameters a publish on `port` gave, held to the port's
@@ -4771,9 +4954,10 @@ pub fn capability_for_import(name: &str, contract: ProcessorContract) -> Option<
 /// added here fails `instantiate_pre`.
 ///
 /// `Ports` and `Calls` link the implementation of `contract`'s own shape;
-/// `Blobs` links its one `@0.3.0` interface under either contract, though only
-/// a 0.2.0 artifact can import it; every other word links the one
-/// implementation both contracts import.
+/// `Blobs` links its one `@0.3.0` interface and `MqttPort` its one `@0.4.0`
+/// interface under either contract, though only a 0.2.0 artifact can import
+/// either; every other word links the one implementation both contracts
+/// import.
 fn add_capability_to_linker(
     grant: ComponentGrant,
     contract: ProcessorContract,
@@ -4804,6 +4988,12 @@ fn add_capability_to_linker(
                 HasSelf<ProcessorData>,
             >(linker, |d| d)
         }
+        (ComponentGrant::MqttPort, _) => {
+            processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port::add_to_linker::<
+                _,
+                HasSelf<ProcessorData>,
+            >(linker, |d| d)
+        }
         (grant, _) => add_shared_capability_to_linker(grant, linker),
     }
 }
@@ -4815,7 +5005,10 @@ fn add_shared_capability_to_linker(
     linker: &mut Linker<ProcessorData>,
 ) -> wasmtime::Result<()> {
     match grant {
-        ComponentGrant::Ports | ComponentGrant::Calls | ComponentGrant::Blobs => {
+        ComponentGrant::Ports
+        | ComponentGrant::Calls
+        | ComponentGrant::Blobs
+        | ComponentGrant::MqttPort => {
             unreachable!("`{}` links an interface of its own version", grant.word())
         }
         ComponentGrant::Store => processor_bindings::brenn::processor::store::add_to_linker::<
@@ -4882,6 +5075,13 @@ pub struct ProcessorLoadSpec<'a> {
     /// that gives another set, or none, traps the activation. Every key is in
     /// `declared_out_ports`.
     pub port_parameters: PortParameters,
+    /// Every declared `out` port the class declares `on mqtt`: the ports
+    /// `mqtt-port.publish` and `mqtt-port.outcome-port` accept, and no other.
+    /// Each maps to `mqtt-port.outcome-port`'s answer: the input port bound to
+    /// the outcome destination its binding names, or `None` when there is
+    /// none. Every key is in `declared_out_ports` and every input port a key
+    /// of `input_amplification_mt`.
+    pub mqtt_typed_ports: MqttTypedPorts,
     /// Logical input port name → publish amplification in millitokens. Every
     /// bound input port must appear (windows are built from the same config);
     /// a missing entry for a driven window is a host invariant violation.
@@ -4969,6 +5169,7 @@ impl<'a> ProcessorLoadSpec<'a> {
             output_ports: HashMap::new(),
             declared_out_ports: std::collections::BTreeSet::new(),
             port_parameters: Default::default(),
+            mqtt_typed_ports: MqttTypedPorts::new(),
             input_amplification_mt: HashMap::new(),
             mqtt_sinks: HashMap::new(),
             config: HashMap::new(),
@@ -5068,6 +5269,9 @@ pub struct ProcessorComponent {
     declared_out_ports: Arc<std::collections::BTreeSet<String>>,
     /// The declared parameters of each port that has any.
     port_parameters: Arc<PortParameters>,
+    /// The ports the class declares `on mqtt`, with their `outcome-port`
+    /// answers.
+    mqtt_typed_ports: Arc<MqttTypedPorts>,
     /// Logical input port name → publish amplification in millitokens.
     input_amplification_mt: Arc<HashMap<String, u64>>,
     /// ACL-allowed MQTT client slug → per-sink publish budget.
@@ -5128,6 +5332,30 @@ fn processor_store_limits_with_memory(memory_size: usize) -> StoreLimits {
         .tables(PROCESSOR_MAX_TABLES)
         .trap_on_grow_failure(true)
         .build()
+}
+
+/// Panic unless a load spec's typed ports are declared out ports and each
+/// outcome port is a bound input port.
+///
+/// Config resolution never builds either; asserted because a hand-built load
+/// spec reaches this loader without it.
+fn assert_mqtt_typed_ports(spec: &ProcessorLoadSpec<'_>) {
+    for (port, outcome_port) in &spec.mqtt_typed_ports {
+        assert!(
+            spec.declared_out_ports.contains(port),
+            "processor {}: port {port:?} is declared `on mqtt` but is not in the component's \
+             declared port vocabulary {:?}",
+            spec.slug,
+            spec.declared_out_ports,
+        );
+        if let Some(input) = outcome_port {
+            assert!(
+                spec.input_amplification_mt.contains_key(input),
+                "processor {}: port {port:?}'s outcome port {input:?} is not a bound input port",
+                spec.slug,
+            );
+        }
+    }
 }
 
 /// Panic unless a load spec's host seam is set exactly when its grant is held.
@@ -5336,6 +5564,8 @@ impl ProcessorComponent {
             );
         }
 
+        assert_mqtt_typed_ports(&spec);
+
         // Persistent carryover starts at 0 for every sink (each output port and
         // each MQTT client slug). Missing keys read as 0, but seeding them keeps
         // the map self-describing.
@@ -5381,6 +5611,7 @@ impl ProcessorComponent {
             output_ports: Arc::new(spec.output_ports),
             declared_out_ports: Arc::new(spec.declared_out_ports),
             port_parameters: Arc::new(spec.port_parameters),
+            mqtt_typed_ports: Arc::new(spec.mqtt_typed_ports),
             input_amplification_mt: Arc::new(spec.input_amplification_mt),
             mqtt_sinks: Arc::new(spec.mqtt_sinks),
             publish_carry: std::sync::Mutex::new(publish_carry),
@@ -5487,6 +5718,7 @@ impl ProcessorComponent {
                 output_ports: Arc::clone(&self.output_ports),
                 declared_out_ports: Arc::clone(&self.declared_out_ports),
                 port_parameters: Arc::clone(&self.port_parameters),
+                mqtt_typed_ports: Arc::clone(&self.mqtt_typed_ports),
                 config: Arc::clone(&self.config),
                 slug: Arc::clone(&self.slug),
                 gate: ActivationGate::new(self.max_payload_bytes, publish_budget_by_sink),
@@ -6169,6 +6401,7 @@ mod processor_store_host_tests {
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
             port_parameters: Arc::new(PortParameters::new()),
+            mqtt_typed_ports: Arc::new(MqttTypedPorts::new()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -6232,6 +6465,7 @@ mod processor_store_host_tests {
             kv_store: None,
             declared_out_ports: Arc::new(declared),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             output_ports: Arc::new(ports),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
@@ -6608,6 +6842,398 @@ mod processor_store_host_tests {
             PublishRefusal::InvalidParameter("parameter `site` contains `/`, `+` or `#`".into()),
             "the first value given at fault decides"
         );
+    }
+
+    /// [`make_parameterized_data`] with both its parameterized ports declared
+    /// `on mqtt`: the bound `"out"`, whose reports arrive on `delivery`, and
+    /// [`UNWIRED_PORT`], which has none. [`GENERIC_PORT`] is declared and
+    /// bound, and not typed.
+    fn make_typed_data(output_acl: OutputAclFn) -> ProcessorData {
+        let mut data = make_parameterized_data(output_acl);
+        data.output_ports = Arc::new(HashMap::from([
+            ("out".to_string(), test_out_spec("brenn:allowed")),
+            (GENERIC_PORT.to_string(), test_out_spec("brenn:generic")),
+        ]));
+        let mut declared = (*data.declared_out_ports).clone();
+        declared.insert(GENERIC_PORT.to_string());
+        data.declared_out_ports = Arc::new(declared);
+        data.mqtt_typed_ports = Arc::new(MqttTypedPorts::from([
+            ("out".to_string(), Some("delivery".to_string())),
+            (UNWIRED_PORT.to_string(), None),
+        ]));
+        data
+    }
+
+    /// A declared, bound port the class does not declare `on mqtt`.
+    const GENERIC_PORT: &str = "generic";
+
+    fn stated(
+        qos: Option<u8>,
+        retain: Option<bool>,
+        lifetime: Option<mqtt_port_wit::MessageLifetime>,
+    ) -> GuestMqttPortOptions {
+        GuestMqttPortOptions {
+            qos,
+            retain,
+            lifetime,
+        }
+    }
+
+    fn publish_typed(
+        data: &mut ProcessorData,
+        port: &str,
+        given: Vec<(String, String)>,
+        options: GuestMqttPortOptions,
+    ) -> wasmtime::Result<Result<Option<Uuid>, PublishRefusal>> {
+        data.do_publish(
+            GuestPublishTo::mqtt_port(
+                port.to_string(),
+                GuestBody::Text("body".to_string()),
+                given,
+                options,
+            ),
+            None,
+            None,
+            &[],
+        )
+    }
+
+    fn out_params() -> Vec<(String, String)> {
+        params(&[("device", "lamp"), ("site", "home")])
+    }
+
+    /// A typed publish buffers exactly the options it stated, beside its
+    /// parameters, under the id it answers.
+    #[test]
+    fn a_typed_publish_buffers_the_options_it_stated() {
+        let cases = [
+            (
+                stated(
+                    Some(2),
+                    Some(true),
+                    Some(mqtt_port_wit::MessageLifetime::Seconds(90)),
+                ),
+                MqttPortOptions {
+                    qos: Some(2),
+                    retain: Some(true),
+                    lifetime: Some(MqttLifetime::Seconds(NonZeroU32::new(90).unwrap())),
+                },
+            ),
+            (
+                stated(
+                    None,
+                    Some(false),
+                    Some(mqtt_port_wit::MessageLifetime::Forever),
+                ),
+                MqttPortOptions {
+                    qos: None,
+                    retain: Some(false),
+                    lifetime: Some(MqttLifetime::Forever),
+                },
+            ),
+            (
+                stated(Some(0), None, None),
+                MqttPortOptions {
+                    qos: Some(0),
+                    retain: None,
+                    lifetime: None,
+                },
+            ),
+        ];
+        for (options, buffered) in cases {
+            let mut data = make_typed_data(Arc::new(|_| true));
+            let id = publish_typed(&mut data, "out", out_params(), options)
+                .expect("a typed port")
+                .expect("legal options")
+                .expect("a typed publish answers an id");
+            let [entry] = data.publish_buffer.as_slice() else {
+                panic!("one entry: {:?}", data.publish_buffer);
+            };
+            assert_eq!(entry.message_id, Some(id));
+            assert_eq!(
+                entry.mqtt,
+                Some(ProcessorMqtt::Port(buffered)),
+                "{options:?}"
+            );
+            assert_eq!(entry.parameters.len(), 2);
+        }
+    }
+
+    /// Stating nothing buffers what `publish-parameterized` buffers.
+    #[test]
+    fn a_typed_publish_stating_nothing_buffers_a_parameterized_entry() {
+        let mut typed = make_typed_data(Arc::new(|_| true));
+        publish_typed(
+            &mut typed,
+            "out",
+            out_params(),
+            GuestMqttPortOptions::default(),
+        )
+        .expect("a typed port")
+        .expect("accepted");
+        let mut plain = make_typed_data(Arc::new(|_| true));
+        publish_parameterized(&mut plain, "out", out_params())
+            .expect("the declared set")
+            .expect("accepted");
+        let (typed, plain) = (&typed.publish_buffer[0], &plain.publish_buffer[0]);
+        assert_eq!(typed.mqtt, None);
+        assert_eq!(plain.mqtt, None);
+        assert_eq!(typed.parameters, plain.parameters);
+        assert_eq!(typed.channel_address, plain.channel_address);
+        assert_eq!(typed.port, plain.port);
+        assert_eq!(typed.urgency, plain.urgency);
+    }
+
+    /// A QoS above 2 and a lifetime of zero seconds are `invalid-option`, on a
+    /// bound and an unwired typed port alike; nothing is buffered or spent but
+    /// the call.
+    #[test]
+    fn an_option_out_of_range_is_invalid_option_wired_or_not() {
+        let faults = [
+            (stated(Some(3), None, None), "qos 3 is not 0, 1 or 2"),
+            (
+                stated(None, None, Some(mqtt_port_wit::MessageLifetime::Seconds(0))),
+                "lifetime of zero seconds",
+            ),
+            // `qos` is judged before `lifetime`.
+            (
+                stated(
+                    Some(9),
+                    None,
+                    Some(mqtt_port_wit::MessageLifetime::Seconds(0)),
+                ),
+                "qos 9 is not 0, 1 or 2",
+            ),
+        ];
+        for (options, why) in faults {
+            for port in ["out", UNWIRED_PORT] {
+                let mut data = make_typed_data(Arc::new(|_| true));
+                let given = if port == "out" {
+                    out_params()
+                } else {
+                    params(&[("device", "lamp")])
+                };
+                let refusal = publish_typed(&mut data, port, given, options)
+                    .expect("a typed port")
+                    .expect_err("an option out of range is refused");
+                assert_eq!(refusal, PublishRefusal::InvalidOption(why.to_string()));
+                assert!(data.publish_buffer.is_empty());
+                assert_eq!(data.gate.calls(), 1);
+                assert_eq!(data.gate.entries(), 0);
+                assert_eq!(data.gate.bytes(), 0);
+            }
+        }
+    }
+
+    /// The options are judged after the parameters and before the output ACL.
+    #[test]
+    fn the_options_are_judged_between_the_parameters_and_the_output_acl() {
+        let mut data = make_typed_data(Arc::new(|_| false));
+        let refusal = publish_typed(
+            &mut data,
+            "out",
+            params(&[("device", "$x"), ("site", "home")]),
+            stated(Some(3), None, None),
+        )
+        .expect("a typed port")
+        .expect_err("refused");
+        assert!(matches!(refusal, PublishRefusal::InvalidParameter(_)));
+        let refusal = publish_typed(&mut data, "out", out_params(), stated(Some(3), None, None))
+            .expect("a typed port")
+            .expect_err("refused");
+        assert!(matches!(refusal, PublishRefusal::InvalidOption(_)));
+        let refusal = publish_typed(&mut data, "out", out_params(), stated(Some(1), None, None))
+            .expect("a typed port")
+            .expect_err("refused");
+        assert_eq!(refusal, PublishRefusal::NotPermitted);
+    }
+
+    /// An unwired typed port drops a legal publish and answers an id that
+    /// names nothing.
+    #[test]
+    fn an_unwired_typed_port_drops_the_message_and_answers_an_id() {
+        let mut data = make_typed_data(Arc::new(|_| true));
+        let id = publish_typed(
+            &mut data,
+            UNWIRED_PORT,
+            params(&[("device", "lamp")]),
+            stated(Some(1), Some(true), None),
+        )
+        .expect("a typed port")
+        .expect("accepted");
+        assert!(id.is_some());
+        assert!(data.publish_buffer.is_empty());
+    }
+
+    /// Stating options on a port the class does not declare `on mqtt` traps,
+    /// before the parameters are read; so does an undeclared port.
+    #[test]
+    fn a_typed_publish_on_a_port_not_typed_traps() {
+        for (port, why) in [
+            (GENERIC_PORT, "not declared `on mqtt`"),
+            (UNDECLARED_PORT, "not declared by the component's"),
+        ] {
+            let mut data = make_typed_data(Arc::new(|_| true));
+            let trap = publish_typed(&mut data, port, Vec::new(), stated(Some(3), None, None))
+                .expect_err("a port not typed traps");
+            let msg = trap.to_string();
+            assert!(
+                msg.contains("test-slug") && msg.contains(port) && msg.contains(why),
+                "{port}: {msg}"
+            );
+            assert!(data.publish_buffer.is_empty());
+            assert_eq!(data.gate.calls(), 1);
+        }
+    }
+
+    /// The parameterless and parameterized publishes stay legal on a typed
+    /// port and state nothing.
+    #[test]
+    fn the_other_publishes_on_a_typed_port_state_nothing() {
+        let mut data = make_typed_data(Arc::new(|_| true));
+        data.port_parameters = Arc::new(PortParameters::new());
+        data.do_publish(
+            GuestPublishTo::port("out".to_string(), GuestBody::Text("b".to_string())),
+            None,
+            None,
+            &[],
+        )
+        .expect("a declared port")
+        .expect("accepted");
+        publish_parameterized(&mut data, "out", Vec::new())
+            .expect("the declared set")
+            .expect("accepted");
+        assert_eq!(data.publish_buffer.len(), 2);
+        assert!(data.publish_buffer.iter().all(|e| e.mqtt.is_none()));
+    }
+
+    /// `mqtt-port.publish` without the `ports` grant is charged and answered
+    /// not-permitted, three wrappers deep.
+    #[test]
+    fn a_typed_publish_without_ports_is_not_permitted() {
+        use processor_v0_3_bindings::brenn::processor0_3_0::blobs as blobs_wit;
+        use processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port as wit;
+        use wit::Host as _;
+        let mut data = make_typed_data(Arc::new(|_| true));
+        let answer = data
+            .publish(
+                "out".to_string(),
+                bus_v0_2::Body {
+                    content_type: Some("text/plain".to_string()),
+                    bytes: b"b".to_vec(),
+                },
+                Vec::new(),
+                wit::PublishOptions {
+                    urgency: None,
+                    deliver_after: None,
+                    parameters: out_params(),
+                    qos: Some(3),
+                    retain: None,
+                    lifetime: None,
+                },
+            )
+            .expect("no trap");
+        assert!(matches!(
+            answer,
+            Err(wit::PublishError::Plain(
+                blobs_wit::ParameterizedPublishError::Plain(blobs_wit::PublishError::Plain(
+                    ports_v0_2::PublishError::NotPermitted
+                ))
+            ))
+        ));
+        assert_eq!(data.gate.calls(), 1);
+        assert!(data.publish_buffer.is_empty());
+    }
+
+    /// Through the host function, with the grant: the options cross the
+    /// boundary as stated and the id is the buffered entry's.
+    #[test]
+    fn the_host_function_states_the_guests_options() {
+        use processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port as wit;
+        use wit::Host as _;
+        let mut data = make_typed_data(Arc::new(|_| true));
+        data.blob = blobs::ActivationBlobs::new(None, true);
+        let id = data
+            .publish(
+                "out".to_string(),
+                bus_v0_2::Body {
+                    content_type: Some("text/plain".to_string()),
+                    bytes: b"b".to_vec(),
+                },
+                Vec::new(),
+                wit::PublishOptions {
+                    urgency: None,
+                    deliver_after: None,
+                    parameters: out_params(),
+                    qos: Some(1),
+                    retain: Some(true),
+                    lifetime: Some(wit::MessageLifetime::Seconds(30)),
+                },
+            )
+            .expect("no trap")
+            .expect("accepted");
+        let entry = &data.publish_buffer[0];
+        assert_eq!(entry.message_id.map(|id| id.to_string()), Some(id));
+        assert_eq!(
+            entry.mqtt_port_options(),
+            Some(&MqttPortOptions {
+                qos: Some(1),
+                retain: Some(true),
+                lifetime: Some(MqttLifetime::Seconds(NonZeroU32::new(30).unwrap())),
+            })
+        );
+        let refusal = data
+            .publish(
+                "out".to_string(),
+                bus_v0_2::Body {
+                    content_type: Some("text/plain".to_string()),
+                    bytes: b"b".to_vec(),
+                },
+                Vec::new(),
+                wit::PublishOptions {
+                    urgency: None,
+                    deliver_after: None,
+                    parameters: out_params(),
+                    qos: None,
+                    retain: None,
+                    lifetime: Some(wit::MessageLifetime::Seconds(0)),
+                },
+            )
+            .expect("no trap")
+            .expect_err("zero seconds");
+        assert!(matches!(
+            refusal,
+            wit::PublishError::InvalidOption(why) if why == "lifetime of zero seconds"
+        ));
+    }
+
+    /// `outcome-port` answers the input port a typed port's reports arrive
+    /// on, `none` where there is none, and traps on any other port; it
+    /// charges nothing.
+    #[test]
+    fn outcome_port_answers_for_a_typed_port_and_traps_on_any_other() {
+        use processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port as wit;
+        use wit::Host as _;
+        let mut data = make_typed_data(Arc::new(|_| true));
+        assert_eq!(
+            data.outcome_port("out".to_string()).expect("typed"),
+            Some("delivery".to_string())
+        );
+        assert_eq!(
+            data.outcome_port(UNWIRED_PORT.to_string()).expect("typed"),
+            None
+        );
+        for port in [GENERIC_PORT, UNDECLARED_PORT] {
+            let msg = data
+                .outcome_port(port.to_string())
+                .expect_err("a port not typed traps")
+                .to_string();
+            assert!(
+                msg.contains("mqtt-port.outcome-port") && msg.contains(port),
+                "{msg}"
+            );
+        }
+        assert_eq!(data.gate.calls(), 0);
     }
 
     /// The parameters are judged after the port and before the output ACL: a
@@ -7237,7 +7863,7 @@ mod processor_store_host_tests {
     fn mqtt_entries(data: &ProcessorData) -> Vec<&ProcessorPublish> {
         data.publish_buffer
             .iter()
-            .filter(|p| p.mqtt.is_some())
+            .filter(|p| p.mqtt_publish().is_some())
             .collect()
     }
 
@@ -7264,6 +7890,7 @@ mod processor_store_host_tests {
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
             gate: mqtt_gate(1024),
@@ -7348,7 +7975,7 @@ mod processor_store_host_tests {
         assert_eq!(entry.deliver_after, None);
         assert!(entry.message_id.is_some(), "an mqtt entry is minted its id");
         assert!(entry.parameters.is_empty());
-        let mqtt = entry.mqtt.as_ref().expect("an mqtt entry");
+        let mqtt = entry.mqtt_publish().expect("an mqtt entry");
         assert_eq!(mqtt.target, target);
         assert_eq!(mqtt.props, props);
         assert_eq!(mqtt.response_topic, None);
@@ -7375,7 +8002,7 @@ mod processor_store_host_tests {
         )
         .expect("admitted");
         let entry = &data.publish_buffer[0];
-        let mqtt = entry.mqtt.as_ref().expect("an mqtt entry");
+        let mqtt = entry.mqtt_publish().expect("an mqtt entry");
         assert_eq!(mqtt.props.lifetime, MqttPublishLifetime::Seconds(90));
         assert_eq!(
             mqtt.props.content_type.as_deref(),
@@ -7739,7 +8366,7 @@ mod processor_store_host_tests {
         let entries = mqtt_entries(&data);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message_id, Some(id));
-        let mqtt = entries[0].mqtt.as_ref().unwrap();
+        let mqtt = entries[0].mqtt_publish().unwrap();
         assert_eq!(mqtt.props, expected);
         assert_eq!(mqtt.response_topic.as_deref(), Some("lights/replies"));
         assert_eq!(
@@ -7990,6 +8617,7 @@ mod processor_store_host_tests {
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -8774,6 +9402,7 @@ mod processor_store_host_tests {
             kv_store: None,
             declared_out_ports: Arc::new(ports.keys().cloned().collect()),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             output_ports: Arc::new(ports),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("test-slug"),
@@ -9702,6 +10331,7 @@ mod processor_calls_host_tests {
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(BTreeSet::new()),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             config: Arc::new(HashMap::new()),
             slug: Arc::from("menu"),
             gate: ActivationGate::new(1024, HashMap::new()),
@@ -10100,6 +10730,7 @@ mod processor_config_host_tests {
             output_ports: Arc::new(HashMap::new()),
             declared_out_ports: Arc::new(std::collections::BTreeSet::new()),
             port_parameters: Arc::new(Default::default()),
+            mqtt_typed_ports: Arc::new(Default::default()),
             config: Arc::new(config),
             slug: Arc::from("test-slug"),
             gate: ActivationGate::new(1024, HashMap::new()),

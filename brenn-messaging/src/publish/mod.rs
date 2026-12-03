@@ -29,7 +29,7 @@ use super::{
 };
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
 use brenn_envelope::grants::AppCapability;
-use brenn_envelope::{Attachments, PublishParameters};
+use brenn_envelope::{Attachments, MqttPortOptions, PublishParameters};
 use brenn_messaging_store::blob::{BlobStore, HeldAttachments};
 
 use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_event};
@@ -2076,10 +2076,20 @@ pub struct WasmPublish<'a> {
     /// The per-publish parameters, carried on the envelope; empty for a
     /// publish that gave none.
     pub parameters: PublishParameters,
-    /// `Some` for an MQTT publish; `channel_address` is then the client's
-    /// egress channel, and the committed row carries this as its
-    /// `MqttPublish` transport.
-    pub mqtt: Option<WasmMqttPublish<'a>>,
+    /// `Some` for an MQTT publish, and for a publish on a port typed to MQTT
+    /// that stated an option; `None` for every other publish.
+    pub mqtt: Option<WasmMqtt<'a>>,
+}
+
+/// What a component's publish states about MQTT.
+pub enum WasmMqtt<'a> {
+    /// An MQTT publish: `channel_address` is the client's egress channel, and
+    /// the committed row carries this as its `MqttPublish` transport.
+    Publish(WasmMqttPublish<'a>),
+    /// The options a publisher on a port typed to MQTT stated, at least one:
+    /// `channel_address` is a port channel, and the committed row carries
+    /// these as its `MqttPortPublish` transport.
+    Port(MqttPortOptions),
 }
 
 /// Where a component's MQTT publish goes and how, as admitted at the call by
@@ -2096,12 +2106,19 @@ pub struct WasmMqttPublish<'a> {
 /// MQTT entry is aimed at its own client's egress channel, names the message
 /// id the component was answered, carries no envelope `reply_to`, release
 /// time or attachment, states a response topic exactly when it states an MQTT
-/// `reply_to`, and names a `brenn:` channel as any `status_to`; an entry with
-/// no MQTT member aims at no egress channel but a port channel.
+/// `reply_to`, and names a `brenn:` channel as any `status_to`; an entry
+/// stating port options states at least one and aims at a port channel; an
+/// entry with no MQTT member aims at no egress channel but a port channel.
 fn assert_wasm_egress_entry(consumer_slug: &str, publish: &WasmPublish<'_>) {
     let addr = publish.channel_address;
+    let on_port_channel = || {
+        matches!(
+            ChannelScheme::split(addr),
+            Some((ChannelScheme::Brenn, name)) if super::mqtt_port_channel(name).is_some()
+        )
+    };
     match &publish.mqtt {
-        Some(mqtt) => {
+        Some(WasmMqtt::Publish(mqtt)) => {
             let expected = super::mqtt_egress_address(mqtt.client);
             assert!(
                 addr == expected,
@@ -2136,13 +2153,23 @@ fn assert_wasm_egress_entry(consumer_slug: &str, publish: &WasmPublish<'_>) {
                 );
             }
         }
+        Some(WasmMqtt::Port(options)) => {
+            assert!(
+                !options.is_empty(),
+                "publish_from_wasm: an entry for {addr:?} states port options and none is \
+                 stated (slug={consumer_slug})"
+            );
+            assert!(
+                on_port_channel(),
+                "publish_from_wasm: an entry stating port options {options:?} aimed at \
+                 {addr:?}, which is no port channel (slug={consumer_slug})"
+            );
+        }
         None => {
             let off_limits = matches!(
                 ChannelScheme::split(addr),
-                Some((ChannelScheme::Brenn, name))
-                    if super::in_the_egress_namespace(name)
-                        && super::mqtt_port_channel(name).is_none()
-            );
+                Some((ChannelScheme::Brenn, name)) if super::in_the_egress_namespace(name)
+            ) && !on_port_channel();
             assert!(
                 !off_limits,
                 "publish_from_wasm: a non-MQTT entry aimed at the egress channel {addr:?}, \
@@ -2170,7 +2197,7 @@ impl Messenger {
     /// An entry naming a `message_id` commits under it, on either substrate;
     /// its `parameters` ride on the committed envelope.
     ///
-    /// An MQTT entry (`mqtt` set) was admitted at the call and draws no send
+    /// An MQTT entry (`mqtt` is `WasmMqtt::Publish`) was admitted at the call and draws no send
     /// rate here: it commits to its client's egress channel with `MqttPublish`
     /// transport metadata whose expiry counts from the row's own timestamp,
     /// carrying its `status_to` and its response topic, under the id minted at
@@ -2311,8 +2338,9 @@ impl Messenger {
                 // append is deferred to after the lock.
                 if !entry.capabilities().durable {
                     // Unreachable while `assert_wasm_egress_entry` holds: an
-                    // MQTT entry targets its client's `brenn:` egress address,
-                    // whose entry is `mqtt_egress_entry`'s durable channel.
+                    // MQTT entry targets its client's `brenn:` egress address
+                    // and an entry stating port options a port channel, both
+                    // durable channels.
                     assert!(
                         publish.mqtt.is_none(),
                         "publish_from_wasm: MQTT entry for {channel_addr:?} on a non-durable \
@@ -2395,14 +2423,17 @@ impl Messenger {
                     refused.push((channel.address.clone(), cap));
                     continue;
                 }
-                let transport = publish.mqtt.as_ref().map(|m| {
-                    super::TransportMeta::MqttPublish(mqtt::mqtt_transport(
-                        m.client,
-                        m.topic,
-                        &m.options,
-                        m.response_topic,
-                        db::ns_to_utc(publish_ts_ns),
-                    ))
+                let transport = publish.mqtt.as_ref().map(|stated| match stated {
+                    WasmMqtt::Publish(m) => {
+                        super::TransportMeta::MqttPublish(mqtt::mqtt_transport(
+                            m.client,
+                            m.topic,
+                            &m.options,
+                            m.response_topic,
+                            db::ns_to_utc(publish_ts_ns),
+                        ))
+                    }
+                    WasmMqtt::Port(options) => super::TransportMeta::MqttPortPublish(*options),
                 });
                 let inserted = self.insert_message(
                     &tx,

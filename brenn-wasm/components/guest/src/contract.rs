@@ -1,7 +1,7 @@
 // The one seam between the SDK and the generated bindings.
 //
 // Every generated path, and every record of the contract's `bus`, `ports`,
-// `calls` and `blobs` interfaces, is named here and nowhere else in the SDK:
+// `calls`, `blobs` and `mqtt-port` interfaces, is named here and nowhere else in the SDK:
 // the rest of the crate calls the aliases and conversions below, so a change
 // of contract costs `bindings.rs` and this file. The bindings are the
 // byte-carrying contract's: a body crosses as its content type and bytes,
@@ -17,6 +17,7 @@ use crate::{
     Processor, PublishAttachmentsError, PublishOptions, PublishParameterizedError, Urgency,
     blobs::{BlobLimits, CreateError, Gap, OpenError, ReadError, SealError, WriteError},
     calls::CallError,
+    mqtt_port::{self as sdk_mqtt_port, Lifetime},
     provides::{CompleteAttachmentsError, RequestAttachmentError},
     tools::CallAttachmentsError,
 };
@@ -26,6 +27,7 @@ pub(crate) use bindings::brenn::processor0_1_0::{
 };
 use bindings::brenn::processor0_2_0::{bus, calls as raw_calls, ports};
 use bindings::brenn::processor0_3_0::blobs as raw_blobs;
+use bindings::brenn::processor0_4_0::mqtt_port as raw_mqtt_port;
 
 /// A `blob` handle as the host lowered it.
 pub(crate) type RawBlob = raw_blobs::Blob;
@@ -380,9 +382,7 @@ pub(crate) fn publish_parameterized(
         parameters,
     };
     match raw_blobs::publish_parameterized(port, raw_body(body), attachments, options) {
-        Ok(id) => Ok(crate::uuid::Uuid::parse_str(&id).unwrap_or_else(|e| {
-            panic!("the host returned a message id {id:?} that is not a UUID: {e}")
-        })),
+        Ok(id) => Ok(message_id(&id)),
         Err(raw_blobs::ParameterizedPublishError::Plain(plain)) => {
             Err(PublishParameterizedError::Plain(publish_attachments(plain)))
         }
@@ -466,4 +466,52 @@ pub(crate) fn complete_with_attachments(
         Raw::DuplicateAttachmentName(m) => CompleteAttachmentsError::DuplicateAttachmentName(m),
         Raw::TooManyAttachments => CompleteAttachmentsError::TooManyAttachments,
     })
+}
+
+/// A message id the host answered, as a UUID.
+///
+/// # Panics
+///
+/// If it is not one: a host contract violation.
+fn message_id(id: &str) -> crate::uuid::Uuid {
+    crate::uuid::Uuid::parse_str(id)
+        .unwrap_or_else(|e| panic!("the host returned a message id {id:?} that is not a UUID: {e}"))
+}
+
+pub(crate) fn mqtt_port_publish(
+    port: &str,
+    body: BodyRef<'_>,
+    attachments: &[(&str, &RawBlob)],
+    parameters: &[(&str, &str)],
+    options: sdk_mqtt_port::PublishOptions,
+) -> Result<crate::uuid::Uuid, sdk_mqtt_port::PublishError> {
+    let raw_options = raw_mqtt_port::PublishOptions {
+        urgency: options.urgency.map(blobs_urgency),
+        deliver_after: options.deliver_after,
+        parameters,
+        qos: options.qos,
+        retain: options.retain,
+        lifetime: options.lifetime.map(|lifetime| match lifetime {
+            Lifetime::Seconds(n) => raw_mqtt_port::MessageLifetime::Seconds(n.get()),
+            Lifetime::Forever => raw_mqtt_port::MessageLifetime::Forever,
+        }),
+    };
+    match raw_mqtt_port::publish(port, raw_body(body), attachments, raw_options) {
+        Ok(id) => Ok(message_id(&id)),
+        Err(raw_mqtt_port::PublishError::Plain(raw_blobs::ParameterizedPublishError::Plain(
+            plain,
+        ))) => Err(sdk_mqtt_port::PublishError::Plain(publish_attachments(
+            plain,
+        ))),
+        Err(raw_mqtt_port::PublishError::Plain(
+            raw_blobs::ParameterizedPublishError::InvalidParameter(why),
+        )) => Err(sdk_mqtt_port::PublishError::InvalidParameter(why)),
+        Err(raw_mqtt_port::PublishError::InvalidOption(why)) => {
+            Err(sdk_mqtt_port::PublishError::InvalidOption(why))
+        }
+    }
+}
+
+pub(crate) fn mqtt_port_outcome_port(port: &str) -> Option<String> {
+    raw_mqtt_port::outcome_port(port)
 }

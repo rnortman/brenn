@@ -85,6 +85,7 @@ fn consumer_keys_account_for_every_field() {
         spec_sha256,
         declared_out_ports,
         port_parameters,
+        mqtt_typed_ports,
         sync_ports,
         call_ports,
         calls,
@@ -142,6 +143,10 @@ fn consumer_keys_account_for_every_field() {
         (
             "port_parameters",
             "is the class's declared port parameters, carried through lowering",
+        ),
+        (
+            "mqtt_typed_ports",
+            "is the class's ports declared `on mqtt`, carried through lowering",
         ),
         (
             "sync_ports",

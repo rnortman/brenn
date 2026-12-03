@@ -1595,6 +1595,7 @@ mod tests {
             retain: None,
             lifetime_secs: None,
             outcomes: None,
+            reply_topic: None,
         }];
         let mut reader = consumer("reader", &[]);
         reader.subscriptions = vec![WasmConsumerSubscriptionRaw {

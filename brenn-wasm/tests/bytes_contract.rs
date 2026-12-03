@@ -668,6 +668,24 @@ fn the_surface_check_refuses_the_parameterized_publish_fixture_by_member() {
     );
 }
 
+/// `mqtt-port` is backend-only: the typed-port fixture, which imports it, is
+/// refused on a surface by the interface's name.
+#[test]
+fn the_surface_check_refuses_the_mqtt_port_fixture_by_name() {
+    let refusal =
+        brenn_wasm::check_surface_component(&artifact_bytes("brenn_processor_mqtt_port_test"))
+            .expect_err("a typed-port fixture is refused on a surface");
+    assert_eq!(
+        refusal.stage,
+        brenn_wasm::SurfaceComponentStage::Name,
+        "{refusal}"
+    );
+    assert!(
+        refusal.detail.contains("brenn:processor/mqtt-port@0.4.0"),
+        "{refusal}"
+    );
+}
+
 /// The blob-carrying tool fixtures import `tools`, which a surface does not
 /// link, so they are refused by name before their `call-async`,
 /// `call-async-for` and `complete` reach the member stage.

@@ -1,0 +1,136 @@
+package brenn:processor@0.4.0;
+
+/// The `mqtt-port` interface: publish on a port typed to MQTT, stating MQTT
+/// options per message.
+///
+/// `0.4.0` is this interface's version, not a fourth component contract. A
+/// component that imports `mqtt-port` is a `brenn:processor@0.2.0`
+/// component: it imports `bus@0.2.0` because `mqtt-port` uses `bus.body`, and
+/// everything `processor-0.2.wit`, `processor-0.3.wit` and `processor.wit`
+/// say of it holds. Read the four files together, `processor.wit` first, and
+/// name the world `brenn:processor/processor@0.4.0`, which is the 0.3.0 world
+/// with `mqtt-port` imported.
+///
+/// A port is typed to MQTT when the component's class declares it `on mqtt`:
+/// `out state(device) on mqtt;`. The deployer must bind such a port to an
+/// `mqtt:` address, so its messages always go to a broker, under the client,
+/// the topic template, the reply topic and the outcome destination the
+/// binding names. The binding also states a QoS, a retain flag and a
+/// lifetime; a publish through this interface may state any of the three for
+/// its own message, and each it leaves out is the binding's. Every other
+/// publish on a typed port — `ports.publish` and its siblings,
+/// `blobs.publish`, `blobs.publish-parameterized` — is legal and sends with
+/// the binding's options.
+///
+/// Served by the backend host. Not served on a surface: a component that
+/// imports it is refused there, and a surface binds no port to `mqtt:`.
+///
+/// NOT YET STABLE. The shapes in this file may change until this interface is
+/// declared stable; a change before then is announced in `CHANGELOG.md`.
+/// TODO(mqtt-port-declare-stable)
+
+interface mqtt-port {
+    use brenn:processor/bus@0.2.0.{body};
+    use brenn:processor/blobs@0.3.0.{blob, urgency, parameterized-publish-error};
+
+    /// How long the host keeps a message it has not yet sent.
+    variant message-lifetime {
+        /// This many seconds from when the message became sendable: its
+        /// release time when it was deferred, its commit otherwise. Zero is
+        /// refused.
+        seconds(u32),
+        /// Kept until sent; no Message Expiry Interval is sent.
+        forever,
+    }
+
+    record publish-options {
+        /// As `blobs.parameterized-publish-options.urgency`.
+        urgency: option<urgency>,
+        /// As `blobs.parameterized-publish-options.deliver-after`.
+        deliver-after: option<u64>,
+        /// As `blobs.parameterized-publish-options.parameters`: one value for
+        /// each parameter the port's declaration names. A typed port that
+        /// declares no parameters takes an empty list.
+        parameters: list<tuple<string, string>>,
+        /// 0, 1 or 2. `none` is the binding's.
+        qos: option<u8>,
+        /// `none` is the binding's.
+        retain: option<bool>,
+        /// `none` is the binding's.
+        lifetime: option<message-lifetime>,
+    }
+
+    variant publish-error {
+        /// A refusal `blobs.publish-parameterized` gives, with its meaning.
+        plain(parameterized-publish-error),
+        /// A QoS above 2, or a lifetime of zero seconds. The string is a host
+        /// diagnostic naming the option and the fault.
+        invalid-option(string),
+    }
+
+    /// `blobs.publish-parameterized` on a port the class declares `on mqtt`,
+    /// with the three MQTT options; answers the message's id, as
+    /// `publish-parameterized` does.
+    ///
+    /// Each of `qos`, `retain` and `lifetime` that is `some` is this
+    /// message's, whatever the binding states. Each that is `none` is the
+    /// binding's as it stands when the host reaches the message to send it,
+    /// so a reconfiguration between the publish and the send changes it. A
+    /// stated option is fixed at the call, and `ports.defer-edit` leaves it
+    /// as published.
+    ///
+    /// The topic, the client, the reply topic, the outcome destination and
+    /// the content type are not options. The first four are the binding's;
+    /// the content type is the body's, or the one attachment's.
+    ///
+    /// `port` must be a port the class declares `on mqtt`. Any other name —
+    /// one the class does not declare, or one it declares without the clause
+    /// — is the component contradicting its own specification and traps the
+    /// activation. On a declared typed port the deployer left unwired, every
+    /// check that needs no channel runs, the message is dropped and the id
+    /// names nothing.
+    ///
+    /// Buffering, the atomic flush, the port's publish budget and the
+    /// buffered ceilings are those of `blobs.publish-parameterized`.
+    ///
+    /// Needs the `ports` grant, as `blobs.publish` does: without it the call
+    /// is charged and answered `plain(plain(plain(not-permitted)))`. An
+    /// artifact that calls it imports `brenn:processor/blobs@0.3.0` and
+    /// `brenn:processor/ports@0.2.0` for its types, so its class requires
+    /// `ports`, `blobs` and `mqtt-port`.
+    ///
+    /// The checks run in `publish-parameterized`'s order, with the options
+    /// after the parameters: the call budget; the `ports` grant; the port (a
+    /// port not typed traps); the parameter names (a mismatch traps), then
+    /// each value; `qos`, then `lifetime` (`invalid-option`); then the output
+    /// ACL and everything after it. An `invalid-option` is answered on a
+    /// wired and on an unwired port alike.
+    publish: func(port: string, body: body,
+        attachments: list<tuple<string, borrow<blob>>>,
+        options: publish-options) -> result<string, publish-error>;
+
+    /// The name of this component's own input port on which the reports
+    /// about `port`'s messages arrive, or `none`.
+    ///
+    /// `some(name)` exactly when `port` is bound, its binding names an
+    /// outcome destination, and an input port of this component is bound to
+    /// that same channel; `name` is that port. `none` when `port` is
+    /// unwired, when its binding names no outcome destination, and when no
+    /// input port of this component is bound to the one it names: each means
+    /// that no report will reach this component.
+    ///
+    /// The answer is a fact of this instance's configuration and does not
+    /// change while the instance runs. A report can still be lost, for
+    /// instance one due while a reconfiguration restarts this component
+    /// (`TODO(mqtt-outcome-lost-across-consumer-restart)`), so a component
+    /// never waits without bound for one.
+    ///
+    /// `port` must be a port the class declares `on mqtt`; any other name
+    /// traps the activation. Charges no budget.
+    outcome-port: func(port: string) -> option<string>;
+}
+
+world processor {
+    include brenn:processor/processor@0.3.0;
+    import mqtt-port;
+}

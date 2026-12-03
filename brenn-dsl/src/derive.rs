@@ -2648,6 +2648,9 @@ struct Bound<'a> {
     /// Whether this is an `out` binding's outcome destination rather than the
     /// binding's own target.
     outcomes: bool,
+    /// The `reply_topic` an `out` binding's tail states, when it is a string,
+    /// at its token.
+    reply_topic: Option<(&'a str, Span)>,
 }
 
 /// One position, resolved: which family authorizes it and what has to be found
@@ -2713,6 +2716,17 @@ fn binding_bounds<'a>(bindings: &'a [RBinding], class: &'a ClassRef) -> Vec<Boun
             .iter()
             .find(|declared| declared.name.value() == port)
             .map_or(&[][..], |declared| declared.params.as_slice());
+        let reply_topic = match &binding.tail {
+            RTail::Out(tail) => {
+                tail.reply_topic
+                    .as_ref()
+                    .and_then(|attr| match attr.value.value() {
+                        RValue::Str(text) => Some((text.as_str(), attr.value.span().clone())),
+                        _ => None,
+                    })
+            }
+            _ => None,
+        };
         bounds.push(Bound {
             dir: binding.dir(),
             chan,
@@ -2720,6 +2734,7 @@ fn binding_bounds<'a>(bindings: &'a [RBinding], class: &'a ClassRef) -> Vec<Boun
             what: "binding",
             port: Some((port, params)),
             outcomes: false,
+            reply_topic,
         });
         if let RTail::Out(tail) = &binding.tail
             && let Some(attr) = &tail.outcomes
@@ -2734,6 +2749,7 @@ fn binding_bounds<'a>(bindings: &'a [RBinding], class: &'a ClassRef) -> Vec<Boun
                 what: "outcome destination",
                 port: None,
                 outcomes: true,
+                reply_topic: None,
             });
         }
     }
@@ -2770,6 +2786,7 @@ fn agent_bounds(agent: &RAgent) -> Vec<Bound<'_>> {
             what: "subscription",
             port: None,
             outcomes: false,
+            reply_topic: None,
         })
         .collect()
 }
@@ -2960,7 +2977,8 @@ fn derive_bounds(
 
 /// That an `out` binding to `mqtt:<client>:<topic template>` names a declared
 /// client and a well-formed template whose every placeholder is a parameter
-/// the port's declaration names.
+/// the port's declaration names, and that its `reply_topic`, when stated, is
+/// a template that meets the same two rules.
 fn mqtt_output(
     bound: &Bound<'_>,
     bare: &str,
@@ -2984,13 +3002,42 @@ fn mqtt_output(
     if !refs.client(client, &bound.span, errors) {
         return false;
     }
-    let template = match TopicTemplate::parse(template) {
+    let target = template_declared(
+        template,
+        params,
+        &format!("port `{port}` is bound to `mqtt:{bare}`"),
+        &format!("the topic template of port `{port}`"),
+        &bound.span,
+        errors,
+    );
+    let reply = bound.reply_topic.as_ref().is_none_or(|(text, span)| {
+        template_declared(
+            text,
+            params,
+            &format!("the `reply_topic` of port `{port}`"),
+            &format!("the `reply_topic` of port `{port}`"),
+            span,
+            errors,
+        )
+    });
+    target && reply
+}
+
+/// That `text` parses as a topic template and that every placeholder in it is
+/// a parameter the port's declaration names, each refusal at `span`. `stated`
+/// introduces a parse refusal; `whose` names the template in a placeholder's.
+fn template_declared(
+    text: &str,
+    params: &[Spanned<String>],
+    stated: &str,
+    whose: &str,
+    span: &Span,
+    errors: &mut Vec<Diagnostic>,
+) -> bool {
+    let template = match TopicTemplate::parse(text) {
         Ok(template) => template,
         Err(why) => {
-            errors.push(Diagnostic::at(
-                format!("port `{port}` is bound to `mqtt:{bare}`: {why}"),
-                bound.span.clone(),
-            ));
+            errors.push(Diagnostic::at(format!("{stated}: {why}"), span.clone()));
             return false;
         }
     };
@@ -3012,10 +3059,10 @@ fn mqtt_output(
         };
         errors.push(Diagnostic::at(
             format!(
-                "the topic template of port `{port}` uses `{{{name}}}`, which is no parameter \
-                 the port declares: it {declared}"
+                "{whose} uses `{{{name}}}`, which is no parameter the port declares: it \
+                 {declared}"
             ),
-            bound.span.clone(),
+            span.clone(),
         ));
         fine = false;
     }

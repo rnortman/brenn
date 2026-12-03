@@ -7,7 +7,8 @@
 //! at first publish rather than at compile. This module turns the class into a
 //! Rust module the guest crate compiles: an enum over the inbound ports, a
 //! second one over the ports it answers sync calls on, a payload marker trait
-//! and a typed publish handle per outbound port, a call handle per `call` port,
+//! and a typed publish handle per outbound port — of its own type for a port
+//! that declares parameters or is typed to MQTT — a call handle per `call` port,
 //! the raw names for the parts of the SDK that still take one, an enum over the
 //! tools the class provides, and a re-export per capability the spec declares. No SDK entry point for a sync or a call
 //! port takes a string; the string constants remain for `publish` and its kin.
@@ -192,9 +193,13 @@ struct PortName {
     /// The struct carrying one value per parameter, `<Variant>Parameters`;
     /// written only for a port with parameters.
     parameters_struct: String,
-    /// The publish handle type of a port with parameters, `<Variant>OutPort`,
-    /// which stands where a parameterless port's `brenn_guest::OutPort<T>` does.
+    /// The publish handle type of a port with parameters or typed to MQTT,
+    /// `<Variant>OutPort`, which stands where a plain port's
+    /// `brenn_guest::OutPort<T>` does.
     handle_type: String,
+    /// Whether the port is an `out` port of a processor class declared
+    /// `on mqtt`, whose handle publishes through `brenn_guest::mqtt_port`.
+    typed: bool,
 }
 
 /// One declared parameter of a port, and the struct field it maps to.
@@ -225,6 +230,12 @@ impl PortName {
     /// outbound port of a processor class that declares parameters.
     fn parameterized(&self) -> bool {
         !self.params.is_empty()
+    }
+
+    /// Whether the module writes this port a handle type of its own: one that
+    /// declares parameters, or one typed to MQTT.
+    fn own_handle(&self) -> bool {
+        self.parameterized() || self.typed
     }
 }
 
@@ -369,11 +380,11 @@ impl Spelling {
 /// A collision is a collision within one of them; they cannot collide with each
 /// other, because a type, a function and a constant are three different kinds of
 /// name. The type namespace holds an inbound port's enum variant, an outbound
-/// port's payload marker trait, and a parameterized port's parameters struct and
-/// handle type — kept together so a reader is never asked to tell one
-/// `FooPayload` from another, and the handle namespace
-/// holds two for the same reason: an outbound port's publish handle and a `call`
-/// port's call handle are both functions in one module.
+/// port's payload marker trait, a parameterized port's parameters struct, and
+/// the handle type of a port that is parameterized or typed — kept together so
+/// a reader is never asked to tell one `FooPayload` from another, and the handle
+/// namespace holds two for the same reason: an outbound port's publish handle
+/// and a `call` port's call handle are both functions in one module.
 ///
 /// A `sync` port's variant is checked on its own rather than beside an inbound
 /// port's, because `SyncPort` is a separate enum from `InPort` — `InPort::Send`
@@ -411,9 +422,10 @@ impl Namespace {
 
     /// The identifiers a port takes here under this abi, each with its kind.
     /// Only an inbound port is a variant; only an outbound port of a processor
-    /// class is a publish handle and a payload trait, and only such a port that
-    /// declares parameters a parameters struct and a handle type, because those
-    /// are the only ones the emitter writes.
+    /// class is a publish handle and a payload trait, only such a port that
+    /// declares parameters a parameters struct, and only one that declares
+    /// parameters or is typed a handle type, because those are the only ones
+    /// the emitter writes.
     fn spellings(self, port: &PortName, abi: Abi) -> Vec<(&str, Spelling)> {
         let publishes = port.outbound() && abi == Abi::Processor;
         match self {
@@ -427,6 +439,8 @@ impl Namespace {
                 }
                 if publishes && port.parameterized() {
                     out.push((port.parameters_struct.as_str(), Spelling::ParametersStruct));
+                }
+                if publishes && port.own_handle() {
                     out.push((port.handle_type.as_str(), Spelling::HandleType));
                 }
                 out
@@ -526,6 +540,15 @@ fn map_port(decl: &PortDecl, abi: Abi) -> Result<PortName, Diagnostic> {
     } else {
         Vec::new()
     };
+    // The compiler refuses the clause anywhere but on an `out` port and any
+    // word but `mqtt`; this module emits for the one legal form and reads no
+    // other.
+    let typed = dir == PortDir::Out
+        && abi == Abi::Processor
+        && decl
+            .transport
+            .as_ref()
+            .is_some_and(|word| word.value() == "mqtt");
     Ok(PortName {
         parameters_struct: format!("{variant}Parameters"),
         handle_type: format!("{variant}OutPort"),
@@ -537,6 +560,7 @@ fn map_port(decl: &PortDecl, abi: Abi) -> Result<PortName, Diagnostic> {
         dir,
         doctype: doctype_note(decl)?,
         params,
+        typed,
     })
 }
 
@@ -805,6 +829,7 @@ fn sdk_module(grant: ComponentGrant) -> Option<&'static str> {
         ComponentGrant::Calls => Some("calls"),
         ComponentGrant::Provides => Some("provides"),
         ComponentGrant::Blobs => Some("blobs"),
+        ComponentGrant::MqttPort => Some("mqtt_port"),
         ComponentGrant::Dom => Some("dom"),
         ComponentGrant::PageDom => Some("page_dom"),
         ComponentGrant::Ports | ComponentGrant::Takeover => None,
@@ -1151,6 +1176,9 @@ fn write_call_handles(out: &mut String, ports: &PortNames) {
 /// time. The handle is not a `brenn_guest::OutPort`, so nothing that takes one —
 /// the retained-state helper among them — can publish on the port without its
 /// parameters.
+///
+/// A port typed to MQTT gets a handle of its own type too, whose publish takes
+/// the SDK's `mqtt_port::PublishOptions` and which answers its outcome port.
 fn write_publish_handles(out: &mut String, ports: &PortNames) {
     for port in ports.outbound() {
         let _ = write!(
@@ -1161,6 +1189,10 @@ fn write_publish_handles(out: &mut String, ports: &PortNames) {
              {}pub trait {}: serde::Serialize {{}}\n",
             port.raw, port.payload_trait, GUEST_ONLY, port.payload_trait
         );
+        if port.typed {
+            write_typed_handle(out, port);
+            continue;
+        }
         if port.parameterized() {
             write_parameterized_handle(out, port);
             continue;
@@ -1192,22 +1224,7 @@ fn write_publish_handles(out: &mut String, ports: &PortNames) {
 fn write_parameterized_handle(out: &mut String, port: &PortName) {
     let values = &port.parameters_struct;
     let handle_type = &port.handle_type;
-    let _ = write!(
-        out,
-        "\n/// The values of the `{}` port's parameters: one field per parameter the\n\
-         /// specification declares, so a literal of this struct names each exactly\n\
-         /// once.\n\
-         {GUEST_ONLY}pub struct {values}<'a> {{\n",
-        port.raw
-    );
-    for param in &port.params {
-        let _ = write!(
-            out,
-            "    /// The `{}` parameter.\n    pub {}: &'a str,\n",
-            param.raw, param.field
-        );
-    }
-    out.push_str("}\n");
+    write_parameters_struct(out, port);
 
     let _ = write!(
         out,
@@ -1272,6 +1289,142 @@ fn write_parameterized_handle(out: &mut String, port: &PortName) {
          \x20       options: brenn_guest::PublishOptions,\n\
          \x20   ) -> Result<brenn_guest::uuid::Uuid, brenn_guest::PublishParameterizedJsonError> {{\n\
          \x20       brenn_guest::publish_parameterized_json(\"{}\", value, &[{pairs}], options)\n\
+         \x20   }}\n\
+         }}\n",
+        port.payload_trait, port.raw
+    );
+}
+
+/// The struct carrying one value per declared parameter of `port`.
+fn write_parameters_struct(out: &mut String, port: &PortName) {
+    let values = &port.parameters_struct;
+    let _ = write!(
+        out,
+        "\n/// The values of the `{}` port's parameters: one field per parameter the\n\
+         /// specification declares, so a literal of this struct names each exactly\n\
+         /// once.\n\
+         {GUEST_ONLY}pub struct {values}<'a> {{\n",
+        port.raw
+    );
+    for param in &port.params {
+        let _ = write!(
+            out,
+            "    /// The `{}` parameter.\n    pub {}: &'a str,\n",
+            param.raw, param.field
+        );
+    }
+    out.push_str("}\n");
+}
+
+/// The handle type, its accessor, its `publish` and its `outcome_port`, for an
+/// `out` port typed to MQTT, with the parameters struct where it declares
+/// parameters.
+///
+/// Where the port declares parameters the handle's `publish` takes the struct
+/// as well and hands its values to the host as the publish's parameters, so a
+/// literal names each once.
+fn write_typed_handle(out: &mut String, port: &PortName) {
+    let handle_type = &port.handle_type;
+    if port.parameterized() {
+        write_parameters_struct(out, port);
+    }
+    let _ = write!(
+        out,
+        "\n/// A typed publish handle for the `{}` port, which the specification\n\
+         /// declares `on mqtt`, over any payload bound to it by `{}`.\n\
+         /// Its publish may state the message's QoS, retain flag and lifetime.\n\
+         ///\n\
+         /// **Requires grants:** `ports`, `blobs` and `mqtt-port`.\n\
+         {GUEST_ONLY}pub struct {handle_type}<T> {{\n\
+         \x20   _marker: ::core::marker::PhantomData<fn() -> T>,\n\
+         }}\n",
+        port.raw, port.payload_trait
+    );
+
+    let call = if port.parameterized() {
+        let fields = port
+            .params
+            .iter()
+            .map(|param| param.field.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "spec::{}().publish(&body, spec::{} {{ {fields} }}, PublishOptions::default())?",
+            port.handle, port.parameters_struct
+        )
+    } else {
+        format!(
+            "spec::{}().publish(&body, PublishOptions::default())?",
+            port.handle
+        )
+    };
+    let _ = write!(
+        out,
+        "\n/// The publish handle for the `{}` port, over any payload bound to it by\n\
+         /// `{}`. An owned payload binds through a `const`:\n\
+         /// `const {}: spec::{handle_type}<Body> = spec::{}();`\n\
+         /// A borrowed payload cannot be named in one, so publish it inline:\n\
+         /// `{call}`,\n\
+         /// where `PublishOptions` is `brenn_guest::mqtt_port`'s.\n\
+         ///\n\
+         /// **Requires grants:** `ports`, `blobs` and `mqtt-port`.\n",
+        port.raw, port.payload_trait, port.constant, port.handle
+    );
+    if let Some(doctype) = &port.doctype {
+        let _ = write!(out, "///\n/// Doctype: `{doctype}`.\n");
+    }
+    let _ = write!(
+        out,
+        "{GUEST_ONLY}pub const fn {}<T: {}>() -> {handle_type}<T> {{\n\
+         \x20   {handle_type} {{\n\
+         \x20       _marker: ::core::marker::PhantomData,\n\
+         \x20   }}\n\
+         }}\n",
+        port.handle, port.payload_trait
+    );
+
+    let (parameters_arg, pairs) = if port.parameterized() {
+        let pairs = port
+            .params
+            .iter()
+            .map(|param| format!("(\"{}\", parameters.{})", param.raw, param.field))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("\x20       parameters: {}<'_>,\n", port.parameters_struct),
+            pairs,
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let publish_body = format!(
+        "\x20       brenn_guest::mqtt_port::publish_json(\"{}\", value, &[{pairs}], options)\n",
+        port.raw
+    );
+    let options_doc = if port.parameterized() {
+        "\x20   /// Serialize `value` and publish it, untyped text, with `parameters` and\n\
+         \x20   /// `options`; returns the id the message is committed under.\n"
+    } else {
+        "\x20   /// Serialize `value` and publish it, untyped text, with `options`;\n\
+         \x20   /// returns the id the message is committed under.\n"
+    };
+    let _ = write!(
+        out,
+        "\n{GUEST_ONLY}impl<T: {}> {handle_type}<T> {{\n\
+         {options_doc}\
+         \x20   pub fn publish(\n\
+         \x20       &self,\n\
+         \x20       value: &T,\n\
+         {parameters_arg}\
+         \x20       options: brenn_guest::mqtt_port::PublishOptions,\n\
+         \x20   ) -> Result<brenn_guest::uuid::Uuid, brenn_guest::mqtt_port::PublishJsonError> {{\n\
+         {publish_body}\
+         \x20   }}\n\
+         \n\
+         \x20   /// This component's input port on which the reports about this port's\n\
+         \x20   /// messages arrive, or `None` when none will reach it.\n\
+         \x20   pub fn outcome_port(&self) -> Option<String> {{\n\
+         \x20       brenn_guest::mqtt_port::outcome_port(\"{}\")\n\
          \x20   }}\n\
          }}\n",
         port.payload_trait, port.raw

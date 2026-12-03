@@ -110,10 +110,35 @@ The abi is read from the class's `abi` attribute, not passed as a flag.
   `OutPort`, so the retained-state helper, which stores through the
   parameterless publish, cannot be handed it: a retained-state port declares
   no parameters.
+- **A port typed to MQTT** (`out state(device) on mqtt;`) gets a handle type
+  of its own in place of `OutPort<T>`, and, where it declares parameters, the
+  values struct a parameterized port gets:
+
+  ```rust
+  pub const fn state<T: StatePayload>() -> StateOutPort<T>
+  ```
+
+  `StateOutPort::publish(&value, parameters, options)` — without
+  `parameters` on a port that declares none — serializes the value as
+  `brenn_guest::mqtt_port::publish_json` does and returns the id the message
+  is committed under. `options` is `brenn_guest::mqtt_port::PublishOptions`:
+  urgency and `deliver_after` as on any publish, and the message's QoS, retain
+  flag and lifetime, each `None` for the binding's. The handle hands the
+  struct's values to the publish as its parameters, so a literal names each
+  parameter once. `StateOutPort::outcome_port()` is
+  `brenn_guest::mqtt_port::outcome_port` for the port: the input port on which
+  this component reads the reports about the port's messages, or `None` when
+  none will reach it. The handle calls `blobs` and `mqtt-port` functions, so
+  a class that publishes through it lists `ports`, `blobs` and `mqtt-port`
+  under `requires`; a class whose artifact never calls the handle need not,
+  and the grant-parity check holds `requires` to what the artifact imports.
+  The generator reads only the legal clause, `on mqtt` on an `out` port; any
+  other the compiler refuses, and the generator emits that port as though it
+  had none.
 - **One capability re-export per declared grant word that names an SDK
-  module** — `store`, `log`, `alert`, `config`, `tools`, `mqtt`. Reaching a
-  capability through `spec::` means deleting the word from the specification
-  breaks the guest compile. It is a nudge and not a wall: a guest can still
+  module** — `store`, `log`, `alert`, `config`, `tools`, `mqtt`, `blobs`,
+  `mqtt_port`. Reaching a capability through `spec::` means deleting the
+  word from the specification breaks the guest compile. It is a nudge and not a wall: a guest can still
   `use brenn_guest::store` directly, and what actually enforces the
   specification against the artifact is the grant-parity check below. `ports`
   is embodied by the handles themselves; a parameterized port's handle also
@@ -132,7 +157,7 @@ Port names are kebab-case on the wire. They map to:
 | publish handle | `snake_case` | `spec::self_tick()` |
 | `port` constant | `SCREAMING_SNAKE_CASE` | `spec::port::SELF_TICK` |
 | parameters struct (parameterized port) | `CamelCase` + `Parameters` | `spec::SelfTickParameters` |
-| handle type (parameterized port) | `CamelCase` + `OutPort` | `spec::SelfTickOutPort` |
+| handle type (parameterized or typed port) | `CamelCase` + `OutPort` | `spec::SelfTickOutPort` |
 
 A parameter maps to its struct field as a port maps to its handle:
 `sensor-id` becomes the field `sensor_id`.

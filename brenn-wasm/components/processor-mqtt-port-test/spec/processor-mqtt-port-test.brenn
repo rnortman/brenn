@@ -1,0 +1,13 @@
+/// The `mqtt-port` test fixture. Every new text message on `in` is a script
+/// whose commands publish on `session`, an `out` port typed to MQTT that
+/// declares a parameter, and ask which input port its outcomes reach; each
+/// activation reports what its commands returned on `report`. `delivery` is
+/// the input a deployer may bind to `session`'s outcomes channel.
+component ProcessorMqttPortTest {
+  abi = processor;
+  requires = [ports, log, blobs, mqtt-port];
+  in in;
+  optional in delivery;
+  out report;
+  out session(id) on mqtt;
+}

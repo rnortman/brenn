@@ -262,9 +262,13 @@ impl Messenger {
             channel.address
         );
         assert!(
-            !matches!(transport, TransportMeta::MqttPublish(_)),
+            !matches!(
+                transport,
+                TransportMeta::MqttPublish(_) | TransportMeta::MqttPortPublish(_)
+            ),
             "publish_transport_ingress: host published outbound MQTT metadata on ingress \
-             channel '{}' — outbound metadata belongs only on an MQTT egress channel",
+             channel '{}' — outbound metadata belongs only on an MQTT egress channel or a \
+             typed port's port channel",
             channel.address
         );
         let replay = match append {

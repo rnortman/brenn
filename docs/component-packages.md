@@ -330,6 +330,34 @@ same way, as another function beside these. `brenn-guest` reaches it through
 client's connection state with `mqtt::connection::read`, and names message ids
 as `brenn_guest::uuid::Uuid`.
 
+A sixth additive change in force: **`brenn:processor/mqtt-port@0.4.0`**, the
+interface a component publishes through on a port its class declares `on
+mqtt` (`docs/config-dsl.md`, "Component classes"), in
+`brenn-wasm/wit/processor-0.4.wit`. It is a new interface and a new grant word
+(`mqtt-port`), took `blobs@0.3.0`'s route rather than an addition to an
+existing interface, and changes no existing type or function. `0.4.0` is the
+interface's version, not a fourth component contract: a component that
+imports it is a 0.2.0 component and names the world
+`brenn:processor/processor@0.4.0`, which is the 0.3.0 world with `mqtt-port`
+imported. Its `publish` is `blobs.publish-parameterized` on a typed port with
+three more options, `qos`, `retain` and a `lifetime` (`seconds(n)` or
+`forever`), each `none` meaning the binding's; it answers the message's id, or
+`publish-error`, whose `plain(…)` case is every refusal
+`publish-parameterized` gives and whose `invalid-option` case is a QoS above 2
+or a lifetime of zero seconds. Naming a port the class does not declare `on
+mqtt` traps the activation. Its `outcome-port` answers which of the
+component's input ports receives the reports about a typed port's messages,
+or `none`. The client, the topic template, the reply topic and the outcome
+destination stay the binding's. An artifact that calls `publish` imports
+`blobs@0.3.0` and `ports@0.2.0` for their types, so its class requires
+`ports`, `blobs` and `mqtt-port`. The backend serves the interface and a
+surface does not: a kind that imports it is refused at its name, and a surface
+cannot place a class that declares a typed port. A kind that does not name
+`mqtt-port` imports nothing new, so a bundle built before it links as it did;
+one that does needs a brenn new enough to link it, by the same ordering rule
+as `calls`. The interface is **not yet declared stable**: its shapes may
+change until it is, and a change before then is announced in `CHANGELOG.md`.
+
 **Blobs and tool calls.** An asynchronous tool call carries named
 attachments by reference in both directions. Three functions of `blobs` are
 the forms that do, each taking a list of `(name, blob)` pairs as

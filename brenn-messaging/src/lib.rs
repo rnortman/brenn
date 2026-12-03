@@ -86,8 +86,8 @@ pub use publish::{
     AttachBatchPublish, AttachSendDraw, AttachSendVerdict, BlobRefusal, ChannelPublishOptions,
     IngressAppend, IngressOutcome, IngressPayload, IngressRefusal, MissingChannelPosture,
     MqttAdmitted, MqttRefusal, PAYLOAD_ATTACHMENT, PublishCheck, PublishOrigin, PublishPayload,
-    PublishRequest, PublishResult, PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqttPublish,
-    WasmPublish, is_well_formed_address,
+    PublishRequest, PublishResult, PublishTo, ReplyToRefusal, StatusToRefusal, WasmMqtt,
+    WasmMqttPublish, WasmPublish, is_well_formed_address,
 };
 pub use query::{MessageQuery, QueryError};
 pub use retained_part::{AdmittedPart, NamedPart, PartRefusal, ToolChannelAttachments};

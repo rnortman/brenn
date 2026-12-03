@@ -131,6 +131,10 @@ pub struct MqttBoundOutput {
     /// The `brenn:` channel each message's delivery statuses go to; `None`
     /// reports a failure to the operator instead.
     pub outcomes: Option<String>,
+    /// The topic each message is sent with as its MQTT 5 Response Topic, on
+    /// `client`, its placeholders filled from the message's parameters; `None`
+    /// sends none.
+    pub reply_topic: Option<TopicTemplate>,
 }
 
 /// The `system:mqtt-outbound` participant: subscribed to the egress channel of

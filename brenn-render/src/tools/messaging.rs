@@ -8,6 +8,7 @@
 
 use brenn_lib::app::AppTool;
 use brenn_lib::messaging::{MessageEnvelope, TransportMeta};
+use brenn_lib::mqtt::MqttLifetime;
 use brenn_lib::util::html_escape;
 use brenn_ws_types::ToolResponseDecision;
 
@@ -175,6 +176,23 @@ fn transport_line(transport: &TransportMeta) -> String {
             publish.qos,
             if publish.retain { " retain" } else { "" }
         ),
+        TransportMeta::MqttPortPublish(options) => {
+            let mut line = String::from("mqtt port publish");
+            if let Some(qos) = options.qos {
+                line.push_str(&format!(" qos {qos}"));
+            }
+            if let Some(retain) = options.retain {
+                line.push_str(if retain { " retain" } else { " no retain" });
+            }
+            match options.lifetime {
+                None => {}
+                Some(MqttLifetime::Seconds(secs)) => {
+                    line.push_str(&format!(" lifetime {secs}s"));
+                }
+                Some(MqttLifetime::Forever) => line.push_str(" lifetime forever"),
+            }
+            line
+        }
     }
 }
 
@@ -500,6 +518,41 @@ mod tests {
                         response_topic: None,
                     },
                 )),
+                ..fake_envelope("on")
+            });
+            let expected = format!(
+                r#"<div class="brenn-msg-body"><div class="brenn-msg-transport">{line}</div><p>on</p>"#
+            );
+            assert!(html.contains(&expected), "{html}");
+        }
+    }
+
+    #[test]
+    fn an_mqtt_port_publish_transport_renders_the_stated_options() {
+        use brenn_lib::messaging::MqttPortOptions;
+        for (options, line) in [
+            (MqttPortOptions::default(), "mqtt port publish"),
+            (
+                MqttPortOptions {
+                    qos: Some(2),
+                    retain: Some(false),
+                    lifetime: Some(MqttLifetime::Seconds(
+                        std::num::NonZeroU32::new(60).unwrap(),
+                    )),
+                },
+                "mqtt port publish qos 2 no retain lifetime 60s",
+            ),
+            (
+                MqttPortOptions {
+                    qos: None,
+                    retain: Some(true),
+                    lifetime: Some(MqttLifetime::Forever),
+                },
+                "mqtt port publish retain lifetime forever",
+            ),
+        ] {
+            let html = format_message_html_single(&MessageEnvelope {
+                transport: Some(TransportMeta::MqttPortPublish(options)),
                 ..fake_envelope("on")
             });
             let expected = format!(

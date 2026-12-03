@@ -529,6 +529,29 @@ async fn publish_transport_ingress_panics_on_outbound_mqtt_metadata() {
         .await;
 }
 
+/// The options stated on a typed port are outbound metadata too, and are
+/// refused on an ingress channel the same way.
+#[tokio::test]
+#[should_panic(expected = "outbound MQTT metadata on ingress channel")]
+async fn publish_transport_ingress_panics_on_typed_port_options() {
+    let (messenger, channel, _, _) = build_mqtt_messenger(true).await;
+    let payload = messenger.ingress_payload(None, b"on").unwrap();
+    messenger
+        .publish_transport_ingress(
+            channel,
+            MQTT_ADDRESS,
+            "homeassistant",
+            &payload,
+            crate::TransportMeta::MqttPortPublish(crate::MqttPortOptions {
+                qos: Some(1),
+                ..crate::MqttPortOptions::default()
+            }),
+            Urgency::Normal,
+            crate::IngressAppend::UnlessRepeatsNewestForTopic,
+        )
+        .await;
+}
+
 // --- Classification ---
 
 /// The body a payload was classified as; panics on a blob payload.

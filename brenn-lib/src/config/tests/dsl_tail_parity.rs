@@ -180,6 +180,7 @@ fn an_out_tail_accounts_for_the_two_output_families() {
         retain,
         lifetime_secs,
         outcomes,
+        reply_topic,
     });
     assert_tail_parity(
         "consumer output",
@@ -198,14 +199,14 @@ fn an_out_tail_accounts_for_the_two_output_families() {
         publish_capacity,
         non_text,
     });
-    // A surface output reaches no broker, so the four MQTT keys are masked
+    // A surface output reaches no broker, so the five MQTT keys are masked
     // and refused at their own tokens.
     assert_tail_parity(
         "surface output",
         &surface,
         OutTail::<()>::KEYS,
         &["channel", "instance", "port"],
-        &["qos", "retain", "lifetime_secs", "outcomes"],
+        &["qos", "retain", "lifetime_secs", "outcomes", "reply_topic"],
     );
 }
 

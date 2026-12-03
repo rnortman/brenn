@@ -20,6 +20,9 @@
 //   requesting user, completing with or without attachments
 // - `blobs` module — open a received attachment, read it by byte range, and
 //   make a blob by positional writes
+// - `mqtt_port` module — publish on a port the class declares `on mqtt`,
+//   stating QoS, retain and lifetime per message, and read where the port's
+//   outcome reports arrive
 // - `dom` module — element handles and mutators, for a page-hosted component
 // - `export_processor!` macro — wires `Processor` impl to the WIT export
 //
@@ -2643,6 +2646,203 @@ pub mod mqtt {
             qos,
             retain,
         )
+    }
+}
+
+// ── mqtt_port ─────────────────────────────────────────────────────────────────
+
+pub mod mqtt_port {
+    //! Publishing on a port the class declares `on mqtt`, stating MQTT options
+    //! per message.
+    //!
+    //! **Requires grants:** `"mqtt-port"` for this module, and `"ports"` and
+    //! `"blobs"` for the publish: [`publish`] is
+    //! [`crate::publish_parameterized`] on a typed port, with the three
+    //! options, and imports the interfaces that function imports. Without
+    //! `"ports"` every publish is refused `not-permitted`.
+    //!
+    //! A typed port is bound to an `mqtt:` address, always: the deployer's
+    //! binding names the client, the topic template, the reply topic and
+    //! where outcome reports go, and states a QoS, a retain flag and a
+    //! lifetime. A publish here may state any of those three for its own
+    //! message; each it leaves `None` is the binding's as it stands when the
+    //! host sends the message. Every other publish on a typed port —
+    //! [`crate::publish`] and its siblings, [`crate::publish_with_attachments`],
+    //! [`crate::publish_parameterized`] — is legal and sends with the
+    //! binding's options.
+    //!
+    //! A port name that is not one the class declares `on mqtt` traps the
+    //! activation, in [`publish`] and in [`outcome_port`] alike.
+    //!
+    //! The interface this module calls is not yet declared stable: its shapes
+    //! may change, with each change announced in the release notes.
+
+    use core::num::NonZeroU32;
+
+    use crate::{BodyRef, Error, PublishAttachmentsError, Urgency, blobs, contract};
+
+    /// How long the host keeps a message it has not yet sent.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Lifetime {
+        /// This many seconds from when the message became sendable: its
+        /// release time when it was deferred, its commit otherwise. What is
+        /// left of it when the message is handed to the broker is sent as the
+        /// MQTT 5 Message Expiry Interval; a message whose lifetime passes
+        /// before it is sent is not sent.
+        Seconds(NonZeroU32),
+        /// Kept until sent; no Message Expiry Interval is sent.
+        Forever,
+    }
+
+    /// How a [`publish`] message is published. `Default` states nothing: the
+    /// port's default urgency, publication at the flush, and the binding's
+    /// QoS, retain flag and lifetime.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PublishOptions {
+        /// The message's urgency, or `None` for the port's default.
+        pub urgency: Option<Urgency>,
+        /// Hold the message until this instant, epoch milliseconds UTC, as
+        /// [`crate::publish_deferred`]; `None` publishes at the flush.
+        pub deliver_after: Option<u64>,
+        /// 0, 1 or 2; `None` is the binding's. Any other value is
+        /// [`PublishError::InvalidOption`].
+        pub qos: Option<u8>,
+        /// `None` is the binding's.
+        pub retain: Option<bool>,
+        /// `None` is the binding's.
+        pub lifetime: Option<Lifetime>,
+    }
+
+    /// Why [`publish`] refused a message.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum PublishError {
+        /// A refusal [`crate::publish_with_attachments`] gives, with its
+        /// meaning.
+        Plain(PublishAttachmentsError),
+        /// A parameter value outside the grammar, with the host's diagnostic
+        /// naming the parameter, as
+        /// [`crate::PublishParameterizedError::InvalidParameter`].
+        InvalidParameter(String),
+        /// A stated option the host refuses — a QoS above 2 — with the host's
+        /// diagnostic naming the option.
+        InvalidOption(String),
+    }
+
+    impl From<PublishError> for Error {
+        fn from(e: PublishError) -> Error {
+            match e {
+                PublishError::Plain(plain) => plain.into(),
+                PublishError::InvalidParameter(why) => Error::ProcessingFailed(format!(
+                    "publish on a typed port: invalid-parameter: {why}"
+                )),
+                PublishError::InvalidOption(why) => Error::ProcessingFailed(format!(
+                    "publish on a typed port: invalid-option: {why}"
+                )),
+            }
+        }
+    }
+
+    /// Buffer a message on the typed port `port`, with `parameters` and
+    /// `options`; returns the id the message is committed under.
+    ///
+    /// **Requires grants:** `"ports"`, `"blobs"` and `"mqtt-port"`.
+    ///
+    /// This is [`crate::publish_parameterized`] with the three MQTT options:
+    /// the body, the attachments, the parameters and their rules, the
+    /// buffering and the flush, the id and the budgets are that function's.
+    /// A port that declares no parameters takes an empty slice. Each of
+    /// `options.qos`, `.retain` and `.lifetime` that is `Some` is this
+    /// message's whatever the binding states, fixed at this call;
+    /// [`crate::defer_edit`] leaves it as published. The topic, the client,
+    /// the reply topic and the outcome destination are the binding's; the
+    /// content type is the body's, or the one attachment's.
+    ///
+    /// On a declared typed port the deployer left unwired, every check that
+    /// needs no channel runs, the message is dropped and the id names
+    /// nothing.
+    ///
+    /// # Panics
+    ///
+    /// If the host returns an id that is not a UUID: a host contract
+    /// violation.
+    pub fn publish<'a>(
+        port: &str,
+        body: impl Into<BodyRef<'a>>,
+        attachments: &[(&str, &blobs::Blob)],
+        parameters: &[(&str, &str)],
+        options: PublishOptions,
+    ) -> Result<uuid::Uuid, PublishError> {
+        contract::mqtt_port_publish(
+            port,
+            body.into(),
+            &blobs::raw_attachments(attachments),
+            parameters,
+            options,
+        )
+    }
+
+    /// Why [`publish_json`] refused a message.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum PublishJsonError {
+        /// The value did not serialize, with the serializer's diagnostic;
+        /// nothing reached the host.
+        Serialize(String),
+        /// What [`publish`] refused, with its meaning.
+        Publish(PublishError),
+    }
+
+    impl From<PublishJsonError> for Error {
+        fn from(e: PublishJsonError) -> Error {
+            match e {
+                PublishJsonError::Serialize(why) => Error::failed(format!("serialize: {why}")),
+                PublishJsonError::Publish(publish) => publish.into(),
+            }
+        }
+    }
+
+    /// Serialize `value` to JSON and publish it on the typed port `port` with
+    /// `parameters` and `options`, as [`publish`] does with no attachments;
+    /// returns the id the message is committed under.
+    ///
+    /// **Requires grants:** as [`publish`].
+    ///
+    /// The body is untyped text, as [`crate::publish_json`] publishes, so it
+    /// is sent with no MQTT content type. The error stays typed so that a
+    /// component filling a parameter from an inbound message can match
+    /// [`PublishError::InvalidParameter`] and drop that message.
+    ///
+    /// # Panics
+    ///
+    /// As [`publish`].
+    pub fn publish_json<T: serde::Serialize>(
+        port: &str,
+        value: &T,
+        parameters: &[(&str, &str)],
+        options: PublishOptions,
+    ) -> Result<uuid::Uuid, PublishJsonError> {
+        let payload = crate::serde_json::to_string(value)
+            .map_err(|e| PublishJsonError::Serialize(e.to_string()))?;
+        publish(port, &payload, &[], parameters, options).map_err(PublishJsonError::Publish)
+    }
+
+    /// The name of this component's own input port on which the reports
+    /// about the typed port `port`'s messages arrive, or `None`.
+    ///
+    /// `Some(name)` exactly when `port` is bound, its binding names an
+    /// outcome destination, and an input port of this component is bound to
+    /// that same channel. `None` when `port` is unwired, when its binding
+    /// names no outcome destination, and when no input port of this
+    /// component reads the one it names: each means no report will reach
+    /// this component, so a component that would wait on one does not.
+    ///
+    /// **Requires grant:** `"mqtt-port"`. Charges no budget. The answer does
+    /// not change while the instance runs. A report can still be lost — one
+    /// due while a reconfiguration restarts this component — so a component
+    /// never waits without bound for one. Read a report with
+    /// [`crate::delivery::read`] and match its `message_id` against the ids
+    /// [`publish`] returned.
+    pub fn outcome_port(port: &str) -> Option<String> {
+        contract::mqtt_port_outcome_port(port)
     }
 }
 

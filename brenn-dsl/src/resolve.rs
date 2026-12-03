@@ -16,6 +16,7 @@
 //! Diagnostics accumulate rather than stopping at the first: independent errors
 //! in one document are all reported.
 
+use brenn_envelope::ChannelScheme;
 use brenn_envelope::addressing::{
     CORE_VIRTUAL_TOOL_NAME_REFUSAL, CORE_VIRTUAL_TOOL_NAMES, PROVIDER_CONCURRENCY_CEILING,
     PROVIDER_CONCURRENCY_REFUSAL, TOOL_REQUEST_INPUT_PORT, TOOL_RESULT_INPUT_PORT,
@@ -4585,12 +4586,14 @@ fn class_ref(
         };
         let dir = port_dir(decl.dir.value());
         let params = port_params(decl, dir, errors);
+        let on_mqtt = port_transport(decl, dir, errors);
         ports.push(RPort {
             name: decl.name.clone(),
             dir,
             optional: decl.optional,
             doctype,
             params,
+            on_mqtt,
         });
     }
     for inbox in RESERVED_INBOXES {
@@ -4670,6 +4673,43 @@ fn port_params(
         return Vec::new();
     }
     declared
+}
+
+/// Where `decl` is typed `on mqtt`, or `None` with any refusal recorded.
+///
+/// Only an `out` port is typed: the clause says what its binding is to and
+/// lets its publisher state that transport's options, and an `io` port cannot
+/// be bound to a topic. MQTT is the one transport a port is typed to; the other
+/// schemes have no options a publisher could state.
+fn port_transport(
+    decl: &crate::model::PortDecl,
+    dir: PortDir,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Span> {
+    let word = decl.transport.as_ref()?;
+    if dir != PortDir::Out {
+        errors.push(Diagnostic::at(
+            format!(
+                "port `{}` is `{}` and declares a transport; only an `out` port is typed, \
+                 because the clause is what its binding is to and what its publisher may state",
+                decl.name.value(),
+                dir.as_str()
+            ),
+            word.span().clone(),
+        ));
+        return None;
+    }
+    if word.value() != "mqtt" {
+        errors.push(Diagnostic::at(
+            format!(
+                "`{}` is not a transport a port is typed to; expected `mqtt`",
+                word.value()
+            ),
+            word.span().clone(),
+        ));
+        return None;
+    }
+    Some(word.span().clone())
 }
 
 /// The `provide` statements a class body holds, resolved in declaration order.
@@ -5785,6 +5825,23 @@ fn resolve_class(
         ));
         return None;
     }
+    // A page host does not serve the publish that states MQTT options, nor
+    // binds a port to MQTT at all, so a class declaring a typed port cannot
+    // run there.
+    if place == Placement::Surface
+        && let Some(word) = class.ports.iter().find_map(|port| port.on_mqtt.as_ref())
+    {
+        errors.push(two_site(
+            format!(
+                "a surface cannot place `{name}`: it declares a port `on mqtt`, and a page \
+                 binds no port to MQTT"
+            ),
+            span,
+            "declared here",
+            word.clone(),
+        ));
+        return None;
+    }
     Some(class.clone())
 }
 
@@ -6033,6 +6090,7 @@ fn resolve_binding(
         BindStmt::Outof(bound) => {
             check_port(class, &bound.port, PortDir::Out, errors)?;
             let chan = bound_chan(Some(&bound.chan), scope, errors)?;
+            check_typed_target(class, &bound.port, chan.as_ref(), errors)?;
             // `outcomes` names a channel, so it is resolved as a binding
             // target is and not as a value.
             let mut written = bound.tail;
@@ -6255,6 +6313,44 @@ fn check_port(
         }
         Some(_) => Some(()),
     }
+}
+
+/// Refuse the binding of a port the class declares `on mqtt` to anything but
+/// an `mqtt:` address: the class says its code states MQTT options there, and
+/// a binding elsewhere would first be found out by a refused publish.
+fn check_typed_target(
+    class: &ClassRef,
+    port: &Spanned<String>,
+    chan: Option<&RChanRef>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<()> {
+    let Some(word) = class
+        .ports
+        .iter()
+        .find(|declared| declared.name.value() == port.value())
+        .and_then(|declared| declared.on_mqtt.as_ref())
+    else {
+        return Some(());
+    };
+    let to_mqtt = matches!(
+        chan,
+        Some(RChanRef::Addr(address))
+            if matches!(split_spellable(address.value()), Some((ChannelScheme::Mqtt, _)))
+    );
+    if to_mqtt {
+        return Some(());
+    }
+    errors.push(two_site(
+        format!(
+            "port `{}` is declared `on mqtt` and is bound to something other than an `mqtt:` \
+             address; a typed port is bound to a topic on its transport",
+            port.value()
+        ),
+        port.span().clone(),
+        "declared `on mqtt` here",
+        word.clone(),
+    ));
+    None
 }
 
 fn port_article(dir: PortDir) -> &'static str {

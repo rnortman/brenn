@@ -510,6 +510,7 @@ pub(crate) fn wasm_io_bindings(
             retain: None,
             lifetime_secs: None,
             outcomes: None,
+            reply_topic: None,
         })
         .collect();
     (subscriptions, outputs)

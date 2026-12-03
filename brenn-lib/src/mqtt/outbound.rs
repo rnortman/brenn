@@ -1,16 +1,7 @@
 //! What a bus publish to an MQTT topic carries besides its payload, and the
 //! view of the declared clients the publish path reads.
 
-use std::num::NonZeroU32;
-
-/// How long an outbound MQTT message is worth delivering, counted from its
-/// commit, or from its release time when it was parked. What is left of it at hand-off is sent as the MQTT 5 Message
-/// Expiry Interval; `Forever` sends none. There is no default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MqttLifetime {
-    Seconds(NonZeroU32),
-    Forever,
-}
+pub use brenn_envelope::MqttLifetime;
 
 /// The MQTT options of one outbound publish, as its publisher stated them.
 #[derive(Debug, Clone, PartialEq, Eq)]

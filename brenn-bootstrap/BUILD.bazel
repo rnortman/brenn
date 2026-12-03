@@ -219,9 +219,11 @@ rust_test(
         "//brenn-wasm:fixture_processor_dual",
         "//brenn-wasm:fixture_processor_mqtt_test",
         "//brenn-wasm:fixture_processor_mqtt_tracked_test",
-        # The bound-port cases: a parameterized port's publish, and a body
-        # beside an attachment, which a bound port cannot send.
+        # The bound-port cases: a parameterized port's publish, a typed port's
+        # publish with stated options, and a body beside an attachment, which a
+        # bound port cannot send.
         "//brenn-wasm:fixture_processor_blobs_test",
+        "//brenn-wasm:fixture_processor_mqtt_port_test",
         "//brenn-wasm:fixture_processor_params_test",
         "//brenn-wasm:fixture_replay",
         "//bazel/tools:mosquitto",

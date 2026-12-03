@@ -482,21 +482,60 @@ pub enum MqttExpiry {
     Never,
 }
 
+/// How long an outbound MQTT message is worth delivering, counted from when
+/// it became sendable: its commit, or its release time when it was parked.
+/// What is left of it at hand-off is sent as the MQTT 5 Message Expiry
+/// Interval; `Forever` sends none. There is no default. Serialized
+/// `{"seconds":<n>}` or `"forever"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MqttLifetime {
+    /// This many seconds; zero does not decode.
+    Seconds(std::num::NonZeroU32),
+    /// Never expires.
+    Forever,
+}
+
+/// The MQTT options a publisher stated on one message of a port typed to
+/// MQTT. Each absent member is the binding's, read when the message is sent.
+/// Holds nothing the binding states: no client, topic or reply topic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MqttPortOptions {
+    /// 0, 1 or 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<MqttLifetime>,
+}
+
+impl MqttPortOptions {
+    /// Whether the publisher stated no option at all.
+    pub fn is_empty(&self) -> bool {
+        self.qos.is_none() && self.retain.is_none() && self.lifetime.is_none()
+    }
+}
+
 /// The metadata of the transport a message came in on, or of the transport
 /// it is bound for, carried by a [`MessageEnvelope`] under the header key
-/// `transport`: `{"mqtt":{…}}`, `{"webhook":{…}}` or `{"mqtt_publish":{…}}`.
+/// `transport`: `{"mqtt":{…}}`, `{"webhook":{…}}`, `{"mqtt_publish":{…}}` or
+/// `{"mqtt_port_publish":{…}}`.
 ///
 /// `Mqtt` and `Webhook` are ingress metadata and appear only on a channel of
 /// their own scheme. `MqttPublish` is outbound metadata and appears only on
 /// the host's MQTT egress channels ([`addressing::mqtt_egress_address`]),
-/// `brenn:` channels.
+/// `brenn:` channels. `MqttPortPublish` is the options a publisher stated on
+/// a port typed to MQTT and appears only on that port's port channel, a
+/// `brenn:` channel; a port-channel message whose publisher stated nothing
+/// carries no transport.
 ///
 /// Closed, like `envelope_type`. An ingress transport added later comes with
 /// a new [`ChannelScheme`], which a reader built before it already refuses at
-/// `envelope_type`. `MqttPublish` rides a `brenn:` envelope, so a reader built
-/// before it fails on the header instead; that is tolerable only because the
-/// channel carrying it did not exist before the variant did, so no older
-/// reader is on it.
+/// `envelope_type`. `MqttPublish` and `MqttPortPublish` ride a `brenn:`
+/// envelope, so a reader built before them fails on the header instead; that
+/// is tolerable only because the channels carrying them are read by the host
+/// alone, by no older reader.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportMeta {
@@ -504,6 +543,8 @@ pub enum TransportMeta {
     Webhook(WebhookTransport),
     #[serde(rename = "mqtt_publish")]
     MqttPublish(MqttPublishTransport),
+    #[serde(rename = "mqtt_port_publish")]
+    MqttPortPublish(MqttPortOptions),
 }
 
 impl TransportMeta {
@@ -512,7 +553,7 @@ impl TransportMeta {
     /// the channel the message is on.
     pub fn scheme(&self) -> ChannelScheme {
         match self {
-            Self::Mqtt(_) | Self::MqttPublish(_) => ChannelScheme::Mqtt,
+            Self::Mqtt(_) | Self::MqttPublish(_) | Self::MqttPortPublish(_) => ChannelScheme::Mqtt,
             Self::Webhook(_) => ChannelScheme::Webhook,
         }
     }
@@ -1056,6 +1097,60 @@ mod tests {
         );
         let err = serde_json::from_str::<TransportMeta>(wire).unwrap_err();
         assert!(err.to_string().contains("expires"), "{err}");
+    }
+
+    /// The port variant's wire form: each member omitted when absent, both
+    /// lifetime forms, and a zero lifetime that does not decode.
+    #[test]
+    fn mqtt_port_publish_wire_form_is_pinned_and_round_trips() {
+        let seconds = MqttLifetime::Seconds(std::num::NonZeroU32::new(90).unwrap());
+        for (options, wire) in [
+            (MqttPortOptions::default(), r#"{"mqtt_port_publish":{}}"#),
+            (
+                MqttPortOptions {
+                    qos: Some(2),
+                    retain: Some(true),
+                    lifetime: Some(seconds),
+                },
+                r#"{"mqtt_port_publish":{"qos":2,"retain":true,"lifetime":{"seconds":90}}}"#,
+            ),
+            (
+                MqttPortOptions {
+                    qos: Some(0),
+                    retain: None,
+                    lifetime: None,
+                },
+                r#"{"mqtt_port_publish":{"qos":0}}"#,
+            ),
+            (
+                MqttPortOptions {
+                    qos: None,
+                    retain: Some(false),
+                    lifetime: None,
+                },
+                r#"{"mqtt_port_publish":{"retain":false}}"#,
+            ),
+            (
+                MqttPortOptions {
+                    qos: None,
+                    retain: None,
+                    lifetime: Some(MqttLifetime::Forever),
+                },
+                r#"{"mqtt_port_publish":{"lifetime":"forever"}}"#,
+            ),
+        ] {
+            let meta = TransportMeta::MqttPortPublish(options);
+            assert_eq!(serde_json::to_string(&meta).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<TransportMeta>(wire).unwrap(), meta);
+            assert_eq!(meta.scheme(), ChannelScheme::Mqtt);
+        }
+        assert!(MqttPortOptions::default().is_empty());
+        assert!(
+            serde_json::from_str::<TransportMeta>(
+                r#"{"mqtt_port_publish":{"lifetime":{"seconds":0}}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

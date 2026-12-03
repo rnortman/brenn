@@ -190,6 +190,7 @@ mod tests {
             ("processor-dual", Family::Guest),
             ("processor-kit-file-test", Family::Guest),
             ("processor-log", Family::Guest),
+            ("processor-mqtt-port-test", Family::Guest),
             ("processor-mqtt-test", Family::Guest),
             ("processor-mqtt-tracked-test", Family::Guest),
             ("processor-multiport", Family::Guest),

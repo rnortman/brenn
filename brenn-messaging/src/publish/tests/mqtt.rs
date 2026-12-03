@@ -10,15 +10,16 @@ use crate::config::{
     Depth, MessagingGlobalConfig, NoiseLevel, ResolvedMessagingConfig, SystemChannelTuning,
 };
 use crate::db::{init_db_memory, load_channel_retained_tail, read_send_budget, upsert_channels};
-use crate::mqtt_outbound::mqtt_egress_entry;
+use crate::mqtt_outbound::{mqtt_egress_entry, mqtt_port_channel_entry};
 use crate::testutils::{
-    StubMqttClients, TempBlobDir, attach_mqtt_egress_reader, covering_system_publisher,
-    install_blob_store_at, seal_blob, surface_registrations, test_channel_entry,
+    StubMqttClients, TempBlobDir, attach_egress_reader_at, attach_mqtt_egress_reader,
+    covering_system_publisher, install_blob_store_at, seal_blob, surface_registrations,
+    test_channel_entry,
 };
 use crate::{
     AttachmentName, CancelResult, ChannelEntry, EditFields, EditResult, MessageBody,
-    MessageEnvelope, MessagingDirectory, MqttExpiry, MqttPublishTransport, SubscriberEntry,
-    SubscriberEntryKind, TransportMeta, WakeRouter,
+    MessageEnvelope, MessagingDirectory, MqttExpiry, MqttPortOptions, MqttPublishTransport,
+    SubscriberEntry, SubscriberEntryKind, TransportMeta, WakeRouter,
 };
 use brenn_envelope::grants::AppCapability;
 use brenn_lib::access::acl::{ChannelMatcher, MqttMatcher};
@@ -76,6 +77,8 @@ pub(super) struct Fixture {
     ingress: ChannelEntry,
     /// The channel at [`STATUS`].
     pub(super) status: ChannelEntry,
+    /// [`COMPONENT`]'s `state` port channel on `home`.
+    port: Arc<ChannelEntry>,
 }
 
 /// What the fixture's app holds: the MQTT grant, a topic ACL admitting
@@ -134,6 +137,13 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
     ingress.transport_type = crate::ChannelScheme::Mqtt;
     ingress.resolved_channel.non_text = true;
     let status = test_channel_entry("light-status", vec![]);
+    let port = mqtt_port_channel_entry(
+        CLIENT,
+        COMPONENT,
+        "state",
+        &SystemChannelTuning::default(),
+        &MessagingGlobalConfig::default(),
+    );
     {
         let conn = db.lock().await;
         conn.execute(
@@ -155,6 +165,7 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
                 other.clone(),
                 ingress.clone(),
                 status.clone(),
+                port.clone(),
             ],
         );
     }
@@ -163,6 +174,7 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
         other.clone(),
         ingress.clone(),
         status.clone(),
+        port.clone(),
     ]));
     let mut apps: IndexMap<String, brenn_lib::config::AppConfig> = IndexMap::new();
     apps.insert(APP.to_string(), publisher());
@@ -202,12 +214,17 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
     for client in [CLIENT, OTHER] {
         attach_mqtt_egress_reader(&m, client).await;
     }
+    attach_egress_reader_at(&m, &port.address).await;
     let resolve = |client: &str| {
         m.directory
             .resolve(&crate::mqtt_egress_address(client))
             .expect("the fixture's directory holds the client's egress channel")
     };
     let (outbound, other) = (resolve(CLIENT), resolve(OTHER));
+    let port = m
+        .directory
+        .resolve(&port.address)
+        .expect("the fixture's directory holds the port channel");
     Fixture {
         m,
         router,
@@ -216,6 +233,7 @@ pub(super) async fn fixture_with(install_clients: bool, install_blobs: bool) -> 
         other,
         ingress,
         status,
+        port,
     }
 }
 
@@ -1314,12 +1332,12 @@ fn wasm_mqtt<'a>(
         attachments: none,
         message_id: Some(Uuid::new_v4()),
         parameters: Default::default(),
-        mqtt: Some(WasmMqttPublish {
+        mqtt: Some(WasmMqtt::Publish(WasmMqttPublish {
             client,
             topic,
             options,
             response_topic: None,
-        }),
+        })),
     }
 }
 
@@ -1647,6 +1665,145 @@ async fn a_flushed_plain_entry_aimed_at_an_egress_channel_panics() {
     f.m.publish_from_wasm(COMPONENT, &[entry]).await;
 }
 
+// ── A publish on a port typed to MQTT: the options its publisher stated ──
+
+/// The MQTT publish an entry built by [`wasm_mqtt`] carries.
+fn mqtt_member<'e, 'a>(entry: &'e mut WasmPublish<'a>) -> &'e mut WasmMqttPublish<'a> {
+    match entry.mqtt.as_mut() {
+        Some(WasmMqtt::Publish(mqtt)) => mqtt,
+        _ => panic!("an MQTT entry"),
+    }
+}
+
+/// A plain entry on [`COMPONENT`]'s port channel, stating `stated`: no MQTT
+/// member when it states nothing.
+fn wasm_port<'a>(
+    channel: &'a str,
+    body: &str,
+    stated: MqttPortOptions,
+    none: &'a HeldAttachments,
+) -> WasmPublish<'a> {
+    WasmPublish {
+        channel_address: channel,
+        body: MessageBody::text(body),
+        urgency: Urgency::Normal,
+        reply_to: None,
+        deliver_after: None,
+        attachments: none,
+        message_id: Some(Uuid::new_v4()),
+        parameters: Default::default(),
+        mqtt: (!stated.is_empty()).then_some(WasmMqtt::Port(stated)),
+    }
+}
+
+/// Each row carries exactly the options its publisher stated as its
+/// `mqtt_port_publish` transport, and a row whose publisher stated none
+/// carries no transport.
+#[tokio::test]
+async fn a_flushed_port_entry_commits_exactly_its_stated_options() {
+    let f = fixture().await;
+    let none = HeldAttachments::none();
+    let all = MqttPortOptions {
+        qos: Some(2),
+        retain: Some(true),
+        lifetime: Some(MqttLifetime::Forever),
+    };
+    let qos_only = MqttPortOptions {
+        qos: Some(0),
+        ..Default::default()
+    };
+    f.m.publish_from_wasm(
+        COMPONENT,
+        &[
+            wasm_port(&f.port.address, "a", all, &none),
+            wasm_port(&f.port.address, "b", qos_only, &none),
+            wasm_port(&f.port.address, "c", MqttPortOptions::default(), &none),
+        ],
+    )
+    .await;
+    let rows = f.rows(&f.port).await;
+    let transports: Vec<_> = rows.iter().map(|row| row.transport.clone()).collect();
+    assert_eq!(
+        transports,
+        [
+            Some(TransportMeta::MqttPortPublish(all)),
+            Some(TransportMeta::MqttPortPublish(qos_only)),
+            None,
+        ]
+    );
+}
+
+/// A parked message's stated options are fixed at the call: an edit of its
+/// body and release time leaves them as published.
+#[tokio::test]
+async fn a_parked_port_entry_keeps_its_stated_options_across_an_edit() {
+    let f = fixture().await;
+    let none = HeldAttachments::none();
+    let stated = MqttPortOptions {
+        qos: Some(2),
+        retain: Some(true),
+        lifetime: Some(MqttLifetime::Seconds(NonZeroU32::new(30).unwrap())),
+    };
+    let mut entry = wasm_port(&f.port.address, "first", stated, &none);
+    entry.deliver_after = Some(whole_seconds_from_now(3600));
+    let id = entry.message_id.unwrap();
+    f.m.publish_from_wasm(COMPONENT, &[entry]).await;
+    let release_at = whole_seconds_from_now(1800);
+    let outcome =
+        f.m.edit_deferred_for_sender(
+            &f.port.address,
+            &component_sender(),
+            id,
+            Some(MessageBody::text("second")),
+            Some(release_at),
+            Utc::now(),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            brenn_messaging_store::store::DeferralOutcome::Applied
+        ),
+        "{outcome:?}"
+    );
+    f.m.release_due_messages(release_at + Duration::seconds(1))
+        .await;
+    let rows = f.rows(&f.port).await;
+    let [row] = rows.as_slice() else {
+        panic!("one row, got {}", rows.len());
+    };
+    assert_eq!(row.message_id, id);
+    assert_eq!(row.body.as_text(), Some("second"));
+    assert_eq!(row.deferred_until, Some(release_at));
+    assert_eq!(row.transport, Some(TransportMeta::MqttPortPublish(stated)));
+}
+
+#[tokio::test]
+#[should_panic(expected = "which is no port channel")]
+async fn a_flushed_entry_stating_port_options_off_a_port_channel_panics() {
+    let f = fixture().await;
+    let none = HeldAttachments::none();
+    let stated = MqttPortOptions {
+        retain: Some(true),
+        ..Default::default()
+    };
+    f.m.publish_from_wasm(
+        COMPONENT,
+        &[wasm_port(&f.status.address, "a", stated, &none)],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "states port options and none is stated")]
+async fn a_flushed_entry_stating_empty_port_options_panics() {
+    let f = fixture().await;
+    let none = HeldAttachments::none();
+    let mut entry = wasm_port(&f.port.address, "a", MqttPortOptions::default(), &none);
+    entry.mqtt = Some(WasmMqtt::Port(MqttPortOptions::default()));
+    f.m.publish_from_wasm(COMPONENT, &[entry]).await;
+}
+
 /// The invariants are checked before anything is written: a bad entry late in
 /// a flush leaves the good ones before it uncommitted.
 #[tokio::test]
@@ -1686,8 +1843,7 @@ async fn a_flushed_mqtt_entry_commits_under_its_id_with_status_to_and_response_t
     let mut entry = wasm_mqtt(EGRESS_HOME, CLIENT, "lights/a/set", b"1", opts, &none);
     let id = Uuid::new_v4();
     entry.message_id = Some(id);
-    let mqtt = entry.mqtt.as_mut().unwrap();
-    mqtt.response_topic = Some("lights/replies/set");
+    mqtt_member(&mut entry).response_topic = Some("lights/replies/set");
     f.m.publish_from_wasm(COMPONENT, &[entry]).await;
     let rows = f.rows(&f.outbound).await;
     let [row] = rows.as_slice() else {
@@ -1734,7 +1890,7 @@ async fn a_flushed_mqtt_entry_with_a_response_topic_and_no_reply_to_panics() {
     let f = fixture().await;
     let none = HeldAttachments::none();
     let mut entry = wasm_mqtt(EGRESS_HOME, CLIENT, "lights/a/set", b"1", options(), &none);
-    entry.mqtt.as_mut().unwrap().response_topic = Some("lights/replies/set");
+    mqtt_member(&mut entry).response_topic = Some("lights/replies/set");
     f.m.publish_from_wasm(COMPONENT, &[entry]).await;
 }
 

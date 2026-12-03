@@ -1204,6 +1204,7 @@ async fn boot_dispatch_with(
                 output_ports,
                 declared_out_ports,
                 port_parameters,
+                mqtt_typed_ports,
                 input_amplification_mt,
                 mqtt_sinks,
                 grants,
@@ -1215,6 +1216,7 @@ async fn boot_dispatch_with(
                 // loader, not the package resolution boot does.
                 declared_out_ports,
                 port_parameters,
+                mqtt_typed_ports,
                 output_ports,
                 input_amplification_mt,
                 mqtt_sinks,
@@ -1405,6 +1407,7 @@ fn link_config() -> brenn_lib::config::BrennConfig {
             retain: None,
             lifetime_secs: None,
             outcomes: None,
+            reply_topic: None,
         }],
         ..demo_consumer_raw("producer")
     }
@@ -1768,6 +1771,7 @@ fn recycler_config(store_path: &std::path::Path) -> brenn_lib::config::BrennConf
                     retain: None,
                     lifetime_secs: None,
                     outcomes: None,
+                    reply_topic: None,
                 }],
                 subscribe_acl: vec![
                     ChannelMatcherRaw::Exact("recycler-e2e.utterance".to_string()),

@@ -92,7 +92,8 @@ pub(crate) struct ActivationBlobs {
     /// then unreachable.
     pub(crate) host: Option<BlobHostFn>,
     /// Whether the component holds the `Ports` grant, which `blobs.publish`
-    /// needs as `ports.publish` does.
+    /// needs as `ports.publish` does; read through
+    /// `ProcessorData::refuse_without_ports`.
     ports_granted: bool,
     /// What `open` can name. Filled before the guest runs, and only when
     /// `host` is present.
@@ -376,13 +377,8 @@ impl wit::Host for ProcessorData {
         attachments: Vec<(String, Resource<BlobHandle>)>,
         options: wit::PublishOptions,
     ) -> wasmtime::Result<Result<(), wit::PublishError>> {
-        if !self.blob.ports_granted {
-            // The call is charged as `ports.publish` charges it, so a component
-            // without `ports` cannot loop on this for free.
-            if let Err(refusal) = self.gate.charge_call() {
-                return Ok(Err(crate::publish_error(refusal).into_blobs()));
-            }
-            return Ok(Err(PublishRefusal::NotPermitted.into_blobs()));
+        if let Some(refusal) = self.refuse_without_ports() {
+            return Ok(Err(refusal.into_blobs()));
         }
         Ok(self
             .do_publish(
@@ -402,11 +398,8 @@ impl wit::Host for ProcessorData {
         attachments: Vec<(String, Resource<BlobHandle>)>,
         options: wit::ParameterizedPublishOptions,
     ) -> wasmtime::Result<Result<String, wit::ParameterizedPublishError>> {
-        if !self.blob.ports_granted {
-            if let Err(refusal) = self.gate.charge_call() {
-                return Ok(Err(crate::publish_error(refusal).into_parameterized()));
-            }
-            return Ok(Err(PublishRefusal::NotPermitted.into_parameterized()));
+        if let Some(refusal) = self.refuse_without_ports() {
+            return Ok(Err(refusal.into_parameterized()));
         }
         Ok(self
             .do_publish(
@@ -675,8 +668,24 @@ impl ProcessorData {
     }
 }
 
+impl ProcessorData {
+    /// The refusal of a publish made under `Ports` by a component without
+    /// that grant, or `None` when it holds it. The refused call is charged as
+    /// `ports.publish` charges it, so a component without `ports` cannot loop
+    /// on it for free; a call over budget is refused for that instead.
+    pub(crate) fn refuse_without_ports(&mut self) -> Option<PublishRefusal> {
+        if self.blob.ports_granted {
+            return None;
+        }
+        Some(match self.gate.charge_call() {
+            Err(refusal) => crate::publish_error(refusal),
+            Ok(()) => PublishRefusal::NotPermitted,
+        })
+    }
+}
+
 /// A `blobs` urgency as the host's.
-fn processor_urgency(urgency: wit::Urgency) -> ProcessorUrgency {
+pub(crate) fn processor_urgency(urgency: wit::Urgency) -> ProcessorUrgency {
     match urgency {
         wit::Urgency::VeryLow => ProcessorUrgency::VeryLow,
         wit::Urgency::Low => ProcessorUrgency::Low,

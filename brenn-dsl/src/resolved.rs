@@ -708,6 +708,19 @@ impl ClassRef {
             .collect()
     }
 
+    /// Every port the class declares `on mqtt`, by name.
+    ///
+    /// The host holds the publish that states MQTT options, and the query of
+    /// the port's outcome destination, to exactly this set: either on any other
+    /// name contradicts the specification and traps the activation.
+    pub fn mqtt_typed_ports(&self) -> BTreeSet<String> {
+        self.ports
+            .iter()
+            .filter(|port| port.on_mqtt.is_some())
+            .map(|port| port.name.value().clone())
+            .collect()
+    }
+
     /// The names of every port whose direction `admits`, sorted and
     /// duplicate-free.
     fn ports_where(&self, admits: fn(PortDir) -> bool) -> Vec<String> {
@@ -740,6 +753,10 @@ pub struct RPort {
     /// The parameters a publish on this port supplies, in declaration order;
     /// empty when the port declares none. Only an `out` or `io` port has any.
     pub params: Vec<Spanned<String>>,
+    /// Where the class declares the port `on mqtt`, at the clause; `None` for a
+    /// generic port. Only an `out` port is typed, and MQTT is the one transport
+    /// a port is typed to.
+    pub on_mqtt: Option<Span>,
 }
 
 /// Which way a port faces. The resolved counterpart of the model's, with the
@@ -1289,6 +1306,7 @@ mod tests {
             optional: false,
             doctype: None,
             params: Vec::new(),
+            on_mqtt: None,
         }
     }
 
@@ -1333,6 +1351,22 @@ mod tests {
         })
         .collect();
         assert_eq!(class.port_parameters(), expected);
+    }
+
+    #[test]
+    fn mqtt_typed_ports_name_the_ports_declared_on_mqtt() {
+        let typed = |name: &str| RPort {
+            on_mqtt: Some(Span::unknown()),
+            ..port(name, PortDir::Out)
+        };
+        let class = class_with_ports(vec![
+            typed("state"),
+            port("plain", PortDir::Out),
+            typed("alarm"),
+            port("messages", PortDir::In),
+        ]);
+        let expected: BTreeSet<String> = ["alarm", "state"].map(String::from).into();
+        assert_eq!(class.mqtt_typed_ports(), expected);
     }
 
     #[test]

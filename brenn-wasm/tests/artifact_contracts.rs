@@ -33,6 +33,7 @@ const SDK_COMPONENTS: &[&str] = &[
     "processor-dual",
     "processor-kit-file-test",
     "processor-log",
+    "processor-mqtt-port-test",
     "processor-mqtt-test",
     "processor-mqtt-tracked-test",
     "processor-multiport",
@@ -428,4 +429,39 @@ fn the_params_fixture_imports_publish_parameterized() {
     )
     .expect("processor-params-test imports ports");
     assert!(ports.iter().any(|m| m == "publish"), "{ports:?}");
+}
+
+/// The typed-port fixture calls `mqtt-port`'s two functions and no `blobs` or
+/// `mqtt` function: it imports `blobs@0.3.0` for the `blob` its `publish`
+/// borrows and nothing it calls there, and `ports@0.2.0` for its report.
+#[test]
+fn the_mqtt_port_fixture_imports_the_typed_interface() {
+    const FIXTURE: &str = "processor-mqtt-port-test";
+    const MQTT_PORT: &str = "brenn:processor/mqtt-port@0.4.0";
+    const BLOBS: &str = "brenn:processor/blobs@0.3.0";
+    let engine = engine();
+    let mut functions: Vec<String> = instance_members(&engine, FIXTURE, MQTT_PORT)
+        .unwrap_or_else(|| panic!("{FIXTURE} imports {MQTT_PORT}"))
+        .into_iter()
+        .filter(|m| is_function(&engine, FIXTURE, MQTT_PORT, m))
+        .collect();
+    functions.sort();
+    assert_eq!(functions, ["outcome-port", "publish"]);
+    let blobs = instance_members(&engine, FIXTURE, BLOBS)
+        .unwrap_or_else(|| panic!("{FIXTURE} imports {BLOBS}"));
+    assert!(
+        !blobs
+            .iter()
+            .any(|m| is_function(&engine, FIXTURE, BLOBS, m)),
+        "{blobs:?}"
+    );
+    let names = imports(&engine, FIXTURE);
+    assert!(
+        names.iter().any(|n| n == "brenn:processor/ports@0.2.0"),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("brenn:processor/mqtt@")),
+        "{names:?}"
+    );
 }

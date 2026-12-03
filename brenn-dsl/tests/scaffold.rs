@@ -662,6 +662,95 @@ fn a_handle_type_colliding_with_a_variant_is_refused() {
     );
 }
 
+// ── ports typed to MQTT ──────────────────────────────────────────────────────
+
+/// A processor class with the grants a typed port's handle needs.
+fn typed(body: &str) -> String {
+    processor(body).replace("requires = [ports]", "requires = [ports, blobs, mqtt-port]")
+}
+
+/// A typed port gets its own handle type, which publishes through the SDK's
+/// `mqtt_port` module and answers its outcome port; it is not an `OutPort`.
+#[test]
+fn a_typed_port_gets_its_own_handle() {
+    let module = module(&typed("  out state on mqtt;\n"), None);
+    assert!(
+        !module.contains("brenn_guest::OutPort<T>"),
+        "a typed port kept the plain handle:\n{module}"
+    );
+    assert!(
+        module.contains("pub const fn state<T: StatePayload>() -> StateOutPort<T> {"),
+        "{module}"
+    );
+    assert!(
+        module.contains("brenn_guest::mqtt_port::publish_json(\"state\", value, &[], options)"),
+        "{module}"
+    );
+    assert!(
+        module.contains("brenn_guest::mqtt_port::outcome_port(\"state\")"),
+        "{module}"
+    );
+    assert!(!module.contains("StateParameters"), "{module}");
+}
+
+/// A typed port with parameters gets the parameters struct, and its handle
+/// hands the struct's values to the publish as its parameters, under the
+/// names the specification writes.
+#[test]
+fn a_typed_port_with_parameters_gets_the_parameters_struct() {
+    let module = module(&typed("  out state(site, device-id) on mqtt;\n"), None);
+    assert!(
+        module.contains("pub struct StateParameters<'a> {"),
+        "{module}"
+    );
+    assert!(
+        module.contains(
+            "publish_json(\"state\", value, &[(\"site\", parameters.site), \
+             (\"device-id\", parameters.device_id)], options)"
+        ),
+        "{module}"
+    );
+    assert!(!module.contains("publish_parameterized_json"), "{module}");
+}
+
+/// The handle type and its accessor name the three grants the handle's
+/// publish needs.
+#[test]
+fn a_typed_handle_names_its_grants() {
+    let module = module(&typed("  out state on mqtt;\n"), None);
+    let grant_line = "/// **Requires grants:** `ports`, `blobs` and `mqtt-port`.";
+    assert_eq!(module.matches(grant_line).count(), 2, "{module}");
+}
+
+/// A word the compiler refuses, or the clause on a port that is not `out`,
+/// is not this module's to judge: the port is emitted as though untyped.
+#[test]
+fn only_the_legal_clause_makes_a_typed_handle() {
+    let module = module(
+        &typed("  out state on webhook;\n  io relay on mqtt;\n"),
+        None,
+    );
+    assert!(!module.contains("mqtt_port::publish_json"), "{module}");
+    assert!(
+        module.contains("pub const fn state<T: StatePayload>() -> brenn_guest::OutPort<T> {"),
+        "{module}"
+    );
+}
+
+/// The handle type of a typed port is a type name, checked as a parameterized
+/// port's is.
+#[test]
+fn a_typed_handle_type_colliding_with_a_variant_is_refused() {
+    let error = refusal(&typed("  in state-out-port;\n  out state on mqtt;\n"), None);
+    assert!(
+        error
+            .message
+            .contains("both map to the type name `StateOutPort`"),
+        "{}",
+        error.message
+    );
+}
+
 // ── the host/guest split ─────────────────────────────────────────────────────
 
 /// Every item naming the guest SDK carries the wasm32 gate, and nothing else

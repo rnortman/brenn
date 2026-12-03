@@ -913,6 +913,7 @@ mod tests {
             retain: false,
             lifetime: brenn_lib::mqtt::MqttLifetime::Forever,
             outcomes: None,
+            reply_topic: None,
         }
     }
 
@@ -934,6 +935,29 @@ mod tests {
                 added: vec![bound("home", "beat", 0)],
                 removed: vec![bound("home", "level", 0)],
                 changed: vec![bound("home", "state", 2)],
+            }
+        );
+    }
+
+    #[test]
+    fn a_changed_reply_topic_is_a_changed_binding() {
+        let replying = MqttBoundOutput {
+            reply_topic: Some(
+                brenn_envelope::topic_template::TopicTemplate::parse("lamp/{device}/reply")
+                    .unwrap(),
+            ),
+            ..bound("home", "state", 1)
+        };
+        let delta = mqtt_bound_delta(
+            &[bound("home", "state", 1)],
+            std::slice::from_ref(&replying),
+        );
+        assert_eq!(
+            delta,
+            MqttBoundDelta {
+                added: vec![],
+                removed: vec![],
+                changed: vec![replying],
             }
         );
     }

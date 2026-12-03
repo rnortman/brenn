@@ -70,6 +70,16 @@ component Reading {
     io state(device);
 }
 
+// A transport clause follows the parameters and precedes the doctype: the port
+// is typed to MQTT, and its publisher may state MQTT options.
+component Alarm {
+    abi = processor;
+    requires = [ports];
+    out alarm(site) on mqtt: "acme.alarm@1";
+    optional out level on mqtt;
+    out plain;
+}
+
 // Port names are the component's own and nothing reserves the binding or
 // declaration keywords, so a port literally named `in` reads as `in in <- …`
 // and one named `optional` can itself be optional.

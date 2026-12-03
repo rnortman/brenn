@@ -1,5 +1,5 @@
 {
-  "checksum": "77bc63fbdf50b1c0cd85d223c8827154a1afe6539384caedf85aa6730cafdbcc",
+  "checksum": "40ff4f31f35e2733fd594bfe447c29ef933ac79adf0efac8c2ad385a978c831a",
   "crates": {
     "anyhow 1.0.104": {
       "name": "anyhow",
@@ -887,6 +887,24 @@
           ],
           "selects": {}
         },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-processor-mqtt-port-test 0.1.0": {
+      "name": "brenn-processor-mqtt-port-test",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [],
+      "library_target_name": null,
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
         "edition": "2024",
         "version": "0.1.0"
       },
@@ -4637,6 +4655,7 @@
     "brenn-processor-kit-file-test 0.1.0": "brenn-wasm/components/processor-kit-file-test",
     "brenn-processor-log 0.1.0": "brenn-wasm/components/processor-log",
     "brenn-processor-mem-exhaust 0.1.0": "brenn-wasm/components/processor-mem-exhaust",
+    "brenn-processor-mqtt-port-test 0.1.0": "brenn-wasm/components/processor-mqtt-port-test",
     "brenn-processor-mqtt-test 0.1.0": "brenn-wasm/components/processor-mqtt-test",
     "brenn-processor-mqtt-tracked-test 0.1.0": "brenn-wasm/components/processor-mqtt-tracked-test",
     "brenn-processor-multiport 0.1.0": "brenn-wasm/components/processor-multiport",

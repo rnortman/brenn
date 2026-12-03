@@ -4,8 +4,8 @@
 
 use std::num::NonZeroU32;
 
-use brenn_envelope::PublishParameters;
 use brenn_envelope::topic_template::TopicTemplate;
+use brenn_envelope::{MqttPortOptions, PublishParameters};
 use brenn_lib::mqtt::MqttLifetime;
 use brenn_messaging_store::store::NewMessage;
 
@@ -27,6 +27,7 @@ fn state_binding() -> MqttBoundOutput {
         retain: true,
         lifetime: MqttLifetime::Seconds(NonZeroU32::new(60).unwrap()),
         outcomes: Some(BOB_STATUS.to_string()),
+        reply_topic: None,
     }
 }
 
@@ -43,6 +44,7 @@ fn level_binding() -> MqttBoundOutput {
         retain: false,
         lifetime: MqttLifetime::Forever,
         outcomes: None,
+        reply_topic: None,
     }
 }
 
@@ -54,7 +56,7 @@ fn parameters(pairs: &[(&str, &str)]) -> PublishParameters {
 }
 
 /// A port channel's message, as the component flush commits it: no
-/// transport metadata.
+/// transport metadata unless its publisher stated options.
 struct PortMessage<'a> {
     address: &'a str,
     sender: String,
@@ -62,6 +64,7 @@ struct PortMessage<'a> {
     parameters: PublishParameters,
     attachments: HeldAttachments,
     publish_ts: DateTime<Utc>,
+    transport: Option<TransportMeta>,
 }
 
 impl<'a> PortMessage<'a> {
@@ -73,6 +76,7 @@ impl<'a> PortMessage<'a> {
             parameters,
             attachments: HeldAttachments::none(),
             publish_ts: Utc::now(),
+            transport: None,
         }
     }
 
@@ -85,7 +89,7 @@ impl<'a> PortMessage<'a> {
                 body: self.body,
                 urgency: Urgency::Normal,
                 envelope_type: ChannelScheme::Brenn,
-                transport: None,
+                transport: self.transport,
                 reply_to: None,
                 delivery_deadline: None,
                 impetus: None,
@@ -282,6 +286,55 @@ async fn a_placeholder_the_parameters_do_not_name_is_unsendable_under_the_templa
         "the template as written"
     );
     assert!(reason.contains("`device`"), "{reason}");
+}
+
+/// `state_binding` with a reply topic of its own parameter.
+fn replying_binding() -> MqttBoundOutput {
+    MqttBoundOutput {
+        reply_topic: Some(TopicTemplate::parse("devices/{device}/reply").unwrap()),
+        ..state_binding()
+    }
+}
+
+#[tokio::test]
+async fn the_bindings_reply_topic_is_rendered_as_the_response_topic() {
+    let f = Fixture::with_bound(&[replying_binding()]).await;
+    let bus = f.hub.open(CLIENT).await.bus;
+    let id = state("porch", "on").commit(&f).await;
+
+    let head = bus.unhanded(10).await;
+    assert_eq!(ids(&head), vec![id]);
+    let publish = &message(&head[0]).publish;
+    assert_eq!(publish.topic, "devices/porch/state");
+    assert_eq!(
+        publish.response_topic.as_deref(),
+        Some("devices/porch/reply")
+    );
+}
+
+#[tokio::test]
+async fn a_reply_topic_placeholder_the_parameters_do_not_name_is_unsendable() {
+    let f = Fixture::with_bound(&[state_binding()]).await;
+    let bus = f.hub.open(CLIENT).await.bus;
+    let id = state("porch", "on").commit(&f).await;
+    // The message was published under a binding whose reply topic it could
+    // render; the rebind's names a parameter it does not carry.
+    f.hub.rebind(MqttBoundOutput {
+        reply_topic: Some(TopicTemplate::parse("devices/{room}/reply").unwrap()),
+        ..state_binding()
+    });
+
+    let head = bus.unhanded(10).await;
+    let (_, meta, reason) = unsendable(&head[0]);
+    assert_eq!(meta.id, id);
+    assert_eq!(
+        meta.topic, "devices/porch/state",
+        "the topic itself renders"
+    );
+    assert_eq!(
+        reason,
+        "its parameters name no `room`, which the binding's reply topic uses"
+    );
 }
 
 #[tokio::test]
@@ -615,4 +668,215 @@ async fn a_rebind_naming_another_port_panics() {
         port: "level".to_string(),
         ..state_binding()
     });
+}
+
+// ── Options a publisher on a typed port stated ──────────────────────────
+
+fn stated(options: MqttPortOptions) -> Option<TransportMeta> {
+    Some(TransportMeta::MqttPortPublish(options))
+}
+
+fn seconds(n: u32) -> MqttLifetime {
+    MqttLifetime::Seconds(NonZeroU32::new(n).unwrap())
+}
+
+/// `state`'s message as committed and held at the head, with `transport`
+/// and `deferred_until` laid over it.
+async fn held_state(
+    f: &Fixture,
+    transport: Option<TransportMeta>,
+    deferred_until: Option<DateTime<Utc>>,
+) -> MessageEnvelope {
+    state("porch", "on").commit(f).await;
+    let head = f
+        .messenger
+        .store_for_address(STATE)
+        .unseen_head(&f.hub.participant, Depth::Bounded(WINDOW), 10)
+        .await
+        .unwrap();
+    MessageEnvelope {
+        transport,
+        deferred_until,
+        ..MessageEnvelope::clone(&head.last().unwrap().1)
+    }
+}
+
+/// Each option the publisher stated replaces the binding's, one at a time,
+/// against a binding that states the opposite; what it did not state is the
+/// binding's.
+#[tokio::test]
+async fn each_stated_option_replaces_the_bindings_and_no_other() {
+    let f = Fixture::with_bound(&[state_binding()]).await;
+    let _bus = f.hub.open(CLIENT).await.bus;
+    let sources = f.hub.sources_of(CLIENT);
+    let source = &sources[1];
+
+    let envelope = held_state(&f, None, None).await;
+    let from = envelope.publish_ts;
+    let minute = MqttExpiry::At(from + chrono::Duration::seconds(60));
+    for (options, qos, retain, expires) in [
+        (MqttPortOptions::default(), 2, true, minute),
+        (
+            MqttPortOptions {
+                qos: Some(0),
+                ..Default::default()
+            },
+            0,
+            true,
+            minute,
+        ),
+        (
+            MqttPortOptions {
+                retain: Some(false),
+                ..Default::default()
+            },
+            2,
+            false,
+            minute,
+        ),
+        (
+            MqttPortOptions {
+                lifetime: Some(MqttLifetime::Forever),
+                ..Default::default()
+            },
+            2,
+            true,
+            MqttExpiry::Never,
+        ),
+    ] {
+        let envelope = MessageEnvelope {
+            transport: stated(options),
+            ..envelope.clone()
+        };
+        let (publish, unsendable) = source.publish(&envelope);
+        assert_eq!(unsendable, None);
+        assert_eq!(
+            (publish.qos, publish.retain, publish.expires),
+            (qos, retain, expires),
+            "{options:?}"
+        );
+        assert_eq!(publish.topic, "devices/porch/state", "{options:?}");
+        assert_eq!(
+            publish.status_to.as_deref(),
+            Some(BOB_STATUS),
+            "{options:?}"
+        );
+    }
+
+    let never = Source {
+        binding: Some(Arc::new(MqttBoundOutput {
+            address: STATE.to_string(),
+            port: "state".to_string(),
+            ..level_binding()
+        })),
+        ..source.clone()
+    };
+    let all = MqttPortOptions {
+        qos: Some(1),
+        retain: Some(true),
+        lifetime: Some(seconds(30)),
+    };
+    let (publish, _) = never.publish(&MessageEnvelope {
+        transport: stated(all),
+        ..envelope.clone()
+    });
+    assert_eq!(
+        (publish.qos, publish.retain, publish.expires),
+        (
+            1,
+            true,
+            MqttExpiry::At(from + chrono::Duration::seconds(30))
+        )
+    );
+}
+
+/// A stated lifetime counts from the release time of a parked message, as the
+/// binding's does.
+#[tokio::test]
+async fn a_stated_lifetime_counts_from_the_release_time() {
+    let f = Fixture::with_bound(&[state_binding()]).await;
+    let _bus = f.hub.open(CLIENT).await.bus;
+    let released = Utc::now() + chrono::Duration::seconds(300);
+    let envelope = held_state(
+        &f,
+        stated(MqttPortOptions {
+            lifetime: Some(seconds(10)),
+            ..Default::default()
+        }),
+        Some(released),
+    )
+    .await;
+    let (publish, _) = f.hub.sources_of(CLIENT)[1].publish(&envelope);
+    assert_eq!(
+        publish.expires,
+        MqttExpiry::At(released + chrono::Duration::seconds(10))
+    );
+}
+
+/// A rebind between the publish and the hand-off changes the options the
+/// publisher left to the binding and not the ones it stated.
+#[tokio::test]
+async fn a_rebind_changes_the_unstated_options_and_not_the_stated() {
+    let f = Fixture::with_bound(&[state_binding()]).await;
+    let bus = f.hub.open(CLIENT).await.bus;
+    PortMessage {
+        transport: stated(MqttPortOptions {
+            qos: Some(1),
+            lifetime: Some(MqttLifetime::Forever),
+            ..Default::default()
+        }),
+        ..state("porch", "on")
+    }
+    .commit(&f)
+    .await;
+
+    f.hub.rebind(MqttBoundOutput {
+        qos: 0,
+        retain: false,
+        lifetime: MqttLifetime::Seconds(NonZeroU32::new(5).unwrap()),
+        ..state_binding()
+    });
+    let head = bus.unhanded(10).await;
+    let publish = &message(&head[0]).publish;
+    assert_eq!(publish.qos, 1, "stated");
+    assert_eq!(publish.expires, MqttExpiry::Never, "stated");
+    assert!(!publish.retain, "the new binding's");
+}
+
+/// The stated options ride beside the binding's reply topic.
+#[tokio::test]
+async fn stated_options_are_sent_with_the_bindings_reply_topic() {
+    let f = Fixture::with_bound(&[replying_binding()]).await;
+    let _bus = f.hub.open(CLIENT).await.bus;
+    let envelope = held_state(
+        &f,
+        stated(MqttPortOptions {
+            qos: Some(0),
+            ..Default::default()
+        }),
+        None,
+    )
+    .await;
+    let (publish, _) = f.hub.sources_of(CLIENT)[1].publish(&envelope);
+    assert_eq!(publish.qos, 0);
+    assert_eq!(
+        publish.response_topic.as_deref(),
+        Some("devices/porch/reply")
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "not the options of a port publish")]
+async fn a_port_channel_row_with_a_foreign_transport_panics() {
+    let f = Fixture::with_bound(&[state_binding()]).await;
+    let _bus = f.hub.open(CLIENT).await.bus;
+    let envelope = held_state(
+        &f,
+        Some(TransportMeta::MqttPublish(super::transport(
+            "devices/porch/state",
+        ))),
+        None,
+    )
+    .await;
+    f.hub.sources_of(CLIENT)[1].publish(&envelope);
 }

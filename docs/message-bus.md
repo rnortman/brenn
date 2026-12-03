@@ -2341,19 +2341,37 @@ A port channel's message is sent with the options of the binding as it stands
 when the reader reaches the message, not when it was published: its client,
 QoS and retain flag; its topic, the binding's template rendered with the
 message's `parameters`; its lifetime, counted from when the message became
-sendable, or none for `forever`; its content type, the payload's; no Response
-Topic; and the binding's `outcomes` as its `status_to`, when it names one. A
+sendable, or none for `forever`; its content type, the payload's; its Response
+Topic, the binding's `reply_topic` rendered with the message's `parameters`,
+or none when the binding states none; and the binding's `outcomes` as its
+`status_to`, when it names one. A
 reload that changes a binding's options therefore sends what is still queued
 or parked on its channel under the new ones. The payload is the message's body
 when it has no attachment, or its one attachment when the body is empty.
 
+On a port its class declares `on mqtt`, the publisher may state QoS, retain
+and lifetime on a message through `brenn:processor/mqtt-port@0.4.0`'s
+`publish`, and each one it states replaces the binding's for
+that message; what it does not state is the binding's, read as above. A stated
+lifetime counts from when the message became sendable, as the binding's does.
+The stated options are fixed when the message is committed: a reload that
+changes the binding, and an edit of a parked message, leave them as stated.
+The client, topic, Response Topic, `outcomes` and content type are never the
+publisher's. The row carries what was stated in its `transport` key,
+`{"mqtt_port_publish": {"qos", "retain", "lifetime"}}`, each member absent
+when not stated and `lifetime` `{"seconds": <n>}` or `"forever"`; a message
+whose publisher stated nothing carries no `transport`, as every other port
+channel's message does.
+
 A message the session cannot carry is accepted at the call and never sent in
 part: a non-empty body beside an attachment; more than one attachment; a
 payload over the client's `outbound_payload_cap_bytes`, an attachment judged
-by its recorded size before it is read; or a template placeholder its
-parameters do not name, which only a message published before a reload changed
-the template can lack (its report names the template as written for the
-topic). The reader steps over it and reports it `rejected` with that reason
+by its recorded size before it is read; or a placeholder of the template or
+of the `reply_topic` its parameters do not name, which only a message
+published before a reload changed the template or the `reply_topic` can lack
+(its report names the template as written for the topic when the template is
+what it cannot render). A message is never sent without the Response Topic its
+binding states. The reader steps over it and reports it `rejected` with that reason
 and no reason code, with no `handed` before it, as it reports a packet over the
 broker's Maximum Packet Size; the operator hears of it as of any `rejected`
 (*Outcomes and who hears of them*, above). A parameter value cannot be

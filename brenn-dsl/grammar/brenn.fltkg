@@ -95,9 +95,15 @@ component_class := doc:doc? , %"component" : name:cname , %"{" ,
 // `out state(device);` — the parenthesised names are the port's parameters,
 // the values every publish on the port supplies. Legal on `out` and `io`; the
 // resolver refuses them elsewhere.
+//
+// `out state(device) on mqtt;` — the transport clause types the port: its
+// binding must be to that transport, and a publisher on it may state the
+// transport's options. Legal on `out` only, and `mqtt` is the one word; the
+// resolver refuses the rest.
 port_decl := optional:"optional"? , dir:port_dir : name:name , params:port_params? ,
-    doctype:port_doctype? , %";" , ;
+    transport:port_transport? , doctype:port_doctype? , %";" , ;
 port_params := %"(" , names:name , (%"," , names:name)* , %")" ;
+port_transport := %"on" : word:name ;
 // `sync` and `call` are the two odd classes: neither is bound to a channel, so
 // neither takes a tail, a doctype or `optional`. `sync` names the port a caller
 // — a browser gesture, host code, or a peer component — raises a sync-call

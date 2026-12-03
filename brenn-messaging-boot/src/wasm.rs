@@ -1016,6 +1016,54 @@ pub(crate) fn resolve_wasm_consumers(
             }
         }
 
+        // The class's typed ports, as lowering carried them. The host holds the
+        // publish that states MQTT options to exactly this set, so a name the
+        // resolver would have refused would trap a component that did nothing
+        // wrong — or admit options on a port whose binding is not MQTT.
+        for port in &consumer.mqtt_typed_ports {
+            assert!(
+                declared_out_ports.contains(port),
+                "[[wasm_consumer]] {slug:?}: port {port:?} is declared `on mqtt` but is not in \
+                 the class's declared out-port vocabulary {declared_out_ports:?}",
+            );
+            assert!(
+                !consumer.io_ports.iter().any(|io| io.port == *port)
+                    && !consumer.subscriptions.iter().any(|sub| sub.port == *port),
+                "[[wasm_consumer]] {slug:?}: port {port:?} is declared `on mqtt` and is read as \
+                 well as written; only an `out` port is typed",
+            );
+        }
+        // Each typed port with where the reports about its messages arrive:
+        // the input port bound to the channel its binding names as
+        // `outcomes`. One channel is subscribed at most once per consumer, so
+        // there is at most one such port.
+        let mqtt_typed_ports: std::collections::BTreeMap<String, Option<String>> = consumer
+            .mqtt_typed_ports
+            .iter()
+            .map(|port| {
+                let outcomes = bound_outputs
+                    .iter()
+                    .find(|bound| bound.consumer == *slug && bound.port == *port)
+                    .and_then(|bound| bound.outcomes.as_deref());
+                let outcome_port = outcomes.and_then(|outcomes| {
+                    let address = &directory
+                        .resolve(outcomes)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "[[wasm_consumer]] {slug:?}: port {port:?} reports outcomes to \
+                                 {outcomes:?}, which the directory does not resolve",
+                            )
+                        })
+                        .address;
+                    inputs
+                        .iter()
+                        .find(|input| input.sub.channel_address == *address)
+                        .map(|input| input.port.clone())
+                });
+                (port.clone(), outcome_port)
+            })
+            .collect();
+
         // The class's sync vocabulary, as lowering carried it: the names a
         // caller may raise a sync-call activation on. A caller naming anything
         // else is refused by the host, so a malformed entry here would refuse a
@@ -1080,6 +1128,7 @@ pub(crate) fn resolve_wasm_consumers(
             spec_sha256: consumer.spec_sha256.clone(),
             declared_out_ports,
             port_parameters: consumer.port_parameters.clone(),
+            mqtt_typed_ports,
             sync_ports,
             call_ports,
             calls,

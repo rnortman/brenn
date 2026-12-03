@@ -300,6 +300,9 @@ pub struct PortDecl {
     pub name: Spanned<String>,
     /// The parameters a publish on this port supplies, as written.
     pub params: Option<PortParams>,
+    /// The word of the `on <word>` clause, as written: the transport the port
+    /// is typed to. Which words and directions are legal is the resolver's.
+    pub transport: Option<Spanned<String>>,
     pub doctype: Option<Spanned<StrLike>>,
 }
 
@@ -1418,8 +1421,9 @@ vocabulary! {
     ///
     /// `WasmConsumerOutputRaw`'s fields other than the port and the channel,
     /// held equal to them by a parity gate in `brenn-lib`. The surface output
-    /// family's fields are the same less the four MQTT keys — `qos`, `retain`,
-    /// `lifetime_secs` and `outcomes` — which a surface output refuses, as a
+    /// family's fields are the same less the five MQTT keys — `qos`, `retain`,
+    /// `lifetime_secs`, `outcomes` and `reply_topic` — which a surface output
+    /// refuses, as a
     /// consumer output does on any target but an `mqtt:` address.
     struct OutTail<V> {
         opt urgency: Word,
@@ -1437,6 +1441,10 @@ vocabulary! {
         /// The channel the host reports what became of each message on: a
         /// handle or a literal address, resolved as a binding target is.
         opt outcomes: V,
+        /// The topic template each message is sent with as its Response
+        /// Topic, on the binding's own client, its placeholders filled from
+        /// the message's parameters.
+        opt reply_topic: V,
     }
 
     /// An `io` binding's tail: a port that reads and writes, so the union of
@@ -2761,7 +2769,8 @@ mod tests {
                 "qos",
                 "retain",
                 "lifetime_secs",
-                "outcomes"
+                "outcomes",
+                "reply_topic"
             ]
         );
         assert_eq!(

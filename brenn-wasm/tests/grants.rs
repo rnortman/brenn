@@ -735,6 +735,84 @@ fn ports_and_calls_resolve_at_their_own_contracts_version_only() {
     );
 }
 
+/// `mqtt-port` is `@0.4.0` under either contract, as `blobs` is `@0.3.0`,
+/// and an artifact importing it without the word is refused by name.
+#[test]
+fn mqtt_port_resolves_at_0_4_under_both_contracts() {
+    for contract in [V0_1, V0_2] {
+        assert_eq!(
+            capability_for_import("brenn:processor/mqtt-port@0.4.0", contract),
+            Some(ComponentGrant::MqttPort)
+        );
+        assert_eq!(
+            capability_for_import("brenn:processor/mqtt-port@0.3.0", contract),
+            None
+        );
+    }
+    let violations = check_component_imports(
+        "c",
+        [
+            "brenn:processor/bus@0.2.0",
+            "brenn:processor/ports@0.2.0",
+            "brenn:processor/blobs@0.3.0",
+            "brenn:processor/mqtt-port@0.4.0",
+        ],
+        &grant_set(&[ComponentGrant::Ports, ComponentGrant::Blobs]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        violations,
+        ["component \"c\" requires ungranted capability \"mqtt-port\""]
+    );
+    let (contract, imported) = check_component_imports(
+        "c",
+        [
+            "brenn:processor/bus@0.2.0",
+            "brenn:processor/ports@0.2.0",
+            "brenn:processor/blobs@0.3.0",
+            "brenn:processor/mqtt-port@0.4.0",
+        ],
+        &grant_set(&[
+            ComponentGrant::Ports,
+            ComponentGrant::Blobs,
+            ComponentGrant::MqttPort,
+        ]),
+    )
+    .unwrap();
+    assert_eq!(contract, V0_2);
+    assert!(imported.contains(&ComponentGrant::MqttPort));
+}
+
+/// A port declared `on mqtt` outside the declared vocabulary is a load spec
+/// built wrong.
+#[test]
+#[should_panic(expected = "is declared `on mqtt` but is not in the component's declared port")]
+fn a_typed_port_outside_the_declared_vocabulary_panics() {
+    let _comp = ProcessorComponent::load(ProcessorLoadSpec {
+        input_amplification_mt: common::amp_in(),
+        grants: [ComponentGrant::Ports, ComponentGrant::Log].into(),
+        mqtt_typed_ports: [("ghost".to_string(), None)].into(),
+        alerter: noop_alerter(),
+        output_acl: common::allow_all(),
+        ..ProcessorLoadSpec::minimal(&component_path("brenn_processor_demo"), "typed-ghost")
+    });
+}
+
+/// An outcome port that is no bound input port is a load spec built wrong.
+#[test]
+#[should_panic(expected = "outcome port \"nowhere\" is not a bound input port")]
+fn an_outcome_port_that_is_no_input_panics() {
+    let _comp = ProcessorComponent::load(ProcessorLoadSpec {
+        input_amplification_mt: common::amp_in(),
+        grants: [ComponentGrant::Ports, ComponentGrant::Log].into(),
+        declared_out_ports: ["state".to_string()].into(),
+        mqtt_typed_ports: [("state".to_string(), Some("nowhere".to_string()))].into(),
+        alerter: noop_alerter(),
+        output_acl: common::allow_all(),
+        ..ProcessorLoadSpec::minimal(&component_path("brenn_processor_demo"), "typed-nowhere")
+    });
+}
+
 #[test]
 fn the_type_only_imports_are_per_contract() {
     assert!(brenn_wasm::is_types_import(

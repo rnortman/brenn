@@ -98,6 +98,25 @@ fn a_bound_output_records_what_its_binding_states() {
         MqttLifetime::Seconds(NonZeroU32::new(3600).unwrap())
     );
     assert_eq!(record.outcomes.as_deref(), Some("brenn:outcomes"));
+    assert_eq!(record.reply_topic, None);
+}
+
+#[test]
+fn a_bound_output_records_its_reply_topic_as_a_template() {
+    let [record] = records_of(WasmConsumerOutputRaw {
+        reply_topic: Some("devices/{device}/reply".to_string()),
+        ..bound_out("mqtt:home:devices/{device}/state")
+    })
+    .try_into()
+    .unwrap();
+    let reply = record.reply_topic.expect("the binding states one");
+    assert_eq!(
+        reply.render(&BTreeMap::from([(
+            "device".to_string(),
+            "lamp".to_string()
+        )])),
+        Ok("devices/lamp/reply".to_string())
+    );
 }
 
 #[test]
@@ -138,6 +157,13 @@ fn an_mqtt_key_on_a_channel_output_panics() {
             "outcomes",
             WasmConsumerOutputRaw {
                 outcomes: Some("brenn:x".to_string()),
+                ..channel()
+            },
+        ),
+        (
+            "reply_topic",
+            WasmConsumerOutputRaw {
+                reply_topic: Some("r".to_string()),
                 ..channel()
             },
         ),
@@ -200,6 +226,27 @@ fn a_binding_boot_cannot_honour_panics() {
                 ..bound_out("mqtt:home:t")
             },
             "delivery statuses are published to a brenn: channel",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                reply_topic: Some("r/#".to_string()),
+                ..bound_out("mqtt:home:t")
+            },
+            "reply_topic = \"r/#\": the topic template contains `+` or `#`",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                reply_topic: Some("r/{room}".to_string()),
+                ..bound_out("mqtt:home:t")
+            },
+            "the `reply_topic` uses `{room}`, which is no parameter",
+        ),
+        (
+            WasmConsumerOutputRaw {
+                reply_topic: Some(format!("{long}/{{device}}")),
+                ..bound_out("mqtt:home:t")
+            },
+            "the `reply_topic` can render a topic of",
         ),
     ];
     for (out, expected) in cases {
@@ -519,4 +566,129 @@ fn a_plan_with_an_undeclared_outcomes_channel_panics() {
         outcomes: Some("brenn:outcomes".to_string()),
         ..bound_out("mqtt:home:t")
     }));
+}
+
+/// `sensor`, its `state` port declared `on mqtt`.
+fn typed_sensor(out: WasmConsumerOutputRaw) -> WasmConsumerConfigRaw {
+    let mut consumer = sensor(out);
+    consumer.mqtt_typed_ports = BTreeSet::from(["state".to_string()]);
+    consumer
+}
+
+#[test]
+#[should_panic(expected = "output port \"state\" is declared `on mqtt` and bound to \
+                           Some(\"brenn:state\"); a typed port is bound to an `mqtt:` address")]
+fn a_typed_port_bound_off_mqtt_panics() {
+    mqtt_bound_outputs(
+        &[typed_sensor(out_raw("state", "brenn:state"))],
+        &clients(&["home"]),
+        64 * 1024,
+    );
+}
+
+/// The typed set reaches the resolved consumer as lowering carried it.
+#[test]
+fn a_resolved_consumer_carries_its_typed_ports() {
+    let dir = dir_of(vec![brenn_entry("brenn:in"), port_channel_entry()]);
+    let resolved = resolve_bound(
+        &[typed_sensor(bound_out("mqtt:home:devices/{device}/state"))],
+        &dir,
+    );
+    assert_eq!(
+        resolved[0].mqtt_typed_ports.keys().collect::<Vec<_>>(),
+        ["state"]
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "port \"ghost\" is declared `on mqtt` but is not in the class's \
+                           declared out-port vocabulary"
+)]
+fn a_typed_name_that_is_no_declared_out_port_panics() {
+    let dir = dir_of(vec![brenn_entry("brenn:in"), port_channel_entry()]);
+    let mut consumer = typed_sensor(bound_out("mqtt:home:devices/{device}/state"));
+    consumer.mqtt_typed_ports.insert("ghost".to_string());
+    resolve_bound(&[consumer], &dir);
+}
+
+#[test]
+#[should_panic(expected = "port \"in\" is declared `on mqtt` and is read as well as written")]
+fn a_typed_name_that_is_also_an_input_panics() {
+    let dir = dir_of(vec![brenn_entry("brenn:in"), port_channel_entry()]);
+    let mut consumer = typed_sensor(bound_out("mqtt:home:devices/{device}/state"));
+    consumer.declared_out_ports.push("in".to_string());
+    consumer.mqtt_typed_ports.insert("in".to_string());
+    resolve_bound(&[consumer], &dir);
+}
+
+fn port_channel_entry() -> brenn_lib::messaging::ChannelEntry {
+    mqtt_port_channel_entry(
+        "home",
+        "sensor",
+        "state",
+        &Default::default(),
+        &Default::default(),
+    )
+}
+
+/// The typed ports of `consumer`, each with its outcome port, resolved
+/// against a directory that declares `brenn:in`, `brenn:outcomes`,
+/// `brenn:acks` and the port channel.
+fn outcome_ports(consumer: WasmConsumerConfigRaw) -> BTreeMap<String, Option<String>> {
+    let dir = dir_of(vec![
+        brenn_entry("brenn:in"),
+        brenn_entry("brenn:outcomes"),
+        brenn_entry("brenn:acks"),
+        port_channel_entry(),
+    ]);
+    resolve_bound(&[consumer], &dir).remove(0).mqtt_typed_ports
+}
+
+fn reporting_to(outcomes: Option<&str>) -> WasmConsumerOutputRaw {
+    WasmConsumerOutputRaw {
+        outcomes: outcomes.map(str::to_string),
+        ..bound_out("mqtt:home:devices/{device}/state")
+    }
+}
+
+/// A typed port's outcome port is the input bound to its `outcomes` channel,
+/// and `None` wherever no report would reach the component.
+#[test]
+fn the_outcome_port_is_the_input_bound_to_the_outcomes_channel() {
+    assert_eq!(
+        outcome_ports(typed_sensor(reporting_to(Some("brenn:in")))),
+        BTreeMap::from([("state".to_string(), Some("in".to_string()))]),
+        "an `in` port bound to the outcomes channel",
+    );
+    assert_eq!(
+        outcome_ports(typed_sensor(reporting_to(Some("brenn:outcomes")))),
+        BTreeMap::from([("state".to_string(), None)]),
+        "an outcomes channel no input is bound to",
+    );
+    assert_eq!(
+        outcome_ports(typed_sensor(reporting_to(None))),
+        BTreeMap::from([("state".to_string(), None)]),
+        "no outcomes",
+    );
+    assert_eq!(
+        outcome_ports(sensor(reporting_to(Some("brenn:in")))),
+        BTreeMap::new(),
+        "a generic port has no outcome port",
+    );
+
+    // An `io` port bound to a declared channel lowers to a subscription and an
+    // output that share its name.
+    let mut with_io = typed_sensor(reporting_to(Some("brenn:acks")));
+    with_io.subscriptions.push(sub_raw("brenn:acks", "acks"));
+    with_io.outputs.push(out_raw("acks", "brenn:acks"));
+    with_io.declared_out_ports.push("acks".to_string());
+    with_io.publish_acl = vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
+        "acks".to_string(),
+    )];
+    assert_eq!(
+        outcome_ports(with_io),
+        BTreeMap::from([("state".to_string(), Some("acks".to_string()))]),
+        "an `io` port bound to the outcomes channel",
+    );
 }

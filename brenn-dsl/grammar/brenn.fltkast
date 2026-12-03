@@ -21,6 +21,7 @@ rule integer { transparent; }
 rule float { transparent; }
 rule interp { transparent; }
 rule port_doctype { transparent; }
+rule port_transport { transparent; }
 rule param_default { transparent; }
 rule io_target { transparent; }
 rule mcp_server_ref { transparent; }

@@ -344,11 +344,13 @@ fn wit_source_for_crate(family: &Family, crate_dir: &Path, repo_root: &Path) -> 
 }
 
 /// The WIT files and world the brenn-guest SDK generates its bindings from:
-/// the 0.3.0 world (the 0.2.0 world with `blobs` imported), read after the
-/// 0.1.0 and 0.2.0 files whose interfaces it imports, in that order.
-const GUEST_SDK_WIT_FILE: &str = "processor-0.3.wit";
-const GUEST_SDK_RESOLVE_WITH: &[&str] = &["processor.wit", "processor-0.2.wit"];
-const GUEST_SDK_WORLD: &str = "brenn:processor/processor@0.3.0";
+/// the 0.4.0 world (the 0.2.0 world with `blobs` and `mqtt-port` imported),
+/// read after the 0.1.0, 0.2.0 and 0.3.0 files whose interfaces it imports,
+/// in that order.
+const GUEST_SDK_WIT_FILE: &str = "processor-0.4.wit";
+const GUEST_SDK_RESOLVE_WITH: &[&str] =
+    &["processor.wit", "processor-0.2.wit", "processor-0.3.wit"];
+const GUEST_SDK_WORLD: &str = "brenn:processor/processor@0.4.0";
 
 /// The `path` list of the SDK's `generate!`, as written there: every
 /// `resolve_with` file, then the world's own file.
@@ -946,14 +948,19 @@ edition = "2021"
             "package test:processor@0.3.0;\nworld processor {}\n",
         )
         .unwrap();
+        fs::write(
+            wit_dir.join("processor-0.4.wit"),
+            "package test:processor@0.4.0;\nworld processor {}\n",
+        )
+        .unwrap();
         fs::write(sdk_src.join("bindings.rs"), generate_invocation).unwrap();
         tmp
     }
 
     const REAL_SDK_GENERATE: &str = "wit_bindgen::generate!({\n    \
-         world: \"brenn:processor/processor@0.3.0\",\n    \
+         world: \"brenn:processor/processor@0.4.0\",\n    \
          path: [\"../../wit/processor.wit\", \"../../wit/processor-0.2.wit\", \
-         \"../../wit/processor-0.3.wit\"],\n});\n";
+         \"../../wit/processor-0.3.wit\", \"../../wit/processor-0.4.wit\"],\n});\n";
 
     /// Family B crates carry no WIT path in Cargo metadata, so the mapping is the SDK's
     /// own world — the same file and world for every guest crate.
@@ -970,11 +977,15 @@ edition = "2021"
                 .canonicalize()
                 .unwrap()
         };
-        assert_eq!(source.path, wit("processor-0.3.wit"));
-        assert_eq!(source.world, "brenn:processor/processor@0.3.0");
+        assert_eq!(source.path, wit("processor-0.4.wit"));
+        assert_eq!(source.world, "brenn:processor/processor@0.4.0");
         assert_eq!(
             source.resolve_with,
-            vec![wit("processor.wit"), wit("processor-0.2.wit")]
+            vec![
+                wit("processor.wit"),
+                wit("processor-0.2.wit"),
+                wit("processor-0.3.wit")
+            ]
         );
     }
 
@@ -987,7 +998,7 @@ edition = "2021"
         let tmp = temp_repo_with_guest_sdk(
             "wit_bindgen::generate!({\n    world: \"something-else\",\n    \
              path: [\"../../wit/processor.wit\", \"../../wit/processor-0.2.wit\", \
-             \"../../wit/processor-0.3.wit\"],\n});\n",
+             \"../../wit/processor-0.3.wit\", \"../../wit/processor-0.4.wit\"],\n});\n",
         );
         wit_source_for_crate(&Family::Guest, tmp.path(), tmp.path());
     }
@@ -998,8 +1009,9 @@ edition = "2021"
     #[should_panic(expected = "no longer contains")]
     fn wit_source_for_crate_panics_when_the_guest_sdk_drops_a_file() {
         let tmp = temp_repo_with_guest_sdk(
-            "wit_bindgen::generate!({\n    world: \"brenn:processor/processor@0.3.0\",\n    \
-             path: [\"../../wit/processor.wit\", \"../../wit/processor-0.3.wit\"],\n});\n",
+            "wit_bindgen::generate!({\n    world: \"brenn:processor/processor@0.4.0\",\n    \
+             path: [\"../../wit/processor.wit\", \"../../wit/processor-0.2.wit\", \
+             \"../../wit/processor-0.4.wit\"],\n});\n",
         );
         wit_source_for_crate(&Family::Guest, tmp.path(), tmp.path());
     }

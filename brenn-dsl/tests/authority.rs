@@ -1847,6 +1847,124 @@ fn a_template_need_not_use_every_declared_parameter() {
 }
 
 #[test]
+fn a_reply_topic_of_declared_placeholders_is_accepted() {
+    derived(&emitter_with(
+        "ports",
+        &mqtt_state(
+            "mqtt:bob_hub:devices/{device}/state",
+            " reply_topic = \"devices/{device}/reply\";",
+        ),
+    ));
+    derived(&emitter_with(
+        "ports",
+        "    out plain -> \"mqtt:bob_hub:alice/plain\" { qos = 0; lifetime_secs = forever; \
+         reply_topic = \"alice/plain/reply\"; }\n",
+    ));
+}
+
+#[test]
+fn each_fault_of_a_reply_topic_is_refused_at_its_token() {
+    for (what, reply, needle) in [
+        (
+            "a single-level wildcard",
+            "devices/+/reply",
+            "the `reply_topic` of port `state`: the topic template",
+        ),
+        ("a multi-level wildcard", "devices/#", "contains `+` or `#`"),
+        (
+            "a brace inside a level",
+            "devices/x{device}/reply",
+            "the level `x{device}` holds a brace",
+        ),
+        (
+            "an undeclared placeholder",
+            "devices/{room}/reply",
+            "the `reply_topic` of port `state` uses `{room}`, which is no parameter the port \
+             declares: it declares `device`",
+        ),
+    ] {
+        let source = emitter_with(
+            "ports",
+            &mqtt_state(
+                "mqtt:bob_hub:devices/{device}/state",
+                &format!(" reply_topic = \"{reply}\";"),
+            ),
+        );
+        let errors = derive_errors(&source);
+        let refusal = errors
+            .iter()
+            .find(|error| error.message.contains(needle))
+            .unwrap_or_else(|| panic!("{what}: {:?}", messages(&errors)));
+        assert_eq!(
+            refusal.line_col(),
+            at(&source, &format!("\"{reply}\"")),
+            "{what}: the refusal cites the `reply_topic` value"
+        );
+    }
+}
+
+/// `emitter_with`, its class declaring `state` `on mqtt`.
+fn typed_emitter_with(body: &str) -> String {
+    let source = emitter_with("ports", body);
+    assert!(source.contains("optional out state(device);"));
+    source.replace(
+        "optional out state(device);",
+        "optional out state(device) on mqtt;",
+    )
+}
+
+#[test]
+fn a_typed_port_bound_to_mqtt_is_accepted() {
+    let config = derived(&typed_emitter_with(&mqtt_state(
+        "mqtt:bob_hub:devices/{device}/state",
+        " retain = true; outcomes = outcomes; reply_topic = \"devices/{device}/reply\";",
+    )));
+    let acl = &config.consumers[0].acl;
+    assert!(acl.mqtt_publish.is_empty(), "{:?}", acl.mqtt_publish);
+    assert_eq!(patterns(&acl.brenn_publish), ["alice.outcomes"]);
+}
+
+/// The class says its code states MQTT options on the port, so a binding to
+/// any channel is refused at the binding, citing the clause.
+#[test]
+fn a_typed_port_bound_off_mqtt_is_refused_at_the_binding() {
+    for target in ["outcomes", "scratch"] {
+        let source = typed_emitter_with(&format!("    out state -> {target};\n"));
+        let errors = derive_errors(&source);
+        let refusal = errors
+            .iter()
+            .find(|error| error.message.contains("is declared `on mqtt`"))
+            .unwrap_or_else(|| panic!("{target}: {:?}", messages(&errors)));
+        assert_eq!(
+            refusal.message,
+            "port `state` is declared `on mqtt` and is bound to something other than an `mqtt:` \
+             address; a typed port is bound to a topic on its transport",
+        );
+        assert_eq!(
+            refusal.line_col(),
+            at(&source, &format!("state -> {target}")),
+            "{target}: the refusal cites the binding"
+        );
+        let [(note, span)] = refusal.related.as_slice() else {
+            panic!("{target}: one related site: {:?}", refusal.related);
+        };
+        assert_eq!(note, "declared `on mqtt` here");
+        assert_eq!(
+            brenn_dsl::diag::Diagnostic::span_line_col(span),
+            at(&source, "on mqtt;"),
+            "{target}: the related site is the clause"
+        );
+    }
+}
+
+/// An optional typed port the instance leaves unwired is legal, as any
+/// optional port is.
+#[test]
+fn an_optional_typed_port_may_be_left_unwired() {
+    derived(&typed_emitter_with("    out plain -> outcomes;\n"));
+}
+
+#[test]
 fn an_io_port_bound_to_mqtt_is_refused_with_its_own_message() {
     let refusals = derive_refusals(&emitter_with(
         "ports",
@@ -5265,8 +5383,8 @@ fn a_refused_ceiling_word_suppresses_the_fit_check() {
         derive_refusal(&packaged_page(" { grants = [dom, chrome, subscribe]; }")),
         "`chrome` is not a grant word, so it caps nothing; a ceiling names `alert`, \
          `blobs`, `calls`, `config`, `dom`, `dynamic_subscribe`, `ephemeral_publish`, \
-         `ephemeral_subscribe`, `log`, `mqtt`, `page-dom`, `ports`, `provides`, `publish`, \
-         `pwa_push`, `store`, `subscribe`, `takeover` or `tools`"
+         `ephemeral_subscribe`, `log`, `mqtt`, `mqtt-port`, `page-dom`, `ports`, `provides`, \
+         `publish`, `pwa_push`, `store`, `subscribe`, `takeover` or `tools`"
     );
 }
 

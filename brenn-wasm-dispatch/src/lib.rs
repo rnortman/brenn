@@ -28,7 +28,9 @@ use brenn_envelope::addressing::TOOL_REQUEST_INPUT_PORT;
 use brenn_lib::messaging::config::{ActivationPacing, WasmInputPort, WasmOutputPort};
 use brenn_lib::messaging::{ParticipantId, Urgency};
 use brenn_lib::token_bucket::{TokenBucket, TokenBucketOutcome};
-use brenn_messaging::{Messenger, MountDebt, Wake, WasmBatchFailure, WasmMqttPublish, WasmPublish};
+use brenn_messaging::{
+    Messenger, MountDebt, Wake, WasmBatchFailure, WasmMqtt, WasmMqttPublish, WasmPublish,
+};
 use brenn_messaging_store::store::{DeferralOutcome, MessageSeq, instant_of, release_time_of};
 use brenn_obs::alerting::{AlertDispatcher, AlertSeverity};
 use brenn_obs::security::{SecurityEventType, log_component_security_event};
@@ -36,8 +38,8 @@ use brenn_tool_registry::{ProvidedRequest, ProviderRuntime};
 use brenn_wasm::ProcessorDeferredOp;
 use brenn_wasm::{
     GuestAlertSeverity, HostActivation, HostDeferredEntry, HostDeferredWindow, HostPortWindow,
-    PROCESSOR_MAX_DIAG_BYTES, ProcessorAlerter, ProcessorComponent, ProcessorOutcome,
-    ProcessorUrgency,
+    PROCESSOR_MAX_DIAG_BYTES, ProcessorAlerter, ProcessorComponent, ProcessorMqtt,
+    ProcessorOutcome, ProcessorUrgency,
 };
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -1064,11 +1066,14 @@ async fn drain(
                         attachments: &p.attachments,
                         message_id: p.message_id,
                         parameters: p.parameters.clone(),
-                        mqtt: p.mqtt.as_ref().map(|m| WasmMqttPublish {
-                            client: &m.target.client,
-                            topic: &m.target.topic,
-                            options: mqtt::mqtt_options(&m.target, &m.props),
-                            response_topic: m.response_topic.as_deref(),
+                        mqtt: p.mqtt.as_ref().map(|stated| match stated {
+                            ProcessorMqtt::Publish(m) => WasmMqtt::Publish(WasmMqttPublish {
+                                client: &m.target.client,
+                                topic: &m.target.topic,
+                                options: mqtt::mqtt_options(&m.target, &m.props),
+                                response_topic: m.response_topic.as_deref(),
+                            }),
+                            ProcessorMqtt::Port(options) => WasmMqtt::Port(*options),
                         }),
                     })
                     .collect();

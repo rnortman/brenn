@@ -512,9 +512,11 @@ interface mqtt {
 
     // TODO(mqtt-component-publish-behaviour-cut-unconfirmed): this function
     // and `mqtt-publish-expiring` changed behaviour without a new version.
-    // TODO(mqtt-legacy-publish-functions-retire): this function and
-    // `mqtt-publish-expiring` stay beside `mqtt-publish-tracked` until a new
-    // version of this interface retires them.
+    // TODO(mqtt-legacy-publish-functions-retire): this function,
+    // `mqtt-publish-expiring` and `mqtt-publish-tracked` name a client and a
+    // topic themselves; a port declared `on mqtt`, published on through
+    // `mqtt-port@0.4.0`, states what they state, and they stay until the
+    // components that call them have moved to ports.
     /// Publish to an MQTT broker through the client's egress channel.
     ///
     /// Buffered like `ports.publish`: when the activation returns ok the

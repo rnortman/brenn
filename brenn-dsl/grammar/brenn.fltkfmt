@@ -226,6 +226,12 @@ rule port_params
     nest from after "(" to before ")";
 }
 
+// The clause carries its own leading space, as `under_clause` does.
+rule port_transport
+{
+    before "on" { nbsp; }
+}
+
 rule new_stmt
 {
     group;

@@ -47,7 +47,7 @@ use brenn_envelope::delivery::{
     DELIVERY_REASON_MAX_BYTES, DeliveryDropCause, DeliveryKind, DeliveryStatus,
     DeliveryUnknownCause, MqttDelivery, MqttRestarted, StatusBody, TransportRestarted,
 };
-use brenn_envelope::{MessageEnvelope, MqttPublishTransport, TransportMeta};
+use brenn_envelope::{MessageEnvelope, MqttPortOptions, MqttPublishTransport, TransportMeta};
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::messaging::{ParticipantId, mqtt_egress_address};
 use brenn_lib::mqtt::MqttPublishOptions;
@@ -1405,31 +1405,55 @@ impl Source {
         }
     }
 
-    /// What `envelope` is sent as, and, for a port channel's message, the
-    /// first placeholder of the binding's template its parameters do not
-    /// name, in which case the topic is the template as written.
+    /// What `envelope` is sent as, and, for a port channel's message, why it
+    /// cannot be rendered: the first placeholder of the binding's template,
+    /// or else of its `reply_topic`, that its parameters do not name. The
+    /// topic of a message whose template does not render is the template as
+    /// written.
     ///
-    /// A port channel's message is sent with the binding's client, QoS,
-    /// retain flag and `outcomes`, to the template rendered with its
-    /// parameters, with the content type of its payload (its one attachment's
-    /// when it carries one, else its body's) and no response topic, expiring
-    /// the binding's lifetime after it could first be sent.
+    /// A port channel's message is sent with the binding's client and
+    /// `outcomes`, to the template rendered with its parameters, with the
+    /// content type of its payload (its one attachment's when it carries one,
+    /// else its body's) and the binding's `reply_topic` rendered with its
+    /// parameters as its response topic. Its QoS, retain flag and lifetime
+    /// are each the one its publisher stated, else the binding's; the
+    /// lifetime counts from when it could first be sent.
     fn publish(&self, envelope: &MessageEnvelope) -> (MqttPublishTransport, Option<String>) {
         let Some(binding) = &self.binding else {
             return (egress_publish(&self.address, envelope).clone(), None);
         };
-        let (topic, missing) = match binding.template.render(&envelope.parameters) {
+        let (topic, mut unrendered) = match binding.template.render(&envelope.parameters) {
             Ok(topic) => (topic, None),
-            Err(name) => (binding.template.to_string(), Some(name.to_owned())),
+            Err(name) => (
+                binding.template.to_string(),
+                Some(format!(
+                    "its parameters name no `{name}`, which the binding's topic template uses"
+                )),
+            ),
+        };
+        let response_topic = match binding
+            .reply_topic
+            .as_ref()
+            .map(|reply| reply.render(&envelope.parameters))
+        {
+            None => None,
+            Some(Ok(reply)) => Some(reply),
+            Some(Err(name)) => {
+                unrendered.get_or_insert_with(|| {
+                    format!("its parameters name no `{name}`, which the binding's reply topic uses")
+                });
+                None
+            }
         };
         let content_type = match envelope.attachments.iter().next() {
             Some((_, blob)) if envelope.attachments.len() == 1 => Some(blob.content_type.clone()),
             _ => envelope.body.content_type().map(str::to_owned),
         };
+        let stated = port_options(&self.address, envelope);
         let options = MqttPublishOptions {
-            qos: binding.qos,
-            retain: binding.retain,
-            lifetime: binding.lifetime,
+            qos: stated.qos.unwrap_or(binding.qos),
+            retain: stated.retain.unwrap_or(binding.retain),
+            lifetime: stated.lifetime.unwrap_or(binding.lifetime),
             content_type,
             status_to: binding.outcomes.clone(),
             reply_to: None,
@@ -1438,10 +1462,10 @@ impl Source {
             &binding.client,
             &topic,
             &options,
-            None,
+            response_topic.as_deref(),
             sendable_at(envelope),
         );
-        (publish, missing)
+        (publish, unrendered)
     }
 }
 
@@ -1533,9 +1557,9 @@ impl ClientEgress {
             channel: source.address.clone(),
             seq,
         };
-        let (publish, missing) = source.publish(envelope);
+        let (publish, unrendered) = source.publish(envelope);
         if source.binding.is_some()
-            && let Some(reason) = self.unsendable(envelope, missing.as_deref())
+            && let Some(reason) = self.unsendable(envelope, unrendered)
         {
             return EgressItem::Unsendable {
                 key,
@@ -1577,13 +1601,13 @@ impl ClientEgress {
     /// Why a port channel's message cannot be sent, if it cannot: a body
     /// beside an attachment, more than one attachment, a payload over the
     /// client's `outbound_payload_cap_bytes` (an attachment judged by its
-    /// recorded size), or `missing`, a template placeholder its parameters do
-    /// not name.
+    /// recorded size), or `unrendered`, why its topic or its response topic
+    /// cannot be rendered from its parameters.
     ///
     /// # Panics
     ///
     /// If the messenger knows no such client.
-    fn unsendable(&self, envelope: &MessageEnvelope, missing: Option<&str>) -> Option<String> {
+    fn unsendable(&self, envelope: &MessageEnvelope, unrendered: Option<String>) -> Option<String> {
         let Some(len) = mqtt_payload_len(&envelope.body, &envelope.attachments) else {
             let attachments = envelope.attachments.len();
             return Some(if envelope.body.is_empty() {
@@ -1608,9 +1632,7 @@ impl ClientEgress {
                 "its payload is {len} bytes, over the client's outbound payload cap of {cap} bytes"
             ));
         }
-        missing.map(|name| {
-            format!("its parameters name no `{name}`, which the binding's topic template uses")
-        })
+        unrendered
     }
 
     /// The whole of the one blob `envelope` carries, or `None` when nothing
@@ -1731,6 +1753,20 @@ impl EgressBus for ClientEgress {
         self.hub
             .record(&self.client, HubReport::Reader(report))
             .await;
+    }
+}
+
+/// The MQTT options the publisher of a message on the port channel `address`
+/// stated: none when the message carries no transport.
+fn port_options(address: &str, envelope: &MessageEnvelope) -> MqttPortOptions {
+    match &envelope.transport {
+        None => MqttPortOptions::default(),
+        Some(TransportMeta::MqttPortPublish(options)) => *options,
+        Some(other) => panic!(
+            "MQTT egress: message {} on the host-written port channel {address} carries \
+             {other:?}, not the options of a port publish",
+            envelope.message_id
+        ),
     }
 }
 

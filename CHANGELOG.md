@@ -4,6 +4,42 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New for component authors: ports typed to MQTT.** A WASM component's
+  class may now declare an output port as MQTT-only, e.g.
+  `out state(device) on mqtt;`. Such a port must be bound to an `mqtt:`
+  address (or left unwired if `optional`); any other binding is refused. On
+  a typed port the component can set the MQTT options itself, per message —
+  QoS, retain, and lifetime (`seconds(n)` or `forever`) — and anything it
+  leaves unset falls back to the binding's value. It can also ask which of
+  its input ports receives delivery reports ("outcomes") for that port.
+  Ports without `on mqtt` stay generic and behave exactly as before.
+  - The host interface is `brenn:processor/mqtt-port@0.4.0` in the new
+    `brenn:processor/processor@0.4.0` world. It is **not yet declared
+    stable**; any change to it will be announced here. Calling it requires
+    the new grant word `mqtt-port` (backend-only, no ACL entry) alongside
+    `ports` and `blobs`. Publishing through it on a port not declared
+    `on mqtt` traps.
+  - The `brenn-guest` SDK adds a `mqtt_port` module (`publish`,
+    `publish_json`, `outcome_port`, `PublishOptions`), and the specification
+    scaffold generates a dedicated `<Port>OutPort<T>` handle for each typed
+    port. Components that don't use it import nothing new.
+- **New for operators: `reply_topic` on an `out` port bound to MQTT.**
+  `reply_topic = "devices/{device}/reply";` sets the MQTT 5 Response Topic
+  on every message the port sends, with `{name}` filled from the port's
+  parameters per message. Refused on non-MQTT targets; no grant or ACL entry
+  needed. Like other binding options it is read at send time, so a message
+  whose parameters can't fill a `reply_topic` changed by a reload is
+  reported `rejected` and not sent.
+- **For out-of-tree host-side Rust code: type changes.** Hand-built
+  `ProcessorLoadSpec` (without `::minimal`), `WasmConsumerConfigRaw`,
+  `ResolvedWasmConsumer`, `MqttBoundOutput` and `WasmConsumerOutputRaw`
+  gain fields (`mqtt_typed_ports`, `reply_topic`). Exhaustive matches on
+  `ComponentGrant` and `TransportMeta` gain an arm (`TransportMeta` gets
+  `MqttPortPublish`, serialized `{"mqtt_port_publish":{…}}`). `MqttLifetime`
+  moves to `brenn-envelope` with a serialized form (still re-exported as
+  `brenn_lib::mqtt::MqttLifetime`). The `mqtt` member of `ProcessorPublish`
+  and `WasmPublish` becomes an enum (`ProcessorMqtt` / `WasmMqtt`): wrap
+  existing values in `Publish`.
 - **Breaking for agents: editing a scheduled message re-checks the right to
   publish it.** `BrennMessageEdit` (which rewrites a message parked with a
   future `deliver_after`) is now refused when the app could not publish the

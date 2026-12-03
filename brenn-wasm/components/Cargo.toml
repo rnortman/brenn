@@ -44,6 +44,7 @@ members = [
     "processor-kit-file-test",
     "processor-log",
     "processor-mem-exhaust",
+    "processor-mqtt-port-test",
     "processor-mqtt-test",
     "processor-mqtt-tracked-test",
     "processor-page-blobs-test",

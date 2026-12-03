@@ -4038,6 +4038,7 @@ new router: Router {
                         retain: None,
                         lifetime_secs: None,
                         outcomes: None,
+                        reply_topic: None,
                     },
                     WasmConsumerOutputRaw {
                         port: "outbound".to_string(),
@@ -4050,6 +4051,7 @@ new router: Router {
                         retain: None,
                         lifetime_secs: None,
                         outcomes: None,
+                        reply_topic: None,
                     },
                 ],
                 io_ports: vec![
@@ -4333,6 +4335,7 @@ new reserved: Reserved {
                     retain: None,
                     lifetime_secs: None,
                     outcomes: None,
+                    reply_topic: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.utterance".to_string(),
@@ -4564,6 +4567,7 @@ new fan: Fan {
                     retain: None,
                     lifetime_secs: None,
                     outcomes: None,
+                    reply_topic: None,
                 }],
                 subscribe_acl: vec![ChannelMatcherRaw::Exact("alice-alerts".to_string())],
                 publish_acl: vec![ChannelMatcherRaw::Exact("alice-digests".to_string())],
@@ -4640,6 +4644,7 @@ new sink: Sink {
                     retain: None,
                     lifetime_secs: None,
                     outcomes: None,
+                    reply_topic: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -4698,6 +4703,7 @@ new sink: Sink {
                     retain: None,
                     lifetime_secs: None,
                     outcomes: None,
+                    reply_topic: None,
                 }],
                 ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(
                     "alice-pod.acks".to_string(),
@@ -6717,6 +6723,32 @@ fn a_sync_port_lowers_to_vocabulary_and_no_binding() {
     assert_eq!(consumer.outputs.len(), 1);
 }
 
+/// The ports a class declares `on mqtt` travel to the host as the class's
+/// fact, bound or not; a generic port is absent.
+#[test]
+fn typed_ports_lower_as_the_class_declares_them() {
+    let config = config_from_dsl(concat!(
+        "mqtt_client hub { url = \"mqtts://hub.example.com:8883\"; }\n",
+        "channel outcomes at \"brenn:outcomes\" {\n",
+        "    push_depth = 8; retain_depth = 8; standing_retain_depth = 8;\n}\n",
+        "// ── packaged ──\n",
+        "component Lamp {\n    abi = processor; requires = [ports];\n",
+        "    out state(device) on mqtt;\n    optional out alarm on mqtt;\n",
+        "    out outcomes;\n}\n",
+        "// ── packaged ──\n",
+        "new lamp: Lamp {\n",
+        "    grants = [ports];\n",
+        "    out state -> \"mqtt:hub:devices/{device}/state\" { qos = 1; lifetime_secs = 60; }\n",
+        "    out outcomes -> outcomes;\n",
+        "}\n",
+    ));
+    let consumer = &config.wasm_consumers[0];
+    assert_eq!(
+        consumer.mqtt_typed_ports,
+        BTreeSet::from(["alarm".to_string(), "state".to_string()])
+    );
+}
+
 /// A port's declared parameters travel to the host as the class's fact, keyed
 /// by port, for every outbound port that declares any, bound or not; a port
 /// that declares none is absent.
@@ -6990,6 +7022,7 @@ fn the_tool_result_inbox_port_never_reaches_the_lowered_consumer() {
             retain: None,
             lifetime_secs: None,
             outcomes: None,
+            reply_topic: None,
         }]
     );
     assert_eq!(consumer.io_ports, vec![]);
@@ -8150,11 +8183,12 @@ fn lowered_output(binding: &str) -> WasmConsumerOutputRaw {
 }
 
 #[test]
-fn an_mqtt_output_lowers_its_four_keys_flat() {
+fn an_mqtt_output_lowers_its_five_keys_flat() {
     let output = lowered_output(concat!(
         "    out state -> \"mqtt:broker:devices/{device}/state\" {\n",
         "        qos = 1;\n        retain = true;\n        lifetime_secs = 3600;\n",
-        "        outcomes = device_outcomes;\n        non_text = true;\n    }\n",
+        "        outcomes = device_outcomes;\n        non_text = true;\n",
+        "        reply_topic = \"devices/{device}/reply\";\n    }\n",
     ));
     assert_eq!(
         output,
@@ -8171,6 +8205,7 @@ fn an_mqtt_output_lowers_its_four_keys_flat() {
                 std::num::NonZeroU32::new(3600).unwrap()
             )),
             outcomes: Some("brenn:alice-outcomes".to_string()),
+            reply_topic: Some("devices/{device}/reply".to_string()),
         }
     );
 }
@@ -8187,6 +8222,7 @@ fn an_mqtt_output_lives_forever_when_its_binding_says_so() {
     assert_eq!(output.qos, Some(0));
     assert_eq!(output.retain, None);
     assert_eq!(output.outcomes, None);
+    assert_eq!(output.reply_topic, None);
     assert!(!output.non_text);
 }
 
@@ -8241,6 +8277,10 @@ fn an_mqtt_output_refuses_each_out_of_range_value() {
             "{ qos = 1; lifetime_secs = 60; retain = 1; }",
             "`retain`: expected a boolean",
         ),
+        (
+            "{ qos = 1; lifetime_secs = 60; reply_topic = 7; }",
+            "`reply_topic`: expected a string",
+        ),
     ] {
         let refusals = refusals(&mqtt_output_document(&format!(
             "    out state -> \"mqtt:broker:d/{{device}}\" {binding}\n"
@@ -8258,10 +8298,10 @@ fn an_mqtt_output_refuses_each_out_of_range_value() {
 #[test]
 fn the_mqtt_keys_are_refused_on_a_channel_output() {
     let document = mqtt_output_document(
-        "    out state -> scratch { qos = 1; retain = false; lifetime_secs = forever; outcomes = device_outcomes; }\n",
+        "    out state -> scratch { qos = 1; retain = false; lifetime_secs = forever; outcomes = device_outcomes; reply_topic = \"d/r\"; }\n",
     );
     let refusals = refusals(&document);
-    for key in ["qos", "retain", "lifetime_secs", "outcomes"] {
+    for key in ["qos", "retain", "lifetime_secs", "outcomes", "reply_topic"] {
         assert!(
             refusals.iter().any(|refusal| refusal.message
                 == format!(
@@ -8272,7 +8312,7 @@ fn the_mqtt_keys_are_refused_on_a_channel_output() {
             render_all(&refusals)
         );
     }
-    assert_eq!(refusals.len(), 4, "{}", render_all(&refusals));
+    assert_eq!(refusals.len(), 5, "{}", render_all(&refusals));
 }
 
 #[test]

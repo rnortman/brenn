@@ -185,6 +185,38 @@ fn a_port_declaration_carries_its_parameters() {
     assert!(echo.ports.iter().all(|port| port.params.is_none()));
 }
 
+/// A port's transport clause is the word after `on`, as written, between its
+/// parameters and its doctype; a port without one carries none.
+#[test]
+fn a_port_declaration_carries_its_transport() {
+    let file = statements();
+    let class = file
+        .components()
+        .find(|class| class.name.value() == "Alarm")
+        .expect("Alarm is declared");
+    let transports: Vec<(&str, Option<&str>)> = class
+        .ports
+        .iter()
+        .map(|port| {
+            (
+                port.name.value().as_str(),
+                port.transport.as_ref().map(|word| word.value().as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        transports,
+        vec![
+            ("alarm", Some("mqtt")),
+            ("level", Some("mqtt")),
+            ("plain", None)
+        ]
+    );
+    assert!(class.ports[0].params.is_some(), "the parameters precede it");
+    assert!(class.ports[0].doctype.is_some(), "the doctype follows it");
+    assert!(class.ports[1].optional);
+}
+
 /// A class body's statements and its attrs are separate fields; nothing a
 /// statement carries shows up in the attr map.
 #[test]

@@ -1470,6 +1470,18 @@ assembly StandardChrome(slug: String, layout: Channel) {
   activation, on the same terms a publish to an undeclared port does. A page
   does not serve the publish that supplies them, so a surface cannot place a
   class that declares any.
+- An `out` port may be **typed** to MQTT by a transport clause after its
+  parameters and before its doctype: `out state(device) on mqtt;`, or
+  `out state(device) on mqtt: "acme.state@1";`. The clause is the class saying
+  its code states MQTT options on the port itself; a port without it is
+  generic, and every existing class keeps that meaning. `mqtt` is the one
+  word: `brenn`, `ephemeral` and `local` carry no transport options. The
+  clause on an `in`, `io`, `sync` or `call` port is a compile error — an `io`
+  port cannot be bound to a topic. A typed port is bound to an `mqtt:` address
+  or, if `optional`, left unwired; a binding to anything else is refused at
+  the binding, citing the clause ("An `out` port bound to MQTT", below). A
+  page binds no port to MQTT, so a surface cannot place a class that declares
+  a typed port.
 - `optional` before the direction is the author saying an instance may
   legitimately leave this port unwired. Every port without it must be bound by
   every instance, at every placement; the resolver refuses the instance
@@ -1829,6 +1841,7 @@ new lamp: Lamp {
     retain = true;
     lifetime_secs = 3600;        // or: lifetime_secs = forever
     outcomes = lamp_outcomes;    // optional: a declared brenn: channel
+    reply_topic = "devices/{device}/reply";  // optional
   }
 }
 ```
@@ -1841,20 +1854,40 @@ new lamp: Lamp {
   the template does not use is allowed; a template with no placeholder is one
   topic. `+` and `#` are refused, and so is a `{` or `}` anywhere but as a
   whole `{name}` level. In an f-string a placeholder is written `{{name}}`.
-- Four tail keys belong to this target alone and are refused on any other:
+- Five tail keys belong to this target alone and are refused on any other:
   `qos` (0, 1 or 2; required), `lifetime_secs` (a positive number of seconds,
   or the word `forever`; required — there is no default lifetime), `retain`
-  (`false` when absent) and `outcomes`, a channel written as a binding target
+  (`false` when absent), `outcomes`, a channel written as a binding target
   is, a handle or a literal address, which must be a declared `brenn:`
-  channel. `urgency`, `publish_per_activation`, `publish_capacity` and
+  channel, and `reply_topic`. `urgency`, `publish_per_activation`, `publish_capacity` and
   `non_text` keep their meaning; `non_text` is the binding's own statement,
   `false` when absent, so a text-only port bound to MQTT refuses a byte body
   with `text-only-channel` as any text-only port does.
+- **`reply_topic`** is a topic template on the binding's own client, written
+  as a bare topic and never as an address, in the grammar of the target's
+  template, its placeholders drawn from the port's declared parameters. Every
+  message of the port is sent with it, rendered from the message's
+  parameters, as the MQTT 5 Response Topic; absent sends none. It needs no
+  ACL entry and no grant: the binding is its authorization, as it is the
+  target's. A component states no reply topic of its own; one that wants a
+  Response Topic on some messages and not others binds two ports.
+- **A typed port** (`out state(device) on mqtt;`, Component classes, above)
+  is bound with exactly these keys, required and defaulted as on a generic
+  port, and must be bound here: a typed port bound to a channel, a link or any
+  address that is not `mqtt:` is refused. Its component may publish on it
+  through `brenn:processor/mqtt-port@0.4.0` (grant word `mqtt-port`),
+  stating `qos`, `retain` and a lifetime for that one message; each it
+  states replaces the binding's, and each it leaves out is the binding's,
+  read at hand-off as below. The client, the topic template, `reply_topic`
+  and `outcomes` stay the binding's. The component can ask which of its input
+  ports receives the reports `outcomes` sends, and learns nothing else about
+  the binding. Every other publish on a typed port sends with the binding's
+  options, as on a generic port.
 - Refused: an `io` port naming `mqtt:` (one channel in both directions, and a
   topic published to is not the filter subscribed from); an `out` port of a
   surface or of a component placed on one (a page reaches no broker); a
-  template whose longest rendering (its literal bytes plus 128 per
-  placeholder) is over the MQTT topic limit; and, with `outcomes`, a status
+  template or `reply_topic` whose longest rendering (its literal bytes plus
+  128 per placeholder) is over the MQTT topic limit; and, with `outcomes`, a status
   about such a topic that would not fit `[messaging] max_body_bytes`.
 - **Authority.** The binding is its own authorization, as a link is: it
   derives no `mqtt_publish` entry, an explicit `acl publish` neither covers it
@@ -1873,10 +1906,11 @@ new lamp: Lamp {
   is tuned, and a retune needs a restart. A binding moved to another client is
   another channel.
 - **Options are read at hand-off.** The reader takes QoS, retain, lifetime,
-  template and `outcomes` from the binding when it sends a message, not when
-  the message was published: a message queued or parked across a reload that
-  changes them goes out under the new ones, and one whose parameters lack a
-  placeholder the new template uses is reported `rejected` and not sent. The
+  template, `reply_topic` and `outcomes` from the binding when it sends a
+  message, not when the message was published: a message queued or parked
+  across a reload that changes them goes out under the new ones, and one
+  whose parameters lack a placeholder the new template or `reply_topic` uses
+  is reported `rejected` and not sent. The
   lifetime counts from when the message became sendable: its release time
   when it was parked, its commit otherwise. A reload that removes the binding,
   or moves it to another client, reports what its channel still held
@@ -2543,6 +2577,16 @@ is gated at the binding instead. Which of them a host can implement is fixed —
 page has no `store` and no `mqtt`, a top-level consumer has no page to take
 over — and the illegal word is refused by name at the instance rather than left
 out of the vocabulary.
+
+`mqtt-port` grants the `brenn:processor/mqtt-port@0.4.0` interface:
+publishing on a port the class declares `on mqtt` with QoS, retain and a
+lifetime stated per message, and asking which input port receives that port's
+reports ("An `out` port bound to MQTT", above). The interface is not yet
+declared stable. It is backend-only, like `mqtt`, and pairs with no ACL entry:
+the publish is made under `ports`, and the port's binding is the authority to
+reach its topic. An artifact that calls its `publish` imports `blobs@0.3.0`
+and `ports@0.2.0` for their types, so its class requires `ports`, `blobs` and
+`mqtt-port`.
 
 `blobs` grants the `brenn:processor/blobs@0.3.0` interface: reading the
 attachments of the messages an activation is handed, creating blobs, and

@@ -101,6 +101,7 @@ const RULE_FIXTURES: &[(&str, &str, Option<&str>)] = &[
     ("port_decl", "statements.brenn", Some("in in;")),
     ("port_dir", "statements.brenn", Some("out outbound;")),
     ("port_params", "statements.brenn", Some("(site, sensor)")),
+    ("port_transport", "statements.brenn", Some(" on mqtt:")),
     (
         "port_doctype",
         "statements.brenn",
