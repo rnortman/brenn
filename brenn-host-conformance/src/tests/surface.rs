@@ -230,6 +230,8 @@ fn document(spec: &MountSpec) -> BindingsDocument {
                 // document is where the page reads that declaration.
                 sync_ports: vec![port::ASK.to_string()],
                 call_ports: vec![],
+                port_parameters: BTreeMap::new(),
+                mqtt_typed_ports: BTreeMap::new(),
             },
             ComponentEntry {
                 instance: CHROME.to_string(),
@@ -240,6 +242,8 @@ fn document(spec: &MountSpec) -> BindingsDocument {
                 declared_out_ports: vec![],
                 sync_ports: vec![],
                 call_ports: vec![],
+                port_parameters: BTreeMap::new(),
+                mqtt_typed_ports: BTreeMap::new(),
             },
         ],
         subscriptions,
@@ -592,6 +596,7 @@ impl Host for Surface {
                 stamp: new_stamp(),
                 urgency: Urgency::Normal,
                 deliver_after: None,
+                parameters: Default::default(),
             },
         );
         assert!(

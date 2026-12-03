@@ -44,7 +44,7 @@ pub const MANIFEST_VERSION: u32 = 3;
 const PROCESSOR_PACKAGE: &str = "brenn:processor";
 
 /// The WIT interfaces a surface-hosted processor may import: the transpilable
-/// profile. `store`/`mqtt`/`tools`/`provides`/`mqtt-port` are backend-only; `dom`/`page-dom` run
+/// profile. `store`/`mqtt`/`tools`/`provides` are backend-only; `dom`/`page-dom` run
 /// the other way and are surface-only, because only a page has a DOM. `blobs` is served
 /// in part: everything but its tool-call forms and `open-request`, which
 /// `check_surface_component` holds a kind's imported members to.
@@ -56,8 +56,18 @@ const PROCESSOR_PACKAGE: &str = "brenn:processor";
 /// defines. They are listed here because the manifest reports the world's
 /// imports truthfully, and a type-carrying import must not read as an
 /// unsatisfiable one.
-const SURFACE_IMPORTS: [&str; 10] = [
-    "types", "bus", "ports", "log", "alert", "config", "calls", "blobs", "dom", "page-dom",
+const SURFACE_IMPORTS: [&str; 11] = [
+    "types",
+    "bus",
+    "ports",
+    "log",
+    "alert",
+    "config",
+    "calls",
+    "blobs",
+    "mqtt-port",
+    "dom",
+    "page-dom",
 ];
 
 /// Every WIT interface name the processor WIT files define (`bus` is defined
@@ -796,8 +806,8 @@ mod tests {
     /// The interface names the world defines and only a surface host links.
     /// [`KNOWN_IMPORTS`] is "every interface `processor.wit` defines", so it
     /// carries them; a top-level component may not be granted them. That is the
-    /// mirror image of `store`/`mqtt`/`tools`/`provides`/`mqtt-port`, which the world defines and only the
-    /// backend links.
+    /// mirror image of `store`/`mqtt`/`tools`/`provides`, which the world
+    /// defines and only the backend links.
     const SURFACE_ONLY: [&str; 2] = ["dom", "page-dom"];
 
     /// One host's link profile, derived from the world's interfaces rather than

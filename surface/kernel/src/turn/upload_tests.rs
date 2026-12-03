@@ -181,6 +181,7 @@ fn buffer(page: &SurfacePage, instance: &str) -> PublishBuffer {
     }
     PublishBuffer::new(
         instance,
+        None,
         outputs,
         bindings.declared_out_ports(instance),
         sink_mt,
@@ -213,6 +214,7 @@ fn attachment_buffer(page: &SurfacePage, ledger: &MadeLedger, len: usize) -> Pub
             &[("pic".to_string(), blob), ("again".to_string(), blob)],
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handle is the activation's")
         .expect("the publish is admitted");
@@ -819,6 +821,7 @@ fn named_buffer(page: &SurfacePage, scope: &BlobScope, port: &str, handle: u32) 
             &[("a".to_string(), handle)],
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handle is the activation's")
         .expect("the publish is admitted");
@@ -1243,6 +1246,7 @@ fn made_buffer(
             &named,
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handles are the activation's")
         .expect("the publish is admitted");

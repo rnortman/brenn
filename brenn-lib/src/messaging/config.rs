@@ -1208,6 +1208,17 @@ pub struct SurfaceComponentRaw {
     /// port (publish drops) from a name the specification never declared (the
     /// activation traps).
     pub declared_out_ports: Vec<String>,
+    /// Every port in `declared_out_ports` whose declaration names parameters,
+    /// with the names it declares. Not a body key: the class's fact, carried
+    /// through lowering so the kernel and the server can hold each publish on
+    /// the port to exactly that set.
+    pub port_parameters: BTreeMap<String, BTreeSet<String>>,
+    /// Every port in `declared_out_ports` the class declares `on mqtt`. Not a
+    /// body key: the class's fact, carried through lowering so boot can hold
+    /// each such port's binding to an `mqtt:` address and the kernel and the
+    /// server can hold the publish that states MQTT options to exactly this
+    /// set.
+    pub mqtt_typed_ports: BTreeSet<String>,
     /// Every port name this instance's class declares `sync`, sorted and
     /// duplicate-free. Not a body key: the class's fact, carried through
     /// lowering so the kernel can refuse a `dom.listen` on a name the
@@ -1287,6 +1298,8 @@ impl SurfaceComponentRaw {
             instance: None,
             spec_sha256: String::new(),
             declared_out_ports: vec![],
+            port_parameters: BTreeMap::new(),
+            mqtt_typed_ports: BTreeSet::new(),
             sync_ports: vec![],
             call_ports: vec![],
             send_burst: None,
@@ -1858,6 +1871,19 @@ pub struct ResolvedComponent {
     /// declared name drops, and one to a name outside the set traps the
     /// instance.
     pub declared_out_ports: BTreeSet<String>,
+    /// Every port in `declared_out_ports` that declares parameters, with the
+    /// names it declares. Carried to the page in the bindings document: a
+    /// publish on such a port names exactly that set, and one naming another
+    /// set, or a parameterless publish, traps the instance. The server holds
+    /// what a page sends to the same sets.
+    pub port_parameters: BTreeMap<String, BTreeSet<String>>,
+    /// Every `out` port the class declares `on mqtt`, each bound to an `mqtt:`
+    /// address or left unwired, mapped to its outcome port: the first input
+    /// binding of this instance, in the surface's subscription order, to the
+    /// channel its binding names as `outcomes`. `None` when the port is
+    /// unwired, names no `outcomes`, or no input of this instance is bound to
+    /// that channel. Carried to the page in the bindings document.
+    pub mqtt_typed_ports: BTreeMap<String, Option<String>>,
     /// Every port name the class declares `sync`. The kernel refuses a
     /// `dom.listen` on a name outside it, as it refuses a publish to a name
     /// outside the out-port vocabulary.
@@ -1910,6 +1936,8 @@ impl ResolvedComponent {
             kind: kind.to_string(),
             spec_sha256: String::new(),
             declared_out_ports: BTreeSet::new(),
+            port_parameters: BTreeMap::new(),
+            mqtt_typed_ports: BTreeMap::new(),
             sync_ports: BTreeSet::new(),
             call_ports: BTreeSet::new(),
             send_budget: AttachSendBudget::default(),

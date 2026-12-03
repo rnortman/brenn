@@ -5,7 +5,6 @@
 // lints that fire at the pinned toolchain (1.95.0) + wasmtime 48 are
 // suppressed with targeted #[allow(...)]. Blanket -A clippy::all is not used.
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -47,9 +46,10 @@ use brenn_activation::WINDOW_DEPTH_CEILING;
 use brenn_activation::sync::CallDisposition;
 use brenn_common::sanitize_untrusted_str;
 use brenn_envelope::addressing::PROVIDER_CONCURRENCY_CEILING;
-use brenn_envelope::port_parameters::port_parameter_value_fault;
+use brenn_envelope::port_parameters::{ParametersFault, judge_port_parameters};
 use brenn_envelope::{
-    GuestBody, MessageBody, MessageEnvelope, MqttLifetime, MqttPortOptions, PublishParameters,
+    GuestBody, MessageBody, MessageEnvelope, MqttPortOptions, PublishParameters,
+    StatedMqttLifetime, StatedMqttPortOptions,
 };
 /// The blobs a completion or a published message carries, named in the
 /// [`ProvidesHost`] and [`ProcessorPublish`] seams.
@@ -2518,32 +2518,18 @@ impl GuestMqttPortOptions {
     /// The options as the row carries them, or the diagnostic of the first
     /// out of range: `qos`, then `lifetime`.
     fn checked(self) -> Result<MqttPortOptions, PublishRefusal> {
-        if let Some(qos) = self.qos
-            && qos > 2
-        {
-            return Err(PublishRefusal::InvalidOption(format!(
-                "qos {qos} is not 0, 1 or 2"
-            )));
-        }
-        let lifetime = match self.lifetime {
-            None => None,
-            Some(mqtt_port_wit::MessageLifetime::Forever) => Some(MqttLifetime::Forever),
-            Some(mqtt_port_wit::MessageLifetime::Seconds(seconds)) => {
-                match NonZeroU32::new(seconds) {
-                    Some(seconds) => Some(MqttLifetime::Seconds(seconds)),
-                    None => {
-                        return Err(PublishRefusal::InvalidOption(
-                            "lifetime of zero seconds".to_string(),
-                        ));
-                    }
-                }
-            }
-        };
-        Ok(MqttPortOptions {
+        StatedMqttPortOptions {
             qos: self.qos,
             retain: self.retain,
-            lifetime,
-        })
+            lifetime: self.lifetime.map(|lifetime| match lifetime {
+                mqtt_port_wit::MessageLifetime::Forever => StatedMqttLifetime::Forever,
+                mqtt_port_wit::MessageLifetime::Seconds(seconds) => {
+                    StatedMqttLifetime::Seconds(seconds)
+                }
+            }),
+        }
+        .checked()
+        .map_err(PublishRefusal::InvalidOption)
     }
 }
 
@@ -2976,59 +2962,18 @@ impl ProcessorData {
     ) -> wasmtime::Result<Result<PublishParameters, PublishRefusal>> {
         let none = std::collections::BTreeSet::new();
         let declared = self.port_parameters.get(port).unwrap_or(&none);
-        let Some(given) = given else {
-            if declared.is_empty() {
-                return Ok(Ok(PublishParameters::new()));
+        let contradiction = match judge_port_parameters(declared, given) {
+            Ok(parameters) => return Ok(Ok(parameters)),
+            Err(ParametersFault::InvalidValue(diagnostic)) => {
+                return Ok(Err(PublishRefusal::InvalidParameter(diagnostic)));
             }
-            return Err(wasmtime::Error::msg(format!(
-                "processor {}: published on port {} without parameters; its specification \
-                 declares {declared:?}, which only `publish-parameterized` gives",
-                self.slug,
-                cap_guest_for_log(port),
-            )));
+            Err(ParametersFault::Contradiction(contradiction)) => contradiction,
         };
-        let mut parameters = PublishParameters::new();
-        let mut order = Vec::with_capacity(given.len());
-        for (name, value) in given {
-            let fault = if !declared.contains(&name) {
-                Some("that it does not declare")
-            } else if parameters.contains_key(&name) {
-                Some("more than once")
-            } else {
-                None
-            };
-            if let Some(fault) = fault {
-                return Err(wasmtime::Error::msg(format!(
-                    "processor {}: publish on port {} gave parameter {} {fault}; the port \
-                     declares {declared:?}",
-                    self.slug,
-                    cap_guest_for_log(port),
-                    cap_guest_for_log(&name),
-                )));
-            }
-            order.push(name.clone());
-            parameters.insert(name, value);
-        }
-        if parameters.len() != declared.len() {
-            let missing: Vec<&String> = declared
-                .iter()
-                .filter(|name| !parameters.contains_key(*name))
-                .collect();
-            return Err(wasmtime::Error::msg(format!(
-                "processor {}: publish on port {} gave no value for its declared parameters \
-                 {missing:?}",
-                self.slug,
-                cap_guest_for_log(port),
-            )));
-        }
-        for name in &order {
-            if let Some(fault) = port_parameter_value_fault(&parameters[name]) {
-                return Ok(Err(PublishRefusal::InvalidParameter(format!(
-                    "parameter `{name}` {fault}"
-                ))));
-            }
-        }
-        Ok(Ok(parameters))
+        Err(wasmtime::Error::msg(format!(
+            "processor {}: {}",
+            self.slug,
+            contradiction.describe(port, declared, cap_guest_for_log),
+        )))
     }
 
     /// Ask the host's MQTT admission about a resolved target, logging each
@@ -4720,10 +4665,10 @@ pub fn check_surface_component(bytes: &[u8]) -> Result<(), SurfaceComponentRefus
         }
     }
 
-    // `ports@0.2.0`, `calls@0.2.0` and `blobs@0.3.0` are linked with the
-    // backend's statically typed definitions, so `instantiate_pre` type-checks
-    // each function the artifact imports from them, and with them every
-    // `bus@0.2.0` type. Linking the whole of `blobs` is safe: the member stage
+    // `ports@0.2.0`, `calls@0.2.0`, `blobs@0.3.0` and `mqtt-port@0.4.0` are
+    // linked with the backend's statically typed definitions, so
+    // `instantiate_pre` type-checks each function the artifact imports from
+    // them, and with them every `bus@0.2.0` type. Linking the whole of `blobs` is safe: the member stage
     // has refused every function of it a surface does not serve, under every
     // name the typed definition answers to. Nothing is instantiated, so no
     // backend implementation runs. The names they are linked under are listed
@@ -4741,10 +4686,16 @@ pub fn check_surface_component(bytes: &[u8]) -> Result<(), SurfaceComponentRefus
         HasSelf<ProcessorData>,
     >(&mut linker, |d| d)
     .unwrap_or_else(|e| panic!("failed to add the 0.3.0 blobs to a surface check: {e}"));
+    processor_v0_4_bindings::brenn::processor0_4_0::mqtt_port::add_to_linker::<
+        _,
+        HasSelf<ProcessorData>,
+    >(&mut linker, |d| d)
+    .unwrap_or_else(|e| panic!("failed to add the 0.4.0 mqtt-port to a surface check: {e}"));
     let typed: Vec<&'static str> = [
         ComponentGrant::Ports,
         ComponentGrant::Calls,
         ComponentGrant::Blobs,
+        ComponentGrant::MqttPort,
     ]
     .into_iter()
     .map(|grant| {
@@ -6321,6 +6272,7 @@ mod blob_tool_call_tests;
 #[cfg(test)]
 mod processor_store_host_tests {
     use std::collections::HashMap;
+    use std::num::NonZeroU32;
     use std::sync::{Arc, Mutex};
     use tempfile::NamedTempFile;
     use tracing_test::traced_test;
@@ -6332,6 +6284,7 @@ mod processor_store_host_tests {
         MAX_PUBLISH_BYTES_PER_ACTIVATION, MAX_PUBLISH_CALLS_PER_ACTIVATION,
         MAX_PUBLISHES_PER_ACTIVATION,
     };
+    use brenn_envelope::MqttLifetime;
     use processor_bindings::brenn::processor::store::{Host, HostTransaction};
 
     /// No-op alerter for unit tests that don't exercise the alert path.

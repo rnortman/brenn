@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use brenn_envelope::is_local_channel;
+use brenn_envelope::port_parameters::MAX_PORT_PARAMETERS;
 
 use crate::{
     Binding, CallBinding, ComponentEntry, LocalChannel, LogLevel, OutputBinding, PAGE_BLOB_BYTES,
@@ -31,7 +32,7 @@ use crate::{
 /// The body-schema version stamped on every bindings document. Bumped whenever
 /// the document's shape changes; a reader that does not recognize the value
 /// refuses the document rather than guessing at its fields.
-pub const BINDINGS_DOCUMENT_VERSION: u32 = 8;
+pub const BINDINGS_DOCUMENT_VERSION: u32 = 9;
 
 /// Lowest admissible [`PlatformSection::status_interval_secs`]. The status
 /// channel is a heartbeat, not a meter: below this the kernel would write
@@ -221,6 +222,54 @@ impl BindingsDocument {
                      which is not sorted and duplicate-free",
                     c.instance, c.call_ports
                 ));
+            }
+        }
+        // The port forms. Every parameterized or typed port is a declared
+        // outbound port; every parameter list is sorted, duplicate-free and of
+        // a length a port may declare; every outcome port is one some input
+        // binding of the same instance names. The kernel judges each publish
+        // against these, so a form the writer could not have produced would
+        // trap a component that did nothing wrong.
+        for c in &self.components {
+            for (port, params) in &c.port_parameters {
+                if !c.declared_out_ports.contains(port) {
+                    return Err(format!(
+                        "bindings document declares parameters of component instance {}'s port \
+                         {port}, which its declared port vocabulary does not contain",
+                        c.instance
+                    ));
+                }
+                if !(1..=MAX_PORT_PARAMETERS).contains(&params.len())
+                    || params.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(format!(
+                        "bindings document declares component instance {}'s port {port} with \
+                         parameters {params:?}, which is not 1 to {MAX_PORT_PARAMETERS} sorted, \
+                         duplicate-free names",
+                        c.instance
+                    ));
+                }
+            }
+            for (port, outcome_port) in &c.mqtt_typed_ports {
+                if !c.declared_out_ports.contains(port) {
+                    return Err(format!(
+                        "bindings document declares component instance {}'s port {port} typed, \
+                         which its declared port vocabulary does not contain",
+                        c.instance
+                    ));
+                }
+                if let Some(outcome_port) = outcome_port
+                    && !self
+                        .subscriptions
+                        .iter()
+                        .any(|b| b.instance == c.instance && b.port == *outcome_port)
+                {
+                    return Err(format!(
+                        "bindings document names {}/{outcome_port} as the outcome port of typed \
+                         port {port}, which no subscription of that instance names",
+                        c.instance
+                    ));
+                }
             }
         }
         // A port publishes onto one channel. Two entries for one port would make
@@ -626,6 +675,8 @@ mod tests {
             declared_out_ports: vec!["alt".to_string(), "out".to_string()],
             sync_ports: vec!["press".to_string()],
             call_ports: vec![],
+            port_parameters: BTreeMap::new(),
+            mqtt_typed_ports: BTreeMap::new(),
         }
     }
 
@@ -743,6 +794,110 @@ mod tests {
             .validate()
             .expect_err("a call is made through a declared call port");
         assert!(err.contains("call vocabulary"), "{err}");
+    }
+
+    /// [`doc`] with `p1`'s `out` port declaring `room` and `lamp`, and `alt`
+    /// typed with its outcomes arriving on `in`.
+    fn doc_with_port_forms() -> BindingsDocument {
+        let mut doc = doc();
+        doc.components[0].port_parameters = BTreeMap::from([(
+            "out".to_string(),
+            vec!["lamp".to_string(), "room".to_string()],
+        )]);
+        doc.components[0].mqtt_typed_ports =
+            BTreeMap::from([("alt".to_string(), Some("in".to_string()))]);
+        doc
+    }
+
+    #[test]
+    fn port_forms_round_trip_through_the_body() {
+        let doc = doc_with_port_forms();
+        doc.validate().expect("the forms are legal");
+        assert_eq!(BindingsDocument::parse(&doc.to_body()).unwrap(), doc);
+        let mut unwired = doc_with_port_forms();
+        unwired.components[0].mqtt_typed_ports = BTreeMap::from([("alt".to_string(), None)]);
+        unwired
+            .validate()
+            .expect("a typed port with no outcome port is legal");
+    }
+
+    #[test]
+    fn rejects_each_illegal_port_form() {
+        type Mutation = fn(&mut ComponentEntry);
+        let cases: [(&str, Mutation, &str); 7] = [
+            (
+                "parameters of an undeclared port",
+                |c| {
+                    c.port_parameters
+                        .insert("absent".to_string(), vec!["room".to_string()]);
+                },
+                "declared port vocabulary does not contain",
+            ),
+            (
+                "no parameters",
+                |c| {
+                    c.port_parameters.insert("out".to_string(), vec![]);
+                },
+                "sorted, duplicate-free names",
+            ),
+            (
+                "nine parameters",
+                |c| {
+                    c.port_parameters
+                        .insert("out".to_string(), ('a'..='i').map(String::from).collect());
+                },
+                "sorted, duplicate-free names",
+            ),
+            (
+                "unsorted parameters",
+                |c| {
+                    c.port_parameters.insert(
+                        "out".to_string(),
+                        vec!["room".to_string(), "lamp".to_string()],
+                    );
+                },
+                "sorted, duplicate-free names",
+            ),
+            (
+                "a repeated parameter",
+                |c| {
+                    c.port_parameters.insert(
+                        "out".to_string(),
+                        vec!["lamp".to_string(), "lamp".to_string()],
+                    );
+                },
+                "sorted, duplicate-free names",
+            ),
+            (
+                "an undeclared typed port",
+                |c| {
+                    c.mqtt_typed_ports.insert("absent".to_string(), None);
+                },
+                "declared port vocabulary does not contain",
+            ),
+            (
+                "an outcome port no subscription names",
+                |c| {
+                    c.mqtt_typed_ports
+                        .insert("alt".to_string(), Some("elsewhere".to_string()));
+                },
+                "which no subscription of that instance names",
+            ),
+        ];
+        for (what, mutate, needle) in cases {
+            let mut doc = doc_with_port_forms();
+            mutate(&mut doc.components[0]);
+            let err = doc.validate().expect_err(what);
+            assert!(err.contains(needle), "{what}: {err}");
+        }
+        // An outcome port is the same instance's: another instance's input of
+        // that name does not answer for it.
+        let mut doc = doc_with_port_forms();
+        doc.subscriptions[0].instance = "chrome".to_string();
+        let err = doc
+            .validate()
+            .expect_err("another instance's input is not this one's outcome port");
+        assert!(err.contains("no subscription of that instance"), "{err}");
     }
 
     #[test]
@@ -885,8 +1040,16 @@ mod tests {
     }
 
     #[test]
-    fn the_document_version_is_8() {
-        assert_eq!(BINDINGS_DOCUMENT_VERSION, 8);
+    fn rejects_a_version_8_document() {
+        let mut doc = doc();
+        doc.v = 8;
+        let err = BindingsDocument::parse(&doc.to_body()).expect_err("version 8 is refused");
+        assert!(err.contains("schema version 8"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn the_document_version_is_9() {
+        assert_eq!(BINDINGS_DOCUMENT_VERSION, 9);
     }
 
     /// [`doc`] with `p1`'s `alt` port publishing onto an `ephemeral:` channel

@@ -202,6 +202,7 @@ impl Page {
         }
         PublishBuffer::new(
             instance,
+            Some(PRINCIPAL),
             outputs,
             self.bindings.declared_out_ports(instance),
             sink_mt,
@@ -222,6 +223,7 @@ impl Page {
                 stamp,
                 urgency: Urgency::Normal,
                 deliver_after: Some(release_at),
+                parameters: Default::default(),
             },
         );
         assert!(matches!(outcome, RouteOutcome::Parked { .. }));
@@ -733,6 +735,7 @@ fn a_refused_confined_edit_changes_nothing_and_reports_its_reason() {
             stamp,
             urgency: Urgency::Normal,
             deliver_after: Some(9_000),
+            parameters: Default::default(),
         },
     ) {
         RouteOutcome::Parked { .. } => stamp.message_id,
@@ -983,6 +986,7 @@ fn a_confined_attachment_comes_to_rest_naming_the_pages_own_bytes() {
             &[("pic".to_string(), handle), ("same".to_string(), handle)],
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handle is the activation's")
         .expect("a page-local attachment needs no door");
@@ -1046,6 +1050,7 @@ fn a_confined_attachment_whose_body_the_plane_refuses_is_swept() {
             &[("pic".to_string(), handle)],
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handle is the activation's")
         .expect("a page-local attachment needs no door");
@@ -1077,6 +1082,7 @@ fn a_parked_confined_attachment_is_kept_through_an_edit_and_freed_by_a_cancel() 
             &[("pic".to_string(), handle)],
             None,
             Some(9_000),
+            crate::publish_buffer::PortPublishMembers::default(),
         )
         .expect("the handle is the activation's")
         .expect("a page-local attachment needs no door");
@@ -1114,4 +1120,190 @@ fn a_parked_confined_attachment_is_kept_through_an_edit_and_freed_by_a_cancel() 
     page.page_blobs.sweep(&page.stores);
     assert!(page.page_blobs.is_empty());
     assert_eq!(ledger.held(), 0, "the cancel let the last holder go");
+}
+
+// --- the members a parameterized or typed publish gives ----------------------
+
+/// The standard wiring with `p1`'s `out` typed `on mqtt` and both its `out` and
+/// its `notes` declaring the parameter `room`.
+fn parameterized_page() -> Page {
+    let mut document = doc(NoiseLevel::Metered);
+    let p1 = document
+        .components
+        .iter_mut()
+        .find(|component| component.instance == "p1")
+        .expect("the fixture declares p1");
+    p1.declared_out_ports = vec!["notes".to_string(), "out".to_string(), "over".to_string()];
+    p1.port_parameters = [
+        ("notes".to_string(), vec!["room".to_string()]),
+        ("out".to_string(), vec!["room".to_string()]),
+    ]
+    .into();
+    p1.mqtt_typed_ports = [("out".to_string(), None)].into();
+    let mut page = Page::standard();
+    page.bindings = AppliedBindings::apply(&document.to_body())
+        .expect("the parameterized fixture document applies");
+    page
+}
+
+const SEED: Uuid = Uuid::from_u128(0x5eed);
+const ANSWERED: Uuid = Uuid::from_u128(0xa115_e7ed);
+
+fn room(value: &str) -> crate::publish_buffer::PortPublishMembers {
+    crate::publish_buffer::PortPublishMembers {
+        parameters: Some(vec![("room".to_string(), value.to_string())]),
+        options: None,
+        id: Some(crate::publish_buffer::PublishedId {
+            seed: SEED,
+            id: ANSWERED,
+        }),
+    }
+}
+
+fn publish_members(
+    buffer: &mut PublishBuffer,
+    port: &str,
+    body: &str,
+    deliver_after: Option<u64>,
+    members: crate::publish_buffer::PortPublishMembers,
+) {
+    buffer
+        .publish_attached(
+            &BlobScope::empty(),
+            crate::publish_buffer::GrantVerdict::Held,
+            None,
+            port,
+            brenn_envelope::GuestBody::Text(body.to_string()),
+            &[],
+            None,
+            deliver_after,
+            members,
+        )
+        .expect("no handle named")
+        .expect("the members fit the port's form");
+}
+
+fn kitchen() -> brenn_envelope::PublishParameters {
+    [("room".to_string(), "kitchen".to_string())].into()
+}
+
+#[test]
+fn a_transportable_entry_carries_its_parameters_options_and_seed_and_no_id() {
+    let mut page = parameterized_page();
+    let mut buffer = page.buffer("p1", HashMap::new());
+    publish_members(
+        &mut buffer,
+        "out",
+        "on",
+        None,
+        crate::publish_buffer::PortPublishMembers {
+            options: Some(brenn_envelope::StatedMqttPortOptions {
+                qos: Some(1),
+                retain: Some(true),
+                lifetime: None,
+            }),
+            ..room("kitchen")
+        },
+    );
+
+    let report = flush_ok(&mut page.ctx(), "p1", buffer, stamps(1));
+
+    let (entries, _) = batch_parts(&report.steps.frames[0]);
+    let expected = BatchEntry::new(WIRE.to_string(), MessageBody::from("on"), Urgency::High)
+        .parameters(kitchen())
+        .mqtt(brenn_envelope::MqttPortOptions {
+            qos: Some(1),
+            retain: Some(true),
+            lifetime: None,
+        })
+        .id_seed(SEED);
+    assert_eq!(entries, [expected]);
+}
+
+#[test]
+fn a_typed_publish_stating_nothing_sends_no_options() {
+    let mut page = parameterized_page();
+    let mut buffer = page.buffer("p1", HashMap::new());
+    publish_members(
+        &mut buffer,
+        "out",
+        "on",
+        None,
+        crate::publish_buffer::PortPublishMembers {
+            options: Some(brenn_envelope::StatedMqttPortOptions::default()),
+            ..room("kitchen")
+        },
+    );
+
+    let report = flush_ok(&mut page.ctx(), "p1", buffer, stamps(1));
+
+    let (entries, _) = batch_parts(&report.steps.frames[0]);
+    assert_eq!(entries[0].mqtt, None);
+    assert_eq!(entries[0].id_seed, Some(SEED));
+}
+
+#[test]
+fn a_confined_entry_is_committed_under_the_answered_id_with_its_parameters() {
+    let mut page = parameterized_page();
+    let mut buffer = page.buffer("p1", HashMap::new());
+    publish_members(&mut buffer, "notes", "lit", None, room("kitchen"));
+
+    let report = flush_ok(&mut page.ctx(), "p1", buffer, stamps(1));
+
+    assert!(report.steps.frames.is_empty());
+    let store = page.stores.get(NOTES).expect("the fixture hosts NOTES");
+    let (envelope, _) = store.retained().next().expect("the publish is retained");
+    assert_eq!(envelope.message_id, ANSWERED, "the id the component holds");
+    assert_eq!(envelope.parameters, kitchen());
+}
+
+#[test]
+fn a_generic_confined_entry_keeps_its_minted_stamp() {
+    let mut page = Page::standard();
+    let mut buffer = page.buffer("p1", HashMap::new());
+    buffer
+        .publish(
+            "notes",
+            brenn_envelope::GuestBody::Text("plain".to_string()),
+        )
+        .expect("bound");
+
+    flush_ok(&mut page.ctx(), "p1", buffer, vec![stamp(0x777)]);
+
+    let store = page.stores.get(NOTES).expect("the fixture hosts NOTES");
+    let (envelope, _) = store.retained().next().expect("the publish is retained");
+    assert_eq!(envelope.message_id, Uuid::from_u128(0x777));
+    assert!(envelope.parameters.is_empty());
+}
+
+#[test]
+fn a_parked_confined_message_keeps_its_parameters_across_an_edit() {
+    let mut page = parameterized_page();
+    let mut buffer = page.buffer("p1", HashMap::new());
+    publish_members(&mut buffer, "notes", "later", Some(9_000), room("kitchen"));
+    flush_ok(&mut page.ctx(), "p1", buffer, stamps(1));
+
+    let mut buffer = page.buffer("p1", HashMap::from([("notes".to_string(), vec![ANSWERED])]));
+    buffer
+        .defer_edit(
+            "notes",
+            0,
+            Some(brenn_envelope::GuestBody::Text("rewritten".to_string())),
+            Some(10_000),
+        )
+        .expect("in the window");
+    flush_ok(&mut page.ctx(), "p1", buffer, stamps(0));
+
+    let store = page.stores.get(NOTES).expect("the fixture hosts NOTES");
+    let parked: Vec<_> = store.parked().collect();
+    assert_eq!(parked.len(), 1);
+    let (envelope, release_at) = parked[0];
+    assert_eq!(envelope.message_id, ANSWERED);
+    assert_eq!(envelope.body.as_text(), Some("rewritten"));
+    assert_eq!(release_at, 10_000);
+    assert_eq!(
+        envelope.parameters,
+        kitchen(),
+        "the edit left them as published"
+    );
 }

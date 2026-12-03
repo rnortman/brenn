@@ -64,6 +64,8 @@ pub fn component_with_grants(
         declared_out_ports: vec![],
         sync_ports: vec![],
         call_ports: vec![],
+        port_parameters: BTreeMap::new(),
+        mqtt_typed_ports: BTreeMap::new(),
     }
 }
 

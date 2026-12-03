@@ -71,6 +71,7 @@ pub use brenn_lib::messaging::*;
 use brenn_messaging_store::blob::{
     BlobError, BlobHold, BlobStore, HeldAttachments, ReapReport, Retain,
 };
+pub use brenn_messaging_store::store::DuplicateMessageId;
 use brenn_messaging_store::{db, ingress, store};
 pub use conversation_blobs::{HandedToolResult, NameRefusal};
 pub use edit::{CancelResult, EditFields, EditResult};

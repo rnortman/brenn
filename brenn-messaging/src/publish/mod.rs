@@ -32,6 +32,7 @@ use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
 use brenn_envelope::grants::AppCapability;
 use brenn_envelope::{Attachments, MqttPortOptions, PublishParameters};
 use brenn_messaging_store::blob::{BlobStore, HeldAttachments};
+use brenn_messaging_store::store::DuplicateMessageId;
 
 use brenn_obs::security::{DenialKind, SecurityEventType, log_component_security_event};
 
@@ -2673,6 +2674,15 @@ pub struct AttachBatchPublish<'a> {
     /// The blobs this entry's message names, held by the caller until the
     /// batch returns.
     pub attachments: &'a HeldAttachments,
+    /// The id the message commits under, or `None` for one minted here. A
+    /// supplied id that already names a message refuses the batch.
+    pub message_id: Option<Uuid>,
+    /// The publisher's port parameters, carried on the row and the envelope.
+    pub parameters: PublishParameters,
+    /// The options a publisher on a port typed to MQTT stated, at least one,
+    /// committed as the row's `MqttPortPublish` transport; the entry is then
+    /// aimed at a port channel.
+    pub mqtt: Option<MqttPortOptions>,
 }
 
 impl Messenger {
@@ -2742,6 +2752,19 @@ impl Messenger {
     /// its holds. A panic mid-batch leaves the blobs adopted in the rolled-back
     /// transaction to the next reap.
     ///
+    /// **A supplied `message_id` must name no message the store holds.** The
+    /// durable half looks every supplied id of its entries up inside its
+    /// transaction, before its first insert; one that exists rolls the
+    /// transaction back and the batch answers `Err` with nothing applied. A
+    /// ring refuses a supplied id its window or parked set holds, under its own
+    /// lock; that refusal comes after the durable half committed, so the
+    /// batch answers `Err` with the durable entries and the ring entries before
+    /// it applied, and the ring entries after it not attempted. The caller
+    /// owes distinct ids within the batch.
+    ///
+    /// Panics on an entry stating MQTT options that is not aimed at a port
+    /// channel, or that states none.
+    ///
     /// Returns the number of entries that published nothing — a schedule the
     /// deferred cap refused, or (under [`MissingChannelPosture::Race`]) a target
     /// that was gone — so the caller counts as published only what published.
@@ -2751,9 +2774,9 @@ impl Messenger {
         attribution: Option<&str>,
         publishes: &[AttachBatchPublish<'_>],
         posture: MissingChannelPosture,
-    ) -> usize {
+    ) -> Result<usize, DuplicateMessageId> {
         if publishes.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let slug = scope.slug;
         let route = scope.kind.as_str();
@@ -2803,6 +2826,24 @@ impl Messenger {
         let mut nondurable: Vec<(&AttachBatchPublish<'_>, Arc<ChannelEntry>)> = Vec::new();
         for publish in publishes {
             let addr = publish.channel_address;
+            if let Some(options) = &publish.mqtt {
+                assert!(
+                    !options.is_empty(),
+                    "publish_batch_from_attacher: an entry for {addr:?} of {route} {slug:?} \
+                     states port options and none is stated"
+                );
+                let on_port_channel = matches!(
+                    ChannelScheme::split(addr),
+                    Some((ChannelScheme::Brenn, name)) if super::mqtt_port_channel(name).is_some()
+                );
+                assert!(
+                    on_port_channel,
+                    "publish_batch_from_attacher: an entry of {route} {slug:?} stating port \
+                     options {options:?} aimed at {addr:?}, which is no port channel — the \
+                     caller admits options only on a typed port, and boot binds every typed \
+                     port to MQTT"
+                );
+            }
             let Some(channel) = self.directory.resolve(addr) else {
                 match posture {
                     MissingChannelPosture::Race => {
@@ -2873,6 +2914,17 @@ impl Messenger {
             // cannot change under a half-applied batch.
             let mut targets_cache: HashMap<&str, Option<Vec<AttachFeedTarget>>> = HashMap::new();
 
+            // Every supplied id, looked up before the first insert under the
+            // lock the inserts hold, so two batches racing one id cannot both
+            // pass. Returning drops `tx`, which rolls back.
+            for (publish, _) in &durable {
+                if let Some(id) = publish.message_id
+                    && db::message_uuid_exists(&tx, id)
+                {
+                    return Err(DuplicateMessageId(id));
+                }
+            }
+
             for (publish, channel) in &durable {
                 let addr = publish.channel_address;
                 let cached = targets_cache.entry(addr).or_insert_with(|| {
@@ -2936,6 +2988,7 @@ impl Messenger {
                     );
                 }
 
+                let transport = publish.mqtt.map(super::TransportMeta::MqttPortPublish);
                 // Refused → the schedule is dropped and the batch carries on.
                 if let Some(release_at) = publish.deliver_after {
                     if let Some(cap) = db::deferred_cap_refusal(
@@ -2950,7 +3003,7 @@ impl Messenger {
                         &tx,
                         channel,
                         &MessageRow {
-                            message_id: None,
+                            message_id: publish.message_id,
                             source,
                             sender: &sender,
                             body: &publish.body,
@@ -2960,9 +3013,9 @@ impl Messenger {
                             delivery_deadline: None,
                             deliver_after: Some(release_at),
                             impetus: None,
-                            transport: None,
+                            transport: transport.as_ref(),
                             attachments: publish.attachments,
-                            parameters: &PublishParameters::new(),
+                            parameters: &publish.parameters,
                             publish_ts_ns: publish.publish_ts_ns,
                         },
                     );
@@ -2976,7 +3029,7 @@ impl Messenger {
                     &tx,
                     channel,
                     &MessageRow {
-                        message_id: None,
+                        message_id: publish.message_id,
                         source,
                         sender: &sender,
                         body: &publish.body,
@@ -2986,9 +3039,9 @@ impl Messenger {
                         delivery_deadline: None,
                         deliver_after: None,
                         impetus: None,
-                        transport: None,
+                        transport: transport.as_ref(),
                         attachments: publish.attachments,
-                        parameters: &PublishParameters::new(),
+                        parameters: &publish.parameters,
                         publish_ts_ns: publish.publish_ts_ns,
                     },
                 );
@@ -3012,9 +3065,9 @@ impl Messenger {
                             None,
                             publish.urgency,
                             ChannelScheme::Brenn,
-                            None,
+                            transport,
                             publish.attachments.refs().clone(),
-                            PublishParameters::new(),
+                            publish.parameters.clone(),
                         )),
                         inserted.retained_seq.expect(
                             "publish: an unparked durable message holds a retention position",
@@ -3042,7 +3095,16 @@ impl Messenger {
         // the durable half above memoizes its targets and for the same reason:
         // the dominant case is a batch fanning one port.
         let mut destinations: HashMap<&str, PrepaidDestination> = HashMap::new();
+        let mut duplicate: Option<DuplicateMessageId> = None;
         for (publish, channel) in &nondurable {
+            // Unreachable while the pre-pass assert holds: a port channel is
+            // a durable `brenn:` channel.
+            assert!(
+                publish.mqtt.is_none(),
+                "publish_batch_from_attacher: an entry stating port options on the non-durable \
+                 channel {:?} of {route} {slug:?}",
+                publish.channel_address
+            );
             let destination = destinations
                 .entry(publish.channel_address)
                 .or_insert_with(|| {
@@ -3053,19 +3115,27 @@ impl Messenger {
                 urgency: publish.urgency,
                 publish_ts: db::ns_to_utc(publish.publish_ts_ns),
                 attachments: publish.attachments.clone(),
+                message_id: publish.message_id,
+                parameters: publish.parameters.clone(),
             };
             match publish.deliver_after {
-                Some(release_at) => {
-                    if let Err(brenn_queue::QuotaExceeded { cap }) =
-                        self.park_prepaid(destination, prepaid, release_at)
-                    {
+                Some(release_at) => match self.park_prepaid(destination, prepaid, release_at) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(brenn_queue::QuotaExceeded { cap })) => {
                         refused.push((channel.address.clone(), cap));
                     }
-                }
-                None => {
-                    let appended = self.publish_prepaid(destination, prepaid).await;
-                    self.enact_overflow_events(channel, &appended.overflow);
-                }
+                    Err(refusal) => {
+                        duplicate = Some(refusal);
+                        break;
+                    }
+                },
+                None => match self.publish_prepaid(destination, prepaid).await {
+                    Ok(appended) => self.enact_overflow_events(channel, &appended.overflow),
+                    Err(refusal) => {
+                        duplicate = Some(refusal);
+                        break;
+                    }
+                },
             }
         }
 
@@ -3107,7 +3177,10 @@ impl Messenger {
         }
 
         self.dispatch_kick();
-        refused.len() + vanished.len()
+        match duplicate {
+            Some(refusal) => Err(refusal),
+            None => Ok(refused.len() + vanished.len()),
+        }
     }
 }
 

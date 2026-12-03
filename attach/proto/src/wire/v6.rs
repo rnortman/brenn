@@ -81,7 +81,7 @@ mod tests;
 const MALFORMED_ATTACHMENT_NAME: &str = "malformed attachment name";
 
 const CLIENT_BINARY_KINDS: [&str; 3] = ["Publish", "PublishBatch", "BlobWrite"];
-const CLIENT_TEXT_KINDS: [&str; 9] = [
+pub(super) const CLIENT_TEXT_KINDS: [&str; 9] = [
     "Hello",
     "Subscribe",
     "Unsubscribe",
@@ -189,7 +189,7 @@ enum ClientBinary<'a> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Op<'a> {
+pub(super) struct Op<'a> {
     channel: Cow<'a, str>,
     message_id: Uuid,
     op: OpKind<'a>,
@@ -223,7 +223,7 @@ struct Entry<'a> {
 /// through the grammar, which the envelope's own deserializer does not check.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Attachment<'a> {
+pub(super) struct Attachment<'a> {
     name: Cow<'a, str>,
     handle: BlobHandle,
 }
@@ -396,7 +396,7 @@ fn len_of(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).expect("a byte length fits u64")
 }
 
-fn attachments_out(attachments: &[PublishAttachment]) -> Vec<Attachment<'_>> {
+pub(super) fn attachments_out(attachments: &[PublishAttachment]) -> Vec<Attachment<'_>> {
     attachments
         .iter()
         .map(|attachment| Attachment {
@@ -411,7 +411,9 @@ fn attachment_name(name: Cow<'_, str>) -> Result<AttachmentName, DecodeError> {
         .map_err(|err| DecodeError::with_detail(MALFORMED_ATTACHMENT_NAME, err))
 }
 
-fn attachments_in(attachments: Vec<Attachment<'_>>) -> Result<Vec<PublishAttachment>, DecodeError> {
+pub(super) fn attachments_in(
+    attachments: Vec<Attachment<'_>>,
+) -> Result<Vec<PublishAttachment>, DecodeError> {
     attachments
         .into_iter()
         .map(|attachment| {
@@ -425,7 +427,7 @@ fn attachments_in(attachments: Vec<Attachment<'_>>) -> Result<Vec<PublishAttachm
 
 /// A batch's control ops read from the header shape, their bodies cut from
 /// the section in order.
-fn ops_in(
+pub(super) fn ops_in(
     ops: Vec<Op<'_>>,
     bodies: &mut BodiesIn<'_>,
 ) -> Result<Vec<BatchDeferredOp>, DecodeError> {
@@ -458,12 +460,15 @@ fn batch_out<'a>(
 ) -> ClientBinary<'a> {
     let publishes = publishes
         .iter()
-        .map(|entry| Entry {
-            channel: borrowed(&entry.channel),
-            body: bodies.describe(&entry.body),
-            urgency: entry.urgency,
-            deliver_after: entry.deliver_after,
-            attachments: attachments_out(&entry.attachments),
+        .map(|entry| {
+            super::no_publish_members(entry);
+            Entry {
+                channel: borrowed(&entry.channel),
+                body: bodies.describe(&entry.body),
+                urgency: entry.urgency,
+                deliver_after: entry.deliver_after,
+                attachments: attachments_out(&entry.attachments),
+            }
         })
         .collect();
     ClientBinary::PublishBatch {
@@ -671,7 +676,10 @@ fn open_outcome_out(outcome: &BlobOpenOutcome) -> OpenOutcome<'_> {
 
 /// A batch's control ops in the header shape, their bodies described in
 /// order.
-fn ops_out<'a>(deferred_ops: &'a [BatchDeferredOp], bodies: &mut BodiesOut<'a>) -> Vec<Op<'a>> {
+pub(super) fn ops_out<'a>(
+    deferred_ops: &'a [BatchDeferredOp],
+    bodies: &mut BodiesOut<'a>,
+) -> Vec<Op<'a>> {
     deferred_ops
         .iter()
         .map(|op| Op {
@@ -913,6 +921,9 @@ fn client_binary_in(
                         urgency: entry.urgency,
                         deliver_after: entry.deliver_after,
                         attachments: attachments_in(entry.attachments)?,
+                        parameters: Default::default(),
+                        mqtt: None,
+                        id_seed: None,
                     })
                 })
                 .collect::<Result<_, DecodeError>>()?;
@@ -1142,7 +1153,13 @@ pub(super) fn batch_charged_bytes(
     publishes: &[BatchEntry],
     deferred_ops: &[BatchDeferredOp],
 ) -> usize {
-    super::sum_op_charges(publishes, deferred_ops, op_charge, attachments_charge)
+    super::sum_op_charges(
+        publishes,
+        deferred_ops,
+        op_charge,
+        attachments_charge,
+        super::no_parameters,
+    )
 }
 
 pub(super) fn check_batch_legality(

@@ -751,8 +751,8 @@ fn a_surface_bound_output_records_what_its_binding_states() {
 }
 
 /// Each refusal of a binding boot cannot honour fires for a surface output,
-/// naming the surface and the instance; a placeholder is refused because a
-/// placed port declares no parameter.
+/// naming the surface and the instance; a placeholder is refused because this
+/// port declares no parameter.
 #[test]
 fn a_surface_binding_boot_cannot_honour_panics() {
     let cases: Vec<(SurfaceOutputRaw, &str)> = vec![
@@ -800,6 +800,42 @@ fn a_surface_binding_boot_cannot_honour_panics() {
             "{message}"
         );
     }
+}
+
+/// A surface output's template and `reply_topic` are held to its instance's
+/// declared parameters, as a consumer output's are.
+#[test]
+fn a_surface_bound_output_takes_its_instances_port_parameters() {
+    let mut surface = desk(surface_stating(
+        surface_bound_out("mqtt:home:{room}/{lamp}/set"),
+        |k| k.reply_topic = Some("{room}/{lamp}/ack".to_string()),
+    ));
+    surface.components[0].port_parameters = BTreeMap::from([(
+        "command".to_string(),
+        BTreeSet::from(["lamp".to_string(), "room".to_string()]),
+    )]);
+    let records = mqtt_bound_outputs(&[], &[surface], &clients(&["home"]), 64 * 1024);
+    let [record] = records.as_slice() else {
+        panic!("one record: {records:?}");
+    };
+    assert_eq!(record.template.placeholders().len(), 2);
+    assert!(record.reply_topic.is_some());
+}
+
+#[test]
+#[should_panic(
+    expected = "output instance \"protobar\" port \"command\" is declared `on mqtt` \
+                           and bound to Some(\"brenn:state\"); a typed port is bound to an \
+                           `mqtt:` address"
+)]
+fn a_surface_typed_port_bound_off_mqtt_panics() {
+    let out = surface_stating(surface_bound_out("brenn:state"), |k| {
+        k.qos = None;
+        k.lifetime_secs = None;
+    });
+    let mut surface = desk(out);
+    surface.components[0].mqtt_typed_ports = BTreeSet::from(["command".to_string()]);
+    mqtt_bound_outputs(&[], &[surface], &clients(&["home"]), 64 * 1024);
 }
 
 /// A surface output on a channel, stating none of the five keys, has no

@@ -495,6 +495,42 @@ async fn a_remote_naming_any_egress_channel_is_a_violation() {
     }
 }
 
+/// A remote's session gains nothing from v7: on a channel it may publish,
+/// a parameter, a stated option and an id seed are each a violation, and
+/// nothing of the batch applies.
+#[tokio::test]
+async fn a_remote_gives_no_port_publish_member_on_v7() {
+    let cases = [
+        entry(OUT, "{}", None).parameters(brenn_attach_proto::PublishParameters::from([(
+            "room".to_string(),
+            "k".to_string(),
+        )])),
+        entry(OUT, "{}", None).mqtt(brenn_attach_proto::MqttPortOptions {
+            qos: Some(1),
+            ..Default::default()
+        }),
+        entry(OUT, "{}", None).id_seed(Uuid::from_u128(7)),
+    ];
+    for broken in cases {
+        let db = brenn_messaging_store::db::init_db_memory();
+        let profile = TestProfile {
+            kind: brenn_lib::messaging::AttachKind::Remote,
+            ..profile()
+        };
+        let (ctx, mut rx) = attach_at_version(&db, profile, true, 64, MAX_BODY, 7).await;
+        let mut counters = SessionCounters::default();
+        let publishes = [entry(OUT, "{}", None), broken.clone()];
+        let outcome =
+            handle_publish_batch(&ctx, batch(Some(SUB), &publishes, &[]), &mut counters).await;
+        let FrameOutcome::Violation(detail) = outcome else {
+            panic!("a remote's port publish member must kill the connection: {broken:?}");
+        };
+        assert!(detail.contains("port publish member"), "{detail}");
+        assert!(rx.try_recv().is_err(), "no frame answers a violation");
+        assert!(bodies(&ctx, OUT).await.is_empty());
+    }
+}
+
 /// The happy path: the message reaches the bus under the sub-identity's own
 /// sender, and both halves of the counter move.
 #[tokio::test]
@@ -880,6 +916,9 @@ fn entry(channel: &str, body: &str, deliver_after: Option<u64>) -> BatchEntry {
         urgency: Urgency::Normal,
         deliver_after,
         attachments: Vec::new(),
+        parameters: Default::default(),
+        mqtt: None,
+        id_seed: None,
     }
 }
 
@@ -1109,6 +1148,39 @@ async fn a_broken_entry_kills_the_batch_and_applies_nothing() {
             bodies(&ctx, OUT).await.is_empty(),
             "the entry ahead of the broken one must not have applied"
         );
+        assert_eq!(counters.publishes, 0);
+    }
+}
+
+/// Parameters, stated MQTT options and an id seed are each a violation on a
+/// v7 session that no port admits, and nothing of the batch applies.
+#[tokio::test]
+async fn a_port_publish_member_with_no_port_to_admit_it_kills_the_batch() {
+    let db = brenn_messaging_store::db::init_db_memory();
+    let (ctx, mut rx) = attach_at_version(&db, profile(), false, 64, MAX_BODY, 7).await;
+    let good = entry(OUT, "{}", None);
+    let cases = [
+        entry(OUT, "{}", None).parameters(brenn_attach_proto::PublishParameters::from([(
+            "room".to_string(),
+            "k".to_string(),
+        )])),
+        entry(OUT, "{}", None).mqtt(brenn_attach_proto::MqttPortOptions {
+            qos: Some(1),
+            ..Default::default()
+        }),
+        entry(OUT, "{}", None).id_seed(Uuid::from_u128(7)),
+    ];
+    for broken in cases {
+        let mut counters = SessionCounters::default();
+        let publishes = [good.clone(), broken.clone()];
+        let outcome =
+            handle_publish_batch(&ctx, batch(Some(SUB), &publishes, &[]), &mut counters).await;
+        let FrameOutcome::Violation(detail) = outcome else {
+            panic!("a port publish member must kill the connection: {broken:?}");
+        };
+        assert!(detail.contains("port publish member"), "{detail}");
+        assert!(rx.try_recv().is_err(), "no frame answers a violation");
+        assert!(bodies(&ctx, OUT).await.is_empty());
         assert_eq!(counters.publishes, 0);
     }
 }
@@ -1761,10 +1833,14 @@ async fn park_under(
                 publish_ts_ns: brenn_messaging_store::db::utc_to_ns(Utc::now()),
                 deliver_after: Some(release),
                 attachments: &HeldAttachments::none(),
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             }],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
     let parked = ctx
         .messenger
         .deferred_view_for_sender(channel, sender_of(attribution).as_str())
@@ -2847,3 +2923,5 @@ async fn seeding_is_cut_to_what_the_sessions_version_carries() {
         );
     }
 }
+
+mod port_forms;

@@ -227,6 +227,27 @@ pub struct ComponentEntry {
     /// the bindings, so an undeclared inbound port is unreachable by
     /// construction.
     pub declared_out_ports: Vec<String>,
+    /// Every port in [`ComponentEntry::declared_out_ports`] whose declaration
+    /// names parameters, with the names it declares, sorted and
+    /// duplicate-free.
+    ///
+    /// Carried because the page is the component's host and answers every
+    /// publish inside the activation: a publish on such a port names exactly
+    /// these, and a parameterless publish on it, or one naming another set, is
+    /// the component contradicting its own specification. The server holds
+    /// what the page sends to the same sets and does not rely on the page
+    /// having applied them.
+    pub port_parameters: BTreeMap<String, Vec<String>>,
+    /// Every port in [`ComponentEntry::declared_out_ports`] the class declares
+    /// `on mqtt`, with its outcome port: the first input port of this instance,
+    /// in [`BindingsDocument::subscriptions`](crate::bindings::BindingsDocument)
+    /// order, bound to the channel the port's binding names as `outcomes`, or
+    /// `None` when there is none.
+    ///
+    /// Carried for the same reason as `port_parameters`: the publish that
+    /// states MQTT options is legal only on these ports, and the outcome-port
+    /// query is answered from here.
+    pub mqtt_typed_ports: BTreeMap<String, Option<String>>,
     /// Every port name this instance's component kind declares `sync` — the
     /// complete vocabulary of names a caller may raise a sync-call activation
     /// of this instance on. Sorted and duplicate-free, for the same
@@ -516,7 +537,7 @@ pub const CONTROL_PLANE_VERSION: u8 = 1;
 /// serves. A plain number, so this crate takes no dependency on the protocol
 /// crate; the page offers exactly this version and the route serves exactly
 /// this version, so the two move together.
-pub const SURFACE_ATTACH_VERSION: u32 = 6;
+pub const SURFACE_ATTACH_VERSION: u32 = 7;
 
 /// The link state the kernel reports on [`LOCAL_LINK_STATE_CHANNEL`].
 ///

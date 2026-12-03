@@ -301,13 +301,40 @@ each with the binding's QoS, retain flag and lifetime on the topic its
 template renders from the message's parameters. A component placed on a
 surface binds an `out` port to an `mqtt:` topic, and an `in` port to an
 `mqtt:` filter, as a backend one does, and publishes there through
-`ports.publish` and `blobs.publish`; what a page does not serve is this
-function and `mqtt-port.publish`, so its topic is one topic and its options
-are the binding's. The function took `open-request`'s route: no
+`ports.publish`, `blobs.publish`, this function and `mqtt-port.publish`, as a
+backend one does. The function took `open-request`'s route: no
 package version bump and no new grant word; it needs `ports` and `blobs`, as
-`publish` does. A component that does not call it imports nothing new. The
-surface host does not serve it, and a surface cannot place a class that
-declares port parameters. `brenn-guest` reaches it through
+`publish` does. A component that does not call it imports nothing new. Both
+hosts serve it, and the surface host answers it with three differences a
+component can observe:
+
+- An answered id may name a message that never exists. On the backend the
+  activation's publishes are committed when it returns `ok`; on a page they
+  are committed afterwards — a wire-bound one by the server, once the
+  activation's flush reaches it and it applies the flush, and one on a
+  `local:` channel by the page itself — and an answered id names a message
+  only if that commit happens. The component is not always told which
+  happened, and no report follows for an id whose message was not committed.
+  Today's cases, for a `local:` channel: the page refuses the body under the
+  channel's guard, or the publish is deferred and the page's deferred set for
+  the channel is full, so it is dropped. For a wire-bound channel: the flush
+  is never sent when the link stays down past the instance's
+  `parked_batch_depth` and it is the oldest parked, when the wiring it was buffered under is replaced, or when
+  the instance is killed first; it is never sent, at any depth, when it names
+  a blob handle and the link is down when it is offered or drops while it is
+  parked, so a publish with an attachment does not survive a reconnect; it is
+  sent and refused for good when the server answers it `TextOnlyChannel` or
+  `AttachmentNotHeld`, applying nothing of it; and its outcome is unknown
+  when the link drops while it is unanswered — it is never sent again, and
+  its ids name messages only if the server applied it, which the page learns
+  only by a report arriving.
+- The id is a version-5 UUID where the backend answers a version-4 one. The
+  contract promises the canonical lowercase hyphenated UUID and no version.
+- `mqtt-port.outcome-port`, on an instance whose deployer bound two input
+  ports to the outcome destination's channel, answers the first of them in
+  the document's order; a backend component cannot be so wired.
+
+`brenn-guest` reaches it through
 `publish_parameterized`, and through `publish_parameterized_json`, its JSON
 convenience, whose own error type `PublishParameterizedJsonError` keeps
 `invalid-parameter` matchable. The specification scaffold writes a
@@ -355,9 +382,9 @@ component's input ports receives the reports about a typed port's messages,
 or `none`. The client, the topic template, the reply topic and the outcome
 destination stay the binding's. An artifact that calls `publish` imports
 `blobs@0.3.0` and `ports@0.2.0` for their types, so its class requires
-`ports`, `blobs` and `mqtt-port`. The backend serves the interface and a
-surface does not: a kind that imports it is refused at its name, and a surface
-cannot place a class that declares a typed port. A kind that does not name
+`ports`, `blobs` and `mqtt-port`. The backend and a surface both serve the
+interface, the surface with the differences listed under
+`publish-parameterized` above. A kind that does not name
 `mqtt-port` imports nothing new, so a bundle built before it links as it did;
 one that does needs a brenn new enough to link it, by the same ordering rule
 as `calls`. The interface is **not yet declared stable**: its shapes may

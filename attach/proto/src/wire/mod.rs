@@ -9,6 +9,7 @@
 mod v4;
 mod v5;
 mod v6;
+mod v7;
 
 use std::fmt;
 
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BatchDeferredOp, BatchEntry, BatchIllegal, ClientFrame, MAX_BATCH_OPS, MessageBody,
-    PublishAttachment, SUPPORTED_VERSIONS, ServerFrame, VersionRange,
+    PublishAttachment, PublishParameters, SUPPORTED_VERSIONS, ServerFrame, VersionRange,
 };
 
 /// One websocket message, as either end writes or reads it.
@@ -104,6 +105,7 @@ enum Version {
     V4,
     V5,
     V6,
+    V7,
 }
 
 impl Codec {
@@ -124,6 +126,7 @@ impl Codec {
             4 => Version::V4,
             5 => Version::V5,
             6 => Version::V6,
+            7 => Version::V7,
             // A supported version with no codec: caught by any test that
             // builds the codec of every supported version.
             other => panic!("attach codec: no codec for supported version {other}"),
@@ -136,6 +139,7 @@ impl Codec {
             Version::V4 => 4,
             Version::V5 => 5,
             Version::V6 => 6,
+            Version::V7 => 7,
         }
     }
 
@@ -145,6 +149,7 @@ impl Codec {
             Version::V4 => v4::CARRIES_NON_TEXT_BODIES,
             Version::V5 => v5::CARRIES_NON_TEXT_BODIES,
             Version::V6 => v6::CARRIES_NON_TEXT_BODIES,
+            Version::V7 => v7::CARRIES_NON_TEXT_BODIES,
         }
     }
 
@@ -152,7 +157,16 @@ impl Codec {
     pub(crate) fn carries_blob_transfer(self) -> bool {
         match self.version {
             Version::V4 | Version::V5 => false,
-            Version::V6 => true,
+            Version::V6 | Version::V7 => true,
+        }
+    }
+
+    /// Whether this version's batch entries carry parameters, stated MQTT
+    /// options and an id seed.
+    pub fn carries_publish_members(self) -> bool {
+        match self.version {
+            Version::V4 | Version::V5 | Version::V6 => false,
+            Version::V7 => true,
         }
     }
 
@@ -161,6 +175,7 @@ impl Codec {
             Version::V4 => v4::encode_client(frame),
             Version::V5 => v5::encode_client(frame),
             Version::V6 => v6::encode_client(frame),
+            Version::V7 => v7::encode_client(frame),
         }
     }
 
@@ -169,6 +184,7 @@ impl Codec {
             Version::V4 => v4::encode_server(frame),
             Version::V5 => v5::encode_server(frame),
             Version::V6 => v6::encode_server(frame),
+            Version::V7 => v7::encode_server(frame),
         }
     }
 
@@ -177,6 +193,7 @@ impl Codec {
             Version::V4 => v4::decode_client(msg),
             Version::V5 => v5::decode_client(msg),
             Version::V6 => v6::decode_client(msg),
+            Version::V7 => v7::decode_client(msg),
         }
     }
 
@@ -185,6 +202,7 @@ impl Codec {
             Version::V4 => v4::decode_server(msg),
             Version::V5 => v5::decode_server(msg),
             Version::V6 => v6::decode_server(msg),
+            Version::V7 => v7::decode_server(msg),
         }
     }
 
@@ -200,6 +218,7 @@ impl Codec {
             Version::V4 => v4::carries(body),
             Version::V5 => v5::carries(body),
             Version::V6 => v6::carries(body),
+            Version::V7 => v7::carries(body),
         }
     }
 
@@ -214,6 +233,7 @@ impl Codec {
             Version::V4 => v4::op_charge(channel, body),
             Version::V5 => v5::op_charge(channel, body),
             Version::V6 => v6::op_charge(channel, body),
+            Version::V7 => v7::op_charge(channel, body),
         }
     }
 
@@ -229,13 +249,30 @@ impl Codec {
     pub fn attachments_charged_bytes(self, attachments: &[PublishAttachment]) -> usize {
         match self.version {
             Version::V4 | Version::V5 => no_attachments(attachments),
-            Version::V6 => v6::attachments_charge(attachments),
+            Version::V6 | Version::V7 => v6::attachments_charge(attachments),
+        }
+    }
+
+    /// What one entry's parameters charge against the body cap under this
+    /// version: each name's and value's length as JSON writes them, plus
+    /// [`PARAMETER_OVERHEAD_BYTES`](crate::PARAMETER_OVERHEAD_BYTES); nothing
+    /// for none. The third summand of an entry's charge.
+    ///
+    /// # Panics
+    ///
+    /// On a non-empty map under a version that does not
+    /// [`carries_publish_members`](crate::carries_publish_members).
+    pub fn parameters_charged_bytes(self, parameters: &PublishParameters) -> usize {
+        match self.version {
+            Version::V4 | Version::V5 | Version::V6 => no_parameters(parameters),
+            Version::V7 => v7::parameters_charge(parameters),
         }
     }
 
     /// What a batch's two lists charge against the body cap: the sum of
     /// [`op_charged_bytes`](Codec::op_charged_bytes) over every operation, plus
-    /// [`attachments_charged_bytes`](Codec::attachments_charged_bytes) over every
+    /// [`attachments_charged_bytes`](Codec::attachments_charged_bytes) and
+    /// [`parameters_charged_bytes`](Codec::parameters_charged_bytes) over every
     /// entry.
     ///
     /// A batch is charged as a whole rather than per entry because it travels as
@@ -253,6 +290,7 @@ impl Codec {
             Version::V4 => v4::batch_charged_bytes(publishes, deferred_ops),
             Version::V5 => v5::batch_charged_bytes(publishes, deferred_ops),
             Version::V6 => v6::batch_charged_bytes(publishes, deferred_ops),
+            Version::V7 => v7::batch_charged_bytes(publishes, deferred_ops),
         }
     }
 
@@ -277,6 +315,7 @@ impl Codec {
             Version::V4 => v4::check_batch_legality(publishes, deferred_ops, max_body_bytes),
             Version::V5 => v5::check_batch_legality(publishes, deferred_ops, max_body_bytes),
             Version::V6 => v6::check_batch_legality(publishes, deferred_ops, max_body_bytes),
+            Version::V7 => v7::check_batch_legality(publishes, deferred_ops, max_body_bytes),
         }
     }
 
@@ -299,6 +338,7 @@ impl Codec {
             Version::V4 => v4::max_client_frame_bytes(max_body_bytes),
             Version::V5 => v5::max_client_frame_bytes(max_body_bytes),
             Version::V6 => v6::max_client_frame_bytes(max_body_bytes),
+            Version::V7 => v7::max_client_frame_bytes(max_body_bytes),
         }
     }
 
@@ -316,22 +356,27 @@ impl Codec {
             Version::V4 => v4::batch_frame_bytes(attribution, publishes, deferred_ops),
             Version::V5 => v5::batch_frame_bytes(attribution, publishes, deferred_ops),
             Version::V6 => v6::batch_frame_bytes(attribution, publishes, deferred_ops),
+            Version::V7 => v7::batch_frame_bytes(attribution, publishes, deferred_ops),
         }
     }
 }
 
-/// A batch's charge under a version's per-operation charge `op_charge` and its
-/// charge for an entry's attachments `attachment_charge`.
+/// A batch's charge under a version's per-operation charge `op_charge`, its
+/// charge for an entry's attachments `attachment_charge` and its charge for an
+/// entry's parameters `parameters_charge`.
 fn sum_op_charges(
     publishes: &[BatchEntry],
     deferred_ops: &[BatchDeferredOp],
     op_charge: fn(&str, Option<&MessageBody>) -> usize,
     attachment_charge: fn(&[PublishAttachment]) -> usize,
+    parameters_charge: fn(&PublishParameters) -> usize,
 ) -> usize {
     let entries: usize = publishes
         .iter()
         .map(|entry| {
-            op_charge(&entry.channel, Some(&entry.body)) + attachment_charge(&entry.attachments)
+            op_charge(&entry.channel, Some(&entry.body))
+                + attachment_charge(&entry.attachments)
+                + parameters_charge(&entry.parameters)
         })
         .sum();
     let ops: usize = deferred_ops
@@ -353,6 +398,33 @@ fn no_attachments(attachments: &[PublishAttachment]) -> usize {
         "attach: this version cannot carry publish attachments"
     );
     0
+}
+
+/// The parameters charge of a version with no publish members: nothing.
+///
+/// # Panics
+///
+/// On a non-empty map, which such a version cannot write: an embedder asks
+/// [`crate::carries_publish_members`] before it gives parameters.
+fn no_parameters(parameters: &PublishParameters) -> usize {
+    assert!(
+        parameters.is_empty(),
+        "attach: this version cannot carry publish members"
+    );
+    0
+}
+
+/// Asserts `entry` holds none of the members only v7 writes.
+///
+/// # Panics
+///
+/// On an entry with parameters, stated options or an id seed: an embedder
+/// asks [`crate::carries_publish_members`] before it builds one.
+fn no_publish_members(entry: &BatchEntry) {
+    assert!(
+        !entry.carries_publish_members(),
+        "attach: this version cannot carry publish members"
+    );
 }
 
 /// The batch law's two clauses, over a version's own count and charge.

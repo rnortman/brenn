@@ -26,13 +26,12 @@ use indexmap::IndexMap;
 /// `max_body_bytes` is the bus's body cap, which every delivery status about a
 /// bound port's messages must fit.
 ///
-/// A surface output's port declares no parameters (a class that declares one
-/// is not placed on a surface), so its template and `reply_topic` hold no
-/// placeholder.
+/// A surface output's port parameters are its instance's class's, as a
+/// consumer output's are its class's.
 ///
 /// # Panics
 ///
-/// On a consumer output that is not bound to `mqtt:` and whose port the class
+/// On an output that is not bound to `mqtt:` and whose port the class
 /// declares `on mqtt`; on any output not bound to `mqtt:` that states any of
 /// `qos`, `retain`, `lifetime_secs`, `outcomes` or `reply_topic`; and, for a
 /// bound output, on a malformed address, an undeclared client, a malformed
@@ -83,6 +82,12 @@ pub(crate) fn mqtt_bound_outputs(
                 "[[surface]] {:?}: output instance {:?} port {:?}",
                 surface.slug, out.instance, out.port
             );
+            // An output naming no declared component is refused where the
+            // surface's bindings are resolved.
+            let component = surface
+                .components
+                .iter()
+                .find(|comp| comp.instance.as_deref().unwrap_or(&comp.kind) == out.instance);
             match out.channel.as_deref().filter(|c| is_mqtt_address(c)) {
                 Some(address) => records.push(bound_output(
                     &context,
@@ -93,11 +98,19 @@ pub(crate) fn mqtt_bound_outputs(
                     &out.port,
                     &out.mqtt,
                     address,
-                    None,
+                    component.and_then(|comp| comp.port_parameters.get(&out.port)),
                     mqtt_clients,
                     max_body_bytes,
                 )),
-                None => assert_no_mqtt_keys(&context, out.channel.as_deref(), &out.mqtt),
+                None => {
+                    assert!(
+                        !component.is_some_and(|comp| comp.mqtt_typed_ports.contains(&out.port)),
+                        "{context} is declared `on mqtt` and bound to {:?}; a typed port is \
+                         bound to an `mqtt:` address",
+                        out.channel,
+                    );
+                    assert_no_mqtt_keys(&context, out.channel.as_deref(), &out.mqtt);
+                }
             }
         }
     }

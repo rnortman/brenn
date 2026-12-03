@@ -11,7 +11,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use brenn_envelope::grants::AppCapability;
 use brenn_lib::messaging::config::{Depth, ResolvedSurface};
@@ -19,8 +19,8 @@ use brenn_lib::messaging::{AttachScope, ComponentGrant, ParticipantId, Subscribe
 use brenn_messaging::MissingChannelPosture;
 
 use brenn_attach_server::profile::{
-    AttachProfile, BlobGrant, DeferredTarget, PublishPosture, PublishRate, SubscriptionFacts,
-    TextOnlyPosture,
+    AttachProfile, BlobGrant, DeferredTarget, PortForm, PublishPosture, PublishRate,
+    SubscriptionFacts, TextOnlyPosture,
 };
 use brenn_attach_server::registry::SessionCaps;
 
@@ -89,6 +89,13 @@ pub struct SurfaceProfile {
     publish_rate: PublishRate,
     /// Parked-view seeding targets, sorted and deduped.
     deferred_targets: Vec<DeferredTarget>,
+    /// Every declared instance with a wire output → each channel it is bound
+    /// to → the forms of its ports bound there. A report onto the error
+    /// channel is no port's publish, so binding it adds no entry; where an
+    /// instance's own port is bound to it,
+    /// [`SurfaceProfile::bind_error_channel`] adds a parameterless form for
+    /// the instance's reports.
+    port_forms: HashMap<String, HashMap<String, Vec<PortForm>>>,
 }
 
 impl SurfaceProfile {
@@ -177,6 +184,7 @@ impl SurfaceProfile {
             .map(|c| (c.instance.clone(), HashSet::new()))
             .collect();
         let mut deferred_targets: Vec<DeferredTarget> = Vec::new();
+        let mut port_forms: HashMap<String, HashMap<String, Vec<PortForm>>> = HashMap::new();
         for output in &resolved.outputs {
             if brenn_envelope::is_local_channel(&output.channel_address) {
                 continue;
@@ -192,6 +200,28 @@ impl SurfaceProfile {
                     )
                 });
             channels.insert(output.channel_address.clone());
+            let component = resolved
+                .components
+                .iter()
+                .find(|c| c.instance == output.instance)
+                .expect("an instance with a publishable set is a resolved component");
+            port_forms
+                .entry(output.instance.clone())
+                .or_default()
+                .entry(output.channel_address.clone())
+                .or_default()
+                .push(PortForm {
+                    parameters: component
+                        .port_parameters
+                        .get(&output.port)
+                        .cloned()
+                        .unwrap_or_default(),
+                    // Options are the `mqtt-port` grant's to state: a port
+                    // declared typed on an instance without the grant admits
+                    // none from the page.
+                    typed: component.mqtt_typed_ports.contains_key(&output.port)
+                        && component.grants.contains(&ComponentGrant::MqttPort),
+                });
             deferred_targets.push(DeferredTarget {
                 channel: output.channel_address.clone(),
                 attribution: Some(output.instance.clone()),
@@ -244,6 +274,7 @@ impl SurfaceProfile {
                 per_sec: resolved.publish_per_sec,
             },
             deferred_targets,
+            port_forms,
         }
     }
 
@@ -253,9 +284,21 @@ impl SurfaceProfile {
     /// Many-writer by design — every surface reports onto one operator channel,
     /// and a component's report carries that component's sender — so this widens
     /// every set rather than minting a grain of its own.
+    ///
+    /// An instance whose own port is bound to the same channel publishes its
+    /// reports there too, and a report carries no publish members, so that
+    /// channel's forms gain a parameterless, untyped one for it.
     pub fn bind_error_channel(&mut self, channel: &str) {
         for channels in self.component_publishable.values_mut() {
             channels.insert(channel.to_string());
+        }
+        for forms in self.port_forms.values_mut() {
+            if let Some(forms) = forms.get_mut(channel) {
+                forms.push(PortForm {
+                    parameters: BTreeSet::new(),
+                    typed: false,
+                });
+            }
         }
         self.kernel_publishable.insert(channel.to_string());
         self.error_channel = Some(channel.to_string());
@@ -407,6 +450,14 @@ impl AttachProfile for SurfaceProfile {
                 .get(instance)
                 .is_some_and(|channels| channels.contains(channel))
         })
+    }
+
+    fn port_forms(&self, attribution: Option<&str>, channel: &str) -> Option<&[PortForm]> {
+        // The bare identity is the kernel's, which owns no port.
+        self.port_forms
+            .get(attribution?)?
+            .get(channel)
+            .map(Vec::as_slice)
     }
 }
 

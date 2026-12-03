@@ -134,6 +134,9 @@ fn client_fixtures() -> Vec<(ClientFrame, &'static str)> {
                         urgency: Urgency::Normal,
                         deliver_after: None,
                         attachments: Vec::new(),
+                        parameters: Default::default(),
+                        mqtt: None,
+                        id_seed: None,
                     },
                     BatchEntry {
                         channel: "brenn:orders".to_string(),
@@ -141,6 +144,9 @@ fn client_fixtures() -> Vec<(ClientFrame, &'static str)> {
                         urgency: Urgency::Low,
                         deliver_after: Some(1_700_000_000_000),
                         attachments: Vec::new(),
+                        parameters: Default::default(),
+                        mqtt: None,
+                        id_seed: None,
                     },
                 ],
                 deferred_ops: vec![

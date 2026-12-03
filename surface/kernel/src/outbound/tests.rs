@@ -35,6 +35,8 @@ fn component(instance: &str, parked_batch_depth: u64) -> ComponentEntry {
         declared_out_ports: vec![],
         sync_ports: vec![],
         call_ports: vec![],
+        port_parameters: BTreeMap::new(),
+        mqtt_typed_ports: BTreeMap::new(),
     }
 }
 
@@ -177,6 +179,9 @@ fn entry(channel: &str, body: &str) -> BatchEntry {
         urgency: Urgency::Normal,
         deliver_after: None,
         attachments: Vec::new(),
+        parameters: Default::default(),
+        mqtt: None,
+        id_seed: None,
     }
 }
 
@@ -1217,16 +1222,38 @@ fn discarding_a_dead_instances_queue_drops_its_flushes() {
 #[test]
 fn check_publish_maps_each_single_failure_to_its_variant() {
     assert_eq!(
-        check_publish(false, || true, 0, 100),
+        check_publish(false, || true, || false, 0, 100),
         Err(PublishCheckReject::NotConnected)
     );
     assert_eq!(
-        check_publish(true, || false, 0, 100),
+        check_publish(true, || false, || false, 0, 100),
         Err(PublishCheckReject::UnboundPort)
     );
     assert_eq!(
-        check_publish(true, || true, 101, 100),
+        check_publish(true, || true, || false, 101, 100),
         Err(PublishCheckReject::BodyTooLarge { len: 101, max: 100 })
+    );
+    assert_eq!(
+        check_publish(true, || true, || true, 0, 100),
+        Err(PublishCheckReject::ParameterizedPort)
+    );
+}
+
+#[test]
+fn a_parameterized_port_is_judged_after_the_binding_and_before_the_cap() {
+    assert_eq!(
+        check_publish(
+            true,
+            || false,
+            || panic!("parameterized is asked only of a bound port"),
+            999,
+            100
+        ),
+        Err(PublishCheckReject::UnboundPort)
+    );
+    assert_eq!(
+        check_publish(true, || true, || true, 999, 100),
+        Err(PublishCheckReject::ParameterizedPort)
     );
 }
 
@@ -1234,20 +1261,20 @@ fn check_publish_maps_each_single_failure_to_its_variant() {
 fn check_publish_order_is_not_connected_then_unbound_then_too_large() {
     // All predicates failing → the first (NotConnected) wins.
     assert_eq!(
-        check_publish(false, || false, 999, 100),
+        check_publish(false, || false, || false, 999, 100),
         Err(PublishCheckReject::NotConnected)
     );
     // Reachable but both unbound and oversized → UnboundPort wins over
     // BodyTooLarge.
     assert_eq!(
-        check_publish(true, || false, 999, 100),
+        check_publish(true, || false, || false, 999, 100),
         Err(PublishCheckReject::UnboundPort)
     );
 }
 
 #[test]
 fn check_publish_body_at_cap_is_ok() {
-    assert_eq!(check_publish(true, || true, 100, 100), Ok(()));
+    assert_eq!(check_publish(true, || true, || false, 100, 100), Ok(()));
 }
 
 #[test]
@@ -1259,6 +1286,7 @@ fn check_publish_is_lazy_when_unreachable() {
     let reject = check_publish(
         false,
         || panic!("output_bound must not be evaluated when unreachable"),
+        || panic!("parameterized must not be evaluated when unreachable"),
         0,
         100,
     );

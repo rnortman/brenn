@@ -512,6 +512,9 @@ impl AttachClient {
                 urgency: Urgency::Normal,
                 deliver_after,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             }],
             ops: Vec::new(),
         }

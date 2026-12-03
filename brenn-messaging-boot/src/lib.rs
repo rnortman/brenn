@@ -91,6 +91,105 @@ fn port_vocabulary(context: &str, class: &str, names: &[String]) -> BTreeSet<Str
     declared
 }
 
+/// Hold one class's port parameters and typed ports, as lowering carried them,
+/// to its declared out-port vocabulary.
+///
+/// The one statement of what legal port forms are, for both placements. The
+/// hosts hold every publish on a port to exactly its declared parameters and
+/// the publish that states MQTT options to exactly the typed set, so a form
+/// the resolver would have refused would trap a component that did nothing
+/// wrong, or admit options on a port whose binding is not MQTT.
+///
+/// `context` is a pre-formatted label naming the block and the placement, in
+/// the style [`port_vocabulary`] takes; `is_read` answers whether the owner
+/// also reads a port of that name (an `io` port or an input binding).
+///
+/// # Panics
+///
+/// On a parameterized or typed port outside `declared_out_ports`; on a port
+/// declaring 0 or more than
+/// [`MAX_PORT_PARAMETERS`](brenn_envelope::port_parameters::MAX_PORT_PARAMETERS)
+/// parameters; on a parameter name outside the port-name charset; and on a
+/// typed port the owner also reads.
+fn assert_port_forms(
+    context: &str,
+    declared_out_ports: &BTreeSet<String>,
+    port_parameters: &BTreeMap<String, BTreeSet<String>>,
+    mqtt_typed_ports: &BTreeSet<String>,
+    is_read: impl Fn(&str) -> bool,
+) {
+    use brenn_envelope::port_parameters::MAX_PORT_PARAMETERS;
+    for (port, params) in port_parameters {
+        assert!(
+            declared_out_ports.contains(port),
+            "{context}: port {port:?} declares parameters but is not in the class's declared \
+             out-port vocabulary {declared_out_ports:?}",
+        );
+        assert!(
+            (1..=MAX_PORT_PARAMETERS).contains(&params.len()),
+            "{context}: port {port:?} declares {} parameters; a port that declares any declares \
+             1 to {MAX_PORT_PARAMETERS}",
+            params.len(),
+        );
+        for param in params {
+            assert_port_name(&format!("{context}: parameter of port {port:?}"), param);
+        }
+    }
+    for port in mqtt_typed_ports {
+        assert!(
+            declared_out_ports.contains(port),
+            "{context}: port {port:?} is declared `on mqtt` but is not in the class's declared \
+             out-port vocabulary {declared_out_ports:?}",
+        );
+        assert!(
+            !is_read(port),
+            "{context}: port {port:?} is declared `on mqtt` and is read as well as written; only \
+             an `out` port is typed",
+        );
+    }
+}
+
+/// Each typed port of one owner, with where the reports about its messages
+/// arrive: the owner's input port bound to the channel its binding names as
+/// `outcomes`, as `input_bound_to` finds it for the resolved address. `None`
+/// when the port is unwired, its binding names no `outcomes`, or no input of
+/// the owner is bound to that channel.
+///
+/// # Panics
+///
+/// On an `outcomes` address the directory does not resolve.
+fn typed_port_outcome_ports(
+    context: &str,
+    owner: &brenn_lib::messaging::PortOwner,
+    mqtt_typed_ports: &BTreeSet<String>,
+    bound_outputs: &[brenn_messaging::mqtt_outbound::MqttBoundOutput],
+    directory: &MessagingDirectory,
+    input_bound_to: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, Option<String>> {
+    mqtt_typed_ports
+        .iter()
+        .map(|port| {
+            let outcomes = bound_outputs
+                .iter()
+                .find(|bound| bound.owner == *owner && bound.port == *port)
+                .and_then(|bound| bound.outcomes.as_deref());
+            let outcome_port = outcomes.and_then(|outcomes| {
+                let address = &directory
+                    .resolve(outcomes)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{context}: port {port:?} reports outcomes to {outcomes:?}, which \
+                             the directory does not resolve",
+                        )
+                    })
+                    .address;
+                input_bound_to(address)
+            });
+            (port.clone(), outcome_port)
+        })
+        .collect()
+}
+
 /// One resolved `call` binding, as the shared backstop reads it.
 ///
 /// A minimal view on purpose: the two placements carry their wiring in

@@ -76,6 +76,8 @@ fn doc(kind: &str) -> BindingsDocument {
             declared_out_ports: vec![],
             sync_ports: vec![],
             call_ports: vec![],
+            port_parameters: BTreeMap::new(),
+            mqtt_typed_ports: BTreeMap::new(),
         }],
         subscriptions: vec![Binding {
             channel: WIRE.to_string(),

@@ -84,6 +84,9 @@ fn entry(body: &str, attachments: &[(&str, &Blob)]) -> StagedEntry {
                 blob: (*blob).clone(),
             })
             .collect(),
+        parameters: Default::default(),
+        mqtt: None,
+        id_seed: None,
     }
 }
 

@@ -216,6 +216,9 @@ fn flush_batch() -> FlushBatch {
             urgency: WireUrgency::Normal,
             deliver_after: None,
             attachments: Vec::new(),
+            parameters: Default::default(),
+            mqtt: None,
+            id_seed: None,
         }],
         ops: Vec::new(),
     }
@@ -246,6 +249,7 @@ fn park(page: &mut SurfacePage, sender: &str) {
             stamp,
             urgency: Urgency::Normal,
             deliver_after: Some(9_000),
+            parameters: Default::default(),
         },
     );
     assert!(

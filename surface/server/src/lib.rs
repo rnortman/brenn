@@ -1659,6 +1659,35 @@ mod tests {
         assert_eq!(document(&resolved).chrome_instance, "writer");
     }
 
+    /// An instance's port parameters travel sorted and its typed ports with
+    /// their outcome ports, and the document they make validates.
+    #[test]
+    fn the_lowering_carries_each_instances_port_forms() {
+        let mut resolved = resolved("deskbar");
+        resolved.components[1].port_parameters = BTreeMap::from([(
+            "out".to_string(),
+            ["room", "lamp"].into_iter().map(str::to_string).collect(),
+        )]);
+        resolved.components[1].mqtt_typed_ports = BTreeMap::from([("spare".to_string(), None)]);
+        let bindings = document(&resolved);
+        assert_eq!(
+            bindings.components[1].port_parameters,
+            BTreeMap::from([(
+                "out".to_string(),
+                vec!["lamp".to_string(), "room".to_string()]
+            )])
+        );
+        assert_eq!(
+            bindings.components[1].mqtt_typed_ports,
+            BTreeMap::from([("spare".to_string(), None)])
+        );
+        assert!(bindings.components[0].port_parameters.is_empty());
+        assert!(bindings.components[0].mqtt_typed_ports.is_empty());
+        bindings
+            .validate()
+            .expect("the built document satisfies the schema's own rules");
+    }
+
     /// A resolved surface wired page-locally in both directions, plus the
     /// resolved router table.
     fn resolved_with_local(slug: &str) -> ResolvedSurface {

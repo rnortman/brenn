@@ -151,6 +151,7 @@ fn park_notes(page: &mut SurfacePage, body: &str, release_at: u64, seed: u128) {
             stamp: stamp(seed),
             urgency: Urgency::Normal,
             deliver_after: Some(release_at),
+            parameters: Default::default(),
         },
     );
     assert!(matches!(outcome, RouteOutcome::Parked { .. }));
@@ -176,6 +177,9 @@ fn block_the_outbox(page: &mut SurfacePage) {
                 urgency: Urgency::Normal,
                 deliver_after: None,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             }],
             ops: Vec::new(),
         },
@@ -245,6 +249,7 @@ fn frames(effects: &[Effect]) -> Vec<&ClientFrame> {
 fn empty_buffer() -> PublishBuffer {
     PublishBuffer::new(
         "p1",
+        None,
         Default::default(),
         Default::default(),
         Default::default(),
@@ -1955,6 +1960,7 @@ fn route_octets(page: &mut SurfacePage, bytes: &[u8], release_at: Option<u64>, s
             stamp: stamp(seed),
             urgency: Urgency::Normal,
             deliver_after: release_at,
+            parameters: Default::default(),
         },
     );
     match release_at {

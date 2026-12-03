@@ -10,8 +10,8 @@ use brenn_lib::messaging::config::{
     SurfaceComponentRaw, SurfaceConfigRaw, SurfaceOutput, SurfaceOutputRaw,
 };
 use brenn_lib::messaging::{
-    ChannelScheme, ComponentGrant, ComponentHost, EntityKind, MessagingDirectory, Plane, Urgency,
-    bindable_schemes,
+    ChannelScheme, ComponentGrant, ComponentHost, EntityKind, MessagingDirectory, Plane, PortOwner,
+    Urgency, bindable_schemes,
 };
 use indexmap::IndexMap;
 
@@ -761,18 +761,39 @@ pub(crate) fn resolve_surfaces(
                  true` on this component or remove the grant",
                 ComponentGrant::PageDom.word(),
             );
+            let declared_out_ports =
+                resolve_port_vocabulary(slug, instance, "out", &comp.declared_out_ports);
+            crate::assert_port_forms(
+                &format!("config: [[surface]] {slug:?}: component {instance:?}"),
+                &declared_out_ports,
+                &comp.port_parameters,
+                &comp.mqtt_typed_ports,
+                |port| {
+                    surface
+                        .subscriptions
+                        .iter()
+                        .any(|sub| sub.instance == instance && sub.port == port)
+                        || surface
+                            .io_ports
+                            .iter()
+                            .any(|io| io.instance == instance && io.port == port)
+                },
+            );
             resolved_components.push(ResolvedComponent {
                 instance: instance.to_string(),
                 kind: comp.kind.clone(),
                 // Carried, not checked here: validated at boot by the surface
                 // asset gate.
                 spec_sha256: comp.spec_sha256.clone(),
-                declared_out_ports: resolve_port_vocabulary(
-                    slug,
-                    instance,
-                    "out",
-                    &comp.declared_out_ports,
-                ),
+                declared_out_ports,
+                port_parameters: comp.port_parameters.clone(),
+                // Filled once the surface's subscriptions are resolved: the
+                // outcome port is an input binding of this instance.
+                mqtt_typed_ports: comp
+                    .mqtt_typed_ports
+                    .iter()
+                    .map(|port| (port.clone(), None))
+                    .collect(),
                 sync_ports: resolve_port_vocabulary(slug, instance, "sync", &comp.sync_ports),
                 call_ports: resolve_port_vocabulary(slug, instance, "call", &comp.call_ports),
                 config: resolve_component_config(slug, instance, comp),
@@ -1724,6 +1745,32 @@ pub(crate) fn resolve_surfaces(
                 fetch_bytes,
             })
             .collect();
+
+        // Each typed port's outcome port. An instance may bind two input ports
+        // to one channel, so the first such binding in the surface's
+        // subscription order answers.
+        for comp in &mut resolved_components {
+            let typed: BTreeSet<String> = comp.mqtt_typed_ports.keys().cloned().collect();
+            comp.mqtt_typed_ports = crate::typed_port_outcome_ports(
+                &format!(
+                    "config: [[surface]] {slug:?}: component {:?}",
+                    comp.instance
+                ),
+                &PortOwner::Surface {
+                    surface: slug.clone(),
+                    instance: comp.instance.clone(),
+                },
+                &typed,
+                bound_outputs,
+                directory,
+                |address| {
+                    subscriptions
+                        .iter()
+                        .find(|sub| sub.instance == comp.instance && sub.channel_address == address)
+                        .map(|sub| sub.port.clone())
+                },
+            );
+        }
 
         let calls = resolve_surface_calls(slug, &resolved_components, &surface.calls);
 

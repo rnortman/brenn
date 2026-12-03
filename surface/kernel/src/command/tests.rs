@@ -211,6 +211,26 @@ fn a_port_the_wiring_does_not_bind_is_refused_without_a_frame() {
     assert_eq!(status(&outcome), PublishStatus::UnboundPort);
 }
 
+/// The page's own recheck refuses what a stale gate admitted onto a port
+/// declaring parameters: a single publish gives none.
+#[test]
+fn a_port_declaring_parameters_is_refused_without_a_frame() {
+    let mut document = doc(NoiseLevel::Metered);
+    let p1 = document
+        .components
+        .iter_mut()
+        .find(|component| component.instance == "p1")
+        .expect("the fixture declares p1");
+    p1.declared_out_ports.push("out".to_string());
+    p1.declared_out_ports.sort();
+    p1.declared_out_ports.dedup();
+    p1.port_parameters = [("out".to_string(), vec!["room".to_string()])].into();
+    let mut page = page_with(pages::facts(), &document);
+    let outcome = on_command(&mut page, publish_cmd("p1", "out", "hello"));
+    assert!(outcome.frames.is_empty());
+    assert_eq!(status(&outcome), PublishStatus::ParameterizedPort);
+}
+
 #[test]
 fn a_refused_publish_spends_no_wire_correlation() {
     let mut page = page();

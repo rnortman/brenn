@@ -430,6 +430,13 @@ impl<M: Clone, Ep: Copy + PartialEq, S: Eq + Hash + Clone> RingCore<M, Ep, S> {
         self.deferred.iter().filter(move |e| e.release_at > now)
     }
 
+    /// Every message the deferred set holds, due or not, release order.
+    ///
+    /// Carries no authorization, as [`RingCore::deferred_at`] does not.
+    pub fn deferred(&self) -> impl Iterator<Item = &Deferred<M>> {
+        self.deferred.iter()
+    }
+
     /// Messages held channel-wide, released or not — the deferred set's
     /// occupancy against its cap.
     pub fn deferred_len(&self) -> usize {

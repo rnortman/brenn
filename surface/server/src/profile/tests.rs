@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use brenn_lib::access::AppPolicy;
@@ -150,6 +150,136 @@ fn the_telemetry_pair_is_the_bare_identitys_alone() {
 #[test]
 fn the_bare_identity_does_not_inherit_component_outputs() {
     assert!(!profile().publishable(None, "brenn:chrome-out"));
+}
+
+/// **A port's form is its instance's declaration, per channel.** Chrome's two
+/// ports sharing `brenn:chrome-out` answer two forms there — one declaring
+/// `room` and typed, one declaring nothing — and its ephemeral output its own.
+/// The bare identity, an instance with no output, a channel no port is bound
+/// to, and the error channel answer none.
+#[test]
+fn each_output_answers_its_ports_form() {
+    let mut resolved = two_component_surface();
+    let chrome = resolved
+        .components
+        .iter_mut()
+        .find(|c| c.instance == "chrome")
+        .expect("the fixture's chrome");
+    chrome.port_parameters =
+        BTreeMap::from([("out".to_string(), BTreeSet::from(["room".to_string()]))]);
+    chrome.mqtt_typed_ports = BTreeMap::from([("out".to_string(), None)]);
+    chrome.grants.insert(ComponentGrant::MqttPort);
+    let mut profile = build_profile(&resolved);
+    profile.bind_error_channel(ERROR_CHANNEL);
+
+    let mut forms = profile
+        .port_forms(Some("chrome"), "brenn:chrome-out")
+        .expect("chrome's ports are bound there")
+        .to_vec();
+    forms.sort_by_key(|form| form.typed);
+    assert_eq!(
+        forms,
+        vec![
+            PortForm {
+                parameters: BTreeSet::new(),
+                typed: false,
+            },
+            PortForm {
+                parameters: BTreeSet::from(["room".to_string()]),
+                typed: true,
+            },
+        ]
+    );
+    assert_eq!(
+        profile.port_forms(Some("chrome"), "ephemeral:chrome-eph"),
+        Some(
+            &[PortForm {
+                parameters: BTreeSet::new(),
+                typed: false,
+            }][..]
+        )
+    );
+    assert!(profile.port_forms(None, "brenn:chrome-out").is_none());
+    assert!(
+        profile
+            .port_forms(Some("mode"), "brenn:chrome-out")
+            .is_none()
+    );
+    assert!(profile.port_forms(Some("chrome"), "brenn:shared").is_none());
+    assert!(profile.port_forms(Some("chrome"), ERROR_CHANNEL).is_none());
+}
+
+/// **Options are the grant's.** A port the class declares typed, on an
+/// instance not granted `mqtt-port`, is an untyped form: the page may state no
+/// option there whatever its kernel does.
+#[test]
+fn a_typed_port_without_the_mqtt_port_grant_admits_no_options() {
+    let mut resolved = two_component_surface();
+    let chrome = resolved
+        .components
+        .iter_mut()
+        .find(|c| c.instance == "chrome")
+        .expect("the fixture's chrome");
+    chrome.mqtt_typed_ports = BTreeMap::from([("eph".to_string(), None)]);
+    assert!(!chrome.grants.contains(&ComponentGrant::MqttPort));
+    let profile = build_profile(&resolved);
+    assert_eq!(
+        profile.port_forms(Some("chrome"), "ephemeral:chrome-eph"),
+        Some(
+            &[PortForm {
+                parameters: BTreeSet::new(),
+                typed: false,
+            }][..]
+        )
+    );
+}
+
+/// **A port bound to the error channel keeps the instance's reports.** A
+/// report carries no publish members, so where the instance's only port on
+/// the error channel declares parameters, binding the error channel adds a
+/// parameterless form beside it; an instance with no port there still has no
+/// forms on it.
+#[test]
+fn a_parameterized_port_on_the_error_channel_admits_the_instances_reports() {
+    let mut resolved = SurfaceFixture::new("deskbar", "chrome")
+        .processor("mode", "mode-clock", Default::default())
+        .output(ERROR_CHANNEL, "chrome", "out")
+        .build();
+    let chrome = resolved
+        .components
+        .iter_mut()
+        .find(|c| c.instance == "chrome")
+        .expect("the fixture's chrome");
+    chrome.port_parameters =
+        BTreeMap::from([("out".to_string(), BTreeSet::from(["room".to_string()]))]);
+    let mut profile = build_profile(&resolved);
+    assert_eq!(
+        profile.port_forms(Some("chrome"), ERROR_CHANNEL),
+        Some(
+            &[PortForm {
+                parameters: BTreeSet::from(["room".to_string()]),
+                typed: false,
+            }][..]
+        )
+    );
+
+    profile.bind_error_channel(ERROR_CHANNEL);
+    assert_eq!(
+        profile.port_forms(Some("chrome"), ERROR_CHANNEL),
+        Some(
+            &[
+                PortForm {
+                    parameters: BTreeSet::from(["room".to_string()]),
+                    typed: false,
+                },
+                PortForm {
+                    parameters: BTreeSet::new(),
+                    typed: false,
+                },
+            ][..]
+        )
+    );
+    assert!(profile.port_forms(Some("mode"), ERROR_CHANNEL).is_none());
 }
 
 /// **The error channel widens every set.** It is many-writer by design — a

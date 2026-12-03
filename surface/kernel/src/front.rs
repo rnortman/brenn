@@ -62,7 +62,7 @@ use futures_channel::mpsc;
 use futures_util::Stream;
 use serde_json::Number;
 
-use crate::bindings::channel_is_transportable;
+use crate::bindings::{channel_is_transportable, port_declares_parameters};
 use crate::blob_scope::BlobScope;
 use crate::outbound::{PublishCheckReject, check_publish};
 use crate::page::SurfacePage;
@@ -774,7 +774,9 @@ impl SurfaceHandle {
     /// The same routing rule and `None` meaning as
     /// [`try_buffered_publish`](Self::try_buffered_publish). The inner `Err` is
     /// a handle the activation's scope does not hold as a blob, which the
-    /// caller traps on.
+    /// caller traps on. `members` builds what the call gave beyond a generic
+    /// publish from the activation's buffer, which is what derives an answered
+    /// id; it runs only when the publish belongs there.
     #[cfg(target_arch = "wasm32")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_blobs_publish(
@@ -787,9 +789,11 @@ impl SurfaceHandle {
         attachments: &[(String, u32)],
         urgency: Option<Urgency>,
         deliver_after: Option<u64>,
+        members: impl FnOnce(&PublishBuffer) -> crate::publish_buffer::PortPublishMembers,
     ) -> crate::publish_buffer::BlobsPublishAnswer {
         self.with_in_flight(instance, |frame| {
             let buffer = &mut frame.buffer;
+            let members = members(buffer);
             let before = buffer.dropped();
             let answered = buffer.publish_attached(
                 &frame.blobs,
@@ -800,6 +804,7 @@ impl SurfaceHandle {
                 attachments,
                 urgency,
                 deliver_after,
+                members,
             )?;
             Ok(answered.map(|()| crate::publish_buffer::Admission::of(before, buffer.dropped())))
         })
@@ -968,6 +973,8 @@ pub enum PublishReject {
     /// The publish channel is full: this component out-ran its own publishes.
     /// Contained to it — one component must not kill the page.
     Busy,
+    /// The port declares parameters, which this publish cannot give.
+    ParameterizedPort,
 }
 
 /// Spell the page's own refusal in the vocabulary a caller of this layer holds.
@@ -979,8 +986,20 @@ fn reject(reject: PublishCheckReject) -> PublishReject {
     match reject {
         PublishCheckReject::NotConnected => PublishReject::NotConnected,
         PublishCheckReject::UnboundPort => PublishReject::UnboundPort,
+        PublishCheckReject::ParameterizedPort => PublishReject::ParameterizedPort,
         PublishCheckReject::BodyTooLarge { len, max } => PublishReject::BodyTooLarge { len, max },
     }
+}
+
+/// One bound output pair in [`SurfaceGate`]'s snapshot.
+#[derive(Debug)]
+struct GateOutput {
+    instance: String,
+    port: String,
+    /// The channel never touches the wire.
+    confined: bool,
+    /// The port declares parameters, which a single publish cannot give.
+    parameterized: bool,
 }
 
 /// The handle-side snapshot of everything a publish can be refused for.
@@ -998,15 +1017,16 @@ fn reject(reject: PublishCheckReject) -> PublishReject {
 /// page's own, spelled the same way and in the same order.
 #[derive(Debug, Default)]
 pub struct SurfaceGate {
-    /// Each bound output pair and whether its channel is confined, as a small
-    /// `Vec` scanned linearly rather than a hashed set. `check` runs on the flood
+    /// Each bound output pair, whether its channel is confined, and whether
+    /// its port declares parameters, as a small `Vec` scanned linearly rather
+    /// than a hashed set. `check` runs on the flood
     /// path this gate exists to keep cheap and holds borrowed keys; a hashed probe
     /// would allocate an owned pair per call, and the table is a handful of ports.
     ///
     /// Confinement is resolved once here rather than by re-parsing the address per
     /// publish. Only the answer is kept, not the address: the page does the
     /// routing.
-    outputs: Vec<(String, String, bool)>,
+    outputs: Vec<GateOutput>,
     /// The publish body cap the most recent attachment stated. Retained across a
     /// detach exactly as the page retains it — a component's body-size contract
     /// must not change because the link dropped.
@@ -1025,7 +1045,8 @@ impl SurfaceGate {
     /// Pre-check a publish of `body` to `(instance, port)`.
     ///
     /// Delegates to the page's own [`check_publish`] so the predicate set and its
-    /// order — reachable, then bound, then within the cap — have one spelling.
+    /// order — reachable, then bound, then parameterless, then within the cap —
+    /// have one spelling.
     ///
     /// A confined port is reachable whether or not the link is: its traffic never
     /// touches the wire, so refusing it while detached would defeat the offline
@@ -1036,11 +1057,12 @@ impl SurfaceGate {
         let bound = self
             .outputs
             .iter()
-            .find(|(i, p, _)| i == instance && p == port);
-        let confined = bound.is_some_and(|(_, _, confined)| *confined);
+            .find(|output| output.instance == instance && output.port == port);
+        let confined = bound.is_some_and(|output| output.confined);
         check_publish(
             self.configured || confined,
             || bound.is_some(),
+            || bound.is_some_and(|output| output.parameterized),
             body.len() as u64,
             self.body_cap,
         )
@@ -1067,14 +1089,22 @@ impl SurfaceGate {
             return;
         };
         self.outputs.clear();
-        self.outputs
-            .extend(bindings.document().outputs.iter().map(|binding| {
-                (
-                    binding.instance.clone(),
-                    binding.port.clone(),
-                    !channel_is_transportable(&binding.channel),
-                )
-            }));
+        self.outputs.extend(
+            bindings
+                .document()
+                .outputs
+                .iter()
+                .map(|binding| GateOutput {
+                    instance: binding.instance.clone(),
+                    port: binding.port.clone(),
+                    confined: !channel_is_transportable(&binding.channel),
+                    parameterized: port_declares_parameters(
+                        bindings,
+                        &binding.instance,
+                        &binding.port,
+                    ),
+                }),
+        );
         self.error_report_floor = bindings.platform().error_report_floor;
     }
 }

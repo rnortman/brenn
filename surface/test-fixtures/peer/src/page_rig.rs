@@ -1091,6 +1091,9 @@ fn client_frames() -> Vec<ClientFrame> {
                             BlobHandle(7),
                         ),
                     ],
+                    parameters: Default::default(),
+                    mqtt: None,
+                    id_seed: None,
                 },
                 BatchEntry {
                     channel: BYTES_OUT_CHANNEL.to_string(),
@@ -1098,6 +1101,9 @@ fn client_frames() -> Vec<ClientFrame> {
                     urgency: Urgency::High,
                     deliver_after: None,
                     attachments: Vec::new(),
+                    parameters: Default::default(),
+                    mqtt: None,
+                    id_seed: None,
                 },
                 BatchEntry {
                     channel: BYTES_FEED_CHANNEL.to_string(),
@@ -1105,6 +1111,9 @@ fn client_frames() -> Vec<ClientFrame> {
                     urgency: Urgency::Normal,
                     deliver_after: Some(4_102_444_800_000),
                     attachments: Vec::new(),
+                    parameters: Default::default(),
+                    mqtt: None,
+                    id_seed: None,
                 },
             ],
             deferred_ops: vec![

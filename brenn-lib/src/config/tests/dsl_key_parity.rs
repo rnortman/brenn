@@ -40,6 +40,8 @@ fn surface_component_keys_account_for_every_field() {
         instance,
         spec_sha256,
         declared_out_ports,
+        port_parameters,
+        mqtt_typed_ports,
         sync_ports,
         call_ports,
         send_burst,
@@ -59,6 +61,14 @@ fn surface_component_keys_account_for_every_field() {
         (
             "declared_out_ports",
             "is the class's declared port vocabulary, carried through lowering",
+        ),
+        (
+            "port_parameters",
+            "is the class's declared port parameters, carried through lowering",
+        ),
+        (
+            "mqtt_typed_ports",
+            "is the class's declared typed ports, carried through lowering",
         ),
         (
             "sync_ports",

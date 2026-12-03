@@ -69,6 +69,11 @@ pub struct RetainedMessage {
     pub envelope: Arc<MessageEnvelope>,
 }
 
+/// A message id the store already holds, refused for a message its caller
+/// supplied the id of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicateMessageId(pub Uuid);
+
 /// The answer to [`RingStore::retained_named`].
 #[derive(Debug)]
 pub enum RingNamed {
@@ -313,6 +318,60 @@ impl RingStore {
             return None;
         }
         Some(self.append_locked(state, entry))
+    }
+
+    /// [`RingStore::append`] of a message whose id the caller supplied,
+    /// refused when the retained ring or the deferred set already holds that
+    /// id. The look and the append share one state lock.
+    ///
+    /// # Panics
+    ///
+    /// If the envelope names a blob `holds` does not cover.
+    pub fn append_unique(
+        &self,
+        envelope: MessageEnvelope,
+        holds: BlobHolds,
+    ) -> Result<Appended, DuplicateMessageId> {
+        let entry = HeldEnvelope::new(envelope, holds);
+        let state = self.state();
+        Self::refuse_held_id(&state, entry.envelope.message_id)?;
+        Ok(self.append_locked(state, entry))
+    }
+
+    /// [`RingStore::park`] of a message whose id the caller supplied, refused
+    /// as [`RingStore::append_unique`] refuses. The look, the cap check and
+    /// the park share one state lock.
+    ///
+    /// # Panics
+    ///
+    /// If the envelope names a blob `holds` does not cover.
+    pub fn park_unique(
+        &self,
+        envelope: MessageEnvelope,
+        holds: BlobHolds,
+        release_at: DateTime<Utc>,
+    ) -> Result<Result<Uuid, QuotaExceeded>, DuplicateMessageId> {
+        let mut state = self.state();
+        Self::refuse_held_id(&state, envelope.message_id)?;
+        Ok(Self::park_locked(&mut state, envelope, holds, release_at))
+    }
+
+    /// `Err` when the retained ring or the deferred set holds a message
+    /// with `id`.
+    fn refuse_held_id(state: &RingState, id: Uuid) -> Result<(), DuplicateMessageId> {
+        let retained = state
+            .core
+            .ring()
+            .iter()
+            .any(|e| e.message.envelope.message_id == id);
+        let parked = state
+            .core
+            .deferred()
+            .any(|e| e.message.envelope.message_id == id);
+        if retained || parked {
+            return Err(DuplicateMessageId(id));
+        }
+        Ok(())
     }
 
     /// Append `entry` under the held state lock, release it, and announce.
@@ -1403,6 +1462,52 @@ mod tests {
     }
 
     // ── Retention ─────────────────────────────────────────────────────────
+
+    /// A supplied id the ring retains, or holds parked, is refused, and the
+    /// refusal changes nothing; a fresh one is taken, appended or parked.
+    #[test]
+    fn a_supplied_id_the_ring_already_holds_is_refused() {
+        let s = store(4);
+        let retained = envelope("alice", "one");
+        let retained_id = retained.message_id;
+        s.append_unique(retained, no_holds()).expect("fresh id");
+        let parked = envelope("alice", "two");
+        let parked_id = parked.message_id;
+        s.park_unique(parked, no_holds(), at(5_000))
+            .expect("fresh id")
+            .expect("under the cap");
+
+        for id in [retained_id, parked_id] {
+            let mut again = envelope("alice", "again");
+            again.message_id = id;
+            assert_eq!(
+                s.append_unique(again.clone(), no_holds()).unwrap_err(),
+                DuplicateMessageId(id)
+            );
+            assert_eq!(
+                s.park_unique(again, no_holds(), at(6_000)).unwrap_err(),
+                DuplicateMessageId(id)
+            );
+        }
+        assert_eq!(s.retained_len(), 1);
+        assert_eq!(s.deferred_len(), 1);
+    }
+
+    /// An id that left the window is no longer held, so it is taken again:
+    /// uniqueness is promised among the messages the channel holds.
+    #[test]
+    fn an_id_evicted_from_the_window_is_taken_again() {
+        let s = store(1);
+        let first = envelope("alice", "one");
+        let id = first.message_id;
+        s.append_unique(first, no_holds()).expect("fresh id");
+        s.append_unique(envelope("alice", "two"), no_holds())
+            .expect("fresh id");
+        let mut again = envelope("alice", "again");
+        again.message_id = id;
+        s.append_unique(again, no_holds())
+            .expect("an evicted id is not held");
+    }
 
     #[test]
     fn append_assigns_dense_seqs_from_one() {

@@ -1259,12 +1259,13 @@ async fn a_v5_sessions_parked_non_text_entry_is_in_its_own_view_and_not_in_a_v4_
 }
 
 // ---------------------------------------------------------------------------
-// Every case above that a v4 daemon can run, run at both offers
+// Every case above that a v4 daemon can run, run at each offer
 // ---------------------------------------------------------------------------
 
-/// Each case three times: from a daemon offering exactly v4 — a daemon built
+/// Each case four times: from a daemon offering exactly v4 — a daemon built
 /// before v5, which must see what it always saw — from one offering exactly v5,
-/// built before v6, and from one offering every supported version.
+/// built before v6, from one offering exactly v6, built before v7,
+/// and from one offering every supported version.
 macro_rules! at_each_offer {
     ($($case:ident),* $(,)?) => {
         $(
@@ -1279,6 +1280,11 @@ macro_rules! at_each_offer {
                 #[tokio::test]
                 async fn offering_v5() {
                     super::$case(VersionRange::exactly(5)).await;
+                }
+
+                #[tokio::test]
+                async fn offering_v6() {
+                    super::$case(VersionRange::exactly(6)).await;
                 }
 
                 #[tokio::test]

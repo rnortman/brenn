@@ -162,6 +162,9 @@ fn entry<'a>(
         publish_ts_ns: 1_700_000_000_000_000_000 + ts,
         deliver_after,
         attachments,
+        message_id: None,
+        parameters: Default::default(),
+        mqtt: None,
     }
 }
 
@@ -192,6 +195,7 @@ impl Fixture {
                 MissingChannelPosture::Race,
             )
             .await
+            .expect("no supplied id is held")
     }
 
     async fn newest(&self, addr: &str) -> Arc<crate::MessageEnvelope> {

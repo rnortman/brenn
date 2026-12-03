@@ -50,8 +50,8 @@
 
 use brenn_attach_proto::DeferredViewEntry;
 use brenn_envelope::{
-    Attachments, ChannelScheme, MessageBody, MessageEnvelope, Urgency, is_local_channel,
-    surface_sub_identity,
+    Attachments, ChannelScheme, MessageBody, MessageEnvelope, PublishParameters, Urgency,
+    is_local_channel, surface_sub_identity,
 };
 use brenn_queue::{CursorOverflow, QuotaExceeded, ReleaseTime};
 use chrono::{DateTime, Utc};
@@ -69,8 +69,8 @@ use crate::transport::clock::epoch_ms;
 /// out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageStamp {
-    /// A fresh v4 UUID for the envelope's `message_id`. Uniqueness is the whole
-    /// requirement.
+    /// The envelope's `message_id`: a fresh v4 UUID, or the id a publish
+    /// answered its publisher. Uniqueness is the whole requirement.
     pub message_id: Uuid,
     /// Wall-clock publish time. Never used for ordering — a wall clock steps —
     /// confined ordering is the store's dense per-channel seq.
@@ -163,6 +163,10 @@ pub struct RouteRequest<'a> {
     /// time still ahead parks the message in the channel's deferred set until a
     /// release pass takes it.
     pub deliver_after: Option<ReleaseTime>,
+    /// The parameters the publisher gave, written into the envelope; empty
+    /// for a parameterless publish. A parked message keeps them through an
+    /// edit, which replaces only the body and the release time.
+    pub parameters: PublishParameters,
 }
 
 /// What the router did with one publish.
@@ -376,6 +380,7 @@ impl<P: PlanePolicy> LocalRouter<P> {
             stamp,
             urgency,
             deliver_after,
+            parameters,
         } = req;
         assert!(
             is_local_channel(channel),
@@ -414,7 +419,7 @@ impl<P: PlanePolicy> LocalRouter<P> {
             envelope_type: ChannelScheme::Local,
             transport: None,
             attachments,
-            parameters: Default::default(),
+            parameters,
         };
         if let Some(release_at) = deliver_after.filter(|at| *at > epoch_ms(stamp.publish_ts)) {
             let sender = envelope.sender.clone();

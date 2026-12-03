@@ -109,6 +109,13 @@ pub fn build_bindings_document(
                 // `BTreeSet`, and the document's determinism rule needs the order
                 // to be a function of the names alone.
                 declared_out_ports: c.declared_out_ports.iter().cloned().collect(),
+                // Keys and names sorted by construction, for the same reason.
+                port_parameters: c
+                    .port_parameters
+                    .iter()
+                    .map(|(port, params)| (port.clone(), params.iter().cloned().collect()))
+                    .collect(),
+                mqtt_typed_ports: c.mqtt_typed_ports.clone(),
                 // Sorted by construction, for the same reason.
                 sync_ports: c.sync_ports.iter().cloned().collect(),
                 // Sorted by construction, for the same reason.

@@ -253,6 +253,36 @@ fn retained_message_by_uuid_answers_retained_rows_only() {
     assert!(retained_message_by_uuid(&conn, Uuid::new_v4()).is_none());
 }
 
+/// Every row counts, parked or retained and whoever sent it.
+#[test]
+fn message_uuid_exists_answers_for_every_row_and_no_other_id() {
+    let db = init_db_memory();
+    let conn = db.blocking_lock();
+    ensure_user_and_conv(&conn, 1);
+    ensure_user_and_conv(&conn, 2);
+    let (_, channel_uuid) = make_directory();
+    upsert_channels(
+        &conn,
+        &[ChannelEntry {
+            uuid: channel_uuid,
+            address: canonical_address("test"),
+            description: None,
+            resolved_channel: default_resolved_channel(),
+            subscribers: vec![],
+            transport_type: ChannelScheme::Brenn,
+            mount: None,
+        }],
+    );
+
+    let future = Utc::now() + chrono::Duration::seconds(60);
+    let (_, parked_uuid) = insert_msg(&conn, channel_uuid, "alice", "later", Some(future));
+    let (_, live_uuid) = insert_msg(&conn, channel_uuid, "bob", "now", None);
+
+    assert!(message_uuid_exists(&conn, parked_uuid));
+    assert!(message_uuid_exists(&conn, live_uuid));
+    assert!(!message_uuid_exists(&conn, Uuid::new_v4()));
+}
+
 #[test]
 fn lookup_message_for_authorship_returns_none_for_unknown_uuid() {
     let db = init_db_memory();

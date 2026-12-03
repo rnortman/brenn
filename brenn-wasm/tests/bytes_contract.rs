@@ -656,34 +656,38 @@ fn the_surface_check_passes_the_backend_blobs_fixture() {
         .unwrap_or_else(|refusal| panic!("a blobs producer is a surface kind: {refusal}"));
 }
 
-/// `publish-parameterized` is not among the `blobs` members a surface serves:
-/// a kind that imports it is refused at the member stage, by name.
+/// A surface serves `publish-parameterized`: the backend's parameterized
+/// publish fixture passes every stage of the surface check.
 #[test]
-fn the_surface_check_refuses_the_parameterized_publish_fixture_by_member() {
-    let bytes = artifact_bytes("brenn_processor_params_test");
-    refused_on_member(
-        &bytes,
-        "brenn:processor/blobs@0.3.0",
-        "publish-parameterized",
-    );
+fn the_surface_check_passes_the_parameterized_publish_fixture() {
+    brenn_wasm::check_surface_component(&artifact_bytes("brenn_processor_params_test"))
+        .unwrap_or_else(|refusal| panic!("a parameterized publisher is a surface kind: {refusal}"));
 }
 
-/// `mqtt-port` is backend-only: the typed-port fixture, which imports it, is
-/// refused on a surface by the interface's name.
+/// A surface serves `mqtt-port`: the backend's typed-port fixture passes every
+/// stage of the surface check.
 #[test]
-fn the_surface_check_refuses_the_mqtt_port_fixture_by_name() {
-    let refusal =
-        brenn_wasm::check_surface_component(&artifact_bytes("brenn_processor_mqtt_port_test"))
-            .expect_err("a typed-port fixture is refused on a surface");
-    assert_eq!(
-        refusal.stage,
-        brenn_wasm::SurfaceComponentStage::Name,
-        "{refusal}"
-    );
-    assert!(
-        refusal.detail.contains("brenn:processor/mqtt-port@0.4.0"),
-        "{refusal}"
-    );
+fn the_surface_check_passes_the_mqtt_port_fixture() {
+    brenn_wasm::check_surface_component(&artifact_bytes("brenn_processor_mqtt_port_test"))
+        .unwrap_or_else(|refusal| panic!("a typed-port publisher is a surface kind: {refusal}"));
+}
+
+/// `mqtt-port` is linked with its typed definition: an import of its
+/// `publish` with the wrong type is refused at the type stage, under the
+/// served name and an alias.
+#[test]
+fn the_surface_check_refuses_a_wrong_typed_mqtt_port_publish_by_type() {
+    for name in [
+        "brenn:processor/mqtt-port@0.4.0",
+        "brenn:processor/mqtt-port@0.4.1",
+    ] {
+        let bytes = surface_fixture(&format!(
+            r#"(import "{name}"
+                 (instance (export "publish" (func (param "port" string)))))"#
+        ));
+        let refusal = refused_on_import_type(&bytes);
+        assert!(refusal.detail.contains("publish"), "{name}: {refusal}");
+    }
 }
 
 /// The blob-carrying tool fixtures import `tools`, which a surface does not

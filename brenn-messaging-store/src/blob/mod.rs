@@ -426,6 +426,8 @@ fn is_minted_id(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+// TODO(blob-unlink-already-gone-panic): fired once under a test, on a file
+// reported already gone. What removed the file first is not known.
 fn unlink(path: &Path) {
     if let Err(e) = std::fs::remove_file(path) {
         panic!("unlinking blob file {}: {e}", path.display());

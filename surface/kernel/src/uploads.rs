@@ -39,7 +39,8 @@ use brenn_attach_proto::{
     BatchDeferredOp, BatchEntry, BlobFacts, BlobHandle, ClientFrame, PublishAttachment,
     PublishBatchOutcome,
 };
-use brenn_envelope::{MessageBody, Urgency};
+use brenn_envelope::{MessageBody, MqttPortOptions, PublishParameters, Urgency};
+use uuid::Uuid;
 
 use crate::blob_plane::{PagePlane, PlaneTag, UploadId};
 use crate::blob_scope::{Blob, blobs_bytes, distinct_blobs, door_holds};
@@ -53,6 +54,13 @@ pub struct StagedEntry {
     pub urgency: Urgency,
     pub deliver_after: Option<u64>,
     pub attachments: Vec<BufferedAttachment>,
+    /// The parameters the publish gave; empty for none.
+    pub parameters: PublishParameters,
+    /// The MQTT options it stated, when it stated any.
+    pub mqtt: Option<MqttPortOptions>,
+    /// The seed its id derives from, for a publish that answered one. The id
+    /// itself is not sent: the peer derives it.
+    pub id_seed: Option<Uuid>,
 }
 
 /// One `ok` activation's wire batch, as the stage holds it.
@@ -129,6 +137,13 @@ impl StagedFlush {
                             );
                     if let Some(at) = entry.deliver_after {
                         wire = wire.deliver_after(at);
+                    }
+                    wire = wire.parameters(entry.parameters.clone());
+                    if let Some(mqtt) = entry.mqtt {
+                        wire = wire.mqtt(mqtt);
+                    }
+                    if let Some(seed) = entry.id_seed {
+                        wire = wire.id_seed(seed);
                     }
                     wire
                 })

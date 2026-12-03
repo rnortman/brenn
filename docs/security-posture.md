@@ -251,20 +251,41 @@ In rough order of severity if compromised:
   states; the client, the topic template, the reply topic and the outcome
   destination remain the operator's, and the port's binding must be `mqtt:`,
   so a component cannot state options for a message bound anywhere else. The
-  stated options ride the port channel's row, which only that consumer writes.
+  stated options ride the port channel's row, which only that consumer, or
+  the sessions of that instance's surface under its attribution, write.
 - **A page bound to MQTT.** An instance placed on a surface may bind an `in`
-  port to an MQTT filter and an `out` port to one MQTT topic. The page reaches
-  no broker: it reaches the server, which holds the binding, the client and
-  the broker session. What the operator fixes and the page cannot change is
-  the client, the one topic, QoS, retain, lifetime, the Response Topic and the
-  outcome destination; the page supplies the payload, its content type,
-  urgency and a release time, and no topic level and no option — a class that
-  declares a port parameter or a port `on mqtt` is refused on a surface
-  (`TODO(surface-parameterized-and-typed-publish)`). The authority is the
-  session, and a session may publish under any instance its surface declares,
-  so what one page can send to a broker is the union of its surface's MQTT
-  bindings, whatever component is supposed to send it — the existing rule for
-  every surface output, now reaching a broker. A page's publishes to a port
+  port to an MQTT filter and an `out` port to an MQTT topic template. The page
+  reaches no broker: it reaches the server, which holds the binding, the
+  client and the broker session. The page supplies the payload, its content
+  type, urgency and a release time; one value for each parameter the port
+  declares, each filling one level of the operator's template and of its
+  `reply_topic`; and, on a port its class declares `on mqtt` and an instance
+  granted `mqtt-port`, QoS, the retain flag and the lifetime. It supplies no
+  client, no template, no reply-topic template and no outcome destination.
+  The topics a page can send to are every topic the template renders: with
+  `home/{room}/{lamp}/set`, every room and every lamp, whichever the
+  component was written to address. A value can never be empty, hold `/`,
+  `+`, `#` or a control character, or begin with `$` (above), and the server
+  enforces that on what a page sends, so a page cannot render a wildcard, a
+  deeper topic or a `$` topic. On a typed port a page can set and clear
+  retained messages on every topic of the template and choose how long an
+  unsent message is kept. There is no operator ceiling on stated options, on
+  a page as on the backend; an operator who does not accept that places no
+  class with a typed port on a page, or does not grant the instance
+  `mqtt-port`. The authority is the session, and a session may publish under
+  any instance its surface declares, so what one page can send to a broker is
+  the union of its surface's MQTT bindings, now including their parameters
+  and, for typed ports, their options, whatever component is supposed to send
+  it — the existing rule for every surface output, now reaching a broker. The
+  server holds every entry a page sends to the declaration of a port of that
+  instance bound to that channel, and each failure is a logged violation that
+  closes the connection: parameter names other than the port's, a value
+  outside the grammar, stated options on a port that is not typed or on an
+  instance without `mqtt-port`, a QoS other than 0, 1 or 2, a lifetime of
+  zero, and a seed reused. A page chooses a seed and never an id: the id a
+  page's message is committed under is derived by the server from the
+  identity it authenticated, the attribution it admitted and the seed, so it
+  cannot equal another sender's. A page's publishes to a port
   channel are metered as its publishes to any durable channel are (the
   per-connection bucket, the instance's attach send budget, the body cap;
   §6.3); the port channel is a window, so a flood displaces the oldest unsent
@@ -275,8 +296,10 @@ In rough order of severity if compromised:
   the operator authorizes it by the binding and the `mqtt_subscribe` entry it
   derives on the surface, and delivery is gated on that entry at every send,
   as for any wire channel. A remote holds no MQTT right in either direction:
-  `mqtt_subscribe` in a remote's grants is a boot panic, and no egress name is
-  publishable on a remote's session.
+  `mqtt_subscribe` in a remote's grants is a boot panic, no egress name is
+  publishable on a remote's session, and a remote may state no parameter, no
+  option and no seed — each is a violation on its session, on every protocol
+  version.
 - **Cross-user and cross-app isolation.** Conversation history, per-app data,
   per-app filesystem scope, per-component WASM storage. One user or one app must
   not reach another's data.
@@ -730,7 +753,7 @@ rate never meters it.
 
 ### 6.6 The surface blob door
 
-A surface page speaks attach v6 and reads, makes and attaches blobs through
+A surface page speaks attach v7 and reads, makes and attaches blobs through
 the remote's blob door (§9a). What the door gives a page:
 
 - **Who gets a door.** A surface session has one only when an instance on that

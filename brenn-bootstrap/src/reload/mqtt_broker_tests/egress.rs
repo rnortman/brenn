@@ -9,6 +9,7 @@ mod bound;
 mod connection_state;
 mod stop;
 mod surface;
+mod surface_ports;
 mod tracked;
 
 use std::time::Duration;

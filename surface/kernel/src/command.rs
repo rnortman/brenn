@@ -48,7 +48,7 @@ use brenn_surface_schema::telemetry::{InstanceReport, StatusCounters};
 use serde_json::Number;
 
 use crate::activation::{DropVerdicts, Schedules};
-use crate::bindings::{AppliedBindings, channel_is_transportable};
+use crate::bindings::{AppliedBindings, channel_is_transportable, port_declares_parameters};
 use crate::flush::PlaneRefusal;
 use crate::outbound::{
     ErrorReport, PortPublish, PublishAnswer, PublishStatus, ResolvedOutput, TelemetryKind,
@@ -254,6 +254,11 @@ fn on_publish(page: &mut SurfacePage, publish: PortPublish, stamp: MessageStamp)
     let reject = check_publish(
         page.connect.configured_bindings().is_some() || confined,
         || resolved.is_some(),
+        || {
+            page.connect.bindings().is_some_and(|bindings| {
+                port_declares_parameters(bindings, &publish.instance, &publish.port)
+            })
+        },
         publish.body.len() as u64,
         page.body_cap,
     );
@@ -332,6 +337,7 @@ fn route_publish(
             stamp,
             urgency,
             deliver_after: None,
+            parameters: Default::default(),
         },
     );
     let mut answered = CommandOutcome::default();
@@ -471,6 +477,7 @@ fn on_publish_control(
             // The kernel states its planes now or not at all: a plane's reader
             // mounts to the retained value, so a schedule would buy nothing.
             deliver_after: None,
+            parameters: Default::default(),
         },
     );
     match outcome {

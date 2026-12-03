@@ -171,9 +171,10 @@ async fn each_offer_against_each_served_range() {
         (both, VersionRange::exactly(4), Some(4)),
         (both, VersionRange::exactly(5), Some(5)),
         (both, VersionRange::exactly(6), Some(6)),
+        (both, VersionRange::exactly(7), Some(7)),
         (both, VersionRange { min: 4, max: 5 }, Some(5)),
-        (both, VersionRange { min: 4, max: 9 }, Some(6)),
-        (both, VersionRange { min: 7, max: 9 }, None),
+        (both, VersionRange { min: 4, max: 9 }, Some(7)),
+        (both, VersionRange { min: 8, max: 9 }, None),
         (v4, VersionRange::exactly(5), None),
         (v4, VersionRange { min: 4, max: 5 }, Some(4)),
     ];

@@ -2165,6 +2165,90 @@ fn each_fault_of_a_placed_mqtt_binding_is_refused_once() {
     }
 }
 
+/// `mqtt_panel`, its class's `acks` port declaring the parameter `device`
+/// and, when `typed`, declared `on mqtt`.
+fn parameterized_mqtt_panel(typed: bool, bindings: &str) -> String {
+    let source = mqtt_panel(
+        "subscribe",
+        "    acl subscribe [prefix \"brenn:alice.\"];\n",
+        bindings,
+    );
+    assert!(source.contains("optional out acks;"));
+    let port = if typed {
+        "optional out acks(device) on mqtt;"
+    } else {
+        "optional out acks(device);"
+    };
+    source.replace("optional out acks;", port)
+}
+
+/// A placed instance's port parameters fill its template and `reply_topic`,
+/// and its typed port binds to MQTT, as at the top level.
+#[test]
+fn a_placed_parameterized_typed_port_bound_to_mqtt_is_accepted() {
+    let config = derived(&parameterized_mqtt_panel(
+        true,
+        &mqtt_acks(
+            "mqtt:bob_hub:alice/{device}/acks",
+            " retain = true; reply_topic = \"alice/{device}/reply\";",
+        ),
+    ));
+    assert!(config.surfaces[0].acl.mqtt_publish.is_empty());
+}
+
+/// A placed instance may hold `mqtt-port`, so the page lets its typed port
+/// state options: the document compiles with the grant on the instance.
+#[test]
+fn a_placed_instance_may_be_granted_mqtt_port() {
+    let source = parameterized_mqtt_panel(true, &mqtt_acks("mqtt:bob_hub:alice/{device}/acks", ""))
+        .replace(
+            "requires = [ports];",
+            "requires = [ports, blobs, mqtt-port];",
+        )
+        .replace("grants = [ports];", "grants = [ports, blobs, mqtt-port];");
+    assert!(source.contains("grants = [ports, blobs, mqtt-port];"));
+    assert!(source.contains("requires = [ports, blobs, mqtt-port];"));
+    derived(&source);
+}
+
+/// Every refusal about a placed parameterized or typed binding is the
+/// surface's position, so the document carries exactly one message for it.
+#[test]
+fn each_fault_of_a_placed_parameterized_binding_is_refused_once() {
+    for (what, typed, bindings, needle) in [
+        (
+            "an undeclared placeholder",
+            false,
+            mqtt_acks("mqtt:bob_hub:alice/{room}", ""),
+            "uses `{room}`, which is no parameter the port declares: it declares `device`",
+        ),
+        (
+            "an undeclared placeholder in the reply topic",
+            false,
+            mqtt_acks(
+                "mqtt:bob_hub:alice/{device}",
+                " reply_topic = \"alice/{room}\";",
+            ),
+            "the `reply_topic` of port `acks` uses `{room}`, which is no parameter the port \
+             declares: it declares `device`",
+        ),
+        (
+            "a typed port bound off MQTT",
+            true,
+            "        out acks -> outcomes;\n".to_string(),
+            "port `acks` is declared `on mqtt` and is bound to something other than an `mqtt:` \
+             address",
+        ),
+    ] {
+        let refusals = derive_refusals(&parameterized_mqtt_panel(typed, &bindings));
+        let matching = refusals
+            .iter()
+            .filter(|refusal| refusal.contains(needle))
+            .count();
+        assert_eq!(matching, 1, "{what}: {refusals:?}");
+    }
+}
+
 // ── grants: classification, expansion, agreement ─────────────────────────────
 
 /// The tokens an entity's grants came to.
@@ -5340,6 +5424,40 @@ fn a_placed_packaged_mqtt_output_is_reach_the_ceiling_names() {
     ));
     assert_eq!(config.resolved.stamps.len(), 1);
     assert!(config.surfaces[0].acl.mqtt_publish.is_empty());
+}
+
+/// `placed_mqtt_binding`, its class's `plain` port declaring the parameter
+/// `lamp`.
+fn placed_parameterized_mqtt_binding(grants: &str, binding: &str, body: &str) -> String {
+    let source = placed_mqtt_binding(grants, binding, body);
+    assert!(source.contains("optional out plain;"));
+    source.replace("optional out plain;", "optional out plain(lamp);")
+}
+
+/// A placed parameterized output confers its template with each placeholder
+/// written `+`, as a top-level one does: a ceiling naming one rendering does
+/// not cover it.
+#[test]
+fn a_placed_packaged_mqtt_template_is_conferred_with_each_placeholder_as_a_wildcard() {
+    let binding = "out plain -> \"mqtt:bob_hub:lamps/{lamp}/set\" { qos = 1; lifetime_secs = 60; }";
+    let refusal = derive_refusal(&placed_parameterized_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; surfaces = [\"demo\"]; \
+         acl publish [topic_filter \"mqtt:bob_hub:lamps/hall/set\"]; }",
+    ));
+    assert!(
+        refusal.starts_with("`acl publish [topic_filter \"mqtt:bob_hub:lamps/+/set\"]` on `")
+            && refusal.contains("the stamp `p` consents to none of it"),
+        "{refusal}"
+    );
+    let config = derived(&placed_parameterized_mqtt_binding(
+        "ports",
+        binding,
+        " { grants = [ports]; surfaces = [\"demo\"]; \
+         acl publish [topic_filter \"mqtt:bob_hub:lamps/+/set\"]; }",
+    ));
+    assert_eq!(config.resolved.stamps.len(), 1);
 }
 
 #[test]

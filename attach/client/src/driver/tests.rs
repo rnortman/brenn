@@ -946,7 +946,7 @@ async fn an_incompatible_peer_is_terminal_without_a_refusal_frame() {
     driver.on_input(opened).await;
 
     let hello = server_text(&ServerFrame::Hello {
-        versions: VersionRange { min: 7, max: 9 },
+        versions: VersionRange { min: 8, max: 9 },
         ident: "future".to_string(),
     });
     feed.unbounded_send(TransportEvent::Message(WireMessage::Text(hello)))
@@ -959,7 +959,7 @@ async fn an_incompatible_peer_is_terminal_without_a_refusal_frame() {
     assert!(matches!(
         step.events.as_slice(),
         [ConnEvent::Incompatible { ours, theirs }]
-            if *ours == SUPPORTED_VERSIONS && theirs.min == 7
+            if *ours == SUPPORTED_VERSIONS && theirs.min == 8
     ));
     assert!(driver.is_terminal());
     // Only this end's hello ever went out; nothing refuses on the wire.

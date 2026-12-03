@@ -364,6 +364,7 @@ fn batch_out<'a>(
         .iter()
         .map(|entry| {
             super::no_attachments(&entry.attachments);
+            super::no_publish_members(entry);
             Entry {
                 channel: borrowed(&entry.channel),
                 body: bodies.describe(&entry.body),
@@ -678,7 +679,7 @@ impl BodiesIn<'_> {
 
 /// The `type` tag of a text message or a binary header, `None` when there is
 /// no readable tag.
-fn tag_of(json: &[u8]) -> Option<String> {
+pub(super) fn tag_of(json: &[u8]) -> Option<String> {
     serde_json::from_slice::<TypeTag>(json)
         .ok()
         .map(|TypeTag { tag }| tag)
@@ -849,6 +850,9 @@ fn client_binary_in(
                         urgency: entry.urgency,
                         deliver_after: entry.deliver_after,
                         attachments: Vec::new(),
+                        parameters: Default::default(),
+                        mqtt: None,
+                        id_seed: None,
                     })
                 })
                 .collect::<Result<_, DecodeError>>()?;
@@ -1013,7 +1017,13 @@ pub(super) fn batch_charged_bytes(
     publishes: &[BatchEntry],
     deferred_ops: &[BatchDeferredOp],
 ) -> usize {
-    super::sum_op_charges(publishes, deferred_ops, op_charge, super::no_attachments)
+    super::sum_op_charges(
+        publishes,
+        deferred_ops,
+        op_charge,
+        super::no_attachments,
+        super::no_parameters,
+    )
 }
 
 pub(super) fn check_batch_legality(

@@ -380,21 +380,40 @@ fn route_publishes<P: PlanePolicy>(
             urgency_override: _,
             deliver_after,
             attachments,
+            parameters,
+            mqtt,
+            id,
         } = publish;
         if channel_is_transportable(&channel) {
-            // The stamp is discarded: the peer mints the authoritative envelope.
-            // The release time rides verbatim — this channel's deferral authority
-            // is the peer, so the page states the time and the peer decides
-            // park-vs-immediate against its own clock.
+            // The stamp is discarded: the peer mints the authoritative envelope,
+            // under the id it derives from the seed when the publish answered
+            // one. The release time rides verbatim — this channel's deferral
+            // authority is the peer, so the page states the time and the peer
+            // decides park-vs-immediate against its own clock.
             entries.push(StagedEntry {
                 channel,
                 body,
                 urgency,
                 deliver_after,
                 attachments,
+                parameters,
+                mqtt,
+                id_seed: id.map(|id| id.seed),
             });
             continue;
         }
+        // Boot binds every typed port to `mqtt:`, which is never confined.
+        assert!(
+            mqtt.is_none(),
+            "surface client: {instance}'s port {port} stated MQTT options on the confined \
+             channel {channel}"
+        );
+        // A publish that answered an id is committed under it, so the id the
+        // component holds names this message.
+        let stamp = MessageStamp {
+            message_id: id.map_or(stamp.message_id, |id| id.id),
+            ..stamp
+        };
         // The page is the authority here, so this commits now: minted, retained,
         // and by that single append every reader bound to the channel woken. It
         // never touches the wire, so a down link is no reason to delay it.
@@ -409,6 +428,7 @@ fn route_publishes<P: PlanePolicy>(
                 stamp,
                 urgency,
                 deliver_after,
+                parameters,
             },
             attachments,
         );

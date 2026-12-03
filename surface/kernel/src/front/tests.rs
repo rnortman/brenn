@@ -146,6 +146,27 @@ fn an_unbound_pair_is_refused_whichever_half_is_wrong() {
     );
 }
 
+/// A port declaring parameters takes no single publish, which gives none, and
+/// the refusal comes after the binding and before the cap.
+#[test]
+fn a_port_declaring_parameters_is_refused_after_the_binding() {
+    let mut document = doc();
+    document.components[0].declared_out_ports = vec!["notes".to_string(), "out".to_string()];
+    document.components[0].port_parameters = [("out".to_string(), vec!["room".to_string()])].into();
+    let page = configured(&document);
+    let gate = gate_over(&page);
+    let oversized = "x".repeat(pages::BODY_CAP as usize + 1);
+    assert_eq!(
+        gate.check("p1", "out", &oversized),
+        Err(PublishReject::ParameterizedPort)
+    );
+    assert_eq!(gate.check("p1", "notes", "hi"), Ok(()));
+    assert_eq!(
+        gate.check("p1", "nope", "hi"),
+        Err(PublishReject::UnboundPort)
+    );
+}
+
 #[test]
 fn an_oversized_body_names_its_length_and_the_cap() {
     let page = configured(&doc());
@@ -502,6 +523,7 @@ use std::collections::{BTreeSet, HashMap};
 fn frame_buffer() -> PublishBuffer {
     PublishBuffer::new(
         "p1",
+        None,
         HashMap::from([(
             "notes".to_string(),
             OutputSpec {
@@ -510,7 +532,7 @@ fn frame_buffer() -> PublishBuffer {
                 non_text: false,
             },
         )]),
-        Arc::new(BTreeSet::from(["notes".to_string()])),
+        Arc::new(BTreeSet::from(["notes".to_string()]).into()),
         HashMap::from([("notes".to_string(), 1_000_000)]),
         1024,
         HashMap::new(),

@@ -194,6 +194,7 @@ fn route_on(page: &mut SurfacePage, channel: &str, seed: u128, body: &str) {
             stamp: stamp(seed),
             urgency: Urgency::Normal,
             deliver_after: None,
+            parameters: Default::default(),
         },
     );
     assert!(matches!(outcome, RouteOutcome::Routed { .. }));
@@ -215,6 +216,7 @@ fn park_on(page: &mut SurfacePage, channel: &str, seed: u128, body: &str, releas
             stamp: stamp(seed),
             urgency: Urgency::Normal,
             deliver_after: Some(release_at),
+            parameters: Default::default(),
         },
     );
     assert!(matches!(outcome, RouteOutcome::Parked { .. }));
@@ -242,6 +244,7 @@ fn buffer(page: &SurfacePage, instance: &str) -> PublishBuffer {
     }
     PublishBuffer::new(
         instance,
+        None,
         outputs,
         bindings.declared_out_ports(instance),
         sink_mt,

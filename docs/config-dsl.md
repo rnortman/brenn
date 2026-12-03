@@ -1281,7 +1281,7 @@ bound by a component built against the string contract
 `brenn:processor@0.1.0` — the component's load is refused at boot and at
 reload, naming the port and the channel; a surface instance's kind is judged
 the same way once its artifact is scanned, whether the channel is page-local
-or declared. A surface port may be bound to it: the page's wire is attach v6,
+or declared. A surface port may be bound to it: the page's wire is attach v7,
 which carries every body. It is served to a remote whose attach session
 negotiated protocol v5; one on v4 asking for it is answered `Unavailable`. A durable
 channel holding a non-text message cannot later be declared text-only; give it
@@ -1467,9 +1467,8 @@ assembly StandardChrome(slug: String, layout: Channel) {
   grammar, are unique within the port, and number at most eight; parameters
   on an `in`, `sync` or `call` port are a compile error. A publish naming any
   other set of names, or a parameterless publish on such a port, ends the
-  activation, on the same terms a publish to an undeclared port does. A page
-  does not serve the publish that supplies them, so a surface cannot place a
-  class that declares any.
+  activation, on the same terms a publish to an undeclared port does. A
+  surface places such a class as the top level does.
 - An `out` port may be **typed** to MQTT by a transport clause after its
   parameters and before its doctype: `out state(device) on mqtt;`, or
   `out state(device) on mqtt: "acme.state@1";`. The clause is the class saying
@@ -1479,9 +1478,8 @@ assembly StandardChrome(slug: String, layout: Channel) {
   clause on an `in`, `io`, `sync` or `call` port is a compile error — an `io`
   port cannot be bound to a topic. A typed port is bound to an `mqtt:` address
   or, if `optional`, left unwired; a binding to anything else is refused at
-  the binding, citing the clause ("An `out` port bound to MQTT", below). A
-  page binds no port to MQTT, so a surface cannot place a class that declares
-  a typed port.
+  the binding, citing the clause ("An `out` port bound to MQTT", below), at
+  either placement.
 - `optional` before the direction is the author saying an instance may
   legitimately leave this port unwired. Every port without it must be bound by
   every instance, at every placement; the resolver refuses the instance
@@ -2200,17 +2198,19 @@ surface desk {
   the window.
 - An `out` port bound to `mqtt:<client>:<topic>` takes the five keys of
   *An `out` port bound to MQTT* (Instances and bindings, above), required and
-  defaulted the same way, beside the keys any surface output takes. The topic
-  is one topic: a placeholder must be a parameter the port declares, and a
-  class that declares a port parameter is not placed on a surface.
+  defaulted the same way, beside the keys any surface output takes. A
+  placeholder in the topic or in `reply_topic` must be a parameter the port
+  declares, as at the top level.
 - `outcomes` derives one `brenn_publish` entry on the surface for its channel,
   so the surface states `publish`; a surface whose only output is an MQTT
   binding without `outcomes` derives no publish entry and writes no `publish`.
+- A placed instance may be granted `mqtt-port`, and its page serves
+  `blobs.publish-parameterized` and `mqtt-port`: the page computes each
+  message's topic levels from the port's parameters and, on a typed port of
+  an instance holding `mqtt-port`, states QoS, retain and lifetime, as a
+  backend component does.
 - Still refused on a surface, each with its own diagnostic: an `io` port
-  naming `mqtt:`; `webhook:` in either direction; a class with port
-  parameters or with a port `on mqtt`; the grants `mqtt` and `mqtt-port`.
-  A page serves neither `publish-parameterized` nor `mqtt-port.publish`
-  (`TODO(surface-parameterized-and-typed-publish)`).
+  naming `mqtt:`; `webhook:` in either direction; the grant `mqtt`.
 - A reload that retunes only the output's QoS, retain flag, lifetime, topic
   or `reply_topic` reloads no page; one that changes its `outcomes` or its
   `non_text` reloads the surface's pages once.

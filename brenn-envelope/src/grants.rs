@@ -221,9 +221,10 @@ pub enum ServedMembers {
 }
 
 /// The members of `brenn:processor/blobs@0.3.0` a surface host serves: the
-/// read side, `create`, the `writer` resource and `publish`. The tool-call
-/// forms `call-async`, `call-async-for` and `complete`, and the provider's
-/// `open-request`, are not served on a page.
+/// read side, `create`, the `writer` resource, `publish` and
+/// `publish-parameterized`. The tool-call forms `call-async`,
+/// `call-async-for` and `complete`, and the provider's `open-request`, are not
+/// served on a page.
 pub const SURFACE_BLOBS_MEMBERS: &[&str] = &[
     "limits",
     "open",
@@ -238,6 +239,7 @@ pub const SURFACE_BLOBS_MEMBERS: &[&str] = &[
     "[method]writer.seal",
     "[resource-drop]writer",
     "publish",
+    "publish-parameterized",
 ];
 
 impl ComponentGrant {
@@ -354,12 +356,6 @@ impl ComponentGrant {
             ),
             (ComponentHost::Surface, Self::Mqtt) => Some(
                 "`mqtt` is backend-only in v1; a surface-hosted component cannot be granted it",
-            ),
-            // TODO(surface-parameterized-and-typed-publish): the page host
-            // serves neither function, and the attach wire carries no stated
-            // options.
-            (ComponentHost::Surface, Self::MqttPort) => Some(
-                "`mqtt-port` is backend-only: a page serves no publish that states MQTT options",
             ),
             (ComponentHost::Surface, Self::Tools) => {
                 Some("`tools` is backend-only in v1: the surface host links no tools interface")
@@ -1320,12 +1316,8 @@ mod tests {
     }
 
     #[test]
-    fn tools_provides_and_mqtt_port_are_backend_only_words() {
-        for grant in [
-            ComponentGrant::Tools,
-            ComponentGrant::Provides,
-            ComponentGrant::MqttPort,
-        ] {
+    fn tools_and_provides_are_backend_only_words() {
+        for grant in [ComponentGrant::Tools, ComponentGrant::Provides] {
             assert!(
                 grant.illegal_on(ComponentHost::Surface).is_some(),
                 "{grant:?} is admitted on a host with no tool substrate"
@@ -1333,6 +1325,21 @@ mod tests {
             assert!(
                 grant.illegal_on(ComponentHost::TopLevel).is_none(),
                 "{grant:?} is refused on the only host that can implement it"
+            );
+        }
+    }
+
+    /// `mqtt-port` is legal on both hosts and served whole on each.
+    #[test]
+    fn mqtt_port_is_legal_and_served_whole_on_both_hosts() {
+        for host in [ComponentHost::Surface, ComponentHost::TopLevel] {
+            assert_eq!(ComponentGrant::MqttPort.illegal_on(host), None, "{host:?}");
+            assert!(
+                matches!(
+                    ComponentGrant::MqttPort.served_members(host),
+                    ServedMembers::All
+                ),
+                "{host:?}"
             );
         }
     }

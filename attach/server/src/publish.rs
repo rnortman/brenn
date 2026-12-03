@@ -1,13 +1,15 @@
 //! The attachment's publish plane: what an attacher may write, under which
 //! sub-identity, and the sender-scoped mirror of what it has parked.
 //!
-//! Two questions and nothing else reach the profile here — *who is sending*
+//! Three questions and nothing else reach the profile here — *who is sending*
 //! (the attribution, admitted against the route's declared set and minted into
-//! the envelope's sender) and *may that sender write this channel*. Neither
-//! names a component, a port, or an application concept: an attribution is an
-//! opaque string the operator must already have written, and a channel is an
-//! address. Where the message lands is the channel's own business, decided
-//! inside the publish pipeline.
+//! the envelope's sender), *may that sender write this channel*, and *which
+//! port forms can a publish there have come from*. None names a component or
+//! an application concept: an attribution is an opaque string the operator
+//! must already have written, a channel is an address, and a form is a set of
+//! parameter names and whether stated MQTT options are admitted. Where the
+//! message lands is the channel's own business, decided inside the publish
+//! pipeline.
 //!
 //! The parked-set mirror lives here for the same reason: a parked message
 //! belongs to the sender that parked it, so a deferred view is cut at
@@ -16,11 +18,16 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use brenn_attach_proto::{
-    BatchDeferredOp, BatchEntry, DeferredOpKind, DeferredViewEntry, MessageBody, PublishAttachment,
-    PublishBatchOutcome, PublishOutcome, ServerFrame, Urgency,
+    BatchDeferredOp, BatchEntry, DeferredOpKind, DeferredViewEntry, MessageBody, MqttPortOptions,
+    PublishAttachment, PublishBatchOutcome, PublishOutcome, PublishParameters, ServerFrame,
+    Urgency, publisher_message_id,
 };
 use brenn_budget::{MAX_PUBLISH_BYTES_PER_ACTIVATION, MAX_PUBLISHES_PER_ACTIVATION};
+use brenn_envelope::StatedMqttPortOptions;
+use brenn_envelope::port_parameters::{ParametersFault, judge_port_parameters};
 use brenn_lib::messaging::gates::attach_publishable_name;
 use brenn_lib::messaging::{ChannelScheme, ParticipantId, utc_from_epoch_ms};
 use brenn_lib::token_bucket::{TokenBucket, TokenBucketOutcome};
@@ -112,6 +119,10 @@ pub(crate) fn admit_attribution_or_violate(
 /// oracle). Neither spends a rate token: a publish that cannot succeed consumes
 /// nothing.
 ///
+/// A publish onto a channel some port of the sender is bound to must fit one
+/// of those ports' forms with no parameters, so a single publish onto a
+/// channel whose ports all declare parameters is a violation.
+///
 /// The attachment list's shape follows the channel: a list on an attachment
 /// without the blob door, under an attribution the profile does not let attach
 /// on the channel, over the per-message bound or naming a name twice is a
@@ -157,6 +168,11 @@ pub async fn handle_publish(
 
     // 2. May that sender write here, and is what it names well formed.
     if let Err(violation) = assert_publishable(ctx, attribution, channel, "Publish") {
+        return violation;
+    }
+    if let Err(violation) =
+        check_port_members(ctx, attribution, channel, PortMembers::NONE, "Publish")
+    {
         return violation;
     }
     if let Err(violation) =
@@ -399,6 +415,11 @@ struct ResolvedBatchEntry<'a> {
     /// refuse the flush; the table is borrowed for the whole handler, so the
     /// answer stands until then.
     attachments_held: bool,
+    /// The id derived from the entry's seed and the sender, or `None` when
+    /// the entry carries no seed.
+    message_id: Option<Uuid>,
+    parameters: &'a PublishParameters,
+    mqtt: Option<MqttPortOptions>,
 }
 
 /// One control op of a batch, resolved before any of it is applied: the batch is
@@ -433,6 +454,13 @@ enum OpEffect {
 /// broken here means the client is not a conforming attacher. That is fail2ban
 /// signal, not a soft outcome, and every per-entry check is therefore
 /// violation-grade.
+///
+/// An entry's parameters, stated options and id seed are held to the forms
+/// [`AttachProfile::port_forms`] answers, and its id is derived from its seed
+/// and the sender, never taken from the wire; a seed that derives an id the
+/// store holds is a violation.
+///
+/// [`AttachProfile::port_forms`]: crate::profile::AttachProfile::port_forms
 ///
 /// The per-connection publish bucket does not gate this frame: it meters whole
 /// publishes and a batch is one frame carrying up to
@@ -714,6 +742,9 @@ pub async fn handle_publish_batch(
                 publish_ts_ns: ts,
                 deliver_after: entry.deliver_after,
                 attachments,
+                message_id: entry.message_id,
+                parameters: entry.parameters.clone(),
+                mqtt: entry.mqtt,
             }
         })
         .collect();
@@ -724,13 +755,15 @@ pub async fn handle_publish_batch(
     //    error: the activation already returned, so there is nothing left to
     //    answer, and the entries it published unconditionally must not be lost to
     //    one it merely scheduled.
-    let schedules_dropped = ctx
+    //
+    //    A seed whose id already names a message the store holds is a violation:
+    //    a conforming attacher never reuses one. The durable half refuses before
+    //    it applies anything; a ring refuses after the durable half committed,
+    //    the same partial application a violating control op leaves.
+    let applied = ctx
         .messenger
         .publish_batch_from_attacher(ctx.profile.attach_scope(), attribution, &batch, posture)
         .await;
-    for _ in 0..(batch.len() - schedules_dropped) {
-        counters.publish_ok(attribution);
-    }
 
     // Re-state the sender's parked view on every channel this batch scheduled
     // against or aimed a control op at, whichever half carried it and whether or
@@ -744,6 +777,20 @@ pub async fn handle_publish_batch(
         .chain(op_channels)
         .collect();
     emit_views(ctx, attribution, touched).await;
+
+    let schedules_dropped = match applied {
+        Ok(dropped) => dropped,
+        Err(duplicate) => {
+            return ctx.violation(format!(
+                "PublishBatch entry's id seed derives message id {}, which already names a \
+                 message",
+                duplicate.0,
+            ));
+        }
+    };
+    for _ in 0..(batch.len() - schedules_dropped) {
+        counters.publish_ok(attribution);
+    }
 
     let frame = ServerFrame::PublishBatchResult {
         correlation,
@@ -766,8 +813,32 @@ fn resolve_batch_entries<'a>(
     flush_now: DateTime<Utc>,
 ) -> Result<Vec<ResolvedBatchEntry<'a>>, FrameOutcome> {
     let mut resolved = Vec::with_capacity(publishes.len());
+    let mut seeds: HashSet<Uuid> = HashSet::new();
     for entry in publishes {
         assert_publishable(ctx, attribution, &entry.channel, "PublishBatch entry")?;
+        let members = PortMembers {
+            parameters: &entry.parameters,
+            mqtt: entry.mqtt,
+            id_seed: entry.id_seed,
+        };
+        check_port_members(
+            ctx,
+            attribution,
+            &entry.channel,
+            members,
+            "PublishBatch entry",
+        )?;
+        if let Some(seed) = entry.id_seed
+            && !seeds.insert(seed)
+        {
+            return Err(ctx.violation(format!(
+                "PublishBatch carries id seed {seed} on two entries, the second on channel {}",
+                sanitize_client_detail(&entry.channel),
+            )));
+        }
+        let message_id = entry
+            .id_seed
+            .map(|seed| publisher_message_id(ctx.profile.attacher().as_str(), attribution, seed));
         // Left unchecked, an unrepresentable release time collapses into an
         // immediate publish, silently turning a schedule into a now.
         let deliver_after = match entry.deliver_after {
@@ -795,9 +866,111 @@ fn resolve_batch_entries<'a>(
             door,
             attachments: &entry.attachments,
             attachments_held: blobs.holds_all(&entry.attachments),
+            message_id,
+            parameters: &entry.parameters,
+            mqtt: entry.mqtt,
         });
     }
     Ok(resolved)
+}
+
+/// What a publish gave beyond a channel, a body and its delivery: the members
+/// a port's publish may carry.
+#[derive(Clone, Copy)]
+struct PortMembers<'a> {
+    parameters: &'a PublishParameters,
+    mqtt: Option<MqttPortOptions>,
+    id_seed: Option<Uuid>,
+}
+
+/// The parameters no publish gave.
+static NO_PARAMETERS: PublishParameters = PublishParameters::new();
+
+impl PortMembers<'_> {
+    /// A publish that gave none of the members.
+    const NONE: PortMembers<'static> = PortMembers {
+        parameters: &NO_PARAMETERS,
+        mqtt: None,
+        id_seed: None,
+    };
+
+    fn any(self) -> bool {
+        !self.parameters.is_empty() || self.mqtt.is_some() || self.id_seed.is_some()
+    }
+}
+
+/// Hold a publish's port members to the ports the profile says it can have
+/// come from, or the violation it is.
+///
+/// A publish that is no port's carries none of them. One that is fits a
+/// form; then each parameter value passes the bus's grammar, and a stated
+/// QoS is 0, 1 or 2 (a zero lifetime never decodes). `what` names the frame
+/// element for the security log.
+fn check_port_members(
+    ctx: &AttachSessionCtx,
+    attribution: Option<&str>,
+    channel: &str,
+    members: PortMembers<'_>,
+    what: &str,
+) -> Result<(), FrameOutcome> {
+    let Some(forms) = ctx.profile.port_forms(attribution, channel) else {
+        if members.any() {
+            return Err(ctx.violation(format!(
+                "{what} on channel {} carries a port publish member, and no port of the sender \
+                 is bound there",
+                sanitize_client_detail(channel),
+            )));
+        }
+        return Ok(());
+    };
+    // The form an entry fits is the first whose names the shared judgement
+    // does not find contradicted; stated options also need a typed form.
+    let given: Vec<(String, String)> = members
+        .parameters
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let judged = forms
+        .iter()
+        .filter(|form| members.mqtt.is_none() || form.typed)
+        .find_map(
+            |form| match judge_port_parameters(&form.parameters, Some(given.clone())) {
+                Ok(_) => Some(Ok(())),
+                Err(ParametersFault::InvalidValue(diagnostic)) => Some(Err(diagnostic)),
+                Err(ParametersFault::Contradiction(_)) => None,
+            },
+        );
+    match judged {
+        None => {
+            return Err(ctx.violation(format!(
+                "{what} on channel {} fits no port bound there: {} parameter(s){}",
+                sanitize_client_detail(channel),
+                members.parameters.len(),
+                if members.mqtt.is_some() {
+                    ", stated MQTT options"
+                } else {
+                    ""
+                },
+            )));
+        }
+        Some(Err(diagnostic)) => {
+            return Err(ctx.violation(format!(
+                "{what} on channel {}: {}",
+                sanitize_client_detail(channel),
+                sanitize_client_detail(&diagnostic),
+            )));
+        }
+        Some(Ok(())) => {}
+    }
+    if let Some(options) = members.mqtt
+        && let Err(diagnostic) = StatedMqttPortOptions::from(options).checked()
+    {
+        return Err(ctx.violation(format!(
+            "{what} on channel {} states {diagnostic}",
+            sanitize_client_detail(channel),
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve every control op of a batch, or the violation that kills the

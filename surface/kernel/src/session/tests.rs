@@ -236,6 +236,9 @@ fn a_detach_disarms_the_retry_deadline_a_refused_flush_armed() {
                 urgency: Urgency::Normal,
                 deliver_after: None,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             }],
             ops: Vec::new(),
         },
@@ -1276,6 +1279,7 @@ fn park_notes(page: &mut SurfacePage, release_at: u64) {
             },
             urgency: Urgency::Normal,
             deliver_after: Some(release_at),
+            parameters: Default::default(),
         },
     );
     assert!(matches!(outcome, RouteOutcome::Parked { .. }));

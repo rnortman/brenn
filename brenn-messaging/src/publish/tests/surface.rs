@@ -1096,6 +1096,9 @@ fn batch<'a>(
             publish_ts_ns: stamp(i),
             deliver_after: None,
             attachments: &NO_ATTACHMENTS,
+            message_id: None,
+            parameters: Default::default(),
+            mqtt: None,
         })
         .collect()
 }
@@ -1120,6 +1123,9 @@ fn deferred<'a>(
         publish_ts_ns: stamp(i),
         deliver_after: Some(release_at),
         attachments: &NO_ATTACHMENTS,
+        message_id: None,
+        parameters: Default::default(),
+        mqtt: None,
     }
 }
 
@@ -1189,12 +1195,16 @@ async fn a_deferred_batch_entry_parks_and_the_rest_of_the_batch_commits() {
                     publish_ts_ns: stamp(0),
                     deliver_after: None,
                     attachments: &NO_ATTACHMENTS,
+                    message_id: None,
+                    parameters: Default::default(),
+                    mqtt: None,
                 },
                 deferred(&addr, "later", 1, later),
             ],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
 
     assert_eq!(dropped, 0, "the cap is unbounded, so nothing is refused");
     assert_eq!(
@@ -1221,7 +1231,8 @@ async fn a_parked_batch_entry_enters_retention_when_it_comes_due() {
         &[deferred(&addr, "later", 0, later)],
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
     assert_eq!(
         m.release_due_messages(now).await.released,
         0,
@@ -1430,9 +1441,12 @@ async fn a_released_ephemeral_message_rides_the_surface_feed() {
             urgency: Urgency::Normal,
             publish_ts: Utc::now(),
             attachments: brenn_messaging_store::blob::HeldAttachments::none(),
+            message_id: None,
+            parameters: Default::default(),
         },
         later,
     )
+    .expect("a minted id is never held")
     .expect("the deferred cap admits one schedule");
     assert!(
         fed_bodies(&router).await.is_empty(),
@@ -1463,9 +1477,12 @@ async fn a_prepaid_ephemeral_publish_feeds_the_surface() {
                 urgency: Urgency::Normal,
                 publish_ts: Utc::now(),
                 attachments: brenn_messaging_store::blob::HeldAttachments::none(),
+                message_id: None,
+                parameters: Default::default(),
             },
         )
-        .await;
+        .await
+        .expect("a minted id is never held");
     assert_eq!(appended.retained.seq, 1);
 
     let fed = fed_bodies(&router).await;
@@ -1494,6 +1511,9 @@ async fn a_batch_of_ephemeral_entries_commits_to_the_ring_and_feeds() {
                     publish_ts_ns: stamp(0),
                     deliver_after: None,
                     attachments: &NO_ATTACHMENTS,
+                    message_id: None,
+                    parameters: Default::default(),
+                    mqtt: None,
                 },
                 AttachBatchPublish {
                     channel_address: &addr,
@@ -1502,12 +1522,16 @@ async fn a_batch_of_ephemeral_entries_commits_to_the_ring_and_feeds() {
                     publish_ts_ns: stamp(1),
                     deliver_after: None,
                     attachments: &NO_ATTACHMENTS,
+                    message_id: None,
+                    parameters: Default::default(),
+                    mqtt: None,
                 },
                 deferred(&addr, "scheduled", 2, later),
             ],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
 
     assert_eq!(dropped, 0, "the ring's deferred cap admitted the schedule");
     let store = m
@@ -1549,11 +1573,15 @@ async fn a_batch_overrunning_the_ring_enacts_its_overflow_events() {
                     publish_ts_ns: stamp(i),
                     deliver_after: None,
                     attachments: &NO_ATTACHMENTS,
+                    message_id: None,
+                    parameters: Default::default(),
+                    mqtt: None,
                 })
                 .collect::<Vec<_>>(),
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
 
     assert_eq!(dropped, 0, "nothing was refused; the ring took all three");
     let store = m
@@ -1594,6 +1622,9 @@ async fn the_rings_deferred_cap_refuses_one_batch_schedule() {
         publish_ts_ns: stamp(5),
         deliver_after: None,
         attachments: &NO_ATTACHMENTS,
+        message_id: None,
+        parameters: Default::default(),
+        mqtt: None,
     });
 
     let dropped = m
@@ -1603,7 +1634,8 @@ async fn the_rings_deferred_cap_refuses_one_batch_schedule() {
             &batch,
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
 
     assert_eq!(dropped, 1, "the cap refused exactly one schedule");
     let store = m
@@ -1671,12 +1703,16 @@ async fn a_parked_batch_entry_is_fed_only_at_its_release() {
                 publish_ts_ns: stamp(0),
                 deliver_after: None,
                 attachments: &NO_ATTACHMENTS,
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             },
             deferred(&addr, "later", 1, later),
         ],
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
 
     let fed = fed_bodies(&router).await;
     assert_eq!(fed.len(), 1, "exactly one entry was fed: {fed:?}");
@@ -1715,11 +1751,15 @@ async fn the_deferred_cap_refuses_one_schedule_and_the_batch_still_commits() {
                     publish_ts_ns: stamp(2),
                     deliver_after: None,
                     attachments: &NO_ATTACHMENTS,
+                    message_id: None,
+                    parameters: Default::default(),
+                    mqtt: None,
                 },
             ],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
 
     assert_eq!(dropped, 1, "the cap refused exactly one schedule");
     assert_eq!(
@@ -1767,7 +1807,8 @@ async fn publish_batch_from_attacher_commits_every_entry_in_call_order() {
         &batch(&addr, &["a", "b", "c"], Urgency::Normal),
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
 
     assert_eq!(
         stored_bodies(&m).await,
@@ -1811,6 +1852,9 @@ async fn publish_batch_from_attacher_preserves_per_entry_urgency() {
                 publish_ts_ns: stamp(0),
                 deliver_after: None,
                 attachments: &NO_ATTACHMENTS,
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             },
             AttachBatchPublish {
                 channel_address: &addr,
@@ -1819,11 +1863,15 @@ async fn publish_batch_from_attacher_preserves_per_entry_urgency() {
                 publish_ts_ns: stamp(1),
                 deliver_after: None,
                 attachments: &NO_ATTACHMENTS,
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             },
         ],
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
 
     let conn = m.db().lock().await;
     let rows: Vec<(String, String)> = conn
@@ -1870,6 +1918,9 @@ async fn a_mid_batch_failure_leaves_zero_rows() {
                 publish_ts_ns: stamp(0),
                 deliver_after: None,
                 attachments: &NO_ATTACHMENTS,
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             },
             AttachBatchPublish {
                 channel_address: "brenn:not-in-the-directory",
@@ -1878,6 +1929,9 @@ async fn a_mid_batch_failure_leaves_zero_rows() {
                 publish_ts_ns: stamp(1),
                 deliver_after: None,
                 attachments: &NO_ATTACHMENTS,
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             },
         ];
         m2.publish_batch_from_attacher(
@@ -1886,7 +1940,8 @@ async fn a_mid_batch_failure_leaves_zero_rows() {
             &entries,
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
     })
     .await;
     assert!(
@@ -1931,6 +1986,7 @@ async fn a_durable_target_lost_during_the_lock_wait_is_dropped_under_race() {
                 MissingChannelPosture::Race,
             )
             .await
+            .expect("no supplied id is held")
         }
     });
     tokio::task::yield_now().await;
@@ -1977,6 +2033,7 @@ async fn a_durable_target_lost_during_the_lock_wait_still_panics_under_invariant
                 MissingChannelPosture::Invariant,
             )
             .await
+            .expect("no supplied id is held")
         }
     });
     tokio::task::yield_now().await;
@@ -2007,7 +2064,8 @@ async fn publish_batch_from_attacher_does_not_draw_the_send_budget() {
         &batch(&addr, &bodies, Urgency::Normal),
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
     assert_eq!(
         stored_bodies(&m).await.len(),
         bodies.len(),

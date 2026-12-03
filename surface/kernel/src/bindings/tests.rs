@@ -25,6 +25,8 @@ fn component(instance: &str) -> ComponentEntry {
         declared_out_ports: vec![],
         sync_ports: vec![],
         call_ports: vec![],
+        port_parameters: BTreeMap::new(),
+        mqtt_typed_ports: BTreeMap::new(),
     }
 }
 
@@ -177,6 +179,41 @@ fn a_second_port_on_one_instance_is_admitted() {
         Some(WIRE)
     );
     assert_eq!(applied.outputs_of("p1").count(), 2);
+}
+
+/// Each instance's declared ports carry their forms: the parameters each
+/// declares and whether it is typed.
+#[test]
+fn declared_ports_carry_their_forms() {
+    let mut doc = doc();
+    doc.outputs.push(output("p1", "alt", WIRE));
+    doc.components[0].declared_out_ports.push("alt".to_string());
+    doc.components[0].declared_out_ports.sort();
+    doc.components[0].port_parameters = BTreeMap::from([(
+        "alt".to_string(),
+        vec!["lamp".to_string(), "room".to_string()],
+    )]);
+    doc.components[0].mqtt_typed_ports = BTreeMap::from([("alt".to_string(), None)]);
+    let applied = applied(&doc);
+    let declared = applied.declared_out_ports("p1");
+    assert!(declared.contains("alt"));
+    assert!(!declared.contains("ghost"));
+    assert_eq!(
+        declared.parameters("alt").iter().collect::<Vec<_>>(),
+        ["lamp", "room"]
+    );
+    assert!(declared.is_typed("alt"));
+    for port in doc.components[0]
+        .declared_out_ports
+        .iter()
+        .filter(|p| *p != "alt")
+    {
+        assert!(declared.parameters(port).is_empty(), "{port}");
+        assert!(!declared.is_typed(port), "{port}");
+    }
+    assert!(super::port_declares_parameters(&applied, "p1", "alt"));
+    assert!(!super::port_declares_parameters(&applied, "p2", "alt"));
+    assert!(!super::port_declares_parameters(&applied, "ghost", "alt"));
 }
 
 #[test]

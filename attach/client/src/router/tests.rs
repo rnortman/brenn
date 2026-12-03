@@ -77,6 +77,7 @@ fn req<'a>(channel: &'a str, origin: Origin<'a>, body: &str, n: u128) -> RouteRe
         stamp: stamp(n),
         urgency: Urgency::Normal,
         deliver_after: None,
+        parameters: Default::default(),
     }
 }
 

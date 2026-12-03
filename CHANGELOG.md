@@ -4,6 +4,30 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New for operators and component authors: a component placed on a surface
+  publishes with per-message topic levels and, on a typed port, its own MQTT
+  options.** A class that declares port parameters (`out set(room, lamp);`)
+  or a port `on mqtt` may now be placed on a surface, its `out` port bound to
+  a topic template (`out set -> "mqtt:broker:home/{room}/{lamp}/set" { … }`)
+  as at the top level, and a placed instance may be granted `mqtt-port`. The
+  page serves `blobs.publish-parameterized` and
+  `brenn:processor/mqtt-port@0.4.0` (`publish` and `outcome-port`), so the
+  same artifact runs on a page and on the backend. On a page the answered id
+  is a version-5 UUID and names a message only once the activation's publish
+  is committed — by the server for a wire-bound channel, by the page for a
+  `local:` one; `docs/component-packages.md` lists the differences.
+  - The parameterless publishes (`ports.publish` and its siblings,
+    `blobs.publish`) trap on a page when the port declares parameters, as on
+    the backend.
+  - The server holds every page's parameters and options to the port's
+    declaration and range; anything else closes the connection with a logged
+    violation. A remote may state none of them.
+  - Attach protocol v7: a `PublishBatch` entry may carry `parameters`, `mqtt`
+    (stated options) and `id_seed`. The server serves v4 to v7; the surface
+    page speaks v7. A daemon on `attach/blocking` keeps offering v6 and is
+    served as before.
+  - Bindings document version 9: a component entry carries
+    `port_parameters` and `mqtt_typed_ports`.
 - **New for operators: a component placed on a surface binds MQTT.** An
   instance on a surface may now bind an `in` port to an MQTT filter
   (`in state <- "mqtt:broker:home/lamp/state" { … }`) and an `out` port to
@@ -17,9 +41,7 @@ All notable changes to Brenn are documented here.
   became of it. The surface's `subscribe` word covers the MQTT filter; an
   explicit `acl subscribe` on the surface must list it as a `topic_filter`.
   - Still refused on a surface: an `io` port on `mqtt:`, `webhook:` in either
-    direction, a class with port parameters or a port `on mqtt`, and the
-    grants `mqtt` and `mqtt-port`. A page's topic is one topic, and its
-    options are the binding's.
+    direction, and the grant `mqtt`.
   - A remote gains no MQTT right; `mqtt_subscribe` in a remote's raw grants
     refuses the boot.
 - **Changed for operators: a stamped packaged assembly's MQTT binding needs

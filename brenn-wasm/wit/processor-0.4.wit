@@ -22,11 +22,9 @@ package brenn:processor@0.4.0;
 /// `blobs.publish`, `blobs.publish-parameterized` — is legal and sends with
 /// the binding's options.
 ///
-/// Served by the backend host. Not served on a surface: a component that
-/// imports it is refused there, and a class that declares a port `on mqtt`
-/// is not placed on one. A component placed on a surface may still bind its
-/// ports to `mqtt:` and publish on them through `ports.publish` and
-/// `blobs.publish`, with the binding's options.
+/// Served by the backend host and by a surface host. On a surface the id
+/// `publish` answers is subject to what `blobs.publish-parameterized` says
+/// of an id answered there.
 ///
 /// NOT YET STABLE. The shapes in this file may change until this interface is
 /// declared stable; a change before then is announced in `CHANGELOG.md`.
@@ -127,6 +125,11 @@ interface mqtt-port {
     /// instance one due while a reconfiguration restarts this component
     /// (`TODO(mqtt-outcome-lost-across-consumer-restart)`), so a component
     /// never waits without bound for one.
+    ///
+    /// On a surface a component may bind two of its input ports to the
+    /// outcome destination's channel, which a backend component cannot; the
+    /// answer is then the first of them in the order the deployer's document
+    /// wrote its bindings.
     ///
     /// `port` must be a port the class declares `on mqtt`; any other name
     /// traps the activation. Charges no budget.

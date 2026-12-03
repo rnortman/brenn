@@ -920,6 +920,38 @@ describe("surface processor bring-up", () => {
                     _d: bigint | undefined,
                 ) => undefined as BlobsPublishRefusal | undefined,
             ),
+            brenn_blobs_publish_parameterized: vi.fn(
+                (
+                    _i: string,
+                    _p: string,
+                    _b: Body,
+                    _n: string[],
+                    _h: unknown[],
+                    _u: string | undefined,
+                    _d: bigint | undefined,
+                    _pn: string[],
+                    _pv: string[],
+                ): string => "00000000-0000-5000-8000-000000000001",
+            ),
+            brenn_mqtt_port_publish: vi.fn(
+                (
+                    _i: string,
+                    _p: string,
+                    _b: Body,
+                    _n: string[],
+                    _h: unknown[],
+                    _u: string | undefined,
+                    _d: bigint | undefined,
+                    _pn: string[],
+                    _pv: string[],
+                    _q: number | undefined,
+                    _r: boolean | undefined,
+                    _l: unknown,
+                ): string => "00000000-0000-5000-8000-000000000002",
+            ),
+            brenn_mqtt_port_outcome_port: vi.fn(
+                (_i: string, _p: string): string | undefined => "acks",
+            ),
             brenn_dom_root: vi.fn((_i: string) => 1n),
             brenn_dom_create_element: vi.fn((_i: string, _t: string) => 1n),
             brenn_dom_set_attribute: vi.fn(
@@ -1215,6 +1247,7 @@ describe("surface processor bring-up", () => {
             "brenn:processor/config",
             "brenn:processor/dom",
             "brenn:processor/log",
+            "brenn:processor/mqtt-port",
             "brenn:processor/page-dom",
             "brenn:processor/ports",
         ]);
@@ -1278,6 +1311,7 @@ describe("surface processor bring-up", () => {
             "limits",
             "open",
             "publish",
+            "publishParameterized",
         ]);
 
         expect(first.limits()).toEqual({ maxReadBytes: 1048576, maxWriteBytes: 1048576 });
@@ -1399,6 +1433,135 @@ describe("surface processor bring-up", () => {
                 payload: { tag: "gap", val: { offset: 0n, len: 8n } },
             }),
         );
+    });
+
+    it("offers a 0.2.0 instance the parameterized and typed publishes", async () => {
+        const kernel = fakeKernel();
+        const tables: Record<string, Record<string, unknown>>[] = [];
+        const instantiate = vi.fn(
+            (_g: unknown, table: Record<string, Record<string, unknown>>) => {
+                tables.push(table);
+                return { receive: vi.fn() };
+            },
+        );
+        const importModule = vi.fn(async () => ({ instantiate }));
+        await startProcessors(
+            kernel as unknown as Parameters<typeof startProcessors>[0],
+            manifest([
+                { ...processorEntry("b1"), contract: "brenn:processor@0.2.0" },
+            ]),
+            ["b1"],
+            importModule as unknown as ModuleImporter,
+        );
+        const entry = kernel.brenn_processor_register.mock
+            .calls[0]?.[1] as unknown as (a: unknown) => unknown;
+        entry({ ports: [], deferred: [], now: undefined, sync: undefined });
+
+        type Options = {
+            urgency?: string;
+            deliverAfter?: bigint;
+            parameters: [string, string][];
+            qos?: number;
+            retain?: boolean;
+            lifetime?: unknown;
+        };
+        const blobs = tables[0]?.["brenn:processor/blobs"] as {
+            publishParameterized: (
+                port: string,
+                body: Body,
+                attachments: [string, unknown][],
+                options: Options,
+            ) => string;
+            Blob: new (handle: number) => unknown;
+        };
+        const mqttPort = tables[0]?.["brenn:processor/mqtt-port"] as {
+            publish: (
+                port: string,
+                body: Body,
+                attachments: [string, unknown][],
+                options: Options,
+            ) => string;
+            outcomePort: (port: string) => string | undefined;
+        };
+        expect(Object.keys(mqttPort).sort()).toEqual(["outcomePort", "publish"]);
+        const body: Body = { contentType: undefined, bytes: new Uint8Array([0]) };
+        const blob = new blobs.Blob(5);
+
+        // Ok lifts the id the kernel answered.
+        expect(
+            blobs.publishParameterized("set", body, [["a", blob]], {
+                urgency: "high",
+                deliverAfter: 9n,
+                parameters: [
+                    ["room", "hall"],
+                    ["lamp", "desk"],
+                ],
+            }),
+        ).toBe("00000000-0000-5000-8000-000000000001");
+        expect(kernel.brenn_blobs_publish_parameterized).toHaveBeenCalledWith(
+            "b1",
+            "set",
+            body,
+            ["a"],
+            [5],
+            "high",
+            9n,
+            ["room", "lamp"],
+            ["hall", "desk"],
+        );
+
+        const lifetime = { tag: "seconds", val: 60 };
+        expect(
+            mqttPort.publish("set", body, [], {
+                urgency: undefined,
+                deliverAfter: undefined,
+                parameters: [["room", "hall"]],
+                qos: 1,
+                retain: true,
+                lifetime,
+            }),
+        ).toBe("00000000-0000-5000-8000-000000000002");
+        expect(kernel.brenn_mqtt_port_publish).toHaveBeenCalledWith(
+            "b1",
+            "set",
+            body,
+            [],
+            [],
+            undefined,
+            undefined,
+            ["room"],
+            ["hall"],
+            1,
+            true,
+            lifetime,
+        );
+
+        // A refusal is the kernel's thrown envelope, and a trap its `Error`,
+        // each passed through untouched.
+        const refusal = {
+            payload: { tag: "invalid-parameter", val: "parameter `room` is empty" },
+        };
+        kernel.brenn_blobs_publish_parameterized.mockImplementationOnce(() => {
+            throw refusal;
+        });
+        expect(() =>
+            blobs.publishParameterized("set", body, [], { parameters: [["room", ""]] }),
+        ).toThrow(expect.objectContaining(refusal));
+        kernel.brenn_mqtt_port_publish.mockImplementationOnce(() => {
+            throw new Error("not declared `on mqtt`");
+        });
+        expect(() => mqttPort.publish("plain", body, [], { parameters: [], qos: 1 })).toThrow(
+            /not declared `on mqtt`/,
+        );
+
+        expect(mqttPort.outcomePort("set")).toBe("acks");
+        expect(kernel.brenn_mqtt_port_outcome_port).toHaveBeenCalledWith("b1", "set");
+        kernel.brenn_mqtt_port_outcome_port.mockImplementationOnce(() => undefined);
+        expect(mqttPort.outcomePort("spare")).toBeUndefined();
+        kernel.brenn_mqtt_port_outcome_port.mockImplementationOnce(() => {
+            throw new Error("not declared `on mqtt`");
+        });
+        expect(() => mqttPort.outcomePort("plain")).toThrow(/not declared `on mqtt`/);
     });
 
     it("fails an instance whose contract the page does not know", async () => {

@@ -9,6 +9,8 @@
 //! Every answer here is boot-resolved, so a profile is immutable for the life of
 //! the process and shared by every session of its attacher.
 
+use std::collections::BTreeSet;
+
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::messaging::{AttachScope, ParticipantId, SubscriberEntry};
 use brenn_messaging::MissingChannelPosture;
@@ -132,6 +134,15 @@ pub struct BlobGrant {
     /// Whether the attachment may create blobs. Reading an attachment is
     /// judged per frame by [`AttachProfile::subscribable`], not here.
     pub upload: bool,
+}
+
+/// One output port's declaration as the server holds a publish to it: the
+/// parameter names the port declares, and whether its class declares it typed
+/// to MQTT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForm {
+    pub parameters: BTreeSet<String>,
+    pub typed: bool,
 }
 
 /// The authority half of an attachment, boot-built by the route that owns the
@@ -300,6 +311,15 @@ pub trait AttachProfile: Send + Sync {
     /// `false` answer is a violation: a conforming attacher never names an
     /// attachment where its route does not let it.
     fn attribution_may_attach(&self, attribution: Option<&str>, channel: &str) -> bool;
+
+    /// The forms of the ports a publish under `attribution` onto `channel` can
+    /// come from, or `None` when such a publish is no port's.
+    ///
+    /// Asked only after [`AttachProfile::publishable`] admitted the publish. A
+    /// list, because two ports of one sender may share a channel. Under `None`
+    /// a publish carries no parameters, no stated options and no id seed;
+    /// under `Some` it fits one of the forms.
+    fn port_forms(&self, attribution: Option<&str>, channel: &str) -> Option<&[PortForm]>;
 }
 
 #[cfg(test)]

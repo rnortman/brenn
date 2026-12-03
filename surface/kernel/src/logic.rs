@@ -209,6 +209,19 @@ pub fn undeclared_port(instance: &str, port: &str) -> (KernelAction, String) {
     (action, reason)
 }
 
+/// The report and the trap reason for a port call contradicting the port's
+/// declared form. `diagnostic` names the port and the contradiction, every
+/// guest-supplied name in it already capped.
+pub fn port_contradiction(instance: &str, diagnostic: &str) -> (KernelAction, String) {
+    let reason = format!("component {instance}: {diagnostic}");
+    let action = KernelAction::Report {
+        level: LogLevel::Error,
+        message: reason.clone(),
+        subject: Some(instance.to_string()),
+    };
+    (action, reason)
+}
+
 /// The report for a registration naming a component contract the kernel does
 /// not serve: the page glue and the kernel are from different builds.
 pub fn unknown_contract(
@@ -296,6 +309,110 @@ pub fn defer_refusal(err: contract::DeferError, on: ProcessorContract) -> PortRe
         | DeferError::TextOnlyChannel => None,
     };
     PortRefusal { tag, val }
+}
+
+/// A publish export that takes attachments, named for the error variant it
+/// answers a refusal with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachedPublish {
+    /// `blobs.publish`: `publish-error`.
+    Blobs,
+    /// `blobs.publish-parameterized`: `parameterized-publish-error`.
+    Parameterized,
+    /// `mqtt-port.publish`: `mqtt-port`'s `publish-error`.
+    MqttPort,
+}
+
+/// An attached publish's refusal as a component lifts it: `leaf` wrapped in
+/// `plain` `plain_depth` times. Each export's variant carries the one it
+/// extends under `plain`, so the depth is the export's distance from the
+/// variant that names the refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedRefusal {
+    pub plain_depth: usize,
+    pub leaf: PortRefusal,
+}
+
+/// The answer `export` gives for a refusal the publish buffer drew.
+///
+/// # Panics
+///
+/// On `invalid-parameter` for `blobs.publish`, and on `invalid-option` for
+/// either `blobs` export: only a call giving parameters, or stating options,
+/// draws them. On a body refusal for a string-contract instance (see
+/// [`publish_refusal`]).
+pub fn attached_publish_refusal(
+    err: crate::publish_buffer::BlobsPublishError,
+    export: AttachedPublish,
+) -> NestedRefusal {
+    use crate::publish_buffer::BlobsPublishError;
+    let leaf = |tag: &'static str, val: Option<String>| NestedRefusal {
+        plain_depth: 0,
+        leaf: PortRefusal { tag, val },
+    };
+    let under_plain = |inner: NestedRefusal| NestedRefusal {
+        plain_depth: inner.plain_depth + 1,
+        ..inner
+    };
+    match (export, err) {
+        (AttachedPublish::MqttPort, BlobsPublishError::InvalidOption(why)) => {
+            leaf("invalid-option", Some(why))
+        }
+        (AttachedPublish::MqttPort, err) => under_plain(attached_publish_refusal(
+            err,
+            AttachedPublish::Parameterized,
+        )),
+        (AttachedPublish::Parameterized, BlobsPublishError::InvalidParameter(why)) => {
+            leaf("invalid-parameter", Some(why))
+        }
+        (AttachedPublish::Parameterized, err @ BlobsPublishError::InvalidOption(_)) => panic!(
+            "surface kernel: blobs.publish-parameterized drew {err:?}, which only a call \
+             stating options draws"
+        ),
+        (AttachedPublish::Parameterized, err) => {
+            under_plain(attached_publish_refusal(err, AttachedPublish::Blobs))
+        }
+        (AttachedPublish::Blobs, BlobsPublishError::Plain(err)) => NestedRefusal {
+            plain_depth: 1,
+            leaf: publish_refusal(err, ProcessorContract::V0_2),
+        },
+        (AttachedPublish::Blobs, BlobsPublishError::InvalidAttachmentName(name)) => {
+            leaf("invalid-attachment-name", Some(name))
+        }
+        (AttachedPublish::Blobs, BlobsPublishError::DuplicateAttachmentName(name)) => {
+            leaf("duplicate-attachment-name", Some(name))
+        }
+        (AttachedPublish::Blobs, BlobsPublishError::TooManyAttachments) => {
+            leaf("too-many-attachments", None)
+        }
+        (
+            AttachedPublish::Blobs,
+            err @ (BlobsPublishError::InvalidParameter(_) | BlobsPublishError::InvalidOption(_)),
+        ) => panic!(
+            "surface kernel: blobs.publish drew {err:?}, which only a call giving parameters \
+             or options draws"
+        ),
+    }
+}
+
+/// A stated `message-lifetime` from the `tag` and `val` of the variant the glue
+/// lifted: `forever`, or `seconds` with a whole number of seconds a `u32`
+/// holds. `None` for anything else, which is glue drift. A zero is read here
+/// and refused by the shared judgement of the options.
+pub fn stated_lifetime(
+    tag: Option<&str>,
+    val: Option<f64>,
+) -> Option<brenn_envelope::StatedMqttLifetime> {
+    use brenn_envelope::StatedMqttLifetime;
+    match (tag, val) {
+        (Some("forever"), _) => Some(StatedMqttLifetime::Forever),
+        (Some("seconds"), Some(seconds))
+            if seconds.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&seconds) =>
+        {
+            Some(StatedMqttLifetime::Seconds(seconds as u32))
+        }
+        _ => None,
+    }
 }
 
 /// The answer for a refused call.
@@ -616,6 +733,10 @@ struct InstanceFacts {
     /// What its specification says it may ask through, read once per
     /// `calls.call`.
     call_ports: BTreeSet<String>,
+    /// Each output port its class declares `on mqtt`, with the input port the
+    /// reports about that port's messages arrive on, if any: what
+    /// `mqtt-port.outcome-port` answers.
+    mqtt_typed_ports: BTreeMap<String, Option<String>>,
 }
 
 /// Why a bindings document was refused: what an operator reads, and the short
@@ -641,6 +762,7 @@ fn index_instance_facts(
             grants: entry.grants.iter().copied().collect(),
             sync_ports: entry.sync_ports.iter().cloned().collect(),
             call_ports: entry.call_ports.iter().cloned().collect(),
+            mqtt_typed_ports: entry.mqtt_typed_ports.clone(),
         };
         if parsed.insert(entry.instance.clone(), facts).is_some() {
             return Err(DocumentRefusal {
@@ -1043,11 +1165,7 @@ impl KernelCore {
     /// The seam keeps only the answer its own ABI writes back: a status on the
     /// dispatching detail for a DOM event, the WIT error string for an export.
     pub fn component_ports_gate(&self, instance: &str, what: &str) -> Result<(), KernelAction> {
-        if self.instance_granted(instance, ComponentGrant::Ports) {
-            Ok(())
-        } else {
-            Err(ungranted_capability(instance, ComponentGrant::Ports, what))
-        }
+        self.component_grant_gate(instance, ComponentGrant::Ports, what)
     }
 
     /// Whether `instance` may call a peer, and the refusal to report if it may
@@ -1065,15 +1183,7 @@ impl KernelCore {
     /// same reason the ports gate's does: a non-conforming loader is the one
     /// thing the kernel cannot assume away.
     pub fn component_calls_gate(&self, instance: &str) -> Result<(), KernelAction> {
-        if self.instance_granted(instance, ComponentGrant::Calls) {
-            Ok(())
-        } else {
-            Err(ungranted_capability(
-                instance,
-                ComponentGrant::Calls,
-                "calls.call",
-            ))
-        }
+        self.component_grant_gate(instance, ComponentGrant::Calls, "calls.call")
     }
 
     /// Whether `instance` may open an attachment, and the refusal to report if
@@ -1087,10 +1197,51 @@ impl KernelCore {
     ///
     /// [`component_calls_gate`]: Self::component_calls_gate
     pub fn component_blobs_gate(&self, instance: &str, what: &str) -> Result<(), KernelAction> {
-        if self.instance_granted(instance, ComponentGrant::Blobs) {
+        self.component_grant_gate(instance, ComponentGrant::Blobs, what)
+    }
+
+    /// Whether `instance` holds `grant`, and the refusal to report, naming
+    /// `what`, if it does not.
+    ///
+    /// For `mqtt-port`, this is the runtime half of the boot gate that refuses a kind importing
+    /// `mqtt-port` without the word in its grants, as
+    /// [`component_blobs_gate`](Self::component_blobs_gate) is for `blobs`.
+    pub fn component_grant_gate(
+        &self,
+        instance: &str,
+        grant: ComponentGrant,
+        what: &str,
+    ) -> Result<(), KernelAction> {
+        if self.instance_granted(instance, grant) {
             Ok(())
         } else {
-            Err(ungranted_capability(instance, ComponentGrant::Blobs, what))
+            Err(ungranted_capability(instance, grant, what))
+        }
+    }
+
+    /// `mqtt-port.outcome-port`'s answer for `instance`'s `port`: the input
+    /// port the reports about its messages arrive on, or `None`, as the
+    /// bindings document states it.
+    ///
+    /// `Err` is the contradiction diagnostic for a port the class does not
+    /// declare `on mqtt`, which the seam traps on. An instance no document
+    /// declares types no port. Charges no budget.
+    pub fn component_outcome_port(
+        &self,
+        instance: &str,
+        port: &str,
+    ) -> Result<Option<String>, String> {
+        match self
+            .instance_facts
+            .get(instance)
+            .and_then(|facts| facts.mqtt_typed_ports.get(port))
+        {
+            Some(outcome) => Ok(outcome.clone()),
+            None => Err(format!(
+                "named port {} to `mqtt-port.outcome-port`, which its specification does not \
+                 declare `on mqtt`",
+                crate::publish_buffer::port_for_report(port)
+            )),
         }
     }
 
@@ -1385,6 +1536,7 @@ impl KernelCore {
                 PublishStatus::RateLimited
                 | PublishStatus::BodyTooLarge { .. }
                 | PublishStatus::UnboundPort
+                | PublishStatus::ParameterizedPort
                 | PublishStatus::NotConnected
                 | PublishStatus::ConnectionLost
                 | PublishStatus::Failed => vec![KernelAction::Report {
@@ -2007,6 +2159,8 @@ mod tests {
             declared_out_ports: vec![],
             sync_ports: vec![],
             call_ports: vec![],
+            port_parameters: BTreeMap::new(),
+            mqtt_typed_ports: BTreeMap::new(),
         }
     }
 
@@ -3688,6 +3842,78 @@ mod tests {
         }
     }
 
+    /// `mqtt-port` is its own grant: `ports` and `blobs` do not open it.
+    #[test]
+    fn the_mqtt_port_gate_admits_only_the_mqtt_port_grant() {
+        let granted = connect(
+            vec![granted_entry("p1", "protobar", &[ComponentGrant::MqttPort])],
+            true,
+        );
+        assert_eq!(
+            granted.component_grant_gate("p1", ComponentGrant::MqttPort, "mqtt-port.publish"),
+            Ok(())
+        );
+
+        let without = connect(
+            vec![granted_entry(
+                "p1",
+                "protobar",
+                &[ComponentGrant::Ports, ComponentGrant::Blobs],
+            )],
+            true,
+        );
+        for instance in ["p1", "ghost"] {
+            let Err(KernelAction::Report {
+                level,
+                message,
+                subject,
+            }) = without.component_grant_gate(
+                instance,
+                ComponentGrant::MqttPort,
+                "mqtt-port.publish",
+            )
+            else {
+                panic!("an mqtt-port-less instance ({instance}) was admitted");
+            };
+            assert_eq!(level, LogLevel::Warn);
+            assert_eq!(subject.as_deref(), Some(instance));
+            assert!(message.contains("mqtt-port.publish"), "{message}");
+            assert!(message.contains("mqtt-port capability"), "{message}");
+        }
+    }
+
+    /// `outcome-port` answers the document's outcome port for a typed port,
+    /// `None` included, and a contradiction for any other name.
+    #[test]
+    fn the_outcome_port_is_the_documents_for_a_typed_port_only() {
+        let core = connect(
+            vec![ComponentEntry {
+                declared_out_ports: vec!["set".into(), "spare".into(), "plain".into()],
+                mqtt_typed_ports: BTreeMap::from([
+                    ("set".to_string(), Some("acks".to_string())),
+                    ("spare".to_string(), None),
+                ]),
+                ..granted_entry("p1", "protobar", &[ComponentGrant::MqttPort])
+            }],
+            true,
+        );
+        assert_eq!(
+            core.component_outcome_port("p1", "set"),
+            Ok(Some("acks".to_string()))
+        );
+        assert_eq!(core.component_outcome_port("p1", "spare"), Ok(None));
+        for (instance, port) in [("p1", "plain"), ("p1", "nope"), ("ghost", "set")] {
+            let diagnostic = core
+                .component_outcome_port(instance, port)
+                .expect_err("not a typed port of the instance");
+            assert!(diagnostic.contains(&format!("{port:?}")), "{diagnostic}");
+            assert!(
+                diagnostic.contains("`mqtt-port.outcome-port`"),
+                "{diagnostic}"
+            );
+        }
+    }
+
     #[test]
     fn processor_log_and_alert_route_without_an_element() {
         let core = routing_core();
@@ -3823,6 +4049,144 @@ mod tests {
     #[should_panic(expected = "an untyped text body drew a body refusal")]
     fn a_text_only_peer_on_the_string_call_path_is_a_kernel_bug() {
         call_refusal(&contract::CallError::TextOnlyPeer, ProcessorContract::V0_1);
+    }
+
+    /// The `plain` nesting each attached publish answers a refusal with, as the
+    /// guest-facing variants declare it: `blobs.publish` wraps `ports.publish`'s
+    /// refusal once, `blobs.publish-parameterized` wraps `blobs.publish`'s, and
+    /// `mqtt-port.publish` wraps `blobs.publish-parameterized`'s.
+    #[test]
+    fn each_attached_publish_nests_a_refusal_at_its_depth() {
+        use crate::publish_buffer::BlobsPublishError;
+        use contract::PublishError;
+        let nested = |plain_depth: usize, tag: &'static str, val: Option<&str>| NestedRefusal {
+            plain_depth,
+            leaf: PortRefusal {
+                tag,
+                val: val.map(str::to_string),
+            },
+        };
+        let not_permitted = || BlobsPublishError::Plain(PublishError::NotPermitted);
+        let bad_name = || BlobsPublishError::InvalidAttachmentName("a/b".to_string());
+        let bad_value = || BlobsPublishError::InvalidParameter("room: empty".to_string());
+        let cases = [
+            (
+                AttachedPublish::Blobs,
+                not_permitted(),
+                nested(1, "not-permitted", None),
+            ),
+            (
+                AttachedPublish::Parameterized,
+                not_permitted(),
+                nested(2, "not-permitted", None),
+            ),
+            (
+                AttachedPublish::MqttPort,
+                not_permitted(),
+                nested(3, "not-permitted", None),
+            ),
+            (
+                AttachedPublish::Blobs,
+                BlobsPublishError::Plain(PublishError::InvalidBody("bad".to_string())),
+                nested(1, "invalid-body", Some("bad")),
+            ),
+            (
+                AttachedPublish::Blobs,
+                bad_name(),
+                nested(0, "invalid-attachment-name", Some("a/b")),
+            ),
+            (
+                AttachedPublish::Parameterized,
+                bad_name(),
+                nested(1, "invalid-attachment-name", Some("a/b")),
+            ),
+            (
+                AttachedPublish::MqttPort,
+                bad_name(),
+                nested(2, "invalid-attachment-name", Some("a/b")),
+            ),
+            (
+                AttachedPublish::Parameterized,
+                BlobsPublishError::DuplicateAttachmentName("x".to_string()),
+                nested(1, "duplicate-attachment-name", Some("x")),
+            ),
+            (
+                AttachedPublish::MqttPort,
+                BlobsPublishError::TooManyAttachments,
+                nested(2, "too-many-attachments", None),
+            ),
+            (
+                AttachedPublish::Parameterized,
+                bad_value(),
+                nested(0, "invalid-parameter", Some("room: empty")),
+            ),
+            (
+                AttachedPublish::MqttPort,
+                bad_value(),
+                nested(1, "invalid-parameter", Some("room: empty")),
+            ),
+            (
+                AttachedPublish::MqttPort,
+                BlobsPublishError::InvalidOption("qos 3".to_string()),
+                nested(0, "invalid-option", Some("qos 3")),
+            ),
+        ];
+        for (export, err, expected) in cases {
+            let label = format!("{export:?} {err:?}");
+            assert_eq!(attached_publish_refusal(err, export), expected, "{label}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "only a call stating options draws")]
+    fn an_option_refusal_on_the_parameterized_publish_is_a_kernel_bug() {
+        attached_publish_refusal(
+            crate::publish_buffer::BlobsPublishError::InvalidOption("qos 3".to_string()),
+            AttachedPublish::Parameterized,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only a call giving parameters or options draws")]
+    fn a_parameter_refusal_on_the_plain_blobs_publish_is_a_kernel_bug() {
+        attached_publish_refusal(
+            crate::publish_buffer::BlobsPublishError::InvalidParameter("room".to_string()),
+            AttachedPublish::Blobs,
+        );
+    }
+
+    #[test]
+    fn a_stated_lifetime_is_forever_or_whole_seconds_a_u32_holds() {
+        use brenn_envelope::StatedMqttLifetime;
+        let max = f64::from(u32::MAX);
+        assert_eq!(
+            stated_lifetime(Some("forever"), None),
+            Some(StatedMqttLifetime::Forever)
+        );
+        assert_eq!(
+            stated_lifetime(Some("seconds"), Some(40.0)),
+            Some(StatedMqttLifetime::Seconds(40))
+        );
+        // Zero is read; the shared judgement of the options refuses it.
+        assert_eq!(
+            stated_lifetime(Some("seconds"), Some(0.0)),
+            Some(StatedMqttLifetime::Seconds(0))
+        );
+        assert_eq!(
+            stated_lifetime(Some("seconds"), Some(max)),
+            Some(StatedMqttLifetime::Seconds(u32::MAX))
+        );
+        for (tag, val) in [
+            (Some("seconds"), Some(1.5)),
+            (Some("seconds"), Some(-1.0)),
+            (Some("seconds"), Some(max + 1.0)),
+            (Some("seconds"), Some(f64::NAN)),
+            (Some("seconds"), None),
+            (Some("eternity"), Some(5.0)),
+            (None, Some(5.0)),
+        ] {
+            assert_eq!(stated_lifetime(tag, val), None, "{tag:?} {val:?}");
+        }
     }
 
     /// The operator-visible half of the vocabulary violation: an `Error`-level

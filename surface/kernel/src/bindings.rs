@@ -73,6 +73,99 @@ pub(crate) fn channel_carries(declared_non_text: bool, body: &MessageBody) -> bo
     body.is_text() || declared_non_text
 }
 
+/// The output ports one instance's component kind declares, with the form its
+/// specification gives each: the parameters a publish on it names, and whether
+/// the class types it `on mqtt`.
+///
+/// What a publish is judged against before anything about its wiring: a name
+/// outside [`contains`](Self::contains) is the component contradicting its own
+/// specification, and so is a publish whose parameters or stated options the
+/// port's form does not admit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredOutPorts {
+    names: BTreeSet<String>,
+    parameters: BTreeMap<String, BTreeSet<String>>,
+    /// Typed port → the input port its reports arrive on, if any.
+    typed: BTreeMap<String, Option<String>>,
+}
+
+impl DeclaredOutPorts {
+    /// The forms `entry` declares.
+    pub fn of(entry: &ComponentEntry) -> Self {
+        Self {
+            names: entry.declared_out_ports.iter().cloned().collect(),
+            parameters: entry
+                .port_parameters
+                .iter()
+                .map(|(port, names)| (port.clone(), names.iter().cloned().collect()))
+                .collect(),
+            typed: entry.mqtt_typed_ports.clone(),
+        }
+    }
+
+    /// These ports, `parameters` and `typed` laid over them: `parameters` maps
+    /// a port to the names it declares, and every port in `typed` is typed
+    /// `on mqtt` with the outcome port beside it.
+    #[cfg(test)]
+    pub fn with_forms(
+        mut self,
+        parameters: impl IntoIterator<Item = (String, BTreeSet<String>)>,
+        typed: impl IntoIterator<Item = (String, Option<String>)>,
+    ) -> Self {
+        self.parameters.extend(parameters);
+        self.typed.extend(typed);
+        self
+    }
+
+    /// Whether the specification declares `port`.
+    pub fn contains(&self, port: &str) -> bool {
+        self.names.contains(port)
+    }
+
+    /// The parameter names `port` declares; empty for a port that declares
+    /// none and for a name the specification does not declare.
+    pub fn parameters(&self, port: &str) -> &BTreeSet<String> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        self.parameters.get(port).unwrap_or(&NONE)
+    }
+
+    /// Whether the class declares `port` `on mqtt`.
+    pub fn is_typed(&self, port: &str) -> bool {
+        self.typed.contains_key(port)
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<String> for DeclaredOutPorts {
+    /// Ports that declare no parameters and none of them typed.
+    fn from_iter<I: IntoIterator<Item = String>>(names: I) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<BTreeSet<String>> for DeclaredOutPorts {
+    fn from(names: BTreeSet<String>) -> Self {
+        names.into_iter().collect()
+    }
+}
+
+/// Whether `instance`'s port `port` declares parameters in `bindings`: false
+/// for an instance or port the document does not declare.
+pub(crate) fn port_declares_parameters(
+    bindings: &AppliedBindings,
+    instance: &str,
+    port: &str,
+) -> bool {
+    bindings
+        .declared_out_ports
+        .get(instance)
+        .is_some_and(|declared| !declared.parameters(port).is_empty())
+}
+
 /// One surface's wiring, ready to run on.
 ///
 /// Holds the document it was built from, the body those bytes came in as, and
@@ -106,10 +199,10 @@ pub struct AppliedBindings {
     /// Transportable channel → its fetch bound, for the channels whose bound
     /// is above zero: the gated channels.
     fetch_bounds: BTreeMap<String, u64>,
-    /// Instance id → the port names its component kind declares it may publish
-    /// to. Shared rather than copied because every activation of the instance
-    /// seeds its buffer with the same set.
-    declared_out_ports: BTreeMap<String, Arc<BTreeSet<String>>>,
+    /// Instance id → the ports its component kind declares it may publish to,
+    /// with their forms. Shared rather than copied because every activation of
+    /// the instance seeds its buffer with the same set.
+    declared_out_ports: BTreeMap<String, Arc<DeclaredOutPorts>>,
     /// Instance id → `call` port → index into `doc.calls`. Nested for the same
     /// reason `outputs` is: resolving a call is two borrowed probes, on a path
     /// a guest reaches synchronously.
@@ -152,15 +245,7 @@ impl AppliedBindings {
                 c.instance
             );
             grants.insert(c.instance.clone(), c.grants.iter().copied().collect());
-            declared_out_ports.insert(
-                c.instance.clone(),
-                Arc::new(
-                    c.declared_out_ports
-                        .iter()
-                        .cloned()
-                        .collect::<BTreeSet<_>>(),
-                ),
-            );
+            declared_out_ports.insert(c.instance.clone(), Arc::new(DeclaredOutPorts::of(c)));
         }
 
         let mut outputs: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
@@ -394,7 +479,8 @@ impl AppliedBindings {
     }
 
     /// The port vocabulary `instance`'s component kind declares it may publish
-    /// to — every `out` and `io` port of its specification, wired or not.
+    /// to — every `out` and `io` port of its specification, wired or not — with
+    /// each port's declared parameters and whether it is typed `on mqtt`.
     ///
     /// The set a publish is judged against: a name in it that no output binding
     /// wires is a legal publish onto no channel, and a name outside it is the
@@ -404,7 +490,7 @@ impl AppliedBindings {
     ///
     /// On an instance this surface does not declare. Every caller resolved the
     /// instance from the document first, so a miss is a broken kernel invariant.
-    pub fn declared_out_ports(&self, instance: &str) -> Arc<BTreeSet<String>> {
+    pub fn declared_out_ports(&self, instance: &str) -> Arc<DeclaredOutPorts> {
         Arc::clone(self.declared_out_ports.get(instance).unwrap_or_else(|| {
             panic!("surface client: no declared port vocabulary for instance {instance:?}")
         }))

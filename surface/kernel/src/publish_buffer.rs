@@ -24,26 +24,30 @@
 
 #[cfg(test)]
 mod attachment_tests;
+#[cfg(test)]
+mod port_form_tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use brenn_budget::{
     ActivationGate, DeferRefusalKind, GateRefusal, PublishCheck, PublishRefusalKind,
     check_deliver_after, defer_refusal_kind, publish_refusal_kind,
 };
+use brenn_envelope::port_parameters::{ParametersFault, judge_port_parameters};
 use brenn_envelope::{
-    AttachmentListError, AttachmentName, GuestBody, MessageBody, Urgency, check_attachment_list,
+    AttachmentListError, AttachmentName, GuestBody, MessageBody, MqttPortOptions,
+    PublishParameters, StatedMqttPortOptions, Urgency, check_attachment_list,
 };
 use brenn_surface_contract::{CallError, DeferError, PublishError};
 use uuid::Uuid;
 
 use brenn_attach_client::Codec;
 use brenn_attach_client::store::DeferOp;
-use brenn_attach_proto::{BlobFacts, BlobHandle, PublishAttachment};
+use brenn_attach_proto::{BlobFacts, BlobHandle, PublishAttachment, publisher_message_id};
 use brenn_surface_schema::SURFACE_ATTACH_VERSION;
 
-use crate::bindings::{channel_carries, channel_is_transportable};
+use crate::bindings::{DeclaredOutPorts, channel_carries, channel_is_transportable};
 use crate::blob_scope::{Blob, BlobScope, UnknownHandle, blobs_bytes, distinct_blobs, door_holds};
 use crate::outbound::truncate_report_field;
 
@@ -61,10 +65,10 @@ const MAX_PORT_NAME_REPORT_BYTES: usize = 256;
 /// Two outcomes with different consequences, which is why they are one type and
 /// not one error code. A [`Refused`](Self::Refused) call is answered in the
 /// contract's own vocabulary and the component carries on. An
-/// [`Undeclared`](Self::Undeclared) call is the component publishing to a name
-/// its specification does not contain — the artifact is hash-bound to that
-/// specification, so the call is not an error the component gets to read, and the
-/// seam that made it ends the activation.
+/// [`Undeclared`](Self::Undeclared) or [`Contradiction`](Self::Contradiction)
+/// call is the component contradicting its own specification — the artifact is
+/// hash-bound to that specification, so the call is not an error the component
+/// gets to read, and the seam that made it ends the activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortFault<E> {
     /// The contract's error vocabulary, as the component sees it.
@@ -73,6 +77,12 @@ pub enum PortFault<E> {
     /// diagnostic. Rendered into a trap reason by the seam, which is what knows
     /// the instance it is speaking for.
     Undeclared(String),
+    /// A call on a port the specification declares, contradicting that
+    /// port's declared form: parameters other than the declared ones, or
+    /// stated MQTT options on a port not typed `on mqtt`. Carries the
+    /// diagnostic, every guest-supplied name in it capped and debug-escaped;
+    /// the seam renders it into a trap reason as it does an undeclared name.
+    Contradiction(String),
 }
 
 /// A refused or violating publish. See [`PortFault`].
@@ -86,7 +96,7 @@ pub type DeferFault = PortFault<DeferError>;
 /// `{:?}` quotes and escapes, so control characters and ANSI sequences reach the
 /// console and the log frame as text; the crate's one truncation policy bounds
 /// the length.
-fn port_for_report(port: &str) -> String {
+pub(crate) fn port_for_report(port: &str) -> String {
     truncate_report_field(format!("{port:?}"), MAX_PORT_NAME_REPORT_BYTES)
 }
 
@@ -107,14 +117,58 @@ fn attachments_charge(attachments: &[BufferedAttachment]) -> usize {
     Codec::negotiated(SURFACE_ATTACH_VERSION).attachments_charged_bytes(&placeholders)
 }
 
+/// What a publish's parameters charge against the wire batch budget, by the
+/// same codec: nothing for none.
+fn parameters_charge(parameters: &PublishParameters) -> usize {
+    Codec::negotiated(SURFACE_ATTACH_VERSION).parameters_charged_bytes(parameters)
+}
+
 /// `blobs.publish`'s `publish-error`: a `ports.publish` refusal, or one of the
-/// attachment list's own.
+/// attachment list's own; and the two refusals only a call that gave
+/// parameters or stated options draws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobsPublishError {
     Plain(PublishError),
     InvalidAttachmentName(String),
     DuplicateAttachmentName(String),
     TooManyAttachments,
+    /// A parameter value outside the grammar, naming the parameter and the
+    /// fault. Drawn only by a call that gave parameters.
+    InvalidParameter(String),
+    /// A stated QoS above 2 or a lifetime of zero seconds, naming the option.
+    /// Drawn only by a call that stated options.
+    InvalidOption(String),
+}
+
+/// The id a parameterized or typed publish answers: the seed the call minted
+/// and the id derived from it. The seed travels on the wire and the peer
+/// derives the same id from it; the id is what the component was answered,
+/// and what a confined message is committed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedId {
+    pub seed: Uuid,
+    pub id: Uuid,
+}
+
+/// What a publish call gave beyond a generic publish.
+///
+/// All `None` for the parameterless publishes. `publish-parameterized` gives
+/// `parameters` and `id`; `mqtt-port.publish` gives all three.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortPublishMembers {
+    /// The guest's `(name, value)` list, as given; possibly empty.
+    pub parameters: Option<Vec<(String, String)>>,
+    /// The MQTT options the guest stated, before they are judged.
+    pub options: Option<StatedMqttPortOptions>,
+    pub id: Option<PublishedId>,
+}
+
+/// [`PortPublishMembers`] judged against the port's declared form.
+struct JudgedMembers {
+    parameters: PublishParameters,
+    /// `None` when the call stated no option, typed or not.
+    mqtt: Option<MqttPortOptions>,
+    id: Option<PublishedId>,
 }
 
 /// A refused or violating `blobs.publish`. See [`PortFault`].
@@ -182,6 +236,7 @@ fn plain_fault(fault: PublishFault) -> BlobsPublishFault {
     match fault {
         PortFault::Refused(err) => PortFault::Refused(BlobsPublishError::Plain(err)),
         PortFault::Undeclared(port) => PortFault::Undeclared(port),
+        PortFault::Contradiction(diagnostic) => PortFault::Contradiction(diagnostic),
     }
 }
 
@@ -304,6 +359,14 @@ pub(crate) struct BufferedPublish {
     /// The attachments, in call order; empty for a `ports` publish. Holding
     /// them holds their blobs until the flush.
     pub attachments: Vec<BufferedAttachment>,
+    /// The parameters the publish gave, judged against the port's
+    /// declaration; empty for a parameterless publish.
+    pub parameters: PublishParameters,
+    /// The MQTT options the publish stated, present only when it stated at
+    /// least one.
+    pub mqtt: Option<MqttPortOptions>,
+    /// The id the publish answered, for the two publishes that answer one.
+    pub id: Option<PublishedId>,
 }
 
 /// One accepted control op against a message this instance already parked, in
@@ -389,18 +452,23 @@ pub(crate) struct OutputSpec {
 /// activation, and a buffer nobody seeded would silently enforce nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishBuffer {
-    /// The instance whose activation this buffer serves, for its log lines.
+    /// The instance whose activation this buffer serves, for its log lines
+    /// and as the attribution an answered message id is derived under.
     instance: String,
+    /// The principal the attachment was welcomed under, or `None` on a page
+    /// no attachment has yet welcomed. An answered message id is derived from
+    /// it.
+    principal: Option<String>,
     /// This instance's bound outputs, keyed by port. An unknown key is not
     /// automatically a refusal: it is judged against
     /// [`declared_out_ports`](Self::declared_out_ports) first.
     outputs: HashMap<String, OutputSpec>,
     /// Every port name this instance's specification declares it may publish to,
-    /// wired or not. A name in here that `outputs` does not hold is a declared
-    /// port the deployer left unwired — the publish succeeds and the message is
-    /// dropped. A name outside it is the component contradicting its own
-    /// specification.
-    declared_out_ports: Arc<BTreeSet<String>>,
+    /// wired or not, with its declared form. A name in here that `outputs` does
+    /// not hold is a declared port the deployer left unwired — the publish
+    /// succeeds and the message is dropped. A name outside it is the component
+    /// contradicting its own specification.
+    declared_out_ports: Arc<DeclaredOutPorts>,
     /// The shared per-activation gate: the counters, the per-port millitoken
     /// buckets, and the check order. Every budget answer this buffer gives comes
     /// from here, so a rule cannot hold on one hosting and not the other.
@@ -434,16 +502,21 @@ impl PublishBuffer {
     /// what bounds the router's rings, which are page memory. A cap wider than
     /// the page's address space saturates to `usize::MAX` — the activation's own
     /// byte aggregate is the binding limit long before that.
+    ///
+    /// `principal` is the attachment's, which outlives a dropped link.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         instance: &str,
+        principal: Option<&str>,
         outputs: HashMap<String, OutputSpec>,
-        declared_out_ports: Arc<BTreeSet<String>>,
+        declared_out_ports: Arc<DeclaredOutPorts>,
         sink_mt: HashMap<String, u64>,
         max_body_bytes: u64,
         deferred: HashMap<String, Vec<Uuid>>,
     ) -> Self {
         Self {
             instance: instance.to_owned(),
+            principal: principal.map(str::to_owned),
             outputs,
             declared_out_ports,
             gate: ActivationGate::new(
@@ -453,6 +526,29 @@ impl PublishBuffer {
             deferred,
             entries: Vec::new(),
             defer_ops: Vec::new(),
+        }
+    }
+
+    /// The id a publish minting `seed` answers: derived from the page's
+    /// principal, this instance as the attribution, and `seed`, exactly as the
+    /// server derives it from the identity it authenticated.
+    ///
+    /// # Panics
+    ///
+    /// On a buffer seeded with no principal. An activation runs only once an
+    /// attachment's wiring is in force, and the principal outlives the link, so
+    /// a parameterized publish on a page no attachment welcomed is a broken
+    /// kernel invariant.
+    pub fn published_id(&self, seed: Uuid) -> PublishedId {
+        let principal = self.principal.as_deref().unwrap_or_else(|| {
+            panic!(
+                "surface kernel: '{}' minted a message id on a page with no principal",
+                self.instance
+            )
+        });
+        PublishedId {
+            seed,
+            id: publisher_message_id(principal, Some(&self.instance), seed),
         }
     }
 
@@ -473,6 +569,7 @@ impl PublishBuffer {
             .map(|entry| {
                 wire_charge(&entry.channel, Some(&entry.body))
                     + attachments_charge(&entry.attachments)
+                    + parameters_charge(&entry.parameters)
             })
             .sum();
         let ops: usize = self
@@ -614,14 +711,18 @@ impl PublishBuffer {
             &[],
             urgency_override,
             deliver_after,
+            PortPublishMembers::default(),
         ) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(PortFault::Refused(BlobsPublishError::Plain(err)))) => {
                 Err(PortFault::Refused(err))
             }
             Ok(Err(PortFault::Undeclared(port))) => Err(PortFault::Undeclared(port)),
+            Ok(Err(PortFault::Contradiction(diagnostic))) => {
+                Err(PortFault::Contradiction(diagnostic))
+            }
             Ok(Err(PortFault::Refused(refusal))) => {
-                unreachable!("an empty attachment list drew {refusal:?}")
+                unreachable!("a parameterless publish with no attachments drew {refusal:?}")
             }
             Err(handle) => unreachable!("an empty attachment list named handle {handle:?}"),
         }
@@ -641,6 +742,12 @@ impl PublishBuffer {
     ///    buffering nothing and reading nothing below;
     /// 3. the port — undeclared traps; declared and unwired runs every check
     ///    below that needs no channel and drops the message;
+    ///    - 3a. stated options on a port not typed `on mqtt` trap;
+    ///    - 3b. the parameter names against the port's declaration — none
+    ///      given on a port that declares some, a name it does not declare, a
+    ///      name twice, a declared name missing — trap; then each value in the
+    ///      order given, `invalid-parameter`;
+    ///    - 3c. the stated options, `qos` then `lifetime`, `invalid-option`;
     /// 4. a non-empty list on a wire-bound port without a door that uploads is
     ///    `plain(not-permitted)`;
     /// 5. the body — `invalid-body`, then `text-only-channel`;
@@ -657,6 +764,14 @@ impl PublishBuffer {
     /// activation's call ceiling, and `plain(quota-exceeded)` from the call
     /// that passes it, each refusal drawing on the count every publish of the
     /// activation draws on.
+    ///
+    /// `members` is what the call gave beyond a generic publish; steps 3a to
+    /// 3c judge it, by the rules every host shares.
+    ///
+    /// # Panics
+    ///
+    /// On `members` no call gives: an id without parameters, parameters
+    /// without an id, or options without parameters.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_attached(
         &mut self,
@@ -668,7 +783,14 @@ impl PublishBuffer {
         attachments: &[(String, u32)],
         urgency_override: Option<Urgency>,
         deliver_after: Option<u64>,
+        members: PortPublishMembers,
     ) -> Result<Result<(), BlobsPublishFault>, UnknownHandle> {
+        assert!(
+            members.parameters.is_some() == members.id.is_some()
+                && (members.options.is_none() || members.parameters.is_some()),
+            "surface kernel: '{}' publish members {members:?} are no call's",
+            self.instance
+        );
         if let Err(refusal) = self.gate.charge_call() {
             return Ok(Err(plain_fault(publish_error(refusal))));
         }
@@ -677,11 +799,22 @@ impl PublishBuffer {
                 PublishError::NotPermitted,
             ))));
         }
+        if !self.outputs.contains_key(port) && !self.declared_out_ports.contains(port) {
+            return Ok(Err(PortFault::Undeclared(port_for_report(port))));
+        }
+        let JudgedMembers {
+            parameters,
+            mqtt,
+            id,
+        } = match self.judge_members(port, members) {
+            Ok(judged) => judged,
+            Err(fault) => return Ok(Err(fault)),
+        };
         // The binding's own key is the sink key, so nothing is allocated to ask
         // the gate: a refused publish copies neither the port name nor the
         // channel, and only an accepted one owns them.
         let Some((sink, spec)) = self.outputs.get_key_value(port) else {
-            return self.publish_unwired(scope, port, body, attachments, deliver_after);
+            return self.publish_unwired(scope, body, attachments, deliver_after);
         };
         let wire_bound = channel_is_transportable(&spec.channel);
         if wire_bound && !attachments.is_empty() && !door.is_some_and(|door| door.upload) {
@@ -707,7 +840,9 @@ impl PublishBuffer {
         // buffer's, so a refusal after it would leave the two disagreeing.
         // Both asked only of a body inside the cap, so the gate's
         // `BodyTooLarge` still names an oversize argument rather than a budget.
-        let charge = wire_charge(&spec.channel, Some(&body)) + attachments_charge(&attachments);
+        let charge = wire_charge(&spec.channel, Some(&body))
+            + attachments_charge(&attachments)
+            + parameters_charge(&parameters);
         let within_cap = body.len() <= self.gate.max_body_bytes();
         let over_flush_blobs = wire_bound
             && !attachments.is_empty()
@@ -740,8 +875,62 @@ impl PublishBuffer {
             urgency_override,
             deliver_after,
             attachments,
+            parameters,
+            mqtt,
+            id,
         });
         Ok(Ok(()))
+    }
+
+    /// Steps 3a to 3c of [`Self::publish_attached`]: `members` against
+    /// `port`'s declared form. `port` is declared.
+    fn judge_members(
+        &self,
+        port: &str,
+        members: PortPublishMembers,
+    ) -> Result<JudgedMembers, BlobsPublishFault> {
+        let PortPublishMembers {
+            parameters,
+            options,
+            id,
+        } = members;
+        if options.is_some() && !self.declared_out_ports.is_typed(port) {
+            return Err(PortFault::Contradiction(format!(
+                "named port {} to `mqtt-port.publish`, which its specification does not \
+                 declare `on mqtt`",
+                port_for_report(port)
+            )));
+        }
+        let declared = self.declared_out_ports.parameters(port);
+        let parameters = match judge_port_parameters(declared, parameters) {
+            Ok(parameters) => parameters,
+            Err(ParametersFault::InvalidValue(diagnostic)) => {
+                return Err(PortFault::Refused(BlobsPublishError::InvalidParameter(
+                    diagnostic,
+                )));
+            }
+            Err(ParametersFault::Contradiction(contradiction)) => {
+                return Err(PortFault::Contradiction(contradiction.describe(
+                    port,
+                    declared,
+                    port_for_report,
+                )));
+            }
+        };
+        let mqtt = match options.map(StatedMqttPortOptions::checked) {
+            None => None,
+            Some(Ok(options)) => Some(options).filter(|options| !options.is_empty()),
+            Some(Err(diagnostic)) => {
+                return Err(PortFault::Refused(BlobsPublishError::InvalidOption(
+                    diagnostic,
+                )));
+            }
+        };
+        Ok(JudgedMembers {
+            parameters,
+            mqtt,
+            id,
+        })
     }
 
     /// Whether this activation's wire-bound publishes, with `more` added, name
@@ -761,8 +950,8 @@ impl PublishBuffer {
             && door_holds(door, distinct.len(), blobs_bytes(distinct.iter().copied()))
     }
 
-    /// The publish path for a port with no binding: either a declared port the
-    /// deployer left unwired, or a name outside the specification entirely.
+    /// The publish path for a declared port the deployer left unwired, after
+    /// its members were judged.
     ///
     /// A declared port nobody wired is a sink with no channel, and publishing to
     /// nowhere is as legal here as publishing to a channel with no subscribers.
@@ -785,14 +974,10 @@ impl PublishBuffer {
     fn publish_unwired(
         &mut self,
         scope: &BlobScope,
-        port: &str,
         body: GuestBody,
         attachments: &[(String, u32)],
         deliver_after: Option<u64>,
     ) -> Result<Result<(), BlobsPublishFault>, UnknownHandle> {
-        if !self.declared_out_ports.contains(port) {
-            return Ok(Err(PortFault::Undeclared(port_for_report(port))));
-        }
         let body = match build_body(body, PublishError::InvalidBody) {
             Ok(body) => body,
             Err(fault) => return Ok(Err(plain_fault(fault))),
@@ -1030,7 +1215,7 @@ mod tests {
     const UNDECLARED: &str = "ghost";
 
     /// The fixture's declared vocabulary: its two bound ports plus [`UNWIRED`].
-    fn vocabulary() -> Arc<BTreeSet<String>> {
+    fn vocabulary() -> Arc<DeclaredOutPorts> {
         Arc::new(
             ["out", "notes", UNWIRED]
                 .into_iter()
@@ -1052,6 +1237,7 @@ mod tests {
         ]);
         PublishBuffer::new(
             "keeper",
+            None,
             outputs,
             vocabulary(),
             sink_mt,
@@ -1183,6 +1369,9 @@ mod tests {
                 urgency: p.urgency,
                 deliver_after: p.deliver_after,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             })
             .collect();
         assert_eq!(
@@ -1428,6 +1617,7 @@ mod tests {
     fn control_ops_spend_the_same_budget_as_publishes() {
         let mut buf = PublishBuffer::new(
             "keeper",
+            None,
             HashMap::from([("out".to_string(), spec(WIRE))]),
             vocabulary(),
             HashMap::from([("out".to_string(), 1_000_000)]),
@@ -1452,6 +1642,7 @@ mod tests {
     fn the_running_charge_is_the_codecs_charge_of_the_composed_batch() {
         let mut buf = PublishBuffer::new(
             "keeper",
+            None,
             HashMap::from([
                 ("out".to_string(), spec(WIRE)),
                 ("notes".to_string(), spec(LOCAL)),
@@ -1486,6 +1677,9 @@ mod tests {
                 urgency: p.urgency,
                 deliver_after: p.deliver_after,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             })
             .collect();
         assert_eq!(entries.len(), 2);
@@ -1505,6 +1699,7 @@ mod tests {
     fn buffer_with_parked() -> PublishBuffer {
         PublishBuffer::new(
             "keeper",
+            None,
             HashMap::from([
                 ("out".to_string(), spec(WIRE)),
                 ("notes".to_string(), spec(LOCAL)),
@@ -1706,6 +1901,7 @@ mod tests {
         let ports = ["blob", "bout", "notes", "out"];
         PublishBuffer::new(
             "keeper",
+            None,
             HashMap::from([
                 ("blob".to_string(), declared_spec(LOCAL_BLOB)),
                 ("bout".to_string(), declared_spec(WIRE_BLOB)),

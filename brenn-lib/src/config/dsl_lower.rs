@@ -3915,6 +3915,8 @@ fn surface_components(
             // A class fact, not a body key: carried from the declaring file.
             spec_sha256: instance.class.spec_sha256.clone(),
             declared_out_ports: instance.class.outbound_ports(),
+            port_parameters: instance.class.port_parameters(),
+            mqtt_typed_ports: instance.class.mqtt_typed_ports(),
             sync_ports: instance.class.sync_ports(),
             call_ports: instance.class.call_ports(),
             send_burst: body.int("send_burst", errors),

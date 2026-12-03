@@ -6923,6 +6923,42 @@ fn a_surface_component_lowers_each_direction_into_its_own_vocabulary() {
     assert_eq!(component.call_ports, vec!["ask".to_string()]);
 }
 
+/// A surface-placed instance carries its class's port parameters and typed
+/// ports as a top-level consumer does, bound or not.
+#[test]
+fn a_surface_component_lowers_its_port_parameters_and_typed_ports() {
+    let config = config_from_dsl(concat!(
+        "mqtt_client hub { url = \"mqtts://hub.example.com:8883\"; }\n",
+        "// ── packaged ──\n",
+        "component Lamps {\n    abi = processor; requires = [ports];\n",
+        "    out command(room, lamp) on mqtt;\n    optional out alarm on mqtt;\n",
+        "    optional out reading(site);\n    optional out plain;\n}\n",
+        "// ── packaged ──\n",
+        "surface kiosk {\n    grants = [];\n",
+        "    new lamps: Lamps {\n        chrome = true;\n        grants = [ports];\n",
+        "        out command -> \"mqtt:hub:home/{room}/{lamp}/set\" ",
+        "{ qos = 1; lifetime_secs = 60; }\n",
+        "    }\n",
+        "}\n",
+    ));
+    let component = &config.surfaces[0].components[0];
+    let expected: BTreeMap<String, BTreeSet<String>> =
+        [("command", vec!["lamp", "room"]), ("reading", vec!["site"])]
+            .into_iter()
+            .map(|(port, params)| {
+                (
+                    port.to_string(),
+                    params.into_iter().map(str::to_string).collect(),
+                )
+            })
+            .collect();
+    assert_eq!(component.port_parameters, expected);
+    assert_eq!(
+        component.mqtt_typed_ports,
+        BTreeSet::from(["alarm".to_string(), "command".to_string()])
+    );
+}
+
 /// A surface `call` binding lands in the surface's flat table, carrying the
 /// calling instance — the shape every other surface binding table has, and what
 /// lets the bindings document name both ends.

@@ -27,8 +27,8 @@ use brenn_lib::messaging::{AttachScope, ParticipantId, SubscriberEntry, Subscrib
 use brenn_messaging::MissingChannelPosture;
 
 use brenn_attach_server::profile::{
-    AttachProfile, BlobGrant, DeferredTarget, PublishPosture, PublishRate, SubscriptionFacts,
-    TextOnlyPosture,
+    AttachProfile, BlobGrant, DeferredTarget, PortForm, PublishPosture, PublishRate,
+    SubscriptionFacts, TextOnlyPosture,
 };
 use brenn_attach_server::registry::SessionCaps;
 
@@ -279,5 +279,11 @@ impl AttachProfile for RemoteProfile {
         // A remote may attach wherever it may publish: its publish ACL is the
         // whole of its authority, and the door it holds is its own.
         true
+    }
+
+    fn port_forms(&self, _attribution: Option<&str>, _channel: &str) -> Option<&[PortForm]> {
+        // A remote owns no port, so it may give no parameter, no stated
+        // option and no id seed, on any channel.
+        None
     }
 }

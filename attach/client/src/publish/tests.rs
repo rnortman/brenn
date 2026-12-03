@@ -47,6 +47,9 @@ fn entry(body: &str) -> BatchEntry {
         urgency: Urgency::Normal,
         deliver_after: None,
         attachments: Vec::new(),
+        parameters: Default::default(),
+        mqtt: None,
+        id_seed: None,
     }
 }
 
@@ -944,6 +947,9 @@ fn an_attach_re_validates_every_queued_flush_against_the_new_contract() {
                 urgency: Urgency::Normal,
                 deliver_after: None,
                 attachments: Vec::new(),
+                parameters: Default::default(),
+                mqtt: None,
+                id_seed: None,
             }],
             ops: Vec::new(),
         },

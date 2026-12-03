@@ -69,6 +69,10 @@ pub enum PublishStatus {
     /// `(instance, port)` is not a bound output in the wiring in force: the page
     /// refused to send an unbound-port publish (a stale-snapshot race).
     UnboundPort,
+    /// `(instance, port)`'s port declares parameters in the wiring in force:
+    /// the page refused to send a publish that gives none (a stale-snapshot
+    /// race).
+    ParameterizedPort,
     /// There was no configured attachment when the command reached the page (a
     /// stale-snapshot race): the publish was not sent.
     NotConnected,
@@ -84,14 +88,19 @@ pub enum PublishStatus {
     Refused,
 }
 
-/// The three publish pre-check rejections, in authoritative check order. Single
+/// The publish pre-check rejections, in authoritative check order. Single
 /// source of truth shared by the front door's fast gate and the page's
 /// authoritative recheck; each caller converts into its own reject vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishCheckReject {
     NotConnected,
     UnboundPort,
-    BodyTooLarge { len: u64, max: u64 },
+    /// The port declares parameters, which a single publish cannot give.
+    ParameterizedPort,
+    BodyTooLarge {
+        len: u64,
+        max: u64,
+    },
 }
 
 impl From<PublishCheckReject> for PublishStatus {
@@ -99,6 +108,7 @@ impl From<PublishCheckReject> for PublishStatus {
         match reject {
             PublishCheckReject::NotConnected => PublishStatus::NotConnected,
             PublishCheckReject::UnboundPort => PublishStatus::UnboundPort,
+            PublishCheckReject::ParameterizedPort => PublishStatus::ParameterizedPort,
             PublishCheckReject::BodyTooLarge { len, max } => {
                 PublishStatus::BodyTooLarge { len, max }
             }
@@ -107,7 +117,12 @@ impl From<PublishCheckReject> for PublishStatus {
 }
 
 /// The publish pre-check: predicates and their order live here and only here.
-/// `output_bound` is lazy, so a caller may resolve it however it likes.
+/// `output_bound` and `parameterized` are lazy, so a caller may resolve them
+/// however it likes; `parameterized` is asked only of a bound port.
+///
+/// A port that declares parameters is refused: a single publish gives none,
+/// and a message on such a port without them is one its subscribers, and a
+/// binding's topic template, cannot read.
 ///
 /// `reachable` is "there is a configured attachment, **or** the target is a
 /// `local:` port": page-local traffic never touches the wire, so the link being
@@ -124,6 +139,7 @@ impl From<PublishCheckReject> for PublishStatus {
 pub fn check_publish(
     reachable: bool,
     output_bound: impl FnOnce() -> bool,
+    parameterized: impl FnOnce() -> bool,
     body_len: u64,
     max_body_bytes: u64,
 ) -> Result<(), PublishCheckReject> {
@@ -132,6 +148,9 @@ pub fn check_publish(
     }
     if !output_bound() {
         return Err(PublishCheckReject::UnboundPort);
+    }
+    if parameterized() {
+        return Err(PublishCheckReject::ParameterizedPort);
     }
     if body_len > max_body_bytes {
         return Err(PublishCheckReject::BodyTooLarge {

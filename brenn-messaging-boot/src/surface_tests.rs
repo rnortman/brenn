@@ -1078,6 +1078,8 @@ fn every_field_of_a_resolved_component_is_pinned() {
         kind,
         spec_sha256,
         declared_out_ports,
+        port_parameters,
+        mqtt_typed_ports,
         sync_ports,
         call_ports,
         send_budget,
@@ -1097,6 +1099,10 @@ fn every_field_of_a_resolved_component_is_pinned() {
         declared_out_ports.iter().cloned().collect::<Vec<_>>(),
         ["out".to_string()]
     );
+    // The class's port forms, carried through lowering: this class declares
+    // no parameter and no typed port.
+    assert!(port_parameters.is_empty());
+    assert!(mqtt_typed_ports.is_empty());
     // `protobar` holds `dom` but never listens, so it declares no sync port.
     assert!(sync_ports.is_empty());
     assert_eq!(
@@ -2655,6 +2661,160 @@ fn a_surface_mqtt_output_with_no_record_panics() {
         &[],
         &crate::test_fixtures::home_mqtt_clients(),
     );
+}
+
+/// [`surface_raw_with_mqtt_output`] with `protobar`'s `out` port declared `on
+/// mqtt`, reporting outcomes to `outcomes`, and with each of `inputs` an input
+/// port of `protobar` bound to `brenn:alerts`.
+fn typed_lamp_raw(
+    outcomes: Option<&str>,
+    inputs: &[&str],
+) -> brenn_lib::messaging::config::SurfaceConfigRaw {
+    let mut raw = surface_raw_with_mqtt_output(false);
+    raw.components[0].mqtt_typed_ports = BTreeSet::from(["out".to_string()]);
+    raw.outputs[0].mqtt.outcomes = outcomes.map(str::to_string);
+    raw.grants
+        .push(brenn_lib::messaging::AttachGrant::Subscribe);
+    raw.subscribe_acl = vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
+        "alerts".to_string(),
+    )];
+    for port in inputs {
+        raw.subscriptions.push(SurfaceSubscriptionRaw {
+            push_depth: Some(Depth::Bounded(8)),
+            retain_depth: Some(Depth::Bounded(4)),
+            ..surface_sub_raw("brenn:alerts", "protobar", port)
+        });
+    }
+    raw
+}
+
+/// The typed ports of the resolved `protobar`, each with its outcome port.
+fn lamp_outcome_ports(
+    raw: brenn_lib::messaging::config::SurfaceConfigRaw,
+) -> BTreeMap<String, Option<String>> {
+    resolve_with_bound(raw).components[0]
+        .mqtt_typed_ports
+        .clone()
+}
+
+/// A typed port's outcome port is the first input of its own instance bound
+/// to its `outcomes` channel, in the surface's subscription order, and `None`
+/// wherever no report would reach the component.
+#[test]
+fn a_surface_typed_ports_outcome_port_is_its_instances_first_input_on_the_outcomes_channel() {
+    let some = |port: &str| BTreeMap::from([("out".to_string(), Some(port.to_string()))]);
+    let none = BTreeMap::from([("out".to_string(), None)]);
+    assert_eq!(
+        lamp_outcome_ports(typed_lamp_raw(Some("brenn:alerts"), &["acks"])),
+        some("acks"),
+        "one input on the outcomes channel",
+    );
+    assert_eq!(
+        lamp_outcome_ports(typed_lamp_raw(Some("brenn:alerts"), &["reports", "acks"])),
+        some("reports"),
+        "two inputs on the outcomes channel: the first written",
+    );
+    assert_eq!(
+        lamp_outcome_ports(typed_lamp_raw(Some("brenn:alerts"), &[])),
+        none,
+        "no input on the outcomes channel",
+    );
+    assert_eq!(
+        lamp_outcome_ports(typed_lamp_raw(None, &["acks"])),
+        none,
+        "no outcomes",
+    );
+    let mut unwired = typed_lamp_raw(None, &[]);
+    unwired.components[0].declared_out_ports = vec!["out".to_string(), "spare".to_string()];
+    unwired.components[0].mqtt_typed_ports = BTreeSet::from(["spare".to_string()]);
+    assert_eq!(
+        lamp_outcome_ports(unwired),
+        BTreeMap::from([("spare".to_string(), None)]),
+        "an unwired typed port",
+    );
+    // A sibling instance's input on the channel is not this instance's.
+    let mut sibling = typed_lamp_raw(Some("brenn:alerts"), &[]);
+    sibling.subscriptions.push(SurfaceSubscriptionRaw {
+        push_depth: Some(Depth::Bounded(8)),
+        retain_depth: Some(Depth::Bounded(4)),
+        ..surface_sub_raw("brenn:alerts", "sidecar", "acks")
+    });
+    assert_eq!(lamp_outcome_ports(sibling), none, "a sibling's input");
+}
+
+/// A placed instance's port parameters reach its resolved component and fill
+/// its binding's template, as a consumer's do.
+#[test]
+fn a_surface_components_port_parameters_resolve_and_fill_its_template() {
+    let mut raw = surface_raw_with_mqtt_output(false);
+    raw.outputs[0].channel = Some("mqtt:home:lamp/{lamp}/set".to_string());
+    let params = BTreeMap::from([("out".to_string(), BTreeSet::from(["lamp".to_string()]))]);
+    raw.components[0].port_parameters = params.clone();
+    let surface = resolve_with_bound(raw);
+    assert_eq!(surface.components[0].port_parameters, params);
+    assert!(surface.components[0].mqtt_typed_ports.is_empty());
+}
+
+/// Boot holds a hand-built surface component's port forms to the rules a
+/// consumer's are held to, through the one shared routine.
+#[test]
+fn a_surface_components_illegal_port_forms_panic() {
+    type Mutation = fn(&mut brenn_lib::messaging::config::SurfaceConfigRaw);
+    let cases: Vec<(Mutation, &str)> = vec![
+        (
+            |raw| {
+                raw.components[0]
+                    .port_parameters
+                    .insert("ghost".to_string(), BTreeSet::from(["a".to_string()]));
+            },
+            "port \"ghost\" declares parameters but is not in the class's declared out-port \
+             vocabulary",
+        ),
+        (
+            |raw| {
+                raw.components[0]
+                    .port_parameters
+                    .insert("out".to_string(), BTreeSet::new());
+            },
+            "port \"out\" declares 0 parameters; a port that declares any declares 1 to 8",
+        ),
+        (
+            |raw| {
+                raw.components[0]
+                    .port_parameters
+                    .insert("out".to_string(), BTreeSet::from(["a/b".to_string()]));
+            },
+            "parameter of port \"out\" \"a/b\" must consist of RFC 3986 unreserved",
+        ),
+        (
+            |raw| {
+                raw.components[0].mqtt_typed_ports = BTreeSet::from(["ghost".to_string()]);
+            },
+            "port \"ghost\" is declared `on mqtt` but is not in the class's declared out-port \
+             vocabulary",
+        ),
+        (
+            |raw| {
+                raw.components[0].declared_out_ports =
+                    vec!["messages".to_string(), "out".to_string()];
+                raw.components[0].mqtt_typed_ports = BTreeSet::from(["messages".to_string()]);
+            },
+            "port \"messages\" is declared `on mqtt` and is read as well as written",
+        ),
+    ];
+    for (mutate, expected) in cases {
+        let mut raw = valid_surface_raw();
+        mutate(&mut raw);
+        let refused =
+            std::panic::catch_unwind(|| resolve_surfaces(&[raw], &surface_dir(), &test_globals()))
+                .expect_err(expected);
+        let message = refused.downcast::<String>().expect("a formatted panic");
+        assert!(message.contains(expected), "{message}");
+        assert!(
+            message.contains("config: [[surface]] \"deskbar\": component \"protobar\""),
+            "{message}"
+        );
+    }
 }
 
 /// One port bound to an MQTT filter and an MQTT topic is an `io` port on

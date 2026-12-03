@@ -275,6 +275,8 @@ fn prepaid_entry() -> PrepaidEntry {
         urgency: Urgency::Normal,
         publish_ts: Utc::now(),
         attachments: brenn_messaging_store::blob::HeldAttachments::none(),
+        message_id: None,
+        parameters: Default::default(),
     }
 }
 
@@ -287,7 +289,7 @@ async fn a_prepaid_publish_of_a_non_text_body_to_a_text_only_channel_panics() {
         &prepaid_policy(),
         &eph(PLAIN_EPH),
     );
-    let _ = m.publish_prepaid(&dest, prepaid_entry()).await;
+    let _appended = m.publish_prepaid(&dest, prepaid_entry()).await;
 }
 
 #[tokio::test]
@@ -299,7 +301,7 @@ async fn a_prepaid_park_of_a_non_text_body_to_a_text_only_channel_panics() {
         &prepaid_policy(),
         &eph(PLAIN_EPH),
     );
-    let _ = m.park_prepaid(&dest, prepaid_entry(), Utc::now() + Duration::minutes(5));
+    let _parked = m.park_prepaid(&dest, prepaid_entry(), Utc::now() + Duration::minutes(5));
 }
 
 #[tokio::test]
@@ -309,11 +311,15 @@ async fn a_prepaid_publish_and_park_of_a_non_text_body_land_on_a_non_text_channe
     let addr = eph(FRAMES_EPH);
     let dest = m.resolve_prepaid(&sender, &prepaid_policy(), &addr);
 
-    let appended = m.publish_prepaid(&dest, prepaid_entry()).await;
+    let appended = m
+        .publish_prepaid(&dest, prepaid_entry())
+        .await
+        .expect("a minted id is never held");
     assert_eq!(appended.retained.envelope.body, binary_body());
     assert_eq!(newest_body(&m, &addr).await, binary_body());
 
     m.park_prepaid(&dest, prepaid_entry(), Utc::now() + Duration::minutes(5))
+        .expect("a minted id is never held")
         .expect("the deferred set has room");
     let parked = m.deferred_view_for_sender(&addr, sender.as_str()).await;
     assert_eq!(parked.len(), 1);

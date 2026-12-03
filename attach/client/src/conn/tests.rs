@@ -140,7 +140,7 @@ fn an_overlapping_peer_range_agrees_on_the_highest_both_speak() {
 fn a_disjoint_peer_range_closes_terminally_without_a_refusal_frame() {
     let (mut conn, _) = Connection::start(config(), Millis(0));
     conn.on_input(ConnInput::Opened, Millis(0));
-    let theirs = VersionRange { min: 7, max: 9 };
+    let theirs = VersionRange { min: 8, max: 9 };
     let step = conn.on_input(peer_hello(theirs), Millis(0));
     assert_eq!(conn.state(), ConnState::Terminal);
     assert_eq!(

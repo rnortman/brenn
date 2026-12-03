@@ -1343,17 +1343,23 @@ fn a_port_declares_at_most_eight_parameters() {
     );
 }
 
-/// A page host does not serve the publish that supplies port parameters, so a
-/// class that declares any is refused where a surface places it.
+/// A surface places a class that declares port parameters, as the top level
+/// does.
 #[test]
-fn a_surface_cannot_place_a_class_with_port_parameters() {
+fn a_surface_places_a_class_with_port_parameters() {
+    let config = resolved(&surface_doc(
+        "    abi = processor; requires = [ports];\n    optional out reading(site);\n",
+        "",
+    ));
+    let class = &config.surfaces[0].components[0].class;
     assert_eq!(
-        refusal(&surface_doc(
-            "    abi = processor; requires = [ports];\n    out reading(site);\n",
-            "",
-        )),
-        "a surface cannot place `Panel`: it declares port parameters, and a page does not \
-         serve the publish that supplies them"
+        class.port_parameters(),
+        [(
+            "reading".to_string(),
+            ["site".to_string()].into_iter().collect()
+        )]
+        .into_iter()
+        .collect()
     );
 }
 
@@ -1420,18 +1426,15 @@ fn a_class_carries_its_typed_ports() {
     assert!(state.doctype.is_some(), "and before the doctype");
 }
 
-/// A page host does not serve the publish that states MQTT options, so a class
-/// that declares a typed port is refused where a surface places it.
+/// A surface places a class that declares a typed port, as the top level does.
 #[test]
-fn a_surface_cannot_place_a_class_with_a_typed_port() {
-    assert_eq!(
-        refusal(&surface_doc(
-            "    abi = processor; requires = [ports];\n    optional out reading on mqtt;\n",
-            "",
-        )),
-        "a surface cannot place `Panel`: it declares a port `on mqtt`, and a page does not \
-         serve the publish that states MQTT options"
-    );
+fn a_surface_places_a_class_with_a_typed_port() {
+    let config = resolved(&surface_doc(
+        "    abi = processor; requires = [ports];\n    optional out reading on mqtt;\n",
+        "",
+    ));
+    let class = &config.surfaces[0].components[0].class;
+    assert_eq!(class.mqtt_typed_ports(), ["reading".to_string()].into());
 }
 
 /// One name, one port, whatever the two classes are: a sync port sharing a name

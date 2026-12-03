@@ -802,7 +802,7 @@ impl Schedules {
     /// `deferred_ids` is what the component's own deferred windows just presented,
     /// in window order: an index the component names is resolved through it and
     /// nothing else, so a resolution cannot address a message it was never shown.
-    fn seed_buffer<P>(
+    fn seed_buffer<P: PlanePolicy>(
         &self,
         instance: &str,
         ports: &[PortWindow<MessageEnvelope>],
@@ -844,6 +844,7 @@ impl Schedules {
         }
         PublishBuffer::new(
             instance,
+            ctx.router.principal(),
             outputs,
             ctx.bindings.declared_out_ports(instance),
             sink_mt,

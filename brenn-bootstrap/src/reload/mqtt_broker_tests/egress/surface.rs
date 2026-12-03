@@ -20,7 +20,7 @@ use brenn_attach_server::registry::{
 use brenn_envelope::TransportMeta;
 use brenn_envelope::delivery::{DeliveryDropCause, DeliveryKind};
 use brenn_lib::messaging::{AttachScope, PortOwner, mqtt_port_channel_address};
-use brenn_messaging::config_reload::Outcome;
+use brenn_messaging::config_reload::{Outcome, ReloadStatus};
 use brenn_messaging::{AttachBatchPublish, MissingChannelPosture, PublishResult, Urgency};
 use brenn_messaging_store::blob::HeldAttachments;
 use brenn_mqtt::broker_gate;
@@ -42,7 +42,7 @@ use super::{
 };
 
 /// The surface every case declares.
-const SURFACE: &str = "desk";
+pub(super) const SURFACE: &str = "desk";
 
 /// The instance placed on [`SURFACE`].
 const INSTANCE: &str = "lamp";
@@ -99,14 +99,14 @@ fn class_spec() -> String {
 }
 
 /// The two surface trees a case serves from: brenn's own, holding the kernel,
-/// and a bundle holding [`KIND`].
-struct Assets {
+/// and a bundle holding the kinds the case installs.
+pub(super) struct Assets {
     kernel: tempfile::TempDir,
     bundle: tempfile::TempDir,
 }
 
 impl Assets {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             kernel: tempfile::tempdir().expect("brenn's own surface tree"),
             bundle: tempfile::tempdir().expect("a bundle surface tree"),
@@ -114,36 +114,54 @@ impl Assets {
     }
 }
 
-/// Install [`KIND`] in `assets`: built against the byte-carrying contract,
-/// from the `processor-bytes-test` fixture artifact and its import profile,
-/// when `bytes`; a string-contract build otherwise.
-fn install_kind(tree: &Tree, assets: &Assets, bytes: bool) {
-    let spec = class_spec();
+/// Install `kind` under the class `spec`, in the module root and in `assets`'
+/// bundle: built from the fixture `artifact` and its import profile when one
+/// is named; a string-contract build with no imports otherwise.
+pub(super) fn install_kind(
+    tree: &Tree,
+    assets: &Assets,
+    kind: &str,
+    spec: &str,
+    artifact: Option<&str>,
+) {
     let modules = tree.modules();
     std::fs::create_dir_all(&modules).expect("a module root");
-    std::fs::write(modules.join(format!("{KIND}.brenn")), &spec)
+    std::fs::write(modules.join(format!("{kind}.brenn")), spec)
         .expect("the class module is writable");
-    brenn_surface_server::test_fixtures::write_kernel_pair(assets.kernel.path());
-    let (artifact, imports) = if bytes {
-        let staged = tempfile::tempdir().expect("a staging dir");
-        let path = staged.path().join("brenn_processor_bytes_test.wasm");
-        let artifact = crate::consumers::fixture_artifact("brenn_processor_bytes_test.wasm");
-        std::fs::write(&path, &artifact).expect("stage the artifact");
-        (artifact, brenn_wasm::processor_component_imports(&path))
-    } else {
-        (
-            format!("component-bytes-for-{KIND}").into_bytes(),
+    let (bytes, imports) = match artifact {
+        Some(artifact) => {
+            let staged = tempfile::tempdir().expect("a staging dir");
+            let path = staged.path().join(artifact);
+            let bytes = crate::consumers::fixture_artifact(artifact);
+            std::fs::write(&path, &bytes).expect("stage the artifact");
+            (bytes, brenn_wasm::processor_component_imports(&path))
+        }
+        None => (
+            format!("component-bytes-for-{kind}").into_bytes(),
             Vec::new(),
-        )
+        ),
     };
     brenn_surface_server::test_fixtures::write_processor_tree_from_bytes(
         assets.bundle.path(),
-        KIND,
-        &artifact,
+        kind,
+        &bytes,
         spec.as_bytes(),
         imports,
         true,
         |_| {},
+    );
+}
+
+/// Install [`KIND`]: built against the byte-carrying contract, from the
+/// `processor-bytes-test` fixture artifact, when `bytes`; a string-contract
+/// build otherwise.
+fn install_lamp(tree: &Tree, assets: &Assets, bytes: bool) {
+    install_kind(
+        tree,
+        assets,
+        KIND,
+        &class_spec(),
+        bytes.then_some("brenn_processor_bytes_test.wasm"),
     );
 }
 
@@ -155,6 +173,21 @@ struct Bindings {
     /// channel `sink` when not.
     command_qos: Option<u8>,
 }
+
+/// The channels `feed` and `sink`, which a placed instance's ports not bound
+/// to MQTT read and publish.
+pub(super) const FEED_AND_SINK: &str = r#"channel feed at "brenn:surface-feed" {
+    push_depth = 1;
+    retain_depth = 4;
+    standing_retain_depth = 4;
+}
+
+channel sink at "brenn:surface-sink" {
+    push_depth = 1;
+    retain_depth = 4;
+    standing_retain_depth = 4;
+}
+"#;
 
 /// A document declaring client `ha` at `port`, the status channel, and
 /// [`SURFACE`] with [`INSTANCE`] placed on it, its ports bound as `bindings`
@@ -182,18 +215,7 @@ fn surface_document(port: u16, ca_file: &std::path::Path, bindings: &Bindings) -
     let body = format!(
         r#"{client}
 {status}
-{descriptions}channel feed at "brenn:surface-feed" {{
-    push_depth = 1;
-    retain_depth = 4;
-    standing_retain_depth = 4;
-}}
-
-channel sink at "brenn:surface-sink" {{
-    push_depth = 1;
-    retain_depth = 4;
-    standing_retain_depth = 4;
-}}
-
+{descriptions}{FEED_AND_SINK}
 surface {SURFACE} {{
     grants = [subscribe, publish];
     new {INSTANCE}: Lamp {{
@@ -211,10 +233,11 @@ surface {SURFACE} {{
     format!("use @{KIND}::*;\n{}", document(&body))
 }
 
-/// Install [`KIND`] as [`install_kind`] does, boot `tree` serving [`SURFACE`]
-/// with a live MQTT subsystem and a dispatcher, and wait for `ha` to connect.
-async fn boot_surface(tree: &Tree, assets: &Assets, bytes: bool) -> Booted {
-    install_kind(tree, assets, bytes);
+/// Boot `tree` serving [`SURFACE`] from `assets`, its kinds already
+/// installed, with a live MQTT subsystem and a dispatcher, and wait for `ha`
+/// to connect.
+pub(super) async fn boot_surface(tree: &Tree, assets: &Assets) -> Booted {
+    brenn_surface_server::test_fixtures::write_kernel_pair(assets.kernel.path());
     let booted = boot_with(
         tree,
         BootFixture {
@@ -240,7 +263,7 @@ async fn boot_surface(tree: &Tree, assets: &Assets, bytes: bool) -> Booted {
 /// Hand the wake router the registry the surface's sessions register in, as
 /// the server does once its state exists, so a committed row reaches an
 /// attached session.
-fn wire_attach_registry(booted: &Booted) {
+pub(super) fn wire_attach_registry(booted: &Booted) {
     let mut state = brenn_server::test_support::state::test_state(&booted.db);
     state.attach_registry = booted.driver.env().attach_registry.clone();
     booted.router.set_state(state);
@@ -248,7 +271,7 @@ fn wire_attach_registry(booted: &Booted) {
 
 /// A stand-in page on [`SURFACE`] subscribed to `channel`: the registry guard
 /// that keeps it attached and the queue its live rows arrive on.
-fn attach_page(
+pub(super) fn attach_page(
     booted: &Booted,
     channel: &str,
 ) -> (AttachSessionGuard, mpsc::Receiver<SessionPush>) {
@@ -270,7 +293,7 @@ fn attach_page(
 }
 
 /// The next live row pushed to a stand-in page.
-async fn next_live(
+pub(super) async fn next_live(
     push_rx: &mut mpsc::Receiver<SessionPush>,
     what: &str,
 ) -> brenn_attach_server::registry::LiveDelivery {
@@ -315,8 +338,18 @@ async fn reload_onto(
     port: u16,
     ca_file: &std::path::Path,
     bindings: &Bindings,
-) -> brenn_messaging::config_reload::ReloadStatus {
-    tree.write(&surface_document(port, ca_file, bindings));
+) -> ReloadStatus {
+    reload_document(booted, tree, &surface_document(port, ca_file, bindings)).await
+}
+
+/// Reload `tree` onto `document` and answer the status, which must be
+/// applied.
+pub(super) async fn reload_document(
+    booted: &mut Booted,
+    tree: &Tree,
+    document: &str,
+) -> ReloadStatus {
+    tree.write(document);
     booted.driver.reload(TriggerSource::Signal).await;
     let status = booted.last_status().await;
     assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
@@ -339,7 +372,8 @@ async fn a_message_on_a_bound_filter_reaches_the_attached_page_live() {
         command_qos: None,
     };
     let tree = Tree::holding(&surface_document(harness.port, &ca_file, &bindings));
-    let booted = boot_surface(&tree, &assets, true).await;
+    install_lamp(&tree, &assets, true);
+    let booted = boot_surface(&tree, &assets).await;
     wire_attach_registry(&booted);
     let address = state_address();
     let topic = state_topic();
@@ -417,7 +451,8 @@ async fn a_pages_publish_on_a_bound_output_arrives_and_tells_its_outcomes() {
         command_qos: Some(1),
     };
     let tree = Tree::holding(&surface_document(harness.port, &ca_file, &bindings));
-    let booted = boot_surface(&tree, &assets, true).await;
+    install_lamp(&tree, &assets, true);
+    let booted = boot_surface(&tree, &assets).await;
     let topic = command_topic();
     let mut live = subscriber(harness.port, &topic).await;
 
@@ -477,7 +512,8 @@ async fn a_bound_output_added_retuned_and_removed_by_reload() {
         command_qos: None,
     };
     let tree = Tree::holding(&surface_document(harness.port, &ca_file, &unbound));
-    let mut booted = boot_surface(&tree, &assets, true).await;
+    install_lamp(&tree, &assets, true);
+    let mut booted = boot_surface(&tree, &assets).await;
     let topic = command_topic();
     let mut live = subscriber(harness.port, &topic).await;
 
@@ -554,10 +590,14 @@ async fn a_bound_output_added_retuned_and_removed_by_reload() {
                     .expect("a representable now"),
                 deliver_after: Some(release_at),
                 attachments: &HeldAttachments::none(),
+                message_id: None,
+                parameters: Default::default(),
+                mqtt: None,
             }],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
     assert_eq!(parked, 0, "the deferred entry parks");
     let parked_id: Uuid = {
         let uuid = booted
@@ -618,7 +658,8 @@ async fn a_bound_input_added_and_removed_by_reload_moves_the_brokers_subscriptio
         command_qos: None,
     };
     let tree = Tree::holding(&surface_document(harness.port, &ca_file, &unbound));
-    let mut booted = boot_surface(&tree, &assets, true).await;
+    install_lamp(&tree, &assets, true);
+    let mut booted = boot_surface(&tree, &assets).await;
     let address = state_address();
     let topic = state_topic();
 
@@ -661,7 +702,8 @@ async fn a_string_contract_kind_may_publish_to_mqtt_and_may_not_read_it() {
         command_qos: None,
     };
     let tree = Tree::holding(&surface_document(harness.port, &ca_file, &unbound));
-    let mut booted = boot_surface(&tree, &assets, false).await;
+    install_lamp(&tree, &assets, false);
+    let mut booted = boot_surface(&tree, &assets).await;
 
     let publishing = Bindings {
         state_on_mqtt: false,

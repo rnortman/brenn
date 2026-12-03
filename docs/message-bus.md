@@ -141,7 +141,7 @@ specification says nothing about schemes, and both hosts honour that:
 | `ephemeral:` | subscribe + publish, server-side ring | subscribe + publish, over the wire onto that same ring |
 | `local:` | subscribe + publish, server-side ring in the **server** realm | subscribe + publish, the page's own store in the **page** realm |
 | `webhook:` | subscribe only — it is ingress | not bindable: a page reaches no endpoint |
-| `mqtt:` | subscribe on an `in` port; publish on an `out` port, into a channel the binding creates that the client's reader sends from (§2.7.3); not on an `io` port | the same, over the wire: the server holds the binding, the channel and the client; one topic per binding, since a class that declares port parameters or a port `on mqtt` is not placed on a page |
+| `mqtt:` | subscribe on an `in` port; publish on an `out` port, into a channel the binding creates that the client's reader sends from (§2.7.3); not on an `io` port | the same, over the wire: the server holds the binding, the channel and the client |
 | `pwa_push:` | an egress adapter, not a channel | not bindable, same reason |
 
 `local:` is two disjoint namespaces sharing one scheme, and that is deliberate:
@@ -214,7 +214,7 @@ Who is shown the content type today:
 | 0.2.0 components (`bus.envelope`, `bus.deferred-entry`) | text and type, on the backend and on a page, whether the row arrived over the page's wire or stayed on the page | bytes and type on the backend; on a page, at rest on any channel declared `non_text`, page-local or wire-bound (shown on the node rig; `e2e/tests/bytes.spec.ts` runs the publish, the read-back and the delivery in Chromium, and an SDK-built kind's binary state on a page-local `io` port), and in a sync call or reply | in the header, on the backend and on a page bound to an `mqtt:` channel |
 | 0.1.0 components (`envelope-json`, `deferred-entry.payload`) | bare text, **no type** | never bound: refused at boot and at reload, on the backend and on a page | never: an ingress channel is `non_text`, so no 0.1.0 component binds one |
 | Attach v4 sessions (`Deliver`, `DeferredView`), served to remotes only | bare text, **no type** | never bound: a remote's subscribe is answered `Unavailable`; left out of a deferred view | never: no session binds an ingress channel |
-| Attach v5 and v6 sessions (`Deliver`, `DeferredView`): a remote's, and every surface page's (v6) | text and type | bytes and type | on a surface page's session bound to an `mqtt:` channel, in the delivered row as stored; never on a remote's, which binds no ingress channel |
+| Attach v5, v6 and v7 sessions (`Deliver`, `DeferredView`): a remote's, and every surface page's (v7) | text and type | bytes and type | on a surface page's session bound to an `mqtt:` channel, in the delivered row as stored; never on a remote's, which binds no ingress channel |
 
 The last column is the one envelope key a message a transport adaptor
 published on its ingress channel (§2.7.1) carries beyond the others: an
@@ -263,7 +263,7 @@ protocol v5, through `Publish` and `PublishBatch` (entries and deferred edits),
 on the same terms: a non-text body offered for a text-only channel is answered
 `TextOnlyChannel` — the whole batch, if any body in it is refused — and nothing
 is stored. A 0.2.0 component hosted on a surface page, on the same terms, on
-page-local and wire-bound channels alike: the page's wire is attach v6 and
+page-local and wire-bound channels alike: the page's wire is attach v7 and
 carries every body with its type, and the page refuses a non-text body for a
 text-only channel to the component before anything is sent. A transport
 adaptor — an MQTT client or a webhook endpoint — onto its ingress channel
@@ -334,7 +334,7 @@ Which reader sees what:
 | Host code (`Messenger::query`, the stores) | the references |
 | 0.2.0 components (`bus.envelope` header), on the backend and on a page | the references, in full |
 | Attach v5 sessions (`Deliver`), a remote's, replayed and live | the references, in full |
-| Attach v6 sessions, a remote's and every page's | the references, in full, and the bytes by handle where the session has a blob door |
+| Attach v6 and v7 sessions, a remote's and every page's | the references, in full, and the bytes by handle where the session has a blob door |
 | 0.2.0 components on a page granted `blobs` | the references, and the bytes of an attachment the page fetched, by place, below |
 | A conversation (pushed batches, `MessageChannelGet`, `BrennPendingList`, the intercept outcome) | each name with `size` and `content_type`; **no id**. It names an attachment by (message id, name), below |
 | The eviction archive | the references, in full. The bytes are not archived: an archived message's attachments are not recoverable |
@@ -481,7 +481,7 @@ and every blob frame names one:
   sessions the bounds multiply by `max_sessions`; nothing bounds a remote over
   time.
 
-**A surface page is a reader by place.** A page speaks attach v6. Its session
+**A surface page is a reader by place.** A page speaks attach v7. Its session
 has a blob door when an instance on its surface is granted `blobs`; the door
 uploads (`Welcome.blobs.upload`) only when such an instance has a declared wire
 output (see "A surface page makes blobs" below), and is read-only otherwise. The door is the remote's,
@@ -937,7 +937,7 @@ outside this section: a surface cannot bind one (§2.1.1).
 | Session push queue / writer queue | 256 / 256 frames | Fixed |
 | A live `Deliver` | one row per frame; no rate limit and no byte budget on delivery | — |
 | A replay or catch-up `Deliver` | up to `max(push_depth, retain_depth)` rows in one frame, with no size cap | the binding's depths |
-| Server-to-page frame size | unbounded: the 274,432-byte v6 frame cap bounds what a page sends | — |
+| Server-to-page frame size | unbounded: the 290,816-byte v7 frame cap bounds what a page sends | — |
 | The page's inbound queue | unbounded; drained one frame per browser task | — |
 | The page's store | `max(push_depth, retain_depth)` rows per channel, a count | the binding's depths |
 | One activation's input | every bound port's window, with no byte limit; the 4 MiB per-activation bound is on publishes only | — |
@@ -1246,7 +1246,7 @@ reads its bindings document as text, so the declaration would admit only
 bodies no page can apply. A 0.1.0 kind bound to any `non_text` channel,
 page-local or wire-bound, is refused at boot and at reload.
 
-The page's wire is attach v6. On any channel declared `non_text`, page-local
+The page's wire is attach v7. On any channel declared `non_text`, page-local
 or wire-bound, a page-hosted `brenn:processor@0.2.0` kind publishes, parks and
 edits non-text bodies, is delivered them, and reads them back byte for byte
 with their content type; on any channel it keeps typed text with its type; it
@@ -2388,6 +2388,15 @@ publisher's. The row carries what was stated in its `transport` key,
 when not stated and `lifetime` `{"seconds": <n>}` or `"forever"`; a message
 whose publisher stated nothing carries no `transport`, as every other port
 channel's message does.
+
+The publisher may be an instance placed on a surface. Its page states the
+parameters and, on a port its class declares `on mqtt` and an instance
+granted `mqtt-port`, the options, on the entry of the activation's
+`PublishBatch` (attach protocol v7). The server holds each entry to the
+declaration of a port of that instance bound to that channel, the values to
+the grammar and the options to their range, and commits the row exactly as a
+backend component's flush would; a page that sends anything else is closed
+with a logged violation. Everything from the commit on is the same for both.
 
 A message the session cannot carry is accepted at the call and never sent in
 part: a non-empty body beside an attachment; more than one attachment; a

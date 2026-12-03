@@ -517,6 +517,66 @@ impl MqttPortOptions {
     }
 }
 
+/// A lifetime as a publisher stated it, before it is judged: a count of
+/// seconds that may be zero, or forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedMqttLifetime {
+    Seconds(u32),
+    Forever,
+}
+
+/// The MQTT options as a publisher stated them on one message of a port
+/// typed to MQTT, before they are judged. Every host that serves the typed
+/// publish, and the server for what a browser page sends, judges them by
+/// [`StatedMqttPortOptions::checked`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatedMqttPortOptions {
+    pub qos: Option<u8>,
+    pub retain: Option<bool>,
+    pub lifetime: Option<StatedMqttLifetime>,
+}
+
+impl StatedMqttPortOptions {
+    /// The options as a row carries them, or the diagnostic of the first out
+    /// of range, `qos` then `lifetime`: a QoS other than 0, 1 or 2, and a
+    /// lifetime of zero seconds.
+    pub fn checked(self) -> Result<MqttPortOptions, String> {
+        if let Some(qos) = self.qos
+            && qos > 2
+        {
+            return Err(format!("qos {qos} is not 0, 1 or 2"));
+        }
+        let lifetime = match self.lifetime {
+            None => None,
+            Some(StatedMqttLifetime::Forever) => Some(MqttLifetime::Forever),
+            Some(StatedMqttLifetime::Seconds(seconds)) => {
+                match std::num::NonZeroU32::new(seconds) {
+                    Some(seconds) => Some(MqttLifetime::Seconds(seconds)),
+                    None => return Err("lifetime of zero seconds".to_string()),
+                }
+            }
+        };
+        Ok(MqttPortOptions {
+            qos: self.qos,
+            retain: self.retain,
+            lifetime,
+        })
+    }
+}
+
+impl From<MqttPortOptions> for StatedMqttPortOptions {
+    fn from(options: MqttPortOptions) -> Self {
+        Self {
+            qos: options.qos,
+            retain: options.retain,
+            lifetime: options.lifetime.map(|lifetime| match lifetime {
+                MqttLifetime::Seconds(seconds) => StatedMqttLifetime::Seconds(seconds.get()),
+                MqttLifetime::Forever => StatedMqttLifetime::Forever,
+            }),
+        }
+    }
+}
+
 /// The metadata of the transport a message came in on, or of the transport
 /// it is bound for, carried by a [`MessageEnvelope`] under the header key
 /// `transport`: `{"mqtt":{…}}`, `{"webhook":{…}}`, `{"mqtt_publish":{…}}` or
@@ -863,7 +923,73 @@ pub type PublishParameters = std::collections::BTreeMap<String, String>;
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::num::NonZeroU32;
     use uuid::Uuid;
+
+    fn stated(
+        qos: Option<u8>,
+        retain: Option<bool>,
+        lifetime: Option<StatedMqttLifetime>,
+    ) -> StatedMqttPortOptions {
+        StatedMqttPortOptions {
+            qos,
+            retain,
+            lifetime,
+        }
+    }
+
+    #[test]
+    fn stated_options_in_range_are_the_rows_options() {
+        assert_eq!(
+            stated(None, None, None).checked(),
+            Ok(MqttPortOptions::default())
+        );
+        for qos in 0..=2 {
+            assert_eq!(
+                stated(Some(qos), Some(true), Some(StatedMqttLifetime::Seconds(90))).checked(),
+                Ok(MqttPortOptions {
+                    qos: Some(qos),
+                    retain: Some(true),
+                    lifetime: Some(MqttLifetime::Seconds(NonZeroU32::new(90).unwrap())),
+                })
+            );
+        }
+        assert_eq!(
+            stated(None, Some(false), Some(StatedMqttLifetime::Forever)).checked(),
+            Ok(MqttPortOptions {
+                qos: None,
+                retain: Some(false),
+                lifetime: Some(MqttLifetime::Forever),
+            })
+        );
+    }
+
+    /// QoS is judged before the lifetime.
+    #[test]
+    fn stated_options_out_of_range_are_named_qos_first() {
+        assert_eq!(
+            stated(Some(3), None, None).checked(),
+            Err("qos 3 is not 0, 1 or 2".to_string())
+        );
+        assert_eq!(
+            stated(None, None, Some(StatedMqttLifetime::Seconds(0))).checked(),
+            Err("lifetime of zero seconds".to_string())
+        );
+        assert_eq!(
+            stated(Some(7), None, Some(StatedMqttLifetime::Seconds(0))).checked(),
+            Err("qos 7 is not 0, 1 or 2".to_string())
+        );
+    }
+
+    #[test]
+    fn a_rows_options_state_themselves_back() {
+        let options = MqttPortOptions {
+            qos: Some(1),
+            retain: None,
+            lifetime: Some(MqttLifetime::Seconds(NonZeroU32::new(5).unwrap())),
+        };
+        assert_eq!(StatedMqttPortOptions::from(options).checked(), Ok(options));
+    }
 
     fn make_envelope(urgency: Urgency, envelope_type: ChannelScheme) -> MessageEnvelope {
         MessageEnvelope {

@@ -620,6 +620,45 @@ export interface KernelModule extends WasmModule {
         deliverAfter: bigint | undefined,
     ): BlobsPublishRefusal | undefined;
     /**
+     * `blobs.publish-parameterized`: `brenn_blobs_publish`'s arguments and
+     * the parameters as two parallel lists. Answers the message's id; throws
+     * the refusal envelope the glue lifts, or an `Error` for a trap.
+     */
+    brenn_blobs_publish_parameterized(
+        instance: string,
+        port: string,
+        body: Body,
+        names: string[],
+        handles: unknown[],
+        urgency: string | undefined,
+        deliverAfter: bigint | undefined,
+        parameterNames: string[],
+        parameterValues: string[],
+    ): string;
+    /**
+     * `mqtt-port.publish`: the parameterized publish's arguments and the
+     * three options as the glue lifted them. Answers as
+     * `brenn_blobs_publish_parameterized`.
+     */
+    brenn_mqtt_port_publish(
+        instance: string,
+        port: string,
+        body: Body,
+        names: string[],
+        handles: unknown[],
+        urgency: string | undefined,
+        deliverAfter: bigint | undefined,
+        parameterNames: string[],
+        parameterValues: string[],
+        qos: number | undefined,
+        retain: boolean | undefined,
+        lifetime: unknown,
+    ): string;
+    brenn_mqtt_port_outcome_port(
+        instance: string,
+        port: string,
+    ): string | undefined;
+    /**
      * The DOM capability seam. Node handles are the WIT `u64`, so they cross as
      * `bigint`. Every one of these throws on a refusal — an unknown handle, a tag
      * or attribute off the host's allow-list, an ungranted instance — which the
@@ -707,6 +746,18 @@ export interface BlobsPublishRefusal {
 interface BlobsPublishOptions {
     urgency: string | undefined;
     deliverAfter: bigint | undefined;
+}
+
+/**
+ * `blobs.parameterized-publish-options` as the glue lifts it, and the
+ * fields `mqtt-port.publish-options` adds. The lifetime is handed to the
+ * kernel as it arrived.
+ */
+interface PortPublishOptions extends BlobsPublishOptions {
+    parameters: [string, string][];
+    qos?: number | undefined;
+    retain?: boolean | undefined;
+    lifetime?: unknown;
 }
 
 /** `blobs.blob-limits` as the glue lowers it. */
@@ -1005,13 +1056,15 @@ function processorImports(
  * `calls` bound to the kernel's `_body` entries. A body is the glue's `Body`
  * object, handed to the kernel as it arrived and back as the kernel built it.
  *
- * No `brenn:processor/bus` key: that interface carries types only, and the
- * glue never reads one.
+ * `brenn:processor/mqtt-port` hands the kernel the handle number on each blob
+ * it was lent, as `blobs.publish` does. No `brenn:processor/bus` key: that
+ * interface carries types only, and the glue never reads one.
  */
 function processorImportsBytes(
     kernel: KernelModule,
     instance: string,
 ): Record<string, Record<string, unknown>> {
+    const blobs = blobImports(kernel, instance);
     const publish = (port: string, body: Body, urgency?: string): void =>
         refuse(
             kernel.brenn_processor_publish_body(instance, port, body, urgency),
@@ -1054,9 +1107,71 @@ function processorImportsBytes(
             call: (port: string, body: Body) =>
                 kernel.brenn_processor_call_body(instance, port, body),
         },
-        "brenn:processor/blobs": blobImports(kernel, instance),
+        "brenn:processor/blobs": blobs,
+        "brenn:processor/mqtt-port": {
+            publish: (
+                port: string,
+                body: Body,
+                attachments: [string, unknown][],
+                options: PortPublishOptions,
+            ) =>
+                kernel.brenn_mqtt_port_publish(
+                    ...portPublishArgs(instance, port, body, attachments, options),
+                    options.qos,
+                    options.retain,
+                    options.lifetime,
+                ),
+            outcomePort: (port: string) =>
+                kernel.brenn_mqtt_port_outcome_port(instance, port),
+        },
         ...sharedImports(kernel, instance),
     };
+}
+
+/** The handle number on a blob the glue lent, for the kernel to judge. */
+function handleOf(blob: unknown): unknown {
+    return (blob as { handle?: unknown }).handle;
+}
+
+/**
+ * The positional arguments `brenn_blobs_publish_parameterized` takes, which
+ * `brenn_mqtt_port_publish` takes first.
+ */
+type PortPublishArgs = [
+    instance: string,
+    port: string,
+    body: Body,
+    names: string[],
+    handles: unknown[],
+    urgency: string | undefined,
+    deliverAfter: bigint | undefined,
+    parameterNames: string[],
+    parameterValues: string[],
+];
+
+/**
+ * A parameterized or typed publish's record flattened into the kernel's
+ * positional arguments: attachment names beside their handles, then the
+ * options, then the parameters as two parallel lists.
+ */
+function portPublishArgs(
+    instance: string,
+    port: string,
+    body: Body,
+    attachments: [string, unknown][],
+    options: PortPublishOptions,
+): PortPublishArgs {
+    return [
+        instance,
+        port,
+        body,
+        attachments.map(([name]) => name),
+        attachments.map(([, blob]) => handleOf(blob)),
+        options.urgency,
+        options.deliverAfter,
+        options.parameters.map(([name]) => name),
+        options.parameters.map(([, value]) => value),
+    ];
 }
 
 /**
@@ -1069,8 +1184,8 @@ const GLUE_DISPOSE: symbol =
 
 /**
  * `brenn:processor/blobs` as a page serves it: `limits`, `open`, `create`,
- * `publish` and the `Blob` and `Writer` classes, closed over `kernel` and
- * `instance`.
+ * `publish`, `publishParameterized` and the `Blob` and `Writer` classes,
+ * closed over `kernel` and `instance`.
  *
  * Made per instantiation, so each guest instance is handed its own classes.
  * The glue requires `open` and `seal` to return an instance of the `Blob` class
@@ -1144,12 +1259,19 @@ function blobImports(
                     port,
                     body,
                     attachments.map(([name]) => name),
-                    attachments.map(
-                        ([, blob]) => (blob as { handle?: unknown }).handle,
-                    ),
+                    attachments.map(([, blob]) => handleOf(blob)),
                     options.urgency,
                     options.deliverAfter,
                 ),
+            ),
+        publishParameterized: (
+            port: string,
+            body: Body,
+            attachments: [string, PageBlob][],
+            options: PortPublishOptions,
+        ) =>
+            kernel.brenn_blobs_publish_parameterized(
+                ...portPublishArgs(instance, port, body, attachments, options),
             ),
         Blob: PageBlob,
         Writer: PageWriter,

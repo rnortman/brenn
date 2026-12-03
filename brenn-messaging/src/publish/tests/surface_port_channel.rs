@@ -215,6 +215,9 @@ fn entry_at(
         publish_ts_ns: 1_700_000_000_000_000_000 + i,
         deliver_after,
         attachments: &NO_ATTACHMENTS,
+        message_id: None,
+        parameters: Default::default(),
+        mqtt: None,
     }
 }
 
@@ -234,7 +237,8 @@ async fn a_batch_commits_and_parks_into_its_own_port_channel() {
             ],
             MissingChannelPosture::Invariant,
         )
-        .await;
+        .await
+        .expect("no supplied id is held");
     assert_eq!(dropped, 0);
     let rows = f.rows(&f.own).await;
     assert_eq!(rows.len(), 1, "the immediate entry is retained");
@@ -263,7 +267,8 @@ async fn a_batch_with_no_reader_position_panics() {
         &[entry_at(&f.own.address, 0, None)],
         MissingChannelPosture::Invariant,
     )
-    .await;
+    .await
+    .expect("no supplied id is held");
 }
 
 /// A page's parked message on its own port channel is listed in its
@@ -281,7 +286,8 @@ async fn a_parked_message_on_the_port_channel_is_viewed_edited_and_cancelled() {
             &[entry_at(&f.own.address, 0, Some(later))],
             MissingChannelPosture::Invariant,
         )
-        .await,
+        .await
+        .expect("no supplied id is held"),
         0
     );
     let view = f.m.deferred_view_for_sender(&f.own.address, &sender).await;
@@ -370,4 +376,90 @@ async fn a_status_about_an_unregistered_surface_is_sender_gone() {
         DeliveryStatusPublish::Refused(DeliveryStatusRefusal::SenderGone)
     );
     assert!(f.rows(&f.outcomes).await.is_empty());
+}
+
+/// An entry carrying an id, parameters and stated options commits under the
+/// id with both on the row; a later batch naming an id a row holds is
+/// refused whole, before its first insert, even its fresh entries.
+#[tokio::test]
+async fn a_supplied_id_commits_once_and_a_held_one_refuses_the_batch() {
+    let f = fixture(true, false).await;
+    let id = Uuid::from_u128(0xabc);
+    let options = brenn_envelope::MqttPortOptions {
+        qos: Some(2),
+        ..Default::default()
+    };
+    let parameters =
+        brenn_envelope::PublishParameters::from([("room".to_string(), "kitchen".to_string())]);
+    let first = AttachBatchPublish {
+        message_id: Some(id),
+        parameters: parameters.clone(),
+        mqtt: Some(options),
+        ..entry_at(&f.own.address, 0, None)
+    };
+    let applied =
+        f.m.publish_batch_from_attacher(
+            AttachScope::surface(SURFACE),
+            Some(INSTANCE),
+            &[first],
+            MissingChannelPosture::Invariant,
+        )
+        .await;
+    assert_eq!(applied, Ok(0));
+    let rows = f.rows(&f.own).await;
+    let [row] = rows.as_slice() else {
+        panic!("one row, got {rows:?}");
+    };
+    assert_eq!(row.message_id, id);
+    assert_eq!(row.parameters, parameters);
+    assert_eq!(
+        row.transport,
+        Some(brenn_envelope::TransportMeta::MqttPortPublish(options))
+    );
+
+    let fresh = AttachBatchPublish {
+        message_id: Some(Uuid::from_u128(0xdef)),
+        ..entry_at(&f.own.address, 1, None)
+    };
+    let again = AttachBatchPublish {
+        message_id: Some(id),
+        ..entry_at(&f.own.address, 2, None)
+    };
+    let refused =
+        f.m.publish_batch_from_attacher(
+            AttachScope::surface(SURFACE),
+            Some(INSTANCE),
+            &[fresh, again],
+            MissingChannelPosture::Invariant,
+        )
+        .await;
+    assert_eq!(refused, Err(crate::DuplicateMessageId(id)));
+    assert_eq!(
+        f.rows(&f.own).await.len(),
+        1,
+        "nothing of the batch applied"
+    );
+}
+
+/// Stated options aimed anywhere but a port channel are the server
+/// disagreeing with itself.
+#[tokio::test]
+#[should_panic(expected = "which is no port channel")]
+async fn stated_options_off_a_port_channel_panic() {
+    let f = fixture(true, true).await;
+    let entry = AttachBatchPublish {
+        mqtt: Some(brenn_envelope::MqttPortOptions {
+            retain: Some(true),
+            ..Default::default()
+        }),
+        ..entry_at(OUTCOMES, 0, None)
+    };
+    let _refused =
+        f.m.publish_batch_from_attacher(
+            AttachScope::surface(SURFACE),
+            Some(INSTANCE),
+            &[entry],
+            MissingChannelPosture::Invariant,
+        )
+        .await;
 }

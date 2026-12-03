@@ -257,6 +257,7 @@ fn owned(s: Cow<'_, str>) -> String {
 
 fn entry_out(entry: &BatchEntry) -> Entry<'_> {
     super::no_attachments(&entry.attachments);
+    super::no_publish_members(entry);
     Entry {
         channel: borrowed(&entry.channel),
         body: client_body(&entry.body),
@@ -536,6 +537,9 @@ fn client_in(frame: Client<'_>) -> ClientFrame {
                     urgency: entry.urgency,
                     deliver_after: entry.deliver_after,
                     attachments: Vec::new(),
+                    parameters: Default::default(),
+                    mqtt: None,
+                    id_seed: None,
                 })
                 .collect(),
             deferred_ops: deferred_ops
@@ -701,7 +705,13 @@ pub(super) fn batch_charged_bytes(
     publishes: &[BatchEntry],
     deferred_ops: &[BatchDeferredOp],
 ) -> usize {
-    super::sum_op_charges(publishes, deferred_ops, op_charge, super::no_attachments)
+    super::sum_op_charges(
+        publishes,
+        deferred_ops,
+        op_charge,
+        super::no_attachments,
+        super::no_parameters,
+    )
 }
 
 /// The escaped charged budget, plus a fixed allowance per batch operation for
@@ -782,6 +792,9 @@ mod tests {
             urgency: Urgency::VeryLow,
             deliver_after: Some(u64::MAX),
             attachments: Vec::new(),
+            parameters: Default::default(),
+            mqtt: None,
+            id_seed: None,
         }
     }
 
@@ -866,6 +879,9 @@ mod tests {
                     urgency: Urgency::Normal,
                     deliver_after: None,
                     attachments: Vec::new(),
+                    parameters: Default::default(),
+                    mqtt: None,
+                    id_seed: None,
                 }],
                 &[]
             ),

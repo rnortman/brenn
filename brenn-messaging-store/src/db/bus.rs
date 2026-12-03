@@ -1110,6 +1110,21 @@ fn row_to_ingress_push(row: &rusqlite::Row) -> rusqlite::Result<PendingPushRow> 
     })
 }
 
+/// Whether a message row with `uuid` exists, on any channel and under any
+/// sender.
+///
+/// The guard a caller that supplies its own id runs, inside the transaction
+/// that inserts, before [`insert_message_in_tx`]: that insert panics on a
+/// `uuid` already held, so the look must stay unscoped.
+pub fn message_uuid_exists(conn: &Connection, uuid: Uuid) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messaging_messages WHERE uuid = ?1)",
+        rusqlite::params![uuid.as_bytes().to_vec()],
+        |row| row.get(0),
+    )
+    .expect("messaging: message_uuid_exists")
+}
+
 // ---------------------------------------------------------------------------
 // Cancel / edit / list-pending helpers
 // ---------------------------------------------------------------------------

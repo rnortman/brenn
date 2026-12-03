@@ -11,9 +11,9 @@ package brenn:processor@0.3.0;
 /// `blobs` imported.
 ///
 /// Served by the backend host in full. A surface host serves `limits`,
-/// `open`, the `blob` resource, `create`, the `writer` resource and
-/// `publish`, and refuses a component that imports `open-request`,
-/// `call-async`, `call-async-for`, `complete` or `publish-parameterized`.
+/// `open`, the `blob` resource, `create`, the `writer` resource, `publish`
+/// and `publish-parameterized`, and refuses a component that imports
+/// `open-request`, `call-async`, `call-async-for` or `complete`.
 ///
 /// STABLE. No type or function of `blobs@0.3.0` is changed or removed, no
 /// case is added to a variant or an enum and no field to a record, and each
@@ -397,8 +397,17 @@ interface blobs {
     ///
     /// Needs the `ports` grant, as `publish` does; an artifact that calls it
     /// imports `brenn:processor/ports@0.2.0` for its error type, so its class
-    /// requires `ports`. Not served on a surface: a component that imports
-    /// it is refused there.
+    /// requires `ports`.
+    ///
+    /// On a surface the activation's publishes are committed after the
+    /// activation returns: by the server, once the activation's flush reaches
+    /// it and it applies the flush, or by the page, for a `local:` channel,
+    /// which never leaves it. An answered id names a message only if that
+    /// commit happens. The component is not always told which happened, and no
+    /// report follows for an id whose message was not committed. The id is a
+    /// version-5 UUID there,
+    /// where the backend answers a version-4 one; this function promises no
+    /// version.
     ///
     /// The checks run in `publish`'s order, with the parameters after the
     /// port: the names (a mismatch traps), then each value in list order.

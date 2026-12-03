@@ -49,6 +49,7 @@ fn buffer_capped(max_body: u64) -> PublishBuffer {
         .collect();
     PublishBuffer::new(
         "maker",
+        None,
         outputs,
         Arc::new(vocabulary),
         sink_mt,
@@ -190,6 +191,7 @@ fn publish(
         &named(attachments),
         None,
         None,
+        crate::publish_buffer::PortPublishMembers::default(),
     )
 }
 
@@ -311,6 +313,7 @@ fn ungranted(
         &named(attachments),
         None,
         None,
+        crate::publish_buffer::PortPublishMembers::default(),
     )
 }
 
@@ -539,6 +542,7 @@ fn an_ungranted_caller_is_reported_until_the_call_ceiling_and_not_after() {
             &named(&[("a", blob)]),
             None,
             None,
+            crate::publish_buffer::PortPublishMembers::default(),
         ));
         if ungranted_report("p", &MISSING, &answer).is_some() {
             reports += 1;
@@ -640,7 +644,8 @@ fn the_attachment_names_are_judged_count_then_grammar_then_duplicates() {
             text("x"),
             &too_many,
             None,
-            None
+            None,
+            crate::publish_buffer::PortPublishMembers::default()
         ),
         refused(BlobsPublishError::TooManyAttachments)
     );
@@ -955,7 +960,8 @@ fn an_attachment_overrunning_the_batch_budget_is_quota_exceeded() {
             text("x"),
             &attachments,
             None,
-            None
+            None,
+            crate::publish_buffer::PortPublishMembers::default()
         ),
         plain(PublishError::QuotaExceeded)
     );

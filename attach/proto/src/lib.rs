@@ -32,7 +32,7 @@
 //!
 //! # The versions this build speaks
 //!
-//! [`SUPPORTED_VERSIONS`] holds three, and one server serves them at once:
+//! [`SUPPORTED_VERSIONS`] holds four, and one server serves them at once:
 //! each route states the range it serves, and each client the range it
 //! offers.
 //!
@@ -71,10 +71,18 @@
 //!   are text. Every v5 frame keeps its v5 bytes when it carries none of the
 //!   new fields. The layout in full is the private `wire::v6` module's
 //!   documentation.
+//! - **v7.** v6 plus three optional members on each `PublishBatch` entry:
+//!   `parameters` ([`BatchEntry::parameters`]), the publish's parameters
+//!   name to value; `mqtt` ([`BatchEntry::mqtt`]), the MQTT options the
+//!   publisher stated; and `id_seed` ([`BatchEntry::id_seed`]), the seed the
+//!   message's id is derived from by [`publisher_message_id`]. The id itself
+//!   is never on the wire. Every v6 frame keeps its v6 bytes when it carries
+//!   none of the new fields. The batch law charges each parameter. The layout
+//!   in full is the private `wire::v7` module's documentation.
 //!
-//! **v6 is settled.** Any change to its schema is a new version, served
-//! beside v6 under the rule below; v6 is not removed without the same kind of
-//! announcement v4's removal awaits.
+//! **v6 and v7 are settled.** Any change to either schema is a new version,
+//! served beside them under the rule below; neither is removed without the
+//! same kind of announcement v4's removal awaits.
 //!
 //! The batch law and the frame cap belong to a version: [`Codec`] states both,
 //! and [`max_transport_frame_bytes`] is what a route sets as its websocket read
@@ -105,6 +113,7 @@ use uuid::Uuid;
 pub use brenn_envelope::attachment::MAX_ATTACHMENT_NAME_LEN;
 pub use brenn_envelope::{
     AttachmentName, BodyError, MAX_ATTACHMENTS_PER_MESSAGE, MessageBody, MessageEnvelope,
+    MqttPortOptions, PublishParameters,
 };
 
 pub mod wire;
@@ -159,7 +168,8 @@ impl VersionRange {
 
 /// The transport versions this build speaks: 4, where every frame is JSON text
 /// and every body a string; 5, where the body-carrying frames are binary and a
-/// body is bytes with its content type; and 6, which adds blob transfer.
+/// body is bytes with its content type; 6, which adds blob transfer; and 7,
+/// which adds a batch entry's parameters, stated MQTT options and id seed.
 ///
 /// A consumer exists that deploys out of lockstep with the backend — a remote
 /// daemon binding the client crate by pin — so the server holds more than one
@@ -172,7 +182,7 @@ impl VersionRange {
 /// one thing that cannot be added later without breaking the frozen
 /// [`ClientFrame::Hello`] shell.
 // TODO(attach-v4-beside-v5): how long v4 is served beside v5 and v6, and when it goes.
-pub const SUPPORTED_VERSIONS: VersionRange = VersionRange { min: 4, max: 6 };
+pub const SUPPORTED_VERSIONS: VersionRange = VersionRange { min: 4, max: 7 };
 
 /// The version two ends agree on, or `None` when their ranges do not overlap.
 ///
@@ -215,6 +225,42 @@ pub fn carries_non_text_bodies(version: u32) -> bool {
 /// On a version outside [`SUPPORTED_VERSIONS`], as [`Codec::negotiated`].
 pub fn carries_blob_transfer(version: u32) -> bool {
     Codec::negotiated(version).carries_blob_transfer()
+}
+
+/// Whether `version`'s `PublishBatch` entries carry [`BatchEntry::parameters`],
+/// [`BatchEntry::mqtt`] and [`BatchEntry::id_seed`]. True from v7.
+///
+/// # Panics
+///
+/// On a version outside [`SUPPORTED_VERSIONS`], as [`Codec::negotiated`].
+pub fn carries_publish_members(version: u32) -> bool {
+    Codec::negotiated(version).carries_publish_members()
+}
+
+/// The namespace of every id [`publisher_message_id`] derives.
+pub const ATTACH_PUBLISH_ID_NAMESPACE: Uuid =
+    Uuid::from_u128(0x6f1c_2a5e_93d4_4b7a_8e0f_5c3b_d2a1_7e94);
+
+/// The id of the message a publisher committed under `seed`: a version-5 UUID
+/// of `participant_id`, `0x00`, the attribution (empty for none), `0x00`, and
+/// the seed's sixteen bytes, in [`ATTACH_PUBLISH_ID_NAMESPACE`].
+///
+/// Both ends compute it: the publisher at the call, from the principal
+/// [`ServerFrame::Welcome`] advertised, so it can answer the id before the
+/// server has seen the message; and the server at the commit, from the
+/// identity it authenticated and the attribution it admitted. The id is never
+/// on the wire, so no publisher can name an id in another sender's space.
+/// Every other id a host mints is a version-4 UUID, which no version-5 UUID
+/// equals.
+pub fn publisher_message_id(participant_id: &str, attribution: Option<&str>, seed: Uuid) -> Uuid {
+    let attribution = attribution.unwrap_or("");
+    let mut name = Vec::with_capacity(participant_id.len() + attribution.len() + 18);
+    name.extend_from_slice(participant_id.as_bytes());
+    name.push(0);
+    name.extend_from_slice(attribution.as_bytes());
+    name.push(0);
+    name.extend_from_slice(seed.as_bytes());
+    Uuid::new_v5(&ATTACH_PUBLISH_ID_NAMESPACE, &name)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +499,18 @@ pub struct BatchEntry {
     pub deliver_after: Option<u64>,
     /// The blobs this entry's message names, as on [`ClientFrame::Publish`].
     pub attachments: Vec<PublishAttachment>,
+    /// The per-publish parameters the publisher gave, name to value; empty for
+    /// a message with none. Non-empty only on a version that
+    /// [`carries_publish_members`].
+    pub parameters: PublishParameters,
+    /// The MQTT options the publisher stated, or `None` when it stated none:
+    /// never `Some` of an empty set. Only on a version that
+    /// [`carries_publish_members`].
+    pub mqtt: Option<MqttPortOptions>,
+    /// The seed the message's id is derived from by [`publisher_message_id`],
+    /// or `None` for an id the server mints. Only on a version that
+    /// [`carries_publish_members`].
+    pub id_seed: Option<Uuid>,
 }
 
 impl BatchEntry {
@@ -466,6 +524,9 @@ impl BatchEntry {
             urgency,
             deliver_after: None,
             attachments: Vec::new(),
+            parameters: PublishParameters::new(),
+            mqtt: None,
+            id_seed: None,
         }
     }
 
@@ -479,6 +540,38 @@ impl BatchEntry {
     pub fn attachments(mut self, attachments: Vec<PublishAttachment>) -> Self {
         self.attachments = attachments;
         self
+    }
+
+    /// The entry giving `parameters`.
+    pub fn parameters(mut self, parameters: PublishParameters) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// The entry stating `mqtt`.
+    ///
+    /// # Panics
+    ///
+    /// On an empty set: a publisher that stated nothing states no `mqtt`.
+    pub fn mqtt(mut self, mqtt: MqttPortOptions) -> Self {
+        assert!(
+            !mqtt.is_empty(),
+            "attach: an entry's stated MQTT options are never empty"
+        );
+        self.mqtt = Some(mqtt);
+        self
+    }
+
+    /// The entry whose id is derived from `seed`.
+    pub fn id_seed(mut self, seed: Uuid) -> Self {
+        self.id_seed = Some(seed);
+        self
+    }
+
+    /// Whether the entry carries any of the members only a version that
+    /// [`carries_publish_members`] can write.
+    pub fn carries_publish_members(&self) -> bool {
+        !self.parameters.is_empty() || self.mqtt.is_some() || self.id_seed.is_some()
     }
 }
 
@@ -1025,6 +1118,16 @@ pub const BATCH_OP_OVERHEAD_BYTES: usize = 256;
 /// digits. An encoded attachment is at most 42 bytes plus its name.
 pub const ATTACHMENT_OVERHEAD_BYTES: usize = 64;
 
+/// Per-parameter allowance in the batch law, beside the name's and the
+/// value's JSON-escaped lengths: the four quotes, the colon and the comma of
+/// one `"name":"value"` pair.
+pub const PARAMETER_OVERHEAD_BYTES: usize = 8;
+
+/// Per-operation allowance, beside [`BATCH_OP_OVERHEAD_BYTES`], for the bounded
+/// publish members a v7 entry may add: the `parameters` key and its braces,
+/// the widest `mqtt` object and an `id_seed` uuid. 132 bytes at most.
+pub const PUBLISH_MEMBERS_OVERHEAD_BYTES: usize = 160;
+
 /// The most bytes one `BlobWrite` carries and one `BlobRead` asks for, as a
 /// server advertises it in [`BlobFacts::max_chunk_bytes`] and the v6 frame cap
 /// is derived from. A client chunks against the advertised number, never this
@@ -1150,21 +1253,98 @@ mod tests {
     /// literal below is the acknowledgement that both ends moved together.
     #[test]
     fn the_wire_version_is_pinned_to_this_frame_shape() {
-        assert_eq!(SUPPORTED_VERSIONS, VersionRange { min: 4, max: 6 });
+        assert_eq!(SUPPORTED_VERSIONS, VersionRange { min: 4, max: 7 });
     }
 
     #[test]
-    fn v5_and_v6_carry_non_text_bodies() {
+    fn v5_onward_carry_non_text_bodies() {
         assert!(!carries_non_text_bodies(4));
         assert!(carries_non_text_bodies(5));
         assert!(carries_non_text_bodies(6));
+        assert!(carries_non_text_bodies(7));
     }
 
     #[test]
-    fn only_v6_carries_blob_transfer() {
+    fn v6_onward_carry_blob_transfer() {
         assert!(!carries_blob_transfer(4));
         assert!(!carries_blob_transfer(5));
         assert!(carries_blob_transfer(6));
+        assert!(carries_blob_transfer(7));
+    }
+
+    #[test]
+    fn only_v7_carries_publish_members() {
+        assert!(!carries_publish_members(4));
+        assert!(!carries_publish_members(5));
+        assert!(!carries_publish_members(6));
+        assert!(carries_publish_members(7));
+    }
+
+    const SEED: Uuid = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
+
+    /// The derivation is pinned: a page and a server built apart must reach
+    /// the same id from the same three inputs.
+    #[test]
+    fn the_publisher_message_id_is_stable() {
+        assert_eq!(
+            publisher_message_id("surface:desk", None, SEED).to_string(),
+            "ba16e640-18eb-5fb8-b82f-ba3ec936c210"
+        );
+        assert_eq!(
+            publisher_message_id("surface:desk", Some("lamps"), SEED).to_string(),
+            "eee94914-9d51-59aa-894a-ba4e337cabb4"
+        );
+    }
+
+    #[test]
+    fn the_publisher_message_id_is_version_5_and_differs_by_each_input() {
+        let base = publisher_message_id("surface:desk", Some("lamps"), SEED);
+        assert_eq!(base.get_version_num(), 5);
+        let other_seed = Uuid::from_u128(SEED.as_u128() ^ 1);
+        for other in [
+            publisher_message_id("surface:hall", Some("lamps"), SEED),
+            publisher_message_id("surface:desk", Some("fans"), SEED),
+            publisher_message_id("surface:desk", None, SEED),
+            publisher_message_id("surface:desk", Some(""), other_seed),
+            publisher_message_id("surface:desk", Some("lamps"), other_seed),
+            // The separators keep a participant and an attribution from
+            // trading bytes.
+            publisher_message_id("surface:desk\0lamps", None, SEED),
+            publisher_message_id("surface:des", Some("klamps"), SEED),
+        ] {
+            assert_ne!(other, base);
+        }
+        // No attribution and an empty one are the same sender.
+        assert_eq!(
+            publisher_message_id("surface:desk", None, SEED),
+            publisher_message_id("surface:desk", Some(""), SEED)
+        );
+    }
+
+    #[test]
+    fn an_entry_carries_publish_members_when_it_holds_any() {
+        let entry = BatchEntry::new("brenn:x", "b".into(), Urgency::Normal);
+        assert!(!entry.carries_publish_members());
+        let parameters = PublishParameters::from([("room".to_string(), "k".to_string())]);
+        assert!(
+            entry
+                .clone()
+                .parameters(parameters)
+                .carries_publish_members()
+        );
+        let options = MqttPortOptions {
+            qos: Some(1),
+            ..MqttPortOptions::default()
+        };
+        assert!(entry.clone().mqtt(options).carries_publish_members());
+        assert!(entry.id_seed(SEED).carries_publish_members());
+    }
+
+    #[test]
+    #[should_panic(expected = "never empty")]
+    fn an_entry_never_states_an_empty_set_of_options() {
+        let _ = BatchEntry::new("brenn:x", "b".into(), Urgency::Normal)
+            .mqtt(MqttPortOptions::default());
     }
 
     #[test]

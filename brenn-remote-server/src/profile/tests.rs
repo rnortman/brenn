@@ -155,6 +155,25 @@ fn publish_answers_come_from_the_resolved_policy() {
     assert!(!profile.publishable(None, "brenn:chat.app.home.roster"));
 }
 
+/// **A remote owns no port.** Every channel it may publish, and every one it
+/// may not, answers no form, so a parameter, a stated option and an id seed
+/// are each a violation on its session.
+#[test]
+fn no_channel_is_a_remotes_port() {
+    let (profile, _token) = fleet();
+    for channel in [
+        "ephemeral:chat.app.home.wake.9",
+        "brenn:chat.app.home.roster",
+        "brenn:egress/mqtt/home/port/lamp/command",
+    ] {
+        assert!(profile.port_forms(None, channel).is_none(), "{channel}");
+        assert!(
+            profile.port_forms(Some("brain"), channel).is_none(),
+            "{channel}"
+        );
+    }
+}
+
 /// **A deprovision race is never a broken invariant.** Every channel a remote
 /// touches is runtime-provisioned, so the posture is `Diagnostic` throughout —
 /// there is no channel whose refusal should take the process down.

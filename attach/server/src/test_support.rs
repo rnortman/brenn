@@ -28,8 +28,8 @@ use tokio::sync::mpsc::error::TryRecvError;
 use uuid::Uuid;
 
 use crate::profile::{
-    AttachProfile, BlobGrant, DeferredTarget, PublishPosture, PublishRate, SubscriptionFacts,
-    TextOnlyPosture,
+    AttachProfile, BlobGrant, DeferredTarget, PortForm, PublishPosture, PublishRate,
+    SubscriptionFacts, TextOnlyPosture,
 };
 use crate::registry::{AttachRegistry, SessionCaps};
 use crate::session::{AttachSessionCtx, Outbound};
@@ -96,6 +96,9 @@ pub struct TestProfile {
     /// The route the attacher came through: a surface unless a suite says
     /// otherwise.
     pub kind: AttachKind,
+    /// `(attribution, channel)` → the forms of the ports a publish there can
+    /// come from. Absent: no port's publish.
+    pub port_forms: HashMap<(Option<String>, String), Vec<PortForm>>,
 }
 
 impl Default for TestProfile {
@@ -132,6 +135,7 @@ impl TestProfile {
             blob_grant: None,
             attachable: None,
             kind: AttachKind::Surface,
+            port_forms: HashMap::new(),
         }
     }
 }
@@ -226,6 +230,12 @@ impl AttachProfile for TestProfile {
                 .get(&attribution.map(str::to_string))
                 .is_some_and(|channels| channels.contains(channel)),
         }
+    }
+
+    fn port_forms(&self, attribution: Option<&str>, channel: &str) -> Option<&[PortForm]> {
+        self.port_forms
+            .get(&(attribution.map(str::to_string), channel.to_string()))
+            .map(Vec::as_slice)
     }
 }
 

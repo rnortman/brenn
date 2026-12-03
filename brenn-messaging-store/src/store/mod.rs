@@ -49,7 +49,7 @@ use brenn_lib::messaging::config::Depth;
 
 pub use db::DbStore;
 pub use registry::RingStores;
-pub use ring::{RingNamed, RingStore, no_holds};
+pub use ring::{DuplicateMessageId, RingNamed, RingStore, no_holds};
 pub use targets::{AttachFeedTarget, TargetResolver};
 
 /// A resolved reply target, carried in both the representations a store may

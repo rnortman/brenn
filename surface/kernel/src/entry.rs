@@ -18,7 +18,7 @@ use web_sys::Element;
 
 use brenn_attach_client::conn::ConnConfig;
 use brenn_attach_proto::VersionRange;
-use brenn_envelope::grants::ProcessorContract;
+use brenn_envelope::grants::{ComponentGrant, ProcessorContract};
 use brenn_envelope::{GuestBody, MessageBody};
 use brenn_surface_schema::SURFACE_ATTACH_VERSION;
 
@@ -312,20 +312,24 @@ fn blobs_granted(
     reported(verdict, handle)
 }
 
-/// `blobs.publish`'s grant verdict: the refusal of the first grant it lacks,
-/// `blobs` then `ports`, read from the core and not yet reported.
+/// A publish export's grant verdict: the refusal of the first grant it lacks,
+/// `family` then `ports`, named `what`, read from the core and not yet
+/// reported.
 ///
-/// The publish export reads the verdict before the call reaches the buffer and
-/// reports it only once the buffer has answered it, because the buffer charges
-/// the call first: a refusal answered `quota-exceeded` was never judged. The
-/// judgement is the same two gates [`blobs_granted`] and [`ports_granted`] ask.
-fn blobs_publish_grants(
+/// Each of `blobs.publish`, `blobs.publish-parameterized` (`family` `blobs`)
+/// and `mqtt-port.publish` (`family` `mqtt-port`) reads the verdict before the
+/// call reaches the buffer and reports it only once the buffer has answered
+/// it, because the buffer charges the call first: a refusal answered
+/// `quota-exceeded` was never judged.
+fn publish_grants(
     core: &Rc<RefCell<KernelCore>>,
     instance: &str,
+    family: ComponentGrant,
+    what: &str,
 ) -> Result<(), KernelAction> {
     let core = core.borrow();
-    core.component_blobs_gate(instance, "blobs.publish")?;
-    core.component_ports_gate(instance, "blobs.publish")
+    core.component_grant_gate(instance, family, what)?;
+    core.component_ports_gate(instance, what)
 }
 
 /// Apply a grant gate's refusal, if it has one, and answer whether the grant
@@ -368,14 +372,34 @@ fn undeclared_port_trap(host: &ProcessorHost, instance: &str, port: &str) -> JsV
     glue_trap(&reason)
 }
 
+/// Lift a call contradicting its port's declared form into the trap, writing
+/// the breadcrumb on the way out, as [`undeclared_port_trap`] does for a name
+/// the specification never declared.
+fn port_contradiction_trap(host: &ProcessorHost, instance: &str, diagnostic: &str) -> JsValue {
+    let (report, reason) = crate::logic::port_contradiction(instance, diagnostic);
+    dom::apply_actions(std::slice::from_ref(&report), &host.handle);
+    glue_trap(&reason)
+}
+
 /// A WIT variant as the glue lowers it: `{ tag, val }`, `val` present exactly
 /// for a variant that carries a payload.
 fn variant_to_js(tag: &str, val: Option<&str>) -> JsValue {
+    match val {
+        Some(val) => variant_carrying(tag, &JsValue::from_str(val)),
+        None => {
+            let object: JsValue = js_sys::Object::new().into();
+            dom::set(&object, "tag", &JsValue::from_str(tag));
+            object
+        }
+    }
+}
+
+/// A WIT variant carrying `val`, a string or another lowered variant, as the
+/// glue lowers it: `{ tag, val }`.
+fn variant_carrying(tag: &str, val: &JsValue) -> JsValue {
     let object: JsValue = js_sys::Object::new().into();
     dom::set(&object, "tag", &JsValue::from_str(tag));
-    if let Some(val) = val {
-        dom::set(&object, "val", &JsValue::from_str(val));
-    }
+    dom::set(&object, "val", val);
     object
 }
 
@@ -404,6 +428,9 @@ fn port_answer<E>(
         crate::publish_buffer::PortFault::Refused(err) => Ok(refusal_to_js(&refusal(err))),
         crate::publish_buffer::PortFault::Undeclared(port) => {
             Err(undeclared_port_trap(host, instance, &port))
+        }
+        crate::publish_buffer::PortFault::Contradiction(diagnostic) => {
+            Err(port_contradiction_trap(host, instance, &diagnostic))
         }
     }
 }
@@ -1162,36 +1189,16 @@ pub fn brenn_blobs_drop_writer(instance: &str, writer: u32) -> Result<(), JsValu
     })
 }
 
-/// `blobs.publish`'s answer for one refusal: the `publish-error` variant, a
-/// `ports.publish` refusal nested under `plain`.
-fn blobs_publish_refusal(err: crate::publish_buffer::BlobsPublishError) -> JsValue {
-    use crate::publish_buffer::BlobsPublishError;
-    match err {
-        BlobsPublishError::Plain(err) => {
-            let inner = refusal_to_js(&crate::logic::publish_refusal(err, ProcessorContract::V0_2));
-            let variant: JsValue = js_sys::Object::new().into();
-            dom::set(&variant, "tag", &JsValue::from_str("plain"));
-            dom::set(&variant, "val", &inner);
-            variant
-        }
-        BlobsPublishError::InvalidAttachmentName(name) => {
-            variant_to_js("invalid-attachment-name", Some(&name))
-        }
-        BlobsPublishError::DuplicateAttachmentName(name) => {
-            variant_to_js("duplicate-attachment-name", Some(&name))
-        }
-        BlobsPublishError::TooManyAttachments => variant_to_js("too-many-attachments", None),
-    }
-}
-
-/// `plain(not-permitted)`, `blobs.publish`'s answer to a call the instance may
-/// not make.
-fn blobs_not_permitted() -> Result<JsValue, JsValue> {
-    Ok(blobs_publish_refusal(
-        crate::publish_buffer::BlobsPublishError::Plain(
-            crate::contract::PublishError::NotPermitted,
-        ),
-    ))
+/// `export`'s error variant for one refusal, as
+/// [`crate::logic::attached_publish_refusal`] nests it.
+fn attached_publish_refusal(
+    err: crate::publish_buffer::BlobsPublishError,
+    export: crate::logic::AttachedPublish,
+) -> JsValue {
+    let nested = crate::logic::attached_publish_refusal(err, export);
+    (0..nested.plain_depth).fold(refusal_to_js(&nested.leaf), |inner, _| {
+        variant_carrying("plain", &inner)
+    })
 }
 
 /// `blobs.publish`: `undefined`, or the `publish-error` variant, which the glue
@@ -1222,59 +1229,341 @@ pub fn brenn_blobs_publish(
     urgency: Option<String>,
     deliver_after: Option<u64>,
 ) -> Result<JsValue, JsValue> {
-    use crate::publish_buffer::PortFault;
     with_processor_host("blobs publish", |host| {
-        let grants = blobs_publish_grants(&host.core, instance);
-        let urgency = publish_urgency(instance, port, urgency)?;
-        let body = body_from_glue(instance, port, &body)?;
-        assert_eq!(
-            names.len(),
-            handles.len(),
-            "surface glue: blobs.publish handed {} names and {} handles",
-            names.len(),
-            handles.len()
-        );
-        let mut attachments = Vec::with_capacity(names.len());
-        for (name, handle) in names.into_iter().zip(handles) {
-            let number = handle
-                .as_f64()
-                .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n));
-            let Some(number) = number else {
-                return Err(glue_trap(&format!(
-                    "surface kernel: '{instance}' attached {name:?} as a blob the page did not \
-                     give it: the page glue and the kernel disagree on the handle table"
-                )));
-            };
-            attachments.push((name, number as u32));
-        }
-        let (_, door) = host.door.made_blob_terms();
-        let answer = host.handle.try_blobs_publish(
+        let grants = publish_grants(&host.core, instance, ComponentGrant::Blobs, "blobs.publish");
+        let answer = attached_publish(
+            host,
             instance,
-            GrantVerdict::of(&grants),
-            door.as_ref(),
+            &grants,
+            AttachedCall {
+                port,
+                body,
+                names,
+                handles,
+                urgency,
+                deliver_after,
+            },
+            |_| crate::publish_buffer::PortPublishMembers::default(),
+        )?;
+        Ok(match answer {
+            Ok(()) => JsValue::UNDEFINED,
+            Err(err) => attached_publish_refusal(err, crate::logic::AttachedPublish::Blobs),
+        })
+    })
+}
+
+/// The arguments every `blobs.publish`-shaped export takes as the glue hands
+/// them over.
+struct AttachedCall<'a> {
+    port: &'a str,
+    body: JsValue,
+    /// `names[i]` names the attachment whose blob is the handle `handles[i]`.
+    names: Vec<String>,
+    handles: Vec<JsValue>,
+    urgency: Option<String>,
+    deliver_after: Option<u64>,
+}
+
+/// The attachment list the glue handed over as `(name, handle number)`, or the
+/// trap a value that is no handle number is.
+fn attachments_from_glue(
+    instance: &str,
+    names: Vec<String>,
+    handles: Vec<JsValue>,
+) -> Result<Vec<(String, u32)>, JsValue> {
+    assert_eq!(
+        names.len(),
+        handles.len(),
+        "surface glue: a publish handed {} attachment names and {} handles",
+        names.len(),
+        handles.len()
+    );
+    let mut attachments = Vec::with_capacity(names.len());
+    for (name, handle) in names.into_iter().zip(handles) {
+        let number = handle
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n));
+        let Some(number) = number else {
+            return Err(glue_trap(&format!(
+                "surface kernel: '{instance}' attached {name:?} as a blob the page did not \
+                 give it: the page glue and the kernel disagree on the handle table"
+            )));
+        };
+        attachments.push((name, number as u32));
+    }
+    Ok(attachments)
+}
+
+/// The publish `blobs.publish`, `blobs.publish-parameterized` and
+/// `mqtt-port.publish` share: `Ok(Ok(()))` for an accepted publish,
+/// `Ok(Err(_))` for the refusal the caller spells in its own variant, `Err`
+/// for a trap.
+///
+/// `grants` is the core's verdict, judged before the call reached here and
+/// reported as [`ungranted_report`] decides once the buffer has answered.
+/// `members` builds what the call gave beyond a generic publish from the
+/// in-flight buffer. Outside the instance's own activation the answer is
+/// `plain(not-permitted)`.
+fn attached_publish(
+    host: &ProcessorHost,
+    instance: &str,
+    grants: &Result<(), KernelAction>,
+    call: AttachedCall<'_>,
+    members: impl FnOnce(
+        &crate::publish_buffer::PublishBuffer,
+    ) -> crate::publish_buffer::PortPublishMembers,
+) -> Result<Result<(), crate::publish_buffer::BlobsPublishError>, JsValue> {
+    use crate::publish_buffer::{BlobsPublishError, PortFault};
+    let AttachedCall {
+        port,
+        body,
+        names,
+        handles,
+        urgency,
+        deliver_after,
+    } = call;
+    let urgency = publish_urgency(instance, port, urgency)?;
+    let body = body_from_glue(instance, port, &body)?;
+    let attachments = attachments_from_glue(instance, names, handles)?;
+    let (_, door) = host.door.made_blob_terms();
+    let answer = host.handle.try_blobs_publish(
+        instance,
+        GrantVerdict::of(grants),
+        door.as_ref(),
+        port,
+        body,
+        &attachments,
+        urgency,
+        deliver_after,
+        members,
+    );
+    if let Some(refusal) = ungranted_report(instance, grants, &answer) {
+        dom::apply_actions(std::slice::from_ref(refusal), &host.handle);
+    }
+    match answer {
+        Some(Ok(Ok(admission))) => {
+            dom::count_admission(instance, admission);
+            Ok(Ok(()))
+        }
+        Some(Ok(Err(PortFault::Refused(err)))) => Ok(Err(err)),
+        Some(Ok(Err(PortFault::Undeclared(port)))) => {
+            Err(undeclared_port_trap(host, instance, &port))
+        }
+        Some(Ok(Err(PortFault::Contradiction(diagnostic)))) => {
+            Err(port_contradiction_trap(host, instance, &diagnostic))
+        }
+        Some(Err(crate::blob_scope::UnknownHandle(handle))) => Err(unheld_handle(instance, handle)),
+        None => Ok(Err(BlobsPublishError::Plain(
+            crate::contract::PublishError::NotPermitted,
+        ))),
+    }
+}
+
+/// The parameters the glue handed over as two parallel lists, as the guest's
+/// `(name, value)` list.
+fn parameters_from_glue(names: Vec<String>, values: Vec<String>) -> Vec<(String, String)> {
+    assert_eq!(
+        names.len(),
+        values.len(),
+        "surface glue: a publish handed {} parameter names and {} values",
+        names.len(),
+        values.len()
+    );
+    names.into_iter().zip(values).collect()
+}
+
+/// A parameterized or typed publish: mint the seed from the browser's
+/// cryptographic randomness, let the in-flight buffer derive the id, and
+/// answer the id as the canonical lowercase hyphenated string.
+fn port_publish(
+    host: &ProcessorHost,
+    instance: &str,
+    grants: &Result<(), KernelAction>,
+    call: AttachedCall<'_>,
+    parameters: Vec<(String, String)>,
+    options: Option<brenn_envelope::StatedMqttPortOptions>,
+) -> Result<Result<String, crate::publish_buffer::BlobsPublishError>, JsValue> {
+    let seed = Uuid::new_v4();
+    let mut minted = None;
+    let answer = attached_publish(host, instance, grants, call, |buffer| {
+        let id = buffer.published_id(seed);
+        minted = Some(id.id);
+        crate::publish_buffer::PortPublishMembers {
+            parameters: Some(parameters),
+            options,
+            id: Some(id),
+        }
+    })?;
+    Ok(answer.map(|()| {
+        minted
+            .expect("an accepted publish ran in an activation, which minted its id")
+            .to_string()
+    }))
+}
+
+/// `blobs.publish-parameterized`: the message's id, or a thrown
+/// `parameterized-publish-error`.
+///
+/// The arguments are [`brenn_blobs_publish`]'s, and the parameters as two
+/// parallel lists. Needs `blobs` and `ports`, judged and reported as
+/// `blobs.publish` judges them. The checks are the buffer's, with the
+/// parameters after the port: a set of names other than the declared one
+/// traps, a value outside the grammar is `invalid-parameter`.
+/// `plain(plain(not-permitted))` outside the instance's own activation.
+///
+/// TODO(surface-wasm-test-in-ci): wasm32-only, like every export here; the
+/// buffer's checks, the id derivation and the refusal's nesting are tested
+/// natively.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn brenn_blobs_publish_parameterized(
+    instance: &str,
+    port: &str,
+    body: JsValue,
+    names: Vec<String>,
+    handles: Vec<JsValue>,
+    urgency: Option<String>,
+    deliver_after: Option<u64>,
+    parameter_names: Vec<String>,
+    parameter_values: Vec<String>,
+) -> Result<String, JsValue> {
+    with_processor_host("blobs publish-parameterized", |host| {
+        let grants = publish_grants(
+            &host.core,
+            instance,
+            ComponentGrant::Blobs,
+            "blobs.publish-parameterized",
+        );
+        let parameters = parameters_from_glue(parameter_names, parameter_values);
+        let call = AttachedCall {
             port,
             body,
-            &attachments,
+            names,
+            handles,
             urgency,
             deliver_after,
+        };
+        match port_publish(host, instance, &grants, call, parameters, None)? {
+            Ok(id) => Ok(id),
+            Err(err) => Err(error_thrown(attached_publish_refusal(
+                err,
+                crate::logic::AttachedPublish::Parameterized,
+            ))),
+        }
+    })
+}
+
+/// A `message-lifetime` as the glue lifts it: `undefined`, or the variant
+/// [`crate::logic::stated_lifetime`] reads; any other value is glue drift and
+/// traps.
+fn lifetime_from_glue(
+    instance: &str,
+    port: &str,
+    lifetime: &JsValue,
+) -> Result<Option<brenn_envelope::StatedMqttLifetime>, JsValue> {
+    if lifetime.is_undefined() || lifetime.is_null() {
+        return Ok(None);
+    }
+    let tag = js_sys::Reflect::get(lifetime, &JsValue::from_str("tag"))
+        .ok()
+        .and_then(|tag| tag.as_string());
+    let val = js_sys::Reflect::get(lifetime, &JsValue::from_str("val"))
+        .ok()
+        .and_then(|val| val.as_f64());
+    match crate::logic::stated_lifetime(tag.as_deref(), val) {
+        Some(lifetime) => Ok(Some(lifetime)),
+        None => Err(glue_trap(&format!(
+            "surface kernel: '{instance}' published on '{port}' with a lifetime the kernel \
+             cannot read: the page glue and the kernel disagree on the message-lifetime shape"
+        ))),
+    }
+}
+
+/// `mqtt-port.publish`: the message's id, or a thrown `publish-error`.
+///
+/// The arguments are [`brenn_blobs_publish_parameterized`]'s and the three
+/// options as the glue lifted them. Needs `mqtt-port` and `ports`, judged and
+/// reported as `blobs.publish` judges its grants. Stated options on a port the
+/// class does not declare `on mqtt` trap; then the parameters as
+/// `publish-parameterized` judges them; then `qos` and `lifetime`,
+/// `invalid-option`. `plain(plain(plain(not-permitted)))` outside the
+/// instance's own activation.
+///
+/// TODO(surface-wasm-test-in-ci): wasm32-only, like every export here; the
+/// buffer's checks, the id derivation, the refusal's nesting and the reading
+/// of the lifetime are tested natively.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn brenn_mqtt_port_publish(
+    instance: &str,
+    port: &str,
+    body: JsValue,
+    names: Vec<String>,
+    handles: Vec<JsValue>,
+    urgency: Option<String>,
+    deliver_after: Option<u64>,
+    parameter_names: Vec<String>,
+    parameter_values: Vec<String>,
+    qos: Option<u8>,
+    retain: Option<bool>,
+    lifetime: JsValue,
+) -> Result<String, JsValue> {
+    with_processor_host("mqtt-port publish", |host| {
+        let grants = publish_grants(
+            &host.core,
+            instance,
+            ComponentGrant::MqttPort,
+            "mqtt-port.publish",
         );
-        if let Some(refusal) = ungranted_report(instance, &grants, &answer) {
-            dom::apply_actions(std::slice::from_ref(refusal), &host.handle);
+        let options = brenn_envelope::StatedMqttPortOptions {
+            qos,
+            retain,
+            lifetime: lifetime_from_glue(instance, port, &lifetime)?,
+        };
+        let parameters = parameters_from_glue(parameter_names, parameter_values);
+        let call = AttachedCall {
+            port,
+            body,
+            names,
+            handles,
+            urgency,
+            deliver_after,
+        };
+        match port_publish(host, instance, &grants, call, parameters, Some(options))? {
+            Ok(id) => Ok(id),
+            Err(err) => Err(error_thrown(attached_publish_refusal(
+                err,
+                crate::logic::AttachedPublish::MqttPort,
+            ))),
         }
-        match answer {
-            Some(Ok(Ok(admission))) => {
-                dom::count_admission(instance, admission);
-                Ok(JsValue::UNDEFINED)
-            }
-            Some(Ok(Err(PortFault::Refused(err)))) => Ok(blobs_publish_refusal(err)),
-            Some(Ok(Err(PortFault::Undeclared(port)))) => {
-                Err(undeclared_port_trap(host, instance, &port))
-            }
-            Some(Err(crate::blob_scope::UnknownHandle(handle))) => {
-                Err(unheld_handle(instance, handle))
-            }
-            None => blobs_not_permitted(),
+    })
+}
+
+/// `mqtt-port.outcome-port`: the input port the reports about `port`'s
+/// messages arrive on, or `undefined`, as the bindings document states it.
+///
+/// A port the class does not declare `on mqtt` traps, as on the backend, and
+/// so does an instance without the `mqtt-port` grant, whose import has no
+/// refusal to answer with. Charges no budget.
+#[wasm_bindgen]
+pub fn brenn_mqtt_port_outcome_port(instance: &str, port: &str) -> Result<Option<String>, JsValue> {
+    with_processor_host("mqtt-port outcome-port", |host| {
+        // The borrow is a temporary of this `let`: it must die before
+        // `apply_actions` can synchronously re-enter a listener that borrows
+        // the core again.
+        let verdict = host.core.borrow().component_grant_gate(
+            instance,
+            ComponentGrant::MqttPort,
+            "mqtt-port.outcome-port",
+        );
+        if !reported(verdict, &host.handle) {
+            return Err(glue_trap(&format!(
+                "surface kernel: '{instance}' called mqtt-port.outcome-port without the \
+                 mqtt-port grant"
+            )));
         }
+        let answer = host.core.borrow().component_outcome_port(instance, port);
+        answer.map_err(|diagnostic| port_contradiction_trap(host, instance, &diagnostic))
     })
 }
 

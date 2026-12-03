@@ -50,7 +50,7 @@ use brenn_surface_server::{MAX_SESSIONS_PER_SURFACE, MAX_SESSIONS_PER_USER_PER_S
 const OTHERBAR_NAME: &str = "otherbar-only";
 const OTHERBAR_ADDR: &str = "ephemeral:otherbar-only";
 
-type SurfaceWs =
+pub(crate) type SurfaceWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The caps a production surface runs under. The capacity tests prefill the
@@ -102,7 +102,7 @@ fn surface_codec() -> Codec {
 }
 
 /// Decode one server message, text or binary, at the surface route's version.
-fn decode_server(message: WireMessage) -> ServerFrame {
+pub(crate) fn decode_server(message: WireMessage) -> ServerFrame {
     surface_codec()
         .decode_server(message)
         .expect("server frame parses")
@@ -110,7 +110,7 @@ fn decode_server(message: WireMessage) -> ServerFrame {
 
 /// Read the next server frame, skipping pings and idle `Heartbeat`s. Panics on
 /// close or timeout.
-async fn next_server_frame(ws: &mut SurfaceWs) -> ServerFrame {
+pub(crate) async fn next_server_frame(ws: &mut SurfaceWs) -> ServerFrame {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let frame = match tokio::time::timeout_at(deadline, ws.next()).await {
@@ -126,7 +126,7 @@ async fn next_server_frame(ws: &mut SurfaceWs) -> ServerFrame {
     }
 }
 
-async fn send(ws: &mut SurfaceWs, frame: &ClientFrame) {
+pub(crate) async fn send(ws: &mut SurfaceWs, frame: &ClientFrame) {
     let message = match surface_codec().encode_client(frame) {
         WireMessage::Text(text) => Message::text(text),
         WireMessage::Binary(bytes) => Message::binary(bytes),
@@ -136,7 +136,7 @@ async fn send(ws: &mut SurfaceWs, frame: &ClientFrame) {
 
 /// Read the peer's `Hello`, answer it, and read what follows — the opening
 /// ladder every other test here starts from.
-async fn open_attachment(ws: &mut SurfaceWs) -> ServerFrame {
+pub(crate) async fn open_attachment(ws: &mut SurfaceWs) -> ServerFrame {
     match next_server_frame(ws).await {
         ServerFrame::Hello { versions, .. } => {
             assert_eq!(versions, VersionRange::exactly(SURFACE_ATTACH_VERSION))

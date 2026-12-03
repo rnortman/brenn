@@ -992,80 +992,31 @@ pub(crate) fn resolve_wasm_consumers(
             );
         }
 
-        // The class's port parameters, as lowering carried them. The host holds
-        // every publish on such a port to exactly the set, so a set the
-        // resolver would have refused would trap a component that did nothing
-        // wrong.
-        for (port, params) in &consumer.port_parameters {
-            assert!(
-                declared_out_ports.contains(port),
-                "[[wasm_consumer]] {slug:?}: port {port:?} declares parameters but is not in \
-                 the class's declared out-port vocabulary {declared_out_ports:?}",
-            );
-            assert!(
-                (1..=brenn_envelope::port_parameters::MAX_PORT_PARAMETERS).contains(&params.len()),
-                "[[wasm_consumer]] {slug:?}: port {port:?} declares {} parameters; a port that \
-                 declares any declares 1 to {}",
-                params.len(),
-                brenn_envelope::port_parameters::MAX_PORT_PARAMETERS,
-            );
-            for param in params {
-                crate::assert_port_name(
-                    &format!("[[wasm_consumer]] {slug:?}: parameter of port {port:?}"),
-                    param,
-                );
-            }
-        }
-
-        // The class's typed ports, as lowering carried them. The host holds the
-        // publish that states MQTT options to exactly this set, so a name the
-        // resolver would have refused would trap a component that did nothing
-        // wrong — or admit options on a port whose binding is not MQTT.
-        for port in &consumer.mqtt_typed_ports {
-            assert!(
-                declared_out_ports.contains(port),
-                "[[wasm_consumer]] {slug:?}: port {port:?} is declared `on mqtt` but is not in \
-                 the class's declared out-port vocabulary {declared_out_ports:?}",
-            );
-            assert!(
-                !consumer.io_ports.iter().any(|io| io.port == *port)
-                    && !consumer.subscriptions.iter().any(|sub| sub.port == *port),
-                "[[wasm_consumer]] {slug:?}: port {port:?} is declared `on mqtt` and is read as \
-                 well as written; only an `out` port is typed",
-            );
-        }
-        // Each typed port with where the reports about its messages arrive:
-        // the input port bound to the channel its binding names as
-        // `outcomes`. One channel is subscribed at most once per consumer, so
-        // there is at most one such port.
-        let mqtt_typed_ports: std::collections::BTreeMap<String, Option<String>> = consumer
-            .mqtt_typed_ports
-            .iter()
-            .map(|port| {
-                let outcomes = bound_outputs
+        crate::assert_port_forms(
+            &format!("[[wasm_consumer]] {slug:?}"),
+            &declared_out_ports,
+            &consumer.port_parameters,
+            &consumer.mqtt_typed_ports,
+            |port| {
+                consumer.io_ports.iter().any(|io| io.port == port)
+                    || consumer.subscriptions.iter().any(|sub| sub.port == port)
+            },
+        );
+        // A consumer subscribes one channel at most once, so a typed port has
+        // at most one outcome port.
+        let mqtt_typed_ports = crate::typed_port_outcome_ports(
+            &format!("[[wasm_consumer]] {slug:?}"),
+            &PortOwner::Consumer(slug.clone()),
+            &consumer.mqtt_typed_ports,
+            bound_outputs,
+            directory,
+            |address| {
+                inputs
                     .iter()
-                    .find(|bound| {
-                        bound.owner == PortOwner::Consumer(slug.clone()) && bound.port == *port
-                    })
-                    .and_then(|bound| bound.outcomes.as_deref());
-                let outcome_port = outcomes.and_then(|outcomes| {
-                    let address = &directory
-                        .resolve(outcomes)
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "[[wasm_consumer]] {slug:?}: port {port:?} reports outcomes to \
-                                 {outcomes:?}, which the directory does not resolve",
-                            )
-                        })
-                        .address;
-                    inputs
-                        .iter()
-                        .find(|input| input.sub.channel_address == *address)
-                        .map(|input| input.port.clone())
-                });
-                (port.clone(), outcome_port)
-            })
-            .collect();
+                    .find(|input| input.sub.channel_address == address)
+                    .map(|input| input.port.clone())
+            },
+        );
 
         // The class's sync vocabulary, as lowering carried it: the names a
         // caller may raise a sync-call activation on. A caller naming anything

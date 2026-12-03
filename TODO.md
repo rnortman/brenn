@@ -199,6 +199,36 @@ kept shows that assertion failing. On the location given this is the same
 failure point as before, not a second one, and it adds nothing to what is
 known of the cause.
 
+## `blob-unlink-already-gone-panic`
+
+`every_holder_lets_go_and_nothing_outlives_the_windows` in `brenn-bootstrap`
+(`src/reload/blob_tool_call_tests.rs`) failed once under the full parallel
+`make check` with a panic from the blob store's `unlink` helper
+(`brenn-messaging-store/src/blob/mod.rs`), which panics when removing a blob
+file fails. The failure was reported as the file being already gone. It was a
+pre-commit run on the substrate-and-mqtt-rework stack, of a change that
+touches no blob code (a surface page coming to serve
+`blobs.publish-parameterized` and `mqtt-port`), and the retried hook passed.
+Whether the full panic text was kept is not known; what was recorded names
+only the helper's line and a file already gone, so the file's path, the error
+the OS gave and which of the helper's six callers ran are not known. Two
+callers are in `blob/mod.rs` and four in `blob/durable.rs`, and not all of
+them remove a held blob: the boot sweep removes files with no referenced row,
+and the directory claim removes the owner record's temp file. Not known
+either: whether the blob store removed the file twice or something else
+removed it first, and whether this is related to
+`blob-restart-test-flaky-under-load`. That entry is a different failure of a
+different test in the same file, a usage assertion reading non-zero and not a
+panic in production code. The reruns of the crate's tests that were recorded
+failed that other test, one run in four with the change and one in six
+without it; no second unlink panic was recorded. The panic is not the defect.
+What needs finding is why the file was gone: if it was a held blob, this may
+be a blob reclaimed twice, which a deployed server could hit and not only a
+test. Done = the cause is found, and either the removal of a file already
+removed is fixed with a test, or it is shown to be an artifact of the test's
+teardown and this entry says so. Code site
+(`TODO(blob-unlink-already-gone-panic)`): the `unlink` helper.
+
 ## `calendar-write-blob-body-unconfirmed-against-live-google`
 
 `CalendarCreate` and `CalendarUpdate` admit a description of up to 8,000
@@ -1245,26 +1275,6 @@ is refused, and a test shows a clean stop overlapping a reload is read as
 `clean` at the next boot; or this is closed as not wanted. Code site
 (`TODO(shutdown-does-not-quiesce-reload)`): the `join_mqtt` call in
 `serve_until_shutdown`, `brenn-bootstrap/src/shutdown.rs`.
-
-## `surface-parameterized-and-typed-publish`
-
-A component placed on a surface cannot use `blobs.publish-parameterized` or
-`mqtt-port.publish`: a class that declares a port parameter or a port
-`on mqtt` is refused on a surface. So a surface-placed component cannot
-compute a topic per message, state QoS, retain or lifetime per message, or
-learn the id of a message it published, and cannot match a delivery status
-to a publish. The attach wire's publish entries carry none of the three
-(parameters, stated MQTT options, a publisher-minted message id).
-
-The work: a new attach protocol version whose publish entries carry them;
-the page kernel's buffer and the glue serving both functions; the server
-holding page-supplied parameter values to the port-parameter grammar and to
-the port's declaration, since the page is not trusted to; the surface host's
-import and member lists; and what a page may state for a message bound to a
-broker, which is a security-posture decision. Needs a design. Done = a class
-with port parameters and a class with a typed port load on a surface and
-behave as on the backend, and the two placement refusals and the `mqtt-port`
-surface refusal are gone.
 
 ## `tool-provide-attachment-count`
 
@@ -3044,7 +3054,21 @@ refusal arms and a `dom` peer are run by nothing. `brenn_blobs_publish` is a
 third: the order of its checks is pinned natively in the buffer, and that it
 hands the buffer the grant verdict the core gave, answers no grant refusal ahead
 of the buffer's charge, and reports only a `not-permitted` answer is run by
-nothing.
+nothing. `brenn_blobs_publish_parameterized` and `brenn_mqtt_port_publish` are
+a fourth and a fifth: the buffer's checks of the parameters and the stated
+options, the id's derivation from the principal, the instance and the seed,
+the nesting of each refusal and the reading of a lifetime are pinned natively,
+and that each export mints a fresh seed per call, pairs the two parameter
+lists, hands the buffer the grant verdicts the core gave, answers the id of an
+accepted publish and throws a refusal in the envelope the glue lifts is run by
+nothing. `brenn_mqtt_port_outcome_port` is a sixth: the answer for a port
+declared `on mqtt`, the contradiction for any other port and the grant gate
+are pinned natively in the core, and the export's trap and report for an
+instance without the `mqtt-port` grant are run by nothing. Their glue in
+`frontend/src/surface.ts` — `publishParameterized` in the `blobs` imports,
+`publish` and `outcomePort` in the `brenn:processor/mqtt-port` table — runs
+under vitest against a stand-in kernel and against the real exports nowhere:
+no kind the node rig runs imports either function.
 
 ---
 

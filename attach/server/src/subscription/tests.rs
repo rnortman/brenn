@@ -1190,7 +1190,7 @@ async fn parity_commit(rig: &mut ParityRig, body: &str) {
                 .ctx
                 .messenger
                 .resolve_prepaid(&sender, &policy, EPH_ADDR);
-            let _ = rig
+            let _appended = rig
                 .ctx
                 .messenger
                 .publish_prepaid(
@@ -1200,9 +1200,12 @@ async fn parity_commit(rig: &mut ParityRig, body: &str) {
                         urgency: brenn_lib::messaging::Urgency::Normal,
                         publish_ts: chrono::Utc::now(),
                         attachments: brenn_messaging_store::blob::HeldAttachments::none(),
+                        message_id: None,
+                        parameters: Default::default(),
                     },
                 )
-                .await;
+                .await
+                .expect("a minted id is never held");
         }
     }
 }

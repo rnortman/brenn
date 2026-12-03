@@ -13,15 +13,15 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use brenn_envelope::{ChannelScheme, MessageBody, MessageEnvelope, Urgency};
+use brenn_envelope::{ChannelScheme, MessageBody, MessageEnvelope, PublishParameters, Urgency};
 use brenn_queue::{QuotaExceeded, ReplayDecision};
 
 /// Why a replay carries a gap (a discontinuity the consumer must be told about).
 pub use brenn_queue::GapReason;
 
 use crate::gates::{check_body_size, publish_acl_allows};
-use crate::store::RingStore;
 use crate::store::ring::Appended;
+use crate::store::{DuplicateMessageId, RingStore};
 use crate::{ChannelEntry, Messenger, ParticipantId};
 use brenn_lib::access::AppPolicy;
 use brenn_messaging_store::blob::{BlobHolds, HeldAttachments};
@@ -44,6 +44,11 @@ pub struct PrepaidEntry {
     pub publish_ts: DateTime<Utc>,
     /// The blobs the message names, held: the ring entry keeps these holds.
     pub attachments: HeldAttachments,
+    /// The id the message is committed under, or `None` for one minted here.
+    /// A supplied id the ring already holds is refused.
+    pub message_id: Option<Uuid>,
+    /// The publisher's port parameters, carried on the envelope.
+    pub parameters: PublishParameters,
 }
 
 /// Where an activation flush's entries land: the resolved channel and the ring
@@ -165,15 +170,22 @@ impl Messenger {
     /// moment it happens, so a discarded event is a drop no later take will ever
     /// surface.
     ///
+    /// `Err`, with nothing appended and nothing fed, when the entry supplies a
+    /// `message_id` the ring already holds.
+    ///
     /// [`resolve_prepaid`]: Messenger::resolve_prepaid
-    #[must_use]
     pub async fn publish_prepaid(
         &self,
         dest: &PrepaidDestination,
         entry: PrepaidEntry,
-    ) -> Appended {
+    ) -> Result<Appended, DuplicateMessageId> {
+        let supplied = entry.message_id.is_some();
         let (envelope, holds) = self.prepaid_envelope(dest, entry);
-        let appended = dest.store.append(envelope, holds);
+        let appended = if supplied {
+            dest.store.append_unique(envelope, holds)?
+        } else {
+            dest.store.append(envelope, holds)
+        };
         // Resolved after the append, not memoized on the destination: a
         // subscriber can mint its directory entry mid-flush, and one minted
         // before this read holds a position no earlier resolution would have
@@ -188,7 +200,7 @@ impl Messenger {
             )
             .await;
         }
-        appended
+        Ok(appended)
     }
 
     /// Park one entry of an already-paid-for activation flush until `release_at`,
@@ -206,15 +218,23 @@ impl Messenger {
     /// — a flush has no error channel back to the guest, so the only honest
     /// treatment is a logged, counted dropped schedule.
     ///
+    /// The outer `Err` is [`publish_prepaid`]'s refusal of a supplied id the
+    /// ring already holds, checked before the cap.
+    ///
     /// [`publish_prepaid`]: Messenger::publish_prepaid
     pub fn park_prepaid(
         &self,
         dest: &PrepaidDestination,
         entry: PrepaidEntry,
         release_at: DateTime<Utc>,
-    ) -> Result<Uuid, QuotaExceeded> {
+    ) -> Result<Result<Uuid, QuotaExceeded>, DuplicateMessageId> {
+        let supplied = entry.message_id.is_some();
         let (envelope, holds) = self.prepaid_envelope(dest, entry);
-        dest.store.park(envelope, holds, release_at)
+        if supplied {
+            dest.store.park_unique(envelope, holds, release_at)
+        } else {
+            Ok(dest.store.park(envelope, holds, release_at))
+        }
     }
 
     /// The per-entry gate every prepaid entry passes, the envelope it mints
@@ -235,6 +255,8 @@ impl Messenger {
             urgency,
             publish_ts,
             attachments,
+            message_id,
+            parameters,
         } = entry;
         if let Err(e) = check_body_size(&body, self.defaults.max_body_bytes) {
             panic!(
@@ -250,7 +272,7 @@ impl Messenger {
         let (attachments, holds) = attachments.into_parts();
 
         let envelope = MessageEnvelope {
-            message_id: Uuid::new_v4(),
+            message_id: message_id.unwrap_or_else(Uuid::new_v4),
             source: self.source().into(),
             channel: dest.entry.address.clone(),
             sender: dest.sender.as_str().into(),
@@ -265,7 +287,7 @@ impl Messenger {
             envelope_type: dest.scheme,
             transport: None,
             attachments,
-            parameters: Default::default(),
+            parameters,
         };
         (envelope, holds)
     }
@@ -352,9 +374,12 @@ mod tests {
                         urgency: Urgency::Normal,
                         publish_ts: Utc::now(),
                         attachments: HeldAttachments::none(),
+                        message_id: None,
+                        parameters: PublishParameters::new(),
                     },
                 )
                 .await
+                .expect("a minted id is never held")
         }
         let publish = async |body: &str| prepaid(&messenger, &dest, body).await;
 
@@ -372,6 +397,68 @@ mod tests {
                 app_slug: Some("absent".to_string()),
             }]
         );
+    }
+
+    /// A supplied id is the envelope's, and the entry's parameters ride on
+    /// it; a second entry under an id the ring holds, retained or parked, is
+    /// refused and commits nothing.
+    #[tokio::test]
+    async fn a_prepaid_entry_commits_under_its_supplied_id_once() {
+        let messenger = messenger_with(&[ephemeral_channel_entry(NAME, 4)]);
+        let dest = messenger.resolve_prepaid(&pid("pub"), &publisher_policy(NAME), CHANNEL);
+        let entry = |id: Uuid| {
+            let mut parameters = PublishParameters::new();
+            parameters.insert("room".to_string(), "kitchen".to_string());
+            PrepaidEntry {
+                body: "on".into(),
+                urgency: Urgency::Normal,
+                publish_ts: Utc::now(),
+                attachments: HeldAttachments::none(),
+                message_id: Some(id),
+                parameters,
+            }
+        };
+        let retained = Uuid::new_v4();
+        let appended = messenger
+            .publish_prepaid(&dest, entry(retained))
+            .await
+            .expect("a fresh id");
+        assert_eq!(appended.retained.envelope.message_id, retained);
+        assert_eq!(
+            appended
+                .retained
+                .envelope
+                .parameters
+                .get("room")
+                .map(String::as_str),
+            Some("kitchen")
+        );
+        let parked = Uuid::new_v4();
+        let later = Utc::now() + chrono::Duration::minutes(10);
+        assert_eq!(
+            messenger.park_prepaid(&dest, entry(parked), later),
+            Ok(Ok(parked))
+        );
+
+        for id in [retained, parked] {
+            assert_eq!(
+                messenger
+                    .publish_prepaid(&dest, entry(id))
+                    .await
+                    .unwrap_err(),
+                DuplicateMessageId(id)
+            );
+            assert_eq!(
+                messenger.park_prepaid(&dest, entry(id), later),
+                Err(DuplicateMessageId(id))
+            );
+        }
+        let store = messenger
+            .ring_stores()
+            .get_by_address(CHANNEL)
+            .expect("fixture channel");
+        assert_eq!(store.retained_len(), 1);
+        assert_eq!(store.deferred_len(), 1);
     }
 
     #[tokio::test]
@@ -393,9 +480,12 @@ mod tests {
                     urgency: Urgency::Normal,
                     publish_ts: now,
                     attachments: HeldAttachments::none(),
+                    message_id: None,
+                    parameters: PublishParameters::new(),
                 },
                 later,
             )
+            .expect("a minted id is never held")
             .expect("the deferred set has room");
 
         // The deferred set carries epoch-ms, so the deadline comes back rounded to
@@ -430,16 +520,20 @@ mod tests {
         let later = Utc::now() + chrono::Duration::minutes(10);
         let dest = messenger.resolve_prepaid(&pid("pub"), &publisher_policy(NAME), CHANNEL);
         let park = |body: &str| {
-            messenger.park_prepaid(
-                &dest,
-                PrepaidEntry {
-                    body: body.into(),
-                    urgency: Urgency::Normal,
-                    publish_ts: Utc::now(),
-                    attachments: HeldAttachments::none(),
-                },
-                later,
-            )
+            messenger
+                .park_prepaid(
+                    &dest,
+                    PrepaidEntry {
+                        body: body.into(),
+                        urgency: Urgency::Normal,
+                        publish_ts: Utc::now(),
+                        attachments: HeldAttachments::none(),
+                        message_id: None,
+                        parameters: PublishParameters::new(),
+                    },
+                    later,
+                )
+                .expect("a minted id is never held")
         };
 
         assert!(park("first").is_ok());

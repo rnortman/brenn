@@ -196,7 +196,7 @@ rust_test(
 # `//bazel/tools:mosquitto`, and dropping it or the `data` entry fails every
 # case at spawn with a message naming this target.
 #
-# Every case spawns a broker of its own. The binary's 49 cases finish in 6.9s
+# Every case spawns a broker of its own. The binary's 62 cases finish in 7.3s
 # locally, the brokers running concurrently; the longest cases are the egress
 # ones that freeze their broker across a reload or a shutdown, the longest of
 # them for six seconds.
@@ -221,7 +221,8 @@ rust_test(
         "//brenn-wasm:fixture_processor_mqtt_tracked_test",
         # The bound-port cases: a parameterized port's publish, a typed port's
         # publish with stated options, and a body beside an attachment, which a
-        # bound port cannot send.
+        # bound port cannot send. The params and mqtt-port artifacts are also
+        # installed as surface kinds by the surface port-form cases.
         "//brenn-wasm:fixture_processor_blobs_test",
         "//brenn-wasm:fixture_processor_mqtt_port_test",
         "//brenn-wasm:fixture_processor_params_test",

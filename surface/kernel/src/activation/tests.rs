@@ -207,6 +207,7 @@ impl Page {
                 },
                 urgency: Urgency::Normal,
                 deliver_after: Some(release_at),
+                parameters: Default::default(),
             },
         );
         assert!(

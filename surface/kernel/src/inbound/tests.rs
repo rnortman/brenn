@@ -201,6 +201,9 @@ fn flush_batch(n: u64) -> FlushBatch {
             urgency: WireUrgency::Normal,
             deliver_after: None,
             attachments: Vec::new(),
+            parameters: Default::default(),
+            mqtt: None,
+            id_seed: None,
         }],
         ops: Vec::new(),
     }
