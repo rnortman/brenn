@@ -666,29 +666,6 @@ the `CHANGELOG.md` **BREAKING for component authors** entry records the
 limit. Done = the user has answered before release. The comment sits above
 `mqtt-publish` in `brenn-wasm/wit/processor.wit`.
 
-## `mqtt-component-publish-dependents-follow-up`
-
-When the stack is published, two private repositories owe follow-up work.
-The owner's private components repository repins its brenn dependency to
-the release, rewrites its usage-proxy tests against
-`MqttPublisher::admit` / `ProcessorOutcome::Ok.publishes` (dropping the
-cases that script `MqttPublishOutcome::Broker` or
-`MqttPublishOutcome::BrokerRejected`, adding a discarded-on-failure case)
-and corrects the two doc comments in its usage-proxy component that still
-describe a broker refusal or rejection as an outcome of the publish. The
-private ops annex moves its deploy pin to the release and corrects the
-comment in the prod switcher configuration that claims a refused publish
-traps the activation, false from that release. The components
-repository may also move its usage-proxy publishes to ports its class
-declares `on mqtt`, published on through `brenn:processor/mqtt-port@0.4.0`,
-to state a lifetime and to hear of a publish lost after commit; until it
-does it stays on `mqtt-publish` and `mqtt-publish-expiring`, which keep
-working. Its tests that implement
-`MqttPublisher` or build `MqttPublishProps` follow the shapes of the
-release. Done = both repositories
-are on the release with those changes. The comment sits at
-`MqttPublisher::admit` in `brenn-wasm/src/lib.rs`.
-
 ## `mqtt-connection-state-ops-config`
 
 Each MQTT client has a host-written connection-state channel that says
@@ -3861,68 +3838,6 @@ Code site (`TODO(dispatcher-completion-kick)`):
 arm).
 
 ---
-
-## `ingress-wrapped-shape-out-of-tree-readers`
-
-Two components of the owner's out-of-tree component repository, the one
-that builds `profile-switcher` and `fleet-processor` and pins brenn by
-`git_override` in its `MODULE.bazel`, read the wrapped ingress shape this
-repository retired, through `brenn_envelope::MqttEnvelope` and a local
-`mqtt_body` helper: those two. A brenn at or past the commit that retired
-the shape fails both on every MQTT message until they are rebuilt against
-it, so that repository's change, the bump of its brenn pin, and the
-deploy of brenn past that commit happen together. Nothing in brenn
-changes for this: no second shape and no compatibility accessor is to be
-added. Done when that repository's `MODULE.bazel` pins a brenn commit at
-or past the retirement and its components read the one shape; then this
-entry and its comment
-(`TODO(ingress-wrapped-shape-out-of-tree-readers)` on `mqtt_transport` in
-`brenn-wasm/components/guest/src/lib.rs`) are removed.
-
-A deployment that runs an instance of the in-tree `git-forge-parser` has a
-second edit in the same window. From that commit `git-forge-parser`
-requires `blobs`: a brenn at or past it refuses an instance that does not
-grant it, and a brenn before it refuses one that does, so the instance's
-`grants` gain `blobs` in the same change that moves that deployment to a
-brenn at or past that commit. This is not part of this entry's done
-condition: a deployment's configuration is not visible from this tree.
-
-The work is recorded where it happens by pasting the block below into
-that repository's `TODO.md` under a new second-level heading
-`brenn-one-ingress-shape`, with a `TODO(brenn-one-ingress-shape)` comment
-above the `mqtt_body` helper in `profile-switcher/src/lib.rs` and at the
-wrapper read in `fleet-processor/src/tree.rs`:
-
-```markdown
-brenn retired the wrapped ingress shape: an `mqtt:` message is now the
-payload as the body with the transport's metadata in the header's
-`transport` member, and `brenn_envelope::MqttEnvelope`, `MqttPayloadBody`
-and the guest SDK's `mqtt_body()` are deleted. Three files here read or
-write the wrapper:
-
-- `profile-switcher/src/lib.rs`: the `brenn_envelope::MqttEnvelope`
-  import, the local `mqtt_body` helper and its uses.
-- `fleet-processor/src/tree.rs`: its read of the wrapper.
-- `tests/src/backend.rs`: `mqtt_text` writes the wrapper as a literal.
-
-Each reader moves to the guest SDK's `mqtt_transport()` for `topic` and
-`received_at` and to the message body for the payload, where a non-text
-body is what `payload.text() == None` was; the `MqttEnvelope` import goes.
-`mqtt_text` builds a message with a text body and a
-`{"mqtt":{…,"retained":false}}` transport.
-
-The pin edit lands in the same change: in `MODULE.bazel`,
-`git_override(module_name = "brenn", commit = "<the brenn commit that
-retired the shape, or a later one>", …)`, with the fltk and toolchain
-restatements that file says move with the pin. The fetch is anonymous, so
-the commit must be one brenn's public remote serves.
-
-The two sides deploy together. A brenn at or past that commit running a
-bundle built before this change fails `profile-switcher` and
-`fleet-processor` on every MQTT message, and a bundle built after it reads
-a shape an older brenn does not send. Do not deploy brenn past that commit
-until this is done, and deploy the rebuilt bundle with it.
-```
 
 ## `intercept-noop-shape`
 

@@ -541,9 +541,6 @@ pub trait MessageEnvelopeExt {
     ///
     /// Returns `Err(ProcessingFailed)` if `envelope_type != "mqtt"` or the
     /// message carries no MQTT `transport`.
-    // TODO(ingress-wrapped-shape-out-of-tree-readers): the owner's out-of-tree
-    // component repository that builds `profile-switcher` and `fleet-processor`
-    // still reads the retired wrapper; its readers move to this accessor.
     fn mqtt_transport(&self) -> Result<&MqttTransport, Error>;
 
     /// The webhook metadata of a `webhook:` message.
