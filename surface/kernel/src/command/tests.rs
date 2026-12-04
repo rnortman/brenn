@@ -5,6 +5,7 @@
 
 use brenn_attach_client::Millis;
 use brenn_attach_client::conn::AttachmentFacts;
+use brenn_attach_proto::{MAX_ALERT_BODY_BYTES, MAX_ALERT_TITLE_BYTES};
 use brenn_surface_schema::bindings::BindingsDocument;
 use brenn_surface_schema::telemetry::{GeometryDocument, Health, StatusDocument};
 use brenn_surface_schema::{

@@ -49,7 +49,7 @@ use brenn_surface_schema::SURFACE_ATTACH_VERSION;
 
 use crate::bindings::{DeclaredOutPorts, channel_carries, channel_is_transportable};
 use crate::blob_scope::{Blob, BlobScope, UnknownHandle, blobs_bytes, distinct_blobs, door_holds};
-use crate::outbound::truncate_report_field;
+use brenn_attach_client::wire::truncate_field;
 
 /// The most distinct blobs one activation's wire-bound publishes name, together.
 /// The door's `max_handles` bounds it further.
@@ -97,7 +97,7 @@ pub type DeferFault = PortFault<DeferError>;
 /// console and the log frame as text; the crate's one truncation policy bounds
 /// the length.
 pub(crate) fn port_for_report(port: &str) -> String {
-    truncate_report_field(format!("{port:?}"), MAX_PORT_NAME_REPORT_BYTES)
+    truncate_field(format!("{port:?}"), MAX_PORT_NAME_REPORT_BYTES)
 }
 
 /// What one buffered operation on a transportable `channel` charges against

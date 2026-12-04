@@ -42,9 +42,10 @@ mod tests;
 
 use brenn_activation::sync::{sync_request, within_body_cap};
 use brenn_attach_client::Millis;
+use brenn_attach_client::alert::alert_frame;
 use brenn_attach_client::publish::OutboxSteps;
 use brenn_attach_client::router::{MessageStamp, ReleaseTimer, ReleasedChannel};
-use brenn_attach_proto::{AlertSeverity, ClientFrame, MAX_ALERT_BODY_BYTES, MAX_ALERT_TITLE_BYTES};
+use brenn_attach_proto::{AlertSeverity, ClientFrame};
 use brenn_envelope::grants::ComponentGrant;
 use brenn_envelope::{GuestBody, MessageBody};
 use brenn_surface_schema::{
@@ -53,7 +54,6 @@ use brenn_surface_schema::{
 
 use crate::activation::{ActivationCtx, ActivationOutcome, DropVerdicts, ReadyActivation};
 use crate::flush::{self, FlushCtx, Killed, PlaneRefusal};
-use crate::outbound::truncate_report_field;
 use crate::page::SurfacePage;
 use crate::planes::SurfacePlanes;
 use crate::publish_buffer::PublishBuffer;
@@ -657,18 +657,15 @@ pub fn drop_notices(verdicts: &DropVerdicts) -> DropNotices {
     let mut notices = DropNotices::default();
     for announcement in &verdicts.announce {
         let text = announcement.describe();
-        notices.alerts.push(ClientFrame::Alert {
+        notices.alerts.push(alert_frame(
             // The page's own account of what it lost, not the instance's: an
             // overflowing component states nothing here, and it need hold no
             // alert grant for the operator to hear about the loss.
-            attribution: None,
-            severity: AlertSeverity::Warning,
-            title: truncate_report_field(
-                format!("surface input overflow on {}", announcement.instance),
-                MAX_ALERT_TITLE_BYTES,
-            ),
-            body: truncate_report_field(text.clone(), MAX_ALERT_BODY_BYTES),
-        });
+            None,
+            AlertSeverity::Warning,
+            format!("surface input overflow on {}", announcement.instance),
+            text.clone(),
+        ));
         notices.toasts.push(toast(text));
     }
     notices

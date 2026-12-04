@@ -75,7 +75,8 @@ create_exception!(
     Futile,
     AttachmentEnded,
     "`attachments` consecutive attachments sent something and were answered nothing: the server \
-     is refusing what this client sends."
+     is refusing what this client sends. Alerts are not counted as sending: an attachment that \
+     sent only alerts counts as one that sent nothing."
 );
 create_exception!(
     brenn_bus,
@@ -88,6 +89,14 @@ create_exception!(
     SupervisorPanicked,
     AttachmentEnded,
     "The thread that supervises the attachment panicked; `message` is the panic's."
+);
+
+create_exception!(
+    brenn_bus,
+    AlertNotGranted,
+    BusError,
+    "The live attachment's policy does not grant alerts: the remote's block has no `alert` grant. \
+     Nothing was sent."
 );
 
 create_exception!(
@@ -262,6 +271,7 @@ pub fn call(py: Python<'_>, error: CallError) -> PyErr {
             // TODO(test-blobs-unavailable-never-raised-from-binding): no test
             // raises `BlobsUnavailable` through the module.
             CallError::NoBlobDoor => raise(&py.get_type::<BlobsUnavailable>(), message, &[]),
+            CallError::AlertNotGranted => raise(&py.get_type::<AlertNotGranted>(), message, &[]),
             CallError::UploadNotGranted => raise(&py.get_type::<UploadNotGranted>(), message, &[]),
             CallError::BlobGone => raise(&py.get_type::<BlobGone>(), message, &[]),
             CallError::UploadRefused(refusal) => {
@@ -366,6 +376,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Futile", py.get_type::<Futile>())?;
     m.add("ClientClosed", py.get_type::<ClientClosed>())?;
     m.add("SupervisorPanicked", py.get_type::<SupervisorPanicked>())?;
+    m.add("AlertNotGranted", py.get_type::<AlertNotGranted>())?;
     m.add("BlobsUnavailable", py.get_type::<BlobsUnavailable>())?;
     m.add("UploadNotGranted", py.get_type::<UploadNotGranted>())?;
     m.add("UploadRefused", py.get_type::<UploadRefused>())?;

@@ -24,6 +24,7 @@ use super::*;
 use crate::connector::set_failure;
 use crate::{BlobFacts, BlobHandle, Delivery};
 
+mod alerts;
 mod blobs;
 
 const URL: &str = "ws://127.0.0.1:1/attach";
@@ -212,13 +213,15 @@ impl Socket {
         self.send_raw(encode_server_hello(versions, "scripted-server"));
     }
 
-    /// Complete the handshake on v6 with [`door`], minting `session`.
+    /// Complete the handshake on v6 with [`door`] and no alert grant, minting
+    /// `session`.
     fn handshake(&self, session: &str) {
-        self.handshake_with(session, Some(door()));
+        self.handshake_with(session, Some(door()), false);
     }
 
-    /// Complete the handshake on v6 with the blob door `blobs`.
-    fn handshake_with(&self, session: &str, blobs: Option<BlobFacts>) {
+    /// Complete the handshake on v6 with the blob door `blobs`, stating
+    /// `alert_granted`.
+    fn handshake_with(&self, session: &str, blobs: Option<BlobFacts>, alert_granted: bool) {
         self.hello(VersionRange::exactly(6));
         self.send(ServerFrame::Welcome {
             version: 6,
@@ -227,7 +230,7 @@ impl Socket {
             heartbeat_secs: 60,
             max_body_bytes: 4096,
             max_frame_bytes: 16384,
-            alert_granted: false,
+            alert_granted,
             blobs,
         });
     }

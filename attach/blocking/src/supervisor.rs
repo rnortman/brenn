@@ -16,7 +16,10 @@
 //!   attachment with its cursor; its settlement reaches the reader as an event.
 //! - An unsubscribe is honoured in every state and never needs an attachment.
 //! - Three consecutive attachments that sent something and were answered
-//!   nothing end the attachment.
+//!   nothing end the attachment. An alert, which the server answers with no
+//!   frame, is not something sent for this count.
+//! - An alert is sent only on an attachment whose facts grant alerts, and is
+//!   not held for a later attachment.
 //! - A dial whose upgrade is answered 401 or 403 ends the attachment.
 //! - The blob plane is told of every attachment and every detach, and a call
 //!   it would panic on is refused first: no door, no upload grant. A blob
@@ -35,6 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use brenn_attach_client::TransportConnector;
+use brenn_attach_client::alert::alert_frame;
 use brenn_attach_client::blobs::{
     BlobEvent, BlobPlane, BlobStep, ChunkRange, CreateError, OpenError, ReadError, ReadId,
 };
@@ -45,7 +49,8 @@ use brenn_attach_client::subs::{
     DeliverDisposition, ResumePolicy, SubscribeSettlement, SubscriptionDepths, Subscriptions,
 };
 use brenn_attach_proto::{
-    AttachmentName, BlobFacts, BlobHandle, ClientFrame, PublishOutcome as WireOutcome, ServerFrame,
+    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, ClientFrame,
+    PublishOutcome as WireOutcome, ServerFrame,
 };
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -59,7 +64,7 @@ use crate::{
 
 /// Consecutive attachments that spoke and were answered nothing before the
 /// attachment ends.
-const MAX_FUTILE_ATTACHMENTS: u32 = 3;
+pub(crate) const MAX_FUTILE_ATTACHMENTS: u32 = 3;
 
 /// Inbound silence, in multiples of the server's heartbeat, that marks the
 /// attachment dead.
@@ -111,6 +116,14 @@ pub(crate) enum Command {
     },
     Unsubscribe {
         channel: String,
+        reply: Sender<Result<(), CallError>>,
+    },
+    /// Raise an operator alert as the attacher itself. Answered `Ok` once the
+    /// frame is handed to the live attachment; the server answers nothing.
+    Alert {
+        severity: AlertSeverity,
+        title: String,
+        body: String,
         reply: Sender<Result<(), CallError>>,
     },
     /// Start an upload of `size` bytes. Every step of it is answered on
@@ -327,6 +340,8 @@ pub(crate) struct Core {
     /// panics on a doorless or upload-less call, so the door is checked here
     /// first. A copy because the plane offers no accessor for its own.
     door: Option<BlobFacts>,
+    /// Whether the live attachment's facts grant alerts.
+    alert_granted: bool,
     uploads: HashMap<u64, UploadWaiter>,
     opens: HashMap<u64, OpenWaiter>,
     reads: HashMap<ReadId, ReadWaiter>,
@@ -353,6 +368,7 @@ impl Core {
             client,
             plane: BlobPlane::new(),
             door: None,
+            alert_granted: false,
             uploads: HashMap::new(),
             opens: HashMap::new(),
             reads: HashMap::new(),
@@ -396,6 +412,28 @@ impl Core {
                 }
                 self.publish_waiters.insert(id, reply);
                 vec![self.pending.send(id, (), request)]
+            }
+            Command::Alert {
+                severity,
+                title,
+                body,
+                reply,
+            } => {
+                let refusal = match () {
+                    () if !active => Some(CallError::NotAttached),
+                    // The server takes an ungranted alert as a violation.
+                    () if !self.alert_granted => Some(CallError::AlertNotGranted),
+                    () => None,
+                };
+                // A caller that timed out or was interrupted has gone; its
+                // answer is dropped, and an accepted alert is still sent.
+                if let Some(refusal) = refusal {
+                    let _ = reply.send(Err(refusal));
+                    return Vec::new();
+                }
+                let _ = reply.send(Ok(()));
+                // A remote declares no sub-identity, so the attacher pages.
+                vec![alert_frame(None, severity, title, body)]
             }
             Command::BlobCreate {
                 id,
@@ -688,6 +726,7 @@ impl Core {
                 self.answered = false;
                 self.plane.on_attached(&facts);
                 self.door = facts.blobs;
+                self.alert_granted = facts.alert_granted;
                 let signal = self.attached_once;
                 self.attached_once = true;
                 self.shared.update(|state| {
@@ -752,6 +791,7 @@ impl Core {
         self.subs.on_detached();
         let events = self.plane.on_detached();
         self.door = None;
+        self.alert_granted = false;
         self.settle(events, Some(&reason));
         assert!(
             self.uploads.is_empty() && self.opens.is_empty() && self.reads.is_empty(),
@@ -996,6 +1036,10 @@ impl Core {
 
     /// Write frames, or drop them when there is no wire: a held subscription
     /// is re-stated at the next attachment.
+    ///
+    /// Writing marks the attachment as having spoken, unless every frame is an
+    /// alert: the server answers an alert with no frame, so an attachment
+    /// whose only speech is alerts would otherwise count as futile.
     async fn emit<C: TransportConnector>(
         &mut self,
         driver: &mut AttachDriver<C>,
@@ -1004,7 +1048,12 @@ impl Core {
         if frames.is_empty() || !driver.is_active() {
             return None;
         }
-        self.spoke = true;
+        if frames
+            .iter()
+            .any(|frame| !matches!(frame, ClientFrame::Alert { .. }))
+        {
+            self.spoke = true;
+        }
         Some(driver.send(frames).await)
     }
 

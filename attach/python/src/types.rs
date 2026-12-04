@@ -5,7 +5,7 @@
 //! variant added upstream fails this crate's build.
 
 use brenn_attach_blocking::{
-    AttachmentFacts as Facts, BlobFacts, Delivery as BlockingDelivery,
+    AlertSeverity, AttachmentFacts as Facts, BlobFacts, Delivery as BlockingDelivery,
     DialFailure as BlockingDialFailure, Event as BlockingEvent, OpenRefusal,
     PublishOutcome as Outcome, ReadRefusal, SubscribeAnswer, UploadRefusal, describe_detach,
 };
@@ -25,6 +25,7 @@ pub struct PyFacts {
     session_id: String,
     max_body_bytes: u64,
     blobs: Option<PyBlobFacts>,
+    alert_granted: bool,
 }
 
 #[pymethods]
@@ -39,6 +40,7 @@ impl PyFacts {
                 "session_id",
                 "max_body_bytes",
                 "blobs",
+                "alert_granted",
             ],
         )
     }
@@ -46,14 +48,15 @@ impl PyFacts {
     fn __repr__(&self) -> String {
         format!(
             "AttachmentFacts(protocol_version={}, participant_id={:?}, session_id={:?}, \
-             max_body_bytes={}, blobs={})",
+             max_body_bytes={}, blobs={}, alert_granted={})",
             self.protocol_version,
             self.participant_id,
             self.session_id,
             self.max_body_bytes,
             self.blobs
                 .as_ref()
-                .map_or_else(|| "None".to_string(), PyBlobFacts::__repr__)
+                .map_or_else(|| "None".to_string(), PyBlobFacts::__repr__),
+            if self.alert_granted { "True" } else { "False" }
         )
     }
 }
@@ -65,6 +68,7 @@ pub fn facts(facts: &Facts) -> PyFacts {
         session_id: facts.session_id.clone(),
         max_body_bytes: facts.max_body_bytes,
         blobs: facts.blobs.as_ref().map(blob_facts),
+        alert_granted: facts.alert_granted,
     }
 }
 
@@ -170,6 +174,34 @@ impl From<EnvelopeUrgency> for PyUrgency {
             EnvelopeUrgency::Low => PyUrgency::Low,
             EnvelopeUrgency::Normal => PyUrgency::Normal,
             EnvelopeUrgency::High => PyUrgency::High,
+        }
+    }
+}
+
+/// An operator alert's severity.
+#[pyclass(
+    module = "brenn_bus",
+    name = "AlertSeverity",
+    eq,
+    eq_int,
+    from_py_object
+)]
+#[derive(Clone, Copy, PartialEq)]
+pub enum PyAlertSeverity {
+    #[pyo3(name = "INFO")]
+    Info,
+    #[pyo3(name = "WARNING")]
+    Warning,
+    #[pyo3(name = "CRITICAL")]
+    Critical,
+}
+
+impl From<PyAlertSeverity> for AlertSeverity {
+    fn from(severity: PyAlertSeverity) -> Self {
+        match severity {
+            PyAlertSeverity::Info => AlertSeverity::Info,
+            PyAlertSeverity::Warning => AlertSeverity::Warning,
+            PyAlertSeverity::Critical => AlertSeverity::Critical,
         }
     }
 }
@@ -962,6 +994,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyReadRefusal>()?;
     m.add_class::<PyAttachmentNotHeld>()?;
     m.add_class::<PyUrgency>()?;
+    m.add_class::<PyAlertSeverity>()?;
     m.add_class::<PyBody>()?;
     m.add_class::<PyGap>()?;
     m.add_class::<PyLossKind>()?;

@@ -95,7 +95,8 @@ guard. Anything off the machine is `wss://`.
 `sender` of what it publishes), `session_id` (new at every attachment),
 `max_body_bytes` (the server's body cap), `blobs` (the attachment's blob
 door, a `BlobFacts`, or `None` when the server keeps no blob store; see
-"Blobs").
+"Blobs"), `alert_granted` (whether this attachment may raise alerts; see
+"Alerts").
 
 ### One attachment, supervised
 
@@ -159,6 +160,39 @@ outcome, each a subclass of `PublishOutcome`:
 
 A publish that raised `AnswerTimeout` or `ConnectionLost` may or may not have
 landed. The binding retries nothing.
+
+## Alerts
+
+```python
+client.alert(severity, title, body, *, timeout) -> None
+```
+
+An alert pages the operator through the server's alerting pipeline. It is not
+a publish: it touches no channel. `severity` is `AlertSeverity.INFO`,
+`AlertSeverity.WARNING` or `AlertSeverity.CRITICAL`.
+
+The remote must be granted it: `grants = [..., alert]` on its `remote` block.
+`client.facts().alert_granted` reads the grant back for the live attachment.
+Without it `alert` raises `AlertNotGranted` and sends nothing; the attachment
+stays up. With no live attachment it raises `NotAttached`, and the alert is not
+held for the next attachment: a program that wants to page about its own
+disconnection does so once `Attached` arrives.
+
+`title` is cut to 256 bytes and `body` to 4096, on a UTF-8 boundary, with
+`…[truncated]` ending the cut value. The title the operator sees is prefixed
+by the server with the remote's name.
+
+A return of `None` says the alert was handed to the live attachment, and no
+more: the server answers an alert with nothing. It is not delivered when the
+attachment drops before it is written, when the server's per-connection
+budget drops it (a burst of 5, then one per 300 s), when the server's
+process-wide alert limiter drops it, or when the server has no `alerting`
+section. None of these is reported. The binding retries nothing.
+
+An alert waits for no answer from the server, so it is sent even while the
+event buffer is full (see "A subscriber must read"). It does wait its turn
+behind the client's other writes: one that raised `AnswerTimeout` (or was
+interrupted) is still queued, and may still page.
 
 ## Subscribing and reading
 
@@ -381,9 +415,10 @@ integer out of range (a negative depth) is an `OverflowError`.
 | Exception | Raised by | Cause |
 |---|---|---|
 | `AttachTimeout(last_failure)` | `attach` | No attachment within `timeout`. `last_failure` is the most recent `DialFailure`, or `None`. |
-| `NotAttached` | `publish`, `subscribe`, `upload`, `upload_file`, `open_attachment` | No live attachment at the moment of the call (between two attempts, or during one). |
+| `NotAttached` | `publish`, `subscribe`, `alert`, `upload`, `upload_file`, `open_attachment` | No live attachment at the moment of the call (between two attempts, or during one). |
 | `ConnectionLost(loss)` | `publish`, `subscribe`, the blob calls | The attachment dropped before the server answered. A publish may or may not have landed; a subscribe, upload or open holds nothing. |
-| `AnswerTimeout` | `publish`, `subscribe`, the blob calls | No answer within `timeout`. The request is cancelled: a subscribe, upload or open that timed out holds nothing, even if the server's answer arrives later. |
+| `AnswerTimeout` | `publish`, `subscribe`, `alert`, the blob calls | No answer within `timeout`. The request is cancelled: a subscribe, upload or open that timed out holds nothing, even if the server's answer arrives later. An alert is not cancelled, and may still page. |
+| `AlertNotGranted` | `alert` | The remote's block has no `alert` grant. Nothing was sent. |
 | `BlobsUnavailable` | `publish` naming attachments, `upload`, `upload_file`, `open_attachment` | The attachment has no blob door: the server keeps no blob store. Nothing was sent. |
 | `UploadNotGranted` | `upload`, `upload_file` | The remote may not publish, so may not upload. Nothing was sent. |
 | `UploadRefused(reason, size, max, offset, len)` | `upload`, `upload_file` | The upload made no blob; see "Refusals". |
@@ -405,7 +440,7 @@ raises it too (after any subscription events still buffered have been read):
 | `CredentialRejected(status)` | The server refused the token at the upgrade (`401` or `403`). Not retried: re-dialling a rejected credential would trip the server's abuse defences. |
 | `IncompatibleVersions(ours, theirs)` | No attach protocol version in common; each is a `(min, max)` pair. |
 | `ProtocolError(detail)` | The server sent something this client cannot accept. |
-| `Futile(attachments)` | 3 attachments in a row sent something and were answered nothing: the server is no longer allowing a held subscription. |
+| `Futile(attachments)` | 3 attachments in a row sent something and were answered nothing: the server is no longer allowing a held subscription. Alerts are not counted as sending: an attachment that sent only alerts counts as one that sent nothing, and the next attachment starts a new run of 3. |
 | `ClientClosed` | `close()` was called, or the `with` block exited. |
 | `SupervisorPanicked(message)` | A bug in the binding killed its thread. The process lives; the attachment is dead. |
 
@@ -444,8 +479,9 @@ on both kernels' socket buffers), the client's background thread waits on that
 write. Until TCP gives up (about fifteen minutes with the kernel's default
 retries) or the server's end of the connection goes away:
 
-- `publish`, `subscribe`, `upload`, `upload_file`, `open_attachment`,
-  `read_blob` and `download_blob` raise `AnswerTimeout` at their timeout;
+- `publish`, `subscribe`, `alert`, `upload`, `upload_file`,
+  `open_attachment`, `read_blob` and `download_blob` raise `AnswerTimeout` at
+  their timeout;
 - `status()` still returns `Attached`, and no `Detached` arrives; `recv`
   returns by its timeout as usual (it reads the client's buffer, not the
   connection);
@@ -487,6 +523,8 @@ remote alice {
   subscribe the depth ceilings.
 - A channel carries bodies that are not text only if it is declared
   `non_text = true`; a byte body to any other channel is `TextOnlyChannel`.
+- `alert` in `grants` lets the remote raise alerts (see "Alerts"); the
+  server delivers them only if its config has an `alerting` section.
 - The binding always attaches at attach protocol v6, which carries every body,
   text or not, is served a `non_text` channel, and carries blobs. What a
   remote must be granted to move them is under "Blobs".
@@ -616,7 +654,7 @@ linux aarch64.
   (`python-binding-bazel-only-install` in `TODO.md`).
 - **Parts of a delivered message:** its `source`, `impetus`, `transport` and
   deferral fields.
-- **Alerts, publish batches and deferred publishes.**
+- **Publish batches and deferred publishes.**
 - **`local:` channels.** The binding has no local router.
 - **An asyncio surface.** The API is blocking and thread-safe.
 - **A distinct answer for a refused statement**, and **a bounded wait when

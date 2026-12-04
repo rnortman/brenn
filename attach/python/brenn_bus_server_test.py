@@ -3,6 +3,7 @@ a subprocess from a config written into the test's temporary directory, and
 through `tls_front` for `wss://`."""
 
 import datetime
+import http.server
 import os
 import pathlib
 import re
@@ -42,9 +43,12 @@ TOKENS = {
     "alice": "alice-token-7f3a9c",
     "bob": "bob-token-2d81e4",
     "carol": "carol-token-91b5d0",
+    "dave": "dave-token-5c04b7",
 }
 # Remotes granted subscribe only; every other remote may publish too.
 SUBSCRIBE_ONLY = {"carol"}
+# Remotes granted alerts besides subscribe and publish.
+ALERTING = {"dave"}
 
 _CONFIG = """\
 server {{
@@ -57,6 +61,11 @@ database {{ path = "{root}/brenn.db"; }}
 logging {{ log_dir = "{root}/logs"; }}
 claude_defaults {{ mcp_script_path = "{noop_mcp}"; }}
 messaging {{ max_body_bytes = {max_body}; max_blob_bytes = {max_blob}; }}
+alerting {{
+  max_alerts = 100;
+  window_secs = 60;
+  ntfy {{ url = "http://127.0.0.1:{alert_port}/alerts"; }}
+}}
 
 uuid_pins {{
   "brenn:surface.index" = "4f8c915e-c61f-497e-940d-554a9aa8a266";
@@ -79,7 +88,7 @@ channel bytes at "{bytes}" {{ push_depth = 8; retain_depth = 8; non_text = true;
 _REMOTE = """
 remote {slug} {{
   token_file = "{root}/{slug}.token";
-  grants = [subscribe, publish];
+  grants = [{grants}];
   acl subscribe [
     prefix "ephemeral:bus." {{ push_depth = 8, retain_depth = 8 }},
     prefix "ephemeral:empty." {{ push_depth = 8, retain_depth = 8 }}
@@ -95,6 +104,45 @@ remote {slug} {{
   acl subscribe [prefix "ephemeral:bus." {{ push_depth = 8, retain_depth = 8 }}];
 }}
 """
+
+
+class _AlertHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode()
+        listener = self.server
+        assert isinstance(listener, AlertListener)
+        with listener.received_lock:
+            listener.received.append(({k.lower(): v for k, v in self.headers.items()}, body))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+class AlertListener(http.server.ThreadingHTTPServer):
+    """The server's ntfy endpoint on loopback: every POST it is sent, as
+    `(headers, body)`, the header names lowercased."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _AlertHandler)
+        self.received: list[tuple[dict[str, str], str]] = []
+        self.received_lock = threading.Lock()
+        self._thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    def posts(self) -> list[tuple[dict[str, str], str]]:
+        with self.received_lock:
+            return list(self.received)
+
+    def stop(self) -> None:
+        self.shutdown()
+        self.server_close()
 
 
 class _Output:
@@ -141,11 +189,13 @@ def _stop(process: subprocess.Popen[str]) -> None:
 
 
 class Server:
-    """One brenn server with remotes `alice` and `bob`, and `carol`, who may
-    only subscribe, its state under a private directory."""
+    """One brenn server with remotes `alice` and `bob`, `carol`, who may
+    only subscribe, and `dave`, who may also alert, its state under a private
+    directory, its alerts posted to an `AlertListener`."""
 
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
+        self.alerts = AlertListener()
         for name in ("run", "work", "static"):
             (root / name).mkdir()
         # The server refuses a runtime directory others can enter.
@@ -164,9 +214,16 @@ class Server:
                 text=TEXT,
                 other_text=OTHER_TEXT,
                 bytes=BYTES,
+                alert_port=self.alerts.port,
                 remotes="".join(
-                    (_SUBSCRIBE_ONLY_REMOTE if slug in SUBSCRIBE_ONLY else _REMOTE).format(
-                        slug=slug, root=root
+                    _SUBSCRIBE_ONLY_REMOTE.format(slug=slug, root=root)
+                    if slug in SUBSCRIBE_ONLY
+                    else _REMOTE.format(
+                        slug=slug,
+                        root=root,
+                        grants="subscribe, publish, alert"
+                        if slug in ALERTING
+                        else "subscribe, publish",
                     )
                     for slug in TOKENS
                 ),
@@ -190,6 +247,7 @@ class Server:
             self.port = self.output.port("brenn")
         except BaseException:
             _stop(self.process)
+            self.alerts.stop()
             raise
 
     def url(self, slug: str) -> str:
@@ -201,6 +259,7 @@ class Server:
 
     def stop(self) -> None:
         _stop(self.process)
+        self.alerts.stop()
 
 
 class TlsFront:
@@ -480,6 +539,38 @@ class OutsideGrantTest(ServerTestCase):
             _wait_for(lambda: isinstance(alice.status(), brenn_bus.Attached), 15.0),
             f"status is {alice.status()!r}",
         )
+
+
+class AlertTest(ServerTestCase):
+    def test_a_granted_remote_pages_the_operator(self) -> None:
+        dave = self.attach("dave")
+        self.assertTrue(dave.facts().alert_granted)
+        title = f"spool full {uuid.uuid4()}"
+        self.assertIsNone(
+            dave.alert(
+                brenn_bus.AlertSeverity.CRITICAL, title, "the spool volume is at 100%", timeout=5.0
+            )
+        )
+
+        def paged() -> list[tuple[dict[str, str], str]]:
+            return [
+                (headers, body)
+                for headers, body in self.server.alerts.posts()
+                if title in headers.get("title", "")
+            ]
+
+        self.assertTrue(_wait_for(lambda: bool(paged()), 10.0), self.server.alerts.posts())
+        [(headers, body)] = paged()
+        self.assertIn("dave", headers["title"])
+        self.assertEqual(headers["priority"], "5")
+        self.assertIn("the spool volume is at 100%", body)
+
+    def test_an_ungranted_remote_is_refused_and_stays_attached(self) -> None:
+        alice = self.attach("alice")
+        self.assertFalse(alice.facts().alert_granted)
+        with self.assertRaises(brenn_bus.AlertNotGranted):
+            alice.alert(brenn_bus.AlertSeverity.WARNING, "not mine", "", timeout=5.0)
+        self.publish_ok(alice, TEXT, brenn_bus.Body.text("still here"))
 
 
 def _named(delivery: brenn_bus.Delivery) -> list[tuple[str, int, str]]:

@@ -1293,31 +1293,6 @@ fn check_publish_is_lazy_when_unreachable() {
     assert_eq!(reject, Err(PublishCheckReject::NotConnected));
 }
 
-#[test]
-fn a_report_field_under_its_cap_is_untouched() {
-    assert_eq!(truncate_report_field("short".to_string(), 64), "short");
-}
-
-#[test]
-fn an_oversized_report_field_is_cut_on_a_char_boundary_and_marked() {
-    // 11 ASCII bytes then 16 two-byte code points, and a cap whose naive cut
-    // (32 − the marker's 14 bytes = 18) lands *inside* the fourth `é`. The walk
-    // back to 17 is what this pins: a byte truncation there would panic.
-    let value = format!("{}{}", "a".repeat(11), "é".repeat(16));
-    let out = truncate_report_field(value, 32);
-    assert_eq!(
-        out,
-        format!("{}{}…[truncated]", "a".repeat(11), "é".repeat(3))
-    );
-    assert!(out.len() <= 32, "{} bytes", out.len());
-}
-
-#[test]
-#[should_panic(expected = "smaller than the truncation marker")]
-fn a_cap_under_the_marker_length_dies_loudly() {
-    truncate_report_field("anything at all".to_string(), 4);
-}
-
 /// The standard wiring with `p1` granted `blobs`.
 fn wiring_granting_p1_blobs() -> AppliedBindings {
     let mut doc = doc(standard_outputs(), Some((ERRORS, LogLevel::Warn)));

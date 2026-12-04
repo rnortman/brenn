@@ -35,6 +35,7 @@ use brenn_attach_client::conn::AttachmentFacts;
 use brenn_attach_client::publish::{
     BatchAnswer, Discarded, FlushBatch, OutboxSteps, Outboxes, PendingPublishes, PublishRequest,
 };
+use brenn_attach_client::wire::truncate_field;
 use brenn_attach_proto::{BlobHandle, ClientFrame, PublishBatchOutcome, PublishOutcome};
 use brenn_envelope::grants::ComponentGrant;
 use brenn_envelope::{MessageBody, Urgency};
@@ -159,30 +160,6 @@ pub fn check_publish(
         });
     }
     Ok(())
-}
-
-/// Cap a report field (`message` or `source`) at its schema byte limit,
-/// truncating on a UTF-8 boundary and appending a marker so the receiver sees the
-/// value was cut. Asserts `cap` exceeds the marker length rather than trusting it
-/// by prose: a smaller cap would underflow the subtraction below (a release-mode
-/// wrap into a hang), so it dies loudly instead.
-pub fn truncate_report_field(value: String, cap: usize) -> String {
-    const MARKER: &str = "…[truncated]";
-    assert!(
-        cap > MARKER.len(),
-        "surface client: report-field cap {cap} is smaller than the truncation marker"
-    );
-    if value.len() <= cap {
-        return value;
-    }
-    let mut end = cap - MARKER.len();
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = value;
-    out.truncate(end);
-    out.push_str(MARKER);
-    out
 }
 
 /// One caller's publish, at the grain the caller states it.
@@ -403,8 +380,8 @@ impl SurfaceOutbound {
             return None;
         }
         let body = ErrorReportDocument {
-            source: truncate_report_field(report.source.to_owned(), MAX_LOG_SOURCE_BYTES),
-            message: truncate_report_field(report.message.to_owned(), MAX_LOG_MESSAGE_BYTES),
+            source: truncate_field(report.source.to_owned(), MAX_LOG_SOURCE_BYTES),
+            message: truncate_field(report.message.to_owned(), MAX_LOG_MESSAGE_BYTES),
             level: report.level,
         }
         .to_body();

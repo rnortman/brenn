@@ -267,6 +267,13 @@ class ExceptionHierarchyTest(unittest.TestCase):
             self.assertFalse(issubclass(error, brenn_bus.AttachmentEnded))
             self.assertFalse(issubclass(error, ValueError))
 
+    def test_alert_not_granted_is_a_bus_error_and_not_ended(self) -> None:
+        error = brenn_bus.AlertNotGranted
+        self.assertTrue(issubclass(error, brenn_bus.BusError))
+        self.assertFalse(issubclass(error, brenn_bus.AttachmentEnded))
+        self.assertFalse(issubclass(error, ValueError))
+        self.assertEqual(error.__module__, "brenn_bus")
+
     def test_every_end_is_an_attachment_ended(self) -> None:
         for error in (
             brenn_bus.CredentialRejected,
@@ -371,6 +378,7 @@ class DocumentationPageTest(unittest.TestCase):
     def test_every_enumeration_member_is_named(self) -> None:
         for enum in (
             brenn_bus.Urgency,
+            brenn_bus.AlertSeverity,
             brenn_bus.Gap,
             brenn_bus.LossKind,
             brenn_bus.DialFailureKind,

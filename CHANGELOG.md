@@ -4,6 +4,25 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New for remote daemons: every remote attach client can now raise operator
+  alerts.** A daemon that attaches to Brenn from another machine (a "remote")
+  could publish and subscribe but had no way to page the operator. The
+  synchronous Rust client (`BlockingClient::alert` in `brenn-attach-blocking`)
+  and the Python module (`Client.alert(severity, title, body, *, timeout)` in
+  `brenn_bus`) now send an alert as the remote, provided the remote's `remote`
+  config block grants `alert`. Without that grant the call is refused
+  (`CallError::AlertNotGranted` in Rust, `AlertNotGranted` in Python) and
+  nothing is sent. Over-long titles and bodies are truncated to the protocol's
+  limits, marked `…[truncated]`. In Python, `AttachmentFacts` gains
+  `alert_granted` and the module gains `AlertSeverity`.
+  - Sending only alerts does not count as useful activity: the blocking
+    client's give-up rule for repeatedly pointless attachments ("futile"
+    attachments) treats an attachment that sent only alerts like one that
+    sent nothing.
+  - **For binders of `brenn-attach-client` (additive):** `alert::alert_frame`
+    builds an alert frame with its title and body truncated to the caps, and
+    `wire::truncate_field` truncates any capped wire field the same way.
+
 - **Fixed: two intermittent MQTT test failures that could block a build.** No
   change to Brenn itself. The test relay that stands in for a refusing
   broker now keeps its port while refusing, and the bootstrap's broker

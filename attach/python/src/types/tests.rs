@@ -1,4 +1,4 @@
-//! The refusal mappings, variant by variant: the Python member and every
+//! The enumeration mappings, variant by variant: the Python member and every
 //! value each carries. No interpreter takes part.
 
 use super::*;
@@ -89,5 +89,16 @@ fn each_read_refusal_maps_to_its_member_and_size() {
         (ReadRefusal::Closed, (PyReadRefusal::Closed, None)),
     ] {
         assert!(read_refusal(refusal) == expected);
+    }
+}
+
+#[test]
+fn each_alert_severity_maps_to_its_own_severity() {
+    for (severity, expected) in [
+        (PyAlertSeverity::Info, AlertSeverity::Info),
+        (PyAlertSeverity::Warning, AlertSeverity::Warning),
+        (PyAlertSeverity::Critical, AlertSeverity::Critical),
+    ] {
+        assert_eq!(AlertSeverity::from(severity), expected);
     }
 }

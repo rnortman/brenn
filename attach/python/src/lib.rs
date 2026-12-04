@@ -24,7 +24,7 @@ use pyo3::types::{PyBytes, PyMapping, PyTuple};
 mod errors;
 mod types;
 
-use types::{PyBody, PyUrgency};
+use types::{PyAlertSeverity, PyBody, PyUrgency};
 
 /// Run `call` with the GIL released, handing it an interrupt check that, on
 /// the main thread, takes the GIL to run the interpreter's signal handlers.
@@ -230,6 +230,26 @@ impl PyClient {
             Ok(outcome) => types::publish_outcome(py, outcome),
             Err(err) => Err(errors::call(py, err)),
         }
+    }
+
+    /// Raise an operator alert as this remote, when the live attachment grants
+    /// alerts. Returns once the alert is handed to the attachment: the server
+    /// answers nothing, so a return says no more than that.
+    #[pyo3(signature = (severity, title, body, *, timeout))]
+    fn alert(
+        slf: &Bound<'_, Self>,
+        severity: PyAlertSeverity,
+        title: String,
+        body: String,
+        timeout: f64,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let timeout = seconds(timeout)?;
+        let inner = &slf.get().inner;
+        blocking(py, |interrupted| {
+            inner.alert(severity.into(), title, body, timeout, interrupted)
+        })?
+        .map_err(|err| errors::call(py, err))
     }
 
     /// Upload `data` as a blob of `content_type` and wait until it is sealed.

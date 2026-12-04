@@ -8,7 +8,9 @@
 //! subscribe whether it is still pending or has since been acknowledged. An
 //! abandoned upload or open is closed, and so is a blob its answer made
 //! before the cancel reached the supervisor. An abandoned read leaves its
-//! blob held; at most one window of it is fetched and dropped.
+//! blob held; at most one window of it is fetched and dropped. An alert has
+//! nothing to cancel: a timed-out or interrupted one is still sent when the
+//! supervisor reaches it.
 //!
 //! Blob bytes are read from and written to files on the caller's thread, one
 //! chunk or one window at a time, never on the supervisor's.
@@ -38,9 +40,9 @@ use crate::supervisor::{
     Abandoned, Command, Core, Shared, Standing, Timings, UploadStep, conn_config, run,
 };
 use crate::{
-    AttachmentFacts, AttachmentName, Blob, CallError, DialFailure, EVENT_CAPACITY, EndCause, Event,
-    FileError, PublishAttachment, PublishOutcome, PublishRequest, ReadRefusal, RecvError,
-    ResumePolicy, Status, SubscribeAnswer, SubscriptionDepths,
+    AlertSeverity, AttachmentFacts, AttachmentName, Blob, CallError, DialFailure, EVENT_CAPACITY,
+    EndCause, Event, FileError, PublishAttachment, PublishOutcome, PublishRequest, ReadRefusal,
+    RecvError, ResumePolicy, Status, SubscribeAnswer, SubscriptionDepths,
 };
 
 /// The longest a blocking call waits before running its `interrupted` check.
@@ -275,6 +277,49 @@ impl BlockingClient {
             Some(Instant::now() + timeout),
             interrupted,
         )
+    }
+
+    /// Raise an operator alert as this remote.
+    ///
+    /// Sent only when the live attachment's facts grant alerts; otherwise
+    /// [`CallError::AlertNotGranted`] and nothing is sent. With no live
+    /// attachment, [`CallError::NotAttached`]: the alert is not held for the
+    /// next one. `title` and `body` are truncated on a UTF-8 boundary to the
+    /// protocol's caps ([`MAX_ALERT_TITLE_BYTES`] and
+    /// [`MAX_ALERT_BODY_BYTES`]), with a `…[truncated]` marker. The title the
+    /// operator sees is prefixed by the server with the remote's name.
+    ///
+    /// `Ok(())` means the frame was handed to the live attachment, no more: the
+    /// server answers an alert with no frame. It is not delivered when the
+    /// attachment drops before the frame is written, when the server's
+    /// per-connection alert budget or the host's alert limiter drops it, or
+    /// when the host has no alerting configured. Nothing is retried, and
+    /// nothing is held across a detach.
+    ///
+    /// The call waits for no server frame, so it is taken even while the event
+    /// buffer is full. It does wait for the supervisor, which writes one
+    /// command at a time: behind a write to a server that has stopped reading
+    /// it returns [`CallError::Timeout`]. A call that returned `Timeout` or
+    /// [`CallError::Interrupted`] stays queued and may still page.
+    ///
+    /// [`MAX_ALERT_TITLE_BYTES`]: brenn_attach_proto::MAX_ALERT_TITLE_BYTES
+    /// [`MAX_ALERT_BODY_BYTES`]: brenn_attach_proto::MAX_ALERT_BODY_BYTES
+    pub fn alert(
+        &self,
+        severity: AlertSeverity,
+        title: String,
+        body: String,
+        timeout: Duration,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<(), CallError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::Alert {
+            severity,
+            title,
+            body,
+            reply,
+        })?;
+        self.await_reply(answer, None, Some(Instant::now() + timeout), interrupted)
     }
 
     /// Hold `channel` and wait for the server's settlement.

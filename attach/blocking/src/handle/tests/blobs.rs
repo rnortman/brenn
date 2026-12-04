@@ -261,6 +261,7 @@ fn a_door_without_upload_and_no_door_refuse_before_the_wire() {
             upload: false,
             ..door()
         }),
+        false,
     );
     client.await_attachment(PATIENCE, &mut never()).unwrap();
     assert_eq!(
@@ -271,7 +272,7 @@ fn a_door_without_upload_and_no_door_refuse_before_the_wire() {
 
     let doorless = controls.succeed();
     drop_and_wait(&client, &socket);
-    doorless.handshake_with("sess-2", None);
+    doorless.handshake_with("sess-2", None, false);
     wait_until("the doorless attachment", || {
         session(&client).as_deref() == Some("sess-2")
     });
@@ -555,7 +556,7 @@ fn a_reattachment_forgets_held_blobs_and_takes_the_new_door() {
 
     let doorless = controls.succeed();
     drop_and_wait(&client, &second);
-    doorless.handshake_with("sess-3", None);
+    doorless.handshake_with("sess-3", None, false);
     wait_until("the doorless attachment", || {
         session(&client).as_deref() == Some("sess-3")
     });

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use brenn_attach_client::conn::AttachmentFacts;
 use brenn_attach_client::publish::TimerChange;
 use brenn_attach_client::router::{Origin, ReleaseTimer, RouteOutcome, RouteRequest};
-use brenn_attach_proto::PublishBatchOutcome;
+use brenn_attach_proto::{MAX_ALERT_BODY_BYTES, MAX_ALERT_TITLE_BYTES, PublishBatchOutcome};
 use brenn_envelope::Urgency;
 use brenn_surface_contract::ActivationError;
 use brenn_surface_schema::bindings::BindingsDocument;

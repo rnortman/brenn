@@ -17,9 +17,12 @@
 //! attachment keeps of each channel, and the windows its readers are served
 //! from), [`publish`] (outstanding publishes, the per-registrant atomic-flush
 //! outboxes, and the parked-set mirror), [`blobs`] (the handles on the peer's
-//! blob table and the chunks an upload or a read moves), and [`router`] (the attacher's own
-//! authority over the confined channels that never cross the wire, including
-//! what is scheduled onto them). [`driver`] is where those layers meet the
+//! blob table and the chunks an upload or a read moves), [`alert`] (the alert
+//! frame's client-side rules — the title and body truncated to the protocol's
+//! caps; the caller gates on `alert_granted`), [`wire`] (the truncation of a
+//! byte-capped wire field), and [`router`] (the attacher's
+//! own authority over the confined channels that never cross the wire,
+//! including what is scheduled onto them). [`driver`] is where those layers meet the
 //! outside: it owns the connector, the live transport and the armed deadlines,
 //! and executes what they answer — but not the embedder's loop, whose select
 //! arms and their bias are the embedder's own.
@@ -292,9 +295,14 @@
 //!   [`PublishAttachment`](brenn_attach_proto::PublishAttachment), the
 //!   `.attachments(..)` builders, the `released` reports and the handle-state
 //!   table above, and the version 6 wire they drive is settled.
+//! - **The alert and field-truncation helpers are settled.** An embedder
+//!   builds its alert frame through [`alert::alert_frame`], and truncates any
+//!   other capped wire field through [`wire::truncate_field`]; both keep
+//!   compiling at a pin bump.
 //! - **Nothing is promised** about a one-call helper that moves a whole blob
 //!   to or from a file. None exists; the daemon drives the chunk loop.
 
+pub mod alert;
 pub mod blobs;
 pub mod conn;
 pub mod driver;
@@ -303,6 +311,7 @@ pub mod router;
 pub mod store;
 pub mod subs;
 pub mod transport;
+pub mod wire;
 
 /// A monotonic timestamp in milliseconds, supplied by the driver on every input
 /// to a sans-I/O layer above this crate.

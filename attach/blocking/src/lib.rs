@@ -26,6 +26,12 @@
 //! buffer is full: a client that moves blobs while it holds a subscription
 //! must read too.
 //!
+//! **An alert pages the operator.** [`BlockingClient::alert`] sends one on the
+//! live attachment when its facts grant alerts, its title and body truncated to
+//! the protocol's caps. The server answers an alert with nothing, so a return
+//! of `Ok` says the frame was handed to the attachment and no more. It waits
+//! for no server frame, so it is taken even while the event buffer is full.
+//!
 //! Nothing here logs or installs a `tracing` subscriber: every fact a caller
 //! needs leaves as a value.
 
@@ -45,7 +51,9 @@ pub mod supervisor;
 pub use brenn_attach_client::conn::AttachmentFacts;
 pub use brenn_attach_client::publish::PublishRequest;
 pub use brenn_attach_client::subs::{ResumePolicy, SubscriptionDepths};
-pub use brenn_attach_proto::{AttachmentName, BlobFacts, BlobHandle, BodyError, PublishAttachment};
+pub use brenn_attach_proto::{
+    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, BodyError, PublishAttachment,
+};
 pub use connector::BlockingConnector;
 pub use handle::{AttachParams, BlockingClient};
 pub use uuid::Uuid;
@@ -286,7 +294,9 @@ pub enum EndCause {
         theirs: VersionRange,
     },
     /// This many consecutive attachments sent something and were answered
-    /// nothing: the server is refusing what this client sends.
+    /// nothing: the server is refusing what this client sends. Alerts are not
+    /// counted as sending: an attachment that sent only alerts counts as one
+    /// that sent nothing.
     Futile { attachments: u32 },
     /// The server rejected the credential on the upgrade (HTTP 401 or 403).
     CredentialRejected { status: u16 },
@@ -348,6 +358,8 @@ pub enum CallError {
     NoBlobDoor,
     /// The blob door grants no upload: the remote has no publish authority.
     UploadNotGranted,
+    /// The live attachment's policy does not grant alerts. Nothing was sent.
+    AlertNotGranted,
     /// The [`Blob`] was made by another client.
     ForeignBlob,
     /// The blob's handle is closed, or its attachment has ended.
@@ -390,6 +402,9 @@ impl fmt::Display for CallError {
             CallError::NoBlobDoor => f.write_str("the attachment has no blob door"),
             CallError::UploadNotGranted => {
                 f.write_str("the blob door grants no upload: this remote may not publish")
+            }
+            CallError::AlertNotGranted => {
+                f.write_str("the attachment grants no alerts: nothing was sent")
             }
             CallError::ForeignBlob => f.write_str("the blob belongs to another client"),
             CallError::BlobGone => {

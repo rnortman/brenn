@@ -38,9 +38,10 @@
 #[cfg(test)]
 mod tests;
 
+use brenn_attach_client::alert::alert_frame;
 use brenn_attach_client::publish::OutboxSteps;
 use brenn_attach_client::router::{MessageStamp, Origin, RouteOutcome, RouteRequest};
-use brenn_attach_proto::{AlertSeverity, ClientFrame, MAX_ALERT_BODY_BYTES, MAX_ALERT_TITLE_BYTES};
+use brenn_attach_proto::{AlertSeverity, ClientFrame};
 use brenn_envelope::Urgency;
 use brenn_queue::CursorOverflow;
 use brenn_surface_schema::LogLevel;
@@ -52,7 +53,7 @@ use crate::bindings::{AppliedBindings, channel_is_transportable, port_declares_p
 use crate::flush::PlaneRefusal;
 use crate::outbound::{
     ErrorReport, PortPublish, PublishAnswer, PublishStatus, ResolvedOutput, TelemetryKind,
-    check_publish, resolve_output, truncate_report_field,
+    check_publish, resolve_output,
 };
 use crate::page::{Detached, SurfacePage};
 use crate::registry::BindingKey;
@@ -434,12 +435,7 @@ fn on_alert(
         return CommandOutcome::default();
     }
     CommandOutcome {
-        frames: vec![ClientFrame::Alert {
-            attribution,
-            severity,
-            title: truncate_report_field(title, MAX_ALERT_TITLE_BYTES),
-            body: truncate_report_field(body, MAX_ALERT_BODY_BYTES),
-        }],
+        frames: vec![alert_frame(attribution, severity, title, body)],
         ..CommandOutcome::default()
     }
 }

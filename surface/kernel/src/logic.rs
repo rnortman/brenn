@@ -12,7 +12,6 @@ use brenn_attach_proto::AlertSeverity;
 use brenn_envelope::grants::{ComponentGrant, ProcessorContract};
 
 use crate::PublishStatus;
-use crate::outbound::truncate_report_field;
 use crate::outward::lost_flush_sentence;
 use crate::schema::bindings::BindingsDocument;
 use crate::schema::telemetry::{InstanceReport, MAX_INSTANCE_REASON_BYTES};
@@ -24,6 +23,7 @@ use crate::schema::{
 use crate::session::Event;
 use crate::uploads::LossKind;
 use crate::{contract, schema};
+use brenn_attach_client::wire::truncate_field;
 
 /// Derive the surface's whole connect URL from the page's `location` and its
 /// build id. `https:` is the only secure scheme, so it maps to `wss:`; every
@@ -1115,7 +1115,7 @@ impl KernelCore {
         vec![KernelAction::ErrorCard {
             instance: instance.to_string(),
             kind: status.kind.clone(),
-            reason: truncate_report_field(reason.to_string(), MAX_LOG_MESSAGE_BYTES),
+            reason: truncate_field(reason.to_string(), MAX_LOG_MESSAGE_BYTES),
         }]
     }
 
@@ -1454,7 +1454,7 @@ impl KernelCore {
                 // Truncated before it is memoed, so the compare, the memo and
                 // the emitted line are the same text: two failures differing
                 // only past the cap are one fact to every sink downstream.
-                let message = truncate_report_field(
+                let message = truncate_field(
                     format!("activation failed on '{instance}': {message}"),
                     MAX_LOG_MESSAGE_BYTES,
                 );
@@ -1786,7 +1786,7 @@ impl KernelCore {
     /// The marker that policy appends is the point — an operator reading a
     /// `failed` row can tell a clipped reason from a short one.
     fn mark_instance_failed(&mut self, instance: &str, reason: &str) -> bool {
-        let reason = truncate_report_field(reason.to_string(), MAX_INSTANCE_REASON_BYTES);
+        let reason = truncate_field(reason.to_string(), MAX_INSTANCE_REASON_BYTES);
         let Some(status) = self.instances.iter_mut().find(|s| s.instance == instance) else {
             return false;
         };
