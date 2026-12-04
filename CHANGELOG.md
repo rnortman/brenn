@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-03
+
 - **New for operators and component authors: a component placed on a surface
   publishes with per-message topic levels and, on a typed port, its own MQTT
   options.** A class that declares port parameters (`out set(room, lamp);`)
