@@ -49,13 +49,26 @@ const SENDER: &str = "mqtt-sender";
 /// publishes.
 const TOPIC_PREFIX: &str = "brenn/itest/egress";
 
-/// A port nothing listens on: bound and released, so a client dialing it is
-/// refused and keeps retrying.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
-    let port = listener.local_addr().expect("its address").port();
-    drop(listener);
-    port
+/// A port nothing listens on, held for as long as the value lives, so a client
+/// dialing it is refused and keeps retrying.
+///
+/// The port is held by a socket bound to it with `SO_REUSEPORT` that never
+/// listens: the kernel refuses a dial to it, gives the number to no other
+/// socket, and a broker binding it without `SO_REUSEPORT` fails rather than
+/// takes it.
+struct ClosedPort {
+    port: u16,
+    _hold: tokio::net::TcpSocket,
+}
+
+fn closed_port() -> ClosedPort {
+    let hold = tokio::net::TcpSocket::new_v4().expect("the closed port's socket");
+    hold.set_reuseport(true)
+        .expect("SO_REUSEPORT on the closed port's socket");
+    hold.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind the closed port's socket");
+    let port = hold.local_addr().expect("the closed port's address").port();
+    ClosedPort { port, _hold: hold }
 }
 
 /// One `mqtt_client` per `(slug, port)`, all trusting `ca_file` and retrying
@@ -490,8 +503,9 @@ async fn a_publish_arrives_with_its_options_and_an_unreachable_clients_stays_on_
 
     let harness = BrokerHarness::start();
     let (_ca_dir, ca_file) = trusted_ca();
+    let down = closed_port();
     let tree = Tree::holding(&egress_document(
-        &[("ha", harness.port), ("down", closed_port())],
+        &[("ha", harness.port), ("down", down.port)],
         &ca_file,
     ));
     let booted = boot_dispatching(&tree, None).await;
@@ -745,7 +759,8 @@ async fn an_added_client_publishes_and_a_changed_clients_successor_delivers_what
     let (_ca_dir, ca_file) = trusted_ca();
     // `ha` starts at a port nothing listens on; the reload moves it to the
     // broker and adds `spare` there.
-    let tree = Tree::holding(&egress_document(&[("ha", closed_port())], &ca_file));
+    let down = closed_port();
+    let tree = Tree::holding(&egress_document(&[("ha", down.port)], &ca_file));
     let mut booted = boot_dispatching(&tree, None).await;
     let conversation = sender_conversation(&booted).await;
 
@@ -855,7 +870,8 @@ async fn a_components_publish_to_an_unreachable_client_waits_on_the_channel_unti
     let harness = BrokerHarness::start();
     let (_ca_dir, ca_file) = trusted_ca();
     let components = tempfile::tempdir().expect("a components root");
-    let tree = Tree::holding(&component_document(closed_port(), &ca_file));
+    let down = closed_port();
+    let tree = Tree::holding(&component_document(down.port, &ca_file));
     let mut booted = boot_component(&tree, components.path()).await;
     let conversation = sender_conversation(&booted).await;
     let topic = format!("{TOPIC_PREFIX}/component-owed");
@@ -1036,6 +1052,67 @@ async fn await_statuses(booted: &Booted, count: usize) -> Vec<DeliveryStatus> {
         || async { format!("{STATUS} never held {count} statuses") },
     )
     .await
+}
+
+/// Publish `b"pending"` on `topic` through `client`, naming [`STATUS`], with
+/// the broker frozen, and return its id once the client library holds it in
+/// flight.
+///
+/// Its `handed` status comes before the reader submits it, and a stop that
+/// lands between the two leaves it held, never sent. So a QoS 0 sentinel on
+/// `{TOPIC_PREFIX}/sentinel-{client}`, naming no status channel, is published
+/// through the same client right after it: the reader submits the two in
+/// order, never the sentinel after a failed submit, and the sentinel's
+/// delivery, counted by the hub and needing only the write, says the message
+/// before it was accepted.
+async fn send_in_flight(booted: &Booted, conversation: i64, client: &str, topic: &str) -> Uuid {
+    let hub = &booted.driver.env().mqtt_egress;
+    let baseline = hub.counts(client).delivered;
+    let id = send(
+        booted,
+        conversation,
+        client,
+        topic,
+        b"pending",
+        &telling(Some(STATUS), seconds(600)),
+    )
+    .await;
+    send(
+        booted,
+        conversation,
+        client,
+        &format!("{TOPIC_PREFIX}/sentinel-{client}"),
+        b"sentinel",
+        &MqttPublishOptions {
+            qos: 0,
+            ..options(false, None, seconds(600))
+        },
+    )
+    .await;
+    brenn_mqtt::test_support::poll_until(
+        BROKER_WAIT_SECS,
+        || async { (hub.counts(client).delivered > baseline).then_some(()) },
+        || async {
+            format!(
+                "{client}'s sentinel was never delivered, so {id} is not known to be in flight; \
+                 counts {:?}, statuses {:?}",
+                hub.counts(client),
+                kinds(&statuses(booted).await),
+            )
+        },
+    )
+    .await;
+    assert_eq!(
+        hub.counts(client).delivered,
+        baseline + 1,
+        "{client} delivered the sentinel alone",
+    );
+    let found = statuses(booted).await;
+    assert!(
+        kinds(&found).contains(&(id, DeliveryKind::Handed)),
+        "{id} was handed: {found:?}",
+    );
+    id
 }
 
 /// Each status's `(message id, kind)`, in order.
@@ -1362,13 +1439,11 @@ async fn a_changed_clients_stop_statuses_to_a_channel_the_reload_removes_are_ref
 
     // A frozen broker acknowledges nothing, so the publish stays in flight.
     harness.pause();
-    let in_flight = send(
+    let in_flight = send_in_flight(
         &booted,
         conversation,
         "ha",
         &format!("{TOPIC_PREFIX}/in-flight"),
-        b"pending",
-        &telling(Some(STATUS), seconds(600)),
     )
     .await;
     assert_eq!(

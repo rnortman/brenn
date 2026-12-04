@@ -8,9 +8,13 @@
 //! It turns a client away in two ways, both an unreachable broker to the
 //! supervisor and different errors on the client's side. Refusing closes the
 //! listening socket, so a dial fails with "connection refused", as against a
-//! broker that is down. Hanging up accepts the TCP connection and closes it at
-//! once, so the client's TLS handshake ends early, as against a broker at its
-//! connection limit or a TLS proxy whose backend is away.
+//! broker that is down. The relay keeps its port while refusing: a second
+//! socket, bound to the port with `SO_REUSEPORT` and never listening, holds it
+//! for the relay's whole life, so no other socket is given the port and the
+//! listener binds it again when refusing stops. Hanging up accepts the TCP
+//! connection and closes it at once, so the client's TLS handshake ends early,
+//! as against a broker at its connection limit or a TLS proxy whose backend is
+//! away.
 //!
 //! Toward the client it presents the suite's server certificate on
 //! `127.0.0.1`, so a client that trusts the suite's CA connects to it as to the
@@ -24,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -163,6 +167,9 @@ pub struct PacketRelay {
     refuse: watch::Sender<bool>,
     /// Whether the listener is bound, as the accept task last left it.
     listening: watch::Receiver<bool>,
+    /// Bound to `port` and never listening: holds the port while no listener
+    /// is bound.
+    _hold: TcpSocket,
 }
 
 impl Drop for PacketRelay {
@@ -192,13 +199,16 @@ impl PacketRelay {
         let acceptor = TlsAcceptor::from(certs::server_config());
         let connector = TlsConnector::from(Arc::new(client));
 
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("PacketRelay: bind");
-        let port = listener
+        let hold = TcpSocket::new_v4().expect("PacketRelay: the holding socket");
+        hold.set_reuseport(true)
+            .expect("PacketRelay: SO_REUSEPORT on the holding socket");
+        hold.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .expect("PacketRelay: bind the holding socket");
+        let port = hold
             .local_addr()
-            .expect("PacketRelay: local_addr")
+            .expect("PacketRelay: the holding socket's local_addr")
             .port();
+        let listener = listen(port);
         let state = Arc::new(Mutex::new(State {
             log: Vec::new(),
             cut: None,
@@ -217,18 +227,12 @@ impl PacketRelay {
             let mut listener = Some(listener);
             loop {
                 if *refuse_rx.borrow_and_update() {
-                    drop(listener.take());
+                    stop_listening(listener.take().expect("PacketRelay: bound before refusing"));
                     listening_tx.send_replace(false);
                     while *refuse_rx.borrow_and_update() {
                         refuse_rx.changed().await.expect("PacketRelay: dropped");
                     }
-                    // TODO(packet-relay-refuse-loses-port): the port was free while
-                    // refusing; another socket can hold it, and this rebind panics.
-                    listener = Some(
-                        TcpListener::bind(("127.0.0.1", port))
-                            .await
-                            .expect("PacketRelay: rebind its port"),
-                    );
+                    listener = Some(listen(port));
                     listening_tx.send_replace(true);
                     continue;
                 }
@@ -274,6 +278,7 @@ impl PacketRelay {
             accept_task,
             refuse,
             listening,
+            _hold: hold,
         }
     }
 
@@ -401,6 +406,40 @@ impl PacketRelay {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+/// A listener on `127.0.0.1:port`, bound beside the relay's holding socket.
+fn listen(port: u16) -> TcpListener {
+    let socket = TcpSocket::new_v4().expect("PacketRelay: the listener's socket");
+    socket
+        .set_reuseport(true)
+        .expect("PacketRelay: SO_REUSEPORT on the listener");
+    socket
+        .set_reuseaddr(true)
+        .expect("PacketRelay: SO_REUSEADDR on the listener");
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, port).into())
+        .expect("PacketRelay: bind the listener to its port");
+    socket.listen(1024).expect("PacketRelay: listen")
+}
+
+/// Close `listener` so that it accepts nothing more from this moment. Dropping
+/// it alone does not: a child process forked elsewhere in the test process
+/// holds a copy of the descriptor until it execs, and the socket keeps
+/// listening until the last copy is closed. Shutting it down for reading
+/// ends the listening state itself, whoever holds a copy.
+fn stop_listening(listener: TcpListener) {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the descriptor is the listener's own, open until it is dropped
+    // below; `shutdown` touches no memory.
+    let shut = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD) };
+    assert_eq!(
+        shut,
+        0,
+        "PacketRelay: shut the listener down: {}",
+        std::io::Error::last_os_error()
+    );
+    drop(listener);
 }
 
 /// What the test steers one connection with.

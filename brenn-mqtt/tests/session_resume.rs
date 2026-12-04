@@ -1984,3 +1984,33 @@ async fn a_filter_withdrawn_and_held_again_while_disconnected_is_only_subscribed
     assert_eq!(rig.delivered("the filter held again").await, b"back");
     rig.spawned.handle.stop_and_join().await;
 }
+
+/// The relay keeps its port while it refuses: a dial is refused, no other
+/// socket can bind the port, and the listener binds it again when refusing
+/// stops. Not broker-gated: no dial here completes a TLS handshake, so the
+/// relay never dials the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_keeps_its_port_while_it_refuses() {
+    // Never dialled.
+    let relay = PacketRelay::start(1).await;
+    for cycle in 0..5 {
+        relay.refuse(true).await;
+        let dialled = tokio::net::TcpStream::connect(("127.0.0.1", relay.port)).await;
+        assert_eq!(
+            dialled.as_ref().map_err(std::io::Error::kind).err(),
+            Some(std::io::ErrorKind::ConnectionRefused),
+            "cycle {cycle}: a dial while refusing: {dialled:?}"
+        );
+        let bound = std::net::TcpListener::bind(("127.0.0.1", relay.port));
+        assert_eq!(
+            bound.as_ref().map_err(std::io::Error::kind).err(),
+            Some(std::io::ErrorKind::AddrInUse),
+            "cycle {cycle}: another socket binding the port while refusing: {bound:?}"
+        );
+        drop(bound);
+        relay.refuse(false).await;
+        tokio::net::TcpStream::connect(("127.0.0.1", relay.port))
+            .await
+            .unwrap_or_else(|e| panic!("cycle {cycle}: a dial after refusing stopped: {e}"));
+    }
+}

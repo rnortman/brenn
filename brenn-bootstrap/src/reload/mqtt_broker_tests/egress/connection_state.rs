@@ -11,8 +11,6 @@ use brenn_envelope::delivery::{
     MqttRestarted, StatusBody, TransportRestarted,
 };
 use brenn_envelope::mqtt_connection::{Connection, MqttConnectionState, PreviousEnd};
-use brenn_lib::messaging::mqtt_egress_address;
-use brenn_messaging::mqtt_outbound::mqtt_outbound_participant;
 use brenn_mqtt::broker_gate;
 use brenn_mqtt::state::ConnectorHealthLabel;
 use brenn_mqtt::test_support::{BrokerHarness, poll_until, wait_for_health};
@@ -22,8 +20,8 @@ use super::super::super::driver::tests::{Booted, Tree};
 use super::super::super::mqtt_egress_tests::{connection_states, newest_state, shut_down};
 use super::super::{BROKER_WAIT_SECS, trusted_ca};
 use super::{
-    STATUS, TOPIC_PREFIX, boot_dispatching, egress_document, seconds, send, sender_conversation,
-    status_document, telling, window,
+    STATUS, TOPIC_PREFIX, boot_dispatching, egress_document, seconds, send, send_in_flight,
+    sender_conversation, status_document, telling, window,
 };
 
 /// `client`'s newest connection state once `want` holds of it.
@@ -181,45 +179,15 @@ struct FirstProcess {
     conversation: i64,
 }
 
-/// Wait until the egress reader's position on `ha`'s egress channel is past
-/// everything committed there.
-async fn await_position_past_everything(booted: &Booted) {
-    let address = mqtt_egress_address("ha");
-    let depth = booted
-        .messenger
-        .directory()
-        .resolve(&address)
-        .expect("ha's egress channel is in the directory")
-        .resolved_channel
-        .retain_depth;
-    poll_until(
-        BROKER_WAIT_SECS,
-        || async {
-            let head = booted
-                .messenger
-                .store_for_address(&address)
-                .unseen_head(&mqtt_outbound_participant(), depth, 1)
-                .await
-                .expect("the egress reader holds a position on ha's egress channel");
-            head.is_empty().then_some(())
-        },
-        || async {
-            format!("the egress reader's position on {address} never passed the handed message")
-        },
-    )
-    .await;
-}
-
 /// Boot over `db`, wait for the client, freeze `harness` and publish one
 /// QoS 1 message naming [`STATUS`], so it is handed and unanswered. Then end
 /// the process: through the server's shutdown when `clean`, otherwise by
 /// ending its runtime with nothing stopped, as a kill does — every task of
 /// the process ends at its next await and none outlives it.
 ///
-/// Before it ends the process it waits for the egress reader's position to
-/// pass the handed message. The reader reports `handed` and then advances,
-/// and the next process tells `restarted` only of what is behind the
-/// position, so the process must not end between the two.
+/// Before it ends the process it waits for the message to be in flight, held
+/// by the client library: the next process's `restarted` and the stop's
+/// `unknown` are both told only of a message that far along.
 fn first_process(
     tree: &Tree,
     db: &brenn_db::Db,
@@ -249,13 +217,11 @@ fn first_process(
                         // A frozen broker acknowledges nothing, so the publish
                         // stays in flight.
                         harness.pause();
-                        let handed = send(
+                        let handed = send_in_flight(
                             &booted,
                             conversation,
                             "ha",
                             &format!("{TOPIC_PREFIX}/in-flight"),
-                            b"pending",
-                            &telling(Some(STATUS), seconds(600)),
                         )
                         .await;
                         assert_eq!(
@@ -266,7 +232,6 @@ fn first_process(
                                 .collect::<Vec<_>>(),
                             [(handed, DeliveryKind::Handed)],
                         );
-                        await_position_past_everything(&booted).await;
                         (booted, handed, conversation)
                     });
                     if clean {
@@ -362,7 +327,6 @@ async fn an_unclean_restart_tells_the_sender_before_anything_new_is_handed() {
 /// and tells nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_restart_tells_the_sender_nothing_more() {
-    // TODO(mqtt-egress-clean-restart-test-flaky): once failed under full `make check`; where it failed was not captured.
     broker_gate!();
 
     let harness = BrokerHarness::start();

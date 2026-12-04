@@ -437,6 +437,26 @@ whose record lacks exactly the messages this hook drops. Done = after any
 `panic_hook` test, success or failure, a panic in another test of the binary
 prints its message. The comment is at `restore_default_hook`.
 
+## `errhandling-restart-collision-classifier-reads-the-previous-runs-log`
+
+`BrokerHarness::await_ready` in `brenn-mqtt/src/test_support/broker.rs`
+decides that a mosquitto which exited early lost a bind collision by reading
+the last 4 KiB of the broker's log file. That file holds every start of the
+broker: each attempt of `start_with` and each `restart` appends to it. The
+readiness test reads only the log past `since`; the collision test reads the
+whole tail, and `start_with` passes `since = 0` to every attempt. So while an
+earlier attempt's "Address already in use" lines are still in the last 4 KiB,
+an exit for any other reason is classified as a collision: `restart` panics
+with "port N was taken while the broker was down", which names the race
+tracked as `mqtt-broker-harness-restart-loses-port`, and `start_with` retries
+and ends in "repeated ephemeral-port collisions", where the "not a bind
+collision" panic with the real cause belonged. The work: classify an early
+exit on the log written since that attempt's spawn, giving each `start_with`
+attempt the log's length at its spawn as its `since`. Done = an early exit is
+classified by the lines of the start it ended. Code site
+(`TODO(errhandling-restart-collision-classifier-reads-the-previous-runs-log)`):
+the collision test in `BrokerHarness::await_ready`.
+
 ## `fast-gmail-body-fill-to-main`
 
 The make-mqtt-great-again stack carries a commit, "perf(gmail): find the body
@@ -642,6 +662,34 @@ later process starts clean, with a test, or this is closed as not wanted.
 Code site (`TODO(mqtt-added-client-clean-start-lost-to-restart)`):
 `require_clean_start` in `brenn-mqtt/src/state.rs`.
 
+## `mqtt-broker-harness-restart-loses-port`
+
+`BrokerHarness::restart` in `brenn-mqtt/src/test_support/broker.rs` starts
+mosquitto again on the port the stopped broker gave up, and panics with
+"BrokerHarness::restart: port N was taken while the broker was down" when
+another socket on the host was given that port in the meantime. Nothing holds
+the port between `stop` (or `stop_keeping_sessions`) and `restart`, and
+`restart` cannot pick another: its callers' clients are configured with the
+number. The panic was seen in two tests of different targets
+(`a_withdrawal_met_by_no_session_sends_nothing` and
+`a_withdrawal_deferred_while_the_broker_is_down_is_sent_when_it_returns`),
+both in one batch of 20 runs each of `//brenn-mqtt:session_resume` and
+`//brenn-bootstrap:brenn-bootstrap_mqtt_broker_test` in one invocation on 32
+cores at a 1-minute load of about 240, and in none of eleven other such
+batches at loads from 2 to 263 (480 target-runs in all). The packet relay and the bootstrap suite's closed port were cured
+of the same race by a second socket bound to the port with `SO_REUSEPORT` that
+never listens. That does not carry over as it is: mosquitto binds without
+`SO_REUSEPORT`, so such a socket would refuse the broker as well. The work:
+find a way for the harness to keep the port while no broker runs — and so from
+the first start, which takes in `ephemeral_port()` — that mosquitto can still
+bind beside, and measure it against the kernel and a real mosquitto; or decide
+that a restarted broker may come back on another port and change what the
+callers and their clients are given. Done = no caller of `restart` can fail
+because the port was taken, passing reliably under the full `make check`; a
+retry onto the same port is not a fix. Code site
+(`TODO(mqtt-broker-harness-restart-loses-port)`): the bind-collision panic in
+`BrokerHarness::restart`.
+
 ## `mqtt-component-publish-behaviour-cut-unconfirmed`
 
 `brenn:processor/mqtt@0.1.0`'s `mqtt-publish`/`mqtt-publish-expiring` now
@@ -696,36 +744,6 @@ can match on (the bus message id is the candidate), with a test of a
 round trip through a broker; or this is closed as not wanted, on the
 ground that payload-level correlation is what the brokers' peers in use
 do.
-
-## `mqtt-egress-clean-restart-test-flaky`
-
-`egress::connection_state::a_clean_restart_tells_the_sender_nothing_more`
-in `brenn-bootstrap`
-(`src/reload/mqtt_broker_tests/egress/connection_state.rs`) failed once
-under the full `make check`, a pre-commit run with the machine's load
-average around 16, on a change that touches no egress code (an MQTT
-publish taking a number or boolean `body`). The failing assertion and
-its message were not captured: it is not known where the test failed
-or what value was observed. The failure can be anywhere in the test:
-in the first process's boot, publish and stop, which run in the helper
-`first_process` that the unclean-restart test also calls, in the second
-process's boot and its reads of the connection state and the status
-channel, or in the final assertions. Five reruns of the broker suite
-did not fail on it, and the retried `make check` passed. The cause is
-not established, and it is not known whether the test or the code it
-runs is at fault. The test is there to show that a process stopped
-through the shutdown with a publish in flight tells its sender
-`unknown` with cause `stopped`, and that the next process on the same
-database reads the previous session as ended clean and tells the
-sender nothing more. It is not known whether this shares a cause with
-`mqtt-egress-shutdown-answers-test-flaky`, which is another test with a
-known symptom; neither has been read for one. `make check` is the
-pre-commit gate, and a test that fails at random teaches
-retry-until-green. Done = the cause is found, and either the code is
-fixed or the test is made deterministic, passing reliably under the
-full `make check`; a retry is not a fix. Code site
-(`TODO(mqtt-egress-clean-restart-test-flaky)`): the head of the test
-body, since the place of the failure is not known.
 
 ## `mqtt-egress-operator-text-unsent-of-possibly-sent`
 
@@ -799,61 +817,6 @@ is down: its row and its unread and parked messages stay, nothing reports or
 reaps them, and a binding that later returns gets a fresh position that
 discards what the channel held. Done for this entry covers port channels too.
 
-## `mqtt-egress-shutdown-answers-test-flaky`
-
-`the_shutdown_waits_for_every_sessions_answers_before_it_returns` in
-`brenn-bootstrap` (`src/reload/mqtt_broker_tests/egress/stop.rs`) failed
-once on a run of the broker suite, on a change that touches no egress
-code (deriving each MQTT Subscription Identifier from its filter
-string): one sender had been told `[Handed, Dropped { cause: Stopped }]`
-where the test asserts `[Handed, Delivered]` for both. It passed on
-every later run. It failed a second time on 2026-12-04, again under the
-full `make check` and again on a change that touches no egress code
-(deleting two `TODO.md` entries and their comments), with the same
-observed value, `[Handed, Dropped { cause: Stopped }]`; five isolated
-reruns of the broker suite passed. The same value twice makes a real
-ordering window more likely than a random miss. The cause is not established, and it is not known
-whether the test or the shutdown is at fault. The test freezes its
-broker with a publish in flight on each of two clients, signals
-shutdown, thaws the broker inside the bound and asserts that both
-senders were told `handed` then `delivered` before the shutdown
-returned. The observed value says one sender was told its publish was
-dropped because the session stopped, after being told it was handed
-over; if the shutdown is at fault, that is a sender told the wrong
-outcome. Neither the test's timing nor the shutdown path has been read
-for a cause. `make check` is the pre-commit gate, and a test that fails
-there at random teaches retry-until-green. Done = the cause is found,
-and either the shutdown is fixed or the test is made deterministic,
-passing reliably under the full `make check`; a retry is not a fix.
-Code site (`TODO(mqtt-egress-shutdown-answers-test-flaky)`): the outcome
-assertion in the test.
-
-## `packet-relay-refuse-loses-port`
-
-The `brenn-mqtt` test harness `PacketRelay`
-(`brenn-mqtt/tests/common/packet_relay.rs`) gives up its port to refuse
-connections and assumes it can have it back. It binds `127.0.0.1:0`,
-records the port, and on `refuse(true)` drops the listener; on
-`refuse(false)` it binds the same port number again and panics on any
-error. While the listener is down the port is free and in the kernel's
-ephemeral range, so any socket opened on the host in that window can be
-given it as its local port, and the rebind then fails with `EADDRINUSE`
-(`SO_REUSEADDR` does not help against a live socket). The accept task
-dies on that panic, and `refuse` then fails with "the accept task ended".
-Seen on 2026-12-04 in `//brenn-mqtt:session_resume`,
-`a_withdrawal_before_the_first_connection_reaches_the_broker`, on the
-deploy runner's `make bazel-check` against `v0.40.0`; a rerun passed. Any
-of the 13 `refuse(` call sites under `brenn-mqtt/tests/` can fail the same
-way. The cause is known; the fix is not chosen. The relay already has an
-accept-and-close mode (`hang_up`, logged as `Fate::HungUp`); if no caller
-depends on a TCP-level refusal (`ECONNREFUSED`) as opposed to a connect
-followed by EOF, `refuse` can keep the listener bound and use that mode.
-If one does, keeping the port reserved while nothing listens needs a
-design of its own. A bounded retry of the rebind narrows the race and does
-not remove it. Done = the relay never releases its port while the test
-holds it, and the 13 callers pass against the new behaviour. Code site
-(`TODO(packet-relay-refuse-loses-port)`): the rebind in the accept task.
-
 ## `mqtt-expired-replay-not-stopped`
 
 A publish in flight when the connection is lost is replayed by the client
@@ -924,8 +887,8 @@ closed as not wanted. Code site
 
 `an_incoming_qos0_among_the_lost_events_arrives_once` and
 `an_incoming_qos1_among_the_lost_events_arrives` in
-`brenn-mqtt/tests/session_resume.rs` fail now and then (8 of 40 runs of the
-binary at one commit) at the assertion that the message
+`brenn-mqtt/tests/session_resume.rs` fail now and then (rates below) at the
+assertion that the message
 was delivered after the reconnect's CONNACK: the router received it from the
 live connection, before the loss, so the row did not exercise the lost
 connection's events at all. The row relies on the client library
@@ -940,7 +903,24 @@ relay record logged after both sockets are closed was tried and still failed
 reconnect's CONNACK before the assertion is not a fix: the assertion exists to
 tell a delivery from the lost events apart from one before the loss.
 `a_stop_while_the_lost_events_are_passed_on_disconnects` stands on the same
-mechanism. `make check` is the pre-commit gate, and a test that fails there at
+mechanism.
+
+Rates measured: an earlier measurement, at one commit and under conditions
+not recorded, saw 8 of 40 runs of the binary fail. A later one ran the binary 20 times per batch, with the bootstrap broker
+suite's 20 runs in the same `bazel test` invocation, on 32 cores, at 1-minute
+load averages from 2 to 263; six batches on the tree before the packet relay
+held its port across a refusal and six after it, alternating. Runs in which
+one of the three lost-events tests failed, per batch: before, 0, 3, 1, 0, 3
+and 0 of 20; after, 2, 2, 1, 0, 2 and 3 of 20. Every one of those failures was
+`an_incoming_qos1_among_the_lost_events_arrives`. One earlier batch after the
+change, in the same two-target invocation, failed 12 of 20; an immediate rerun
+of the binary alone passed 20 of 20, and that batch's load was not recorded.
+The rate moves between 0 and 3 of 20 from batch to batch at one tree, and
+further in that 12 of 20, so no single batch measures it. Six batches against
+six detected no increase with the relay holding its port; that is not a
+finding that there is none.
+
+`make check` is the pre-commit gate, and a test that fails there at
 random teaches retry-until-green. Done = the cause is found and the rows hold
 the message among the lost connection's events deterministically, passing
 reliably under the full `make check`; a retry is not a fix. Code site

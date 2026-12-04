@@ -4,6 +4,13 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Fixed: two intermittent MQTT test failures that could block a build.** No
+  change to Brenn itself. The test relay that stands in for a refusing
+  broker now keeps its port while refusing, and the bootstrap's broker
+  egress tests keep their "closed" port reserved for the whole test, so
+  neither can lose its port to another socket mid-test. A related race in
+  the test broker's restart is tracked in `TODO.md`.
+
 ## [0.40.0] — 2026-12-03
 
 - **New for operators and component authors: a component placed on a surface

@@ -337,6 +337,10 @@ impl BrokerHarness {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let tail = read_tail_4k(log_path);
+                    // TODO(errhandling-restart-collision-classifier-reads-the-previous-runs-log):
+                    // the tail spans every start written to this log, not only
+                    // this attempt's, so an earlier attempt's collision lines
+                    // classify a later exit of any kind as a collision.
                     if tail.contains("Address already in use")
                         || (tail.contains("Error:") && tail.contains("Unable to start"))
                     {
@@ -483,6 +487,9 @@ impl BrokerHarness {
             &stderr_path,
         ) {
             Ready::Bound => {}
+            // TODO(mqtt-broker-harness-restart-loses-port): nothing held the
+            // port from the stop to here, so another socket can have been
+            // given it; a collision here is most likely that race.
             Ready::BindCollision(tail) => panic!(
                 "BrokerHarness::restart: port {} was taken while the broker was down\n{}",
                 self.port,

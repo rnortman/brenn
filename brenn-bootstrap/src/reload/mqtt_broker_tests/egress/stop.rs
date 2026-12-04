@@ -20,16 +20,16 @@ use super::super::super::driver::TriggerSource;
 use super::super::super::driver::tests::{Booted, Tree, document};
 use super::super::{BROKER_WAIT_SECS, trusted_ca};
 use super::{
-    SENDER, STATUS, TOPIC_PREFIX, await_statuses, boot_dispatching, client_block, kinds, seconds,
-    send, sender_conversation, status_channel, statuses, telling,
+    SENDER, TOPIC_PREFIX, boot_dispatching, client_block, send_in_flight, sender_conversation,
+    status_channel, statuses,
 };
 use crate::shutdown::{ShutdownHandle, serve_until_shutdown};
 
 /// One `mqtt_client` per `(slug, backoff_max)` at `port`, each retrying every
 /// second, backing off at most `backoff_max` seconds and waiting
-/// `stop_wait_secs` for the broker at a stop; the status channel [`STATUS`];
-/// and the sender agent, which may publish to every declared client's topics
-/// under [`TOPIC_PREFIX`] and to the status channel.
+/// `stop_wait_secs` for the broker at a stop; the status channel
+/// [`STATUS`](super::STATUS); and the sender agent, which may publish to every
+/// declared client's topics under [`TOPIC_PREFIX`] and to the status channel.
 ///
 /// A client's `backoff_max` is what a case moves to make a reload change it.
 fn stop_document(
@@ -79,8 +79,9 @@ async fn boot_connected(tree: &Tree, clients: &[&str]) -> Booted {
     booted
 }
 
-/// Freeze `harness` and publish one message naming [`STATUS`] through each of
-/// `clients`; return the messages' ids once each has been told `handed`.
+/// Freeze `harness` and publish one message naming [`STATUS`](super::STATUS)
+/// through each of `clients`; return the messages' ids once each is in
+/// flight: held by its client library, unanswered by the frozen broker.
 async fn in_flight_on_a_paused_broker(
     booted: &Booted,
     harness: &BrokerHarness,
@@ -91,28 +92,19 @@ async fn in_flight_on_a_paused_broker(
     let mut sent = Vec::new();
     for client in clients {
         sent.push(
-            send(
+            send_in_flight(
                 booted,
                 conversation,
                 client,
                 &format!("{TOPIC_PREFIX}/in-flight-{client}"),
-                b"pending",
-                &telling(Some(STATUS), seconds(600)),
             )
             .await,
-        );
-    }
-    let handed = await_statuses(booted, clients.len()).await;
-    for id in &sent {
-        assert!(
-            kinds(&handed).contains(&(*id, DeliveryKind::Handed)),
-            "{id} was handed: {handed:?}",
         );
     }
     sent
 }
 
-/// The kinds told for `id` on [`STATUS`], in order.
+/// The kinds told for `id` on [`STATUS`](super::STATUS), in order.
 async fn told(booted: &Booted, id: Uuid) -> Vec<DeliveryKind> {
     statuses(booted)
         .await
@@ -201,7 +193,6 @@ async fn the_shutdown_waits_for_every_sessions_answers_before_it_returns() {
         .expect("the serve task");
 
     for id in &sent {
-        // TODO(mqtt-egress-shutdown-answers-test-flaky): once failed here on a broker-suite run, [Handed, Dropped { cause: Stopped }].
         assert_eq!(
             told(&booted, *id).await,
             vec![DeliveryKind::Handed, DeliveryKind::Delivered],

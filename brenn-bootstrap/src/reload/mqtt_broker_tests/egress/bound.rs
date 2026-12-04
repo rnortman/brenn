@@ -476,7 +476,7 @@ async fn a_reload_removing_the_client_retires_the_bound_consumer_first() {
     let components = tempfile::tempdir().expect("a components root");
     let spare = closed_port();
     let tree = Tree::holding(&params_document(
-        &[("ha", harness.port), ("spare", spare)],
+        &[("ha", harness.port), ("spare", spare.port)],
         &ca_file,
         Some("ha"),
     ));
@@ -502,7 +502,7 @@ async fn a_reload_removing_the_client_retires_the_bound_consumer_first() {
         .expect("one result");
     let parked = returned_id(&result);
 
-    tree.write(&params_document(&[("spare", spare)], &ca_file, None));
+    tree.write(&params_document(&[("spare", spare.port)], &ca_file, None));
     booted.driver.reload(TriggerSource::Signal).await;
     let status = booted.last_status().await;
     assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
