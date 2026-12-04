@@ -807,7 +807,12 @@ once on a run of the broker suite, on a change that touches no egress
 code (deriving each MQTT Subscription Identifier from its filter
 string): one sender had been told `[Handed, Dropped { cause: Stopped }]`
 where the test asserts `[Handed, Delivered]` for both. It passed on
-every later run. The cause is not established, and it is not known
+every later run. It failed a second time on 2026-12-04, again under the
+full `make check` and again on a change that touches no egress code
+(deleting two `TODO.md` entries and their comments), with the same
+observed value, `[Handed, Dropped { cause: Stopped }]`; five isolated
+reruns of the broker suite passed. The same value twice makes a real
+ordering window more likely than a random miss. The cause is not established, and it is not known
 whether the test or the shutdown is at fault. The test freezes its
 broker with a publish in flight on each of two clients, signals
 shutdown, thaws the broker inside the bound and asserts that both
@@ -822,6 +827,32 @@ and either the shutdown is fixed or the test is made deterministic,
 passing reliably under the full `make check`; a retry is not a fix.
 Code site (`TODO(mqtt-egress-shutdown-answers-test-flaky)`): the outcome
 assertion in the test.
+
+## `packet-relay-refuse-loses-port`
+
+The `brenn-mqtt` test harness `PacketRelay`
+(`brenn-mqtt/tests/common/packet_relay.rs`) gives up its port to refuse
+connections and assumes it can have it back. It binds `127.0.0.1:0`,
+records the port, and on `refuse(true)` drops the listener; on
+`refuse(false)` it binds the same port number again and panics on any
+error. While the listener is down the port is free and in the kernel's
+ephemeral range, so any socket opened on the host in that window can be
+given it as its local port, and the rebind then fails with `EADDRINUSE`
+(`SO_REUSEADDR` does not help against a live socket). The accept task
+dies on that panic, and `refuse` then fails with "the accept task ended".
+Seen on 2026-12-04 in `//brenn-mqtt:session_resume`,
+`a_withdrawal_before_the_first_connection_reaches_the_broker`, on the
+deploy runner's `make bazel-check` against `v0.40.0`; a rerun passed. Any
+of the 13 `refuse(` call sites under `brenn-mqtt/tests/` can fail the same
+way. The cause is known; the fix is not chosen. The relay already has an
+accept-and-close mode (`hang_up`, logged as `Fate::HungUp`); if no caller
+depends on a TCP-level refusal (`ECONNREFUSED`) as opposed to a connect
+followed by EOF, `refuse` can keep the listener bound and use that mode.
+If one does, keeping the port reserved while nothing listens needs a
+design of its own. A bounded retry of the rebind narrows the race and does
+not remove it. Done = the relay never releases its port while the test
+holds it, and the 13 callers pass against the new behaviour. Code site
+(`TODO(packet-relay-refuse-loses-port)`): the rebind in the accept task.
 
 ## `mqtt-expired-replay-not-stopped`
 

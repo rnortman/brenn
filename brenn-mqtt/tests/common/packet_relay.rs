@@ -222,6 +222,8 @@ impl PacketRelay {
                     while *refuse_rx.borrow_and_update() {
                         refuse_rx.changed().await.expect("PacketRelay: dropped");
                     }
+                    // TODO(packet-relay-refuse-loses-port): the port was free while
+                    // refusing; another socket can hold it, and this rebind panics.
                     listener = Some(
                         TcpListener::bind(("127.0.0.1", port))
                             .await
