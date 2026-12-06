@@ -4,9 +4,10 @@
 use std::path::Path;
 
 use brenn_cc::session::SessionInfo;
-use brenn_db::conversation;
+use brenn_db::{cc_profile_events, conversation};
 use brenn_obs::alerting::AlertDispatcher;
 use brenn_ws_types::{PermissionModeValue, WsServerMessage};
+use chrono::Utc;
 use tracing::{error, info, warn};
 
 use super::super::ActiveBridge;
@@ -50,9 +51,12 @@ pub(in crate::active_bridge) async fn handle_initialized(
         .lock()
         .expect("spawn_instant lock poisoned")
         .elapsed();
+    // Read once: the log line, the status tracker and the stored row all name
+    // the same profile.
+    let profile = bridge.cc_profile_name();
     info!(
         conversation_id = bridge.conversation_id,
-        cc_profile = ?bridge.cc_profile_name(),
+        cc_profile = ?profile,
         init_elapsed_ms = init_elapsed.as_millis() as u64,
         session_id = %info.session_id,
         model = %info.model,
@@ -102,11 +106,18 @@ pub(in crate::active_bridge) async fn handle_initialized(
         &info.session_id,
         &info.model,
         &host_cwd,
-        bridge.cc_profile_name(),
+        profile.clone(),
     );
 
     let conn = bridge.db.lock().await;
     conversation::set_cc_session_id(&conn, bridge.conversation_id, &info.session_id);
+    cc_profile_events::record(
+        &conn,
+        bridge.conversation_id,
+        &info.session_id,
+        profile.as_deref(),
+        Utc::now(),
+    );
     conversation::set_init_metadata(&conn, bridge.conversation_id, &info.model, &host_cwd);
 
     // Seed max_tokens from the cache so the first ContextUsage broadcast

@@ -22,7 +22,7 @@ rust_library(
     ],
 )
 
-# 129 tests over an in-memory SQLite database; the binary finishes in 0.70s
+# 168 tests over an in-memory SQLite database; the binary finishes in 0.79s
 # locally, so `small` (60s) keeps a wide margin even on a cold 4-vCPU runner.
 rust_test(
     name = "brenn-db_test",

@@ -15,7 +15,8 @@ use std::path::Path;
 
 use brenn_lib::messaging::config::Depth;
 use brenn_messaging_store::db::{channel_uuid_by_address, load_channel_retained_tail};
-use rusqlite::Connection;
+
+use crate::store_open::open_read_only;
 
 /// Exit status when the status channel holds nothing to print: the facility is
 /// undeclared, or this database was never booted against.
@@ -101,34 +102,6 @@ pub fn retained_status(db: &Path) -> RetainedStatus {
             brenn_messaging::config_reload::STATUS_ADDRESS,
         )),
     }
-}
-
-/// A reader's connection to the store, and the two ways it can fail said in
-/// the operator's terms.
-///
-/// The open is the existence check: read-only without `SQLITE_OPEN_CREATE`
-/// fails on a missing file, so asking the filesystem first would only add a
-/// window in which the answer changes between the two calls.
-fn open_read_only(db: &Path) -> Result<Connection, String> {
-    brenn_db::open_connection_read_only(db).map_err(|e| match cant_open(&e) {
-        true => format!(
-            "Error: no database at {}. --db names the store the server was \
-             started against (DB_PATH in the deploy conf).",
-            db.display(),
-        ),
-        false => format!("Error: cannot open {} read-only: {e}", db.display()),
-    })
-}
-
-/// Whether sqlite refused the open because there is nothing there to open —
-/// which is the operator pointing `--db` at the wrong path, and the one arm
-/// worth its own sentence.
-fn cant_open(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(failure, _)
-            if failure.code == rusqlite::ErrorCode::CannotOpen
-    )
 }
 
 #[cfg(test)]

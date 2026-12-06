@@ -218,6 +218,9 @@ pub fn allocate_retained_seqs(conn: &Connection, channel_uuid: Uuid, count: u64)
         rusqlite::params![channel_uuid.as_bytes().to_vec(), count],
         |row| row.get(0),
     )
+    // TODO(quality-misleading-panic-text-documented-instead-of-corrected): this
+    // message says "has no row" for every error `query_row` returns, including
+    // `SQLITE_BUSY`, I/O and disk-full errors, not only `QueryReturnedNoRows`.
     .unwrap_or_else(|e| {
         panic!("messaging: allocate_retained_seqs: channel {channel_uuid} has no row: {e}")
     })

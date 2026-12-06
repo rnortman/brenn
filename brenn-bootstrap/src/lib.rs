@@ -11,6 +11,7 @@ mod automation;
 #[cfg(test)]
 mod bus_gc_blob_tests;
 mod cc_profile;
+mod cc_profile_tool;
 mod cleanup;
 pub mod cli;
 mod config_check;
@@ -27,6 +28,7 @@ mod reload;
 mod repo_sync;
 mod shutdown;
 mod state_channel;
+mod store_open;
 #[cfg(test)]
 mod surface_boot_harness;
 #[cfg(test)]
@@ -47,6 +49,7 @@ use tracing::info;
 
 use brenn_server::state::AppState;
 
+pub use cc_profile_tool::{run_cc_profile_backfill, run_cc_profile_export};
 pub use config_check::{run_config_check, tool_roots};
 pub use config_diff::run_config_diff;
 pub use config_status::run_config_status;

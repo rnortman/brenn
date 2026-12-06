@@ -4,6 +4,30 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New: the store records which Claude account each conversation ran under,
+  and when.** Every time a conversation's Claude Code process reports its
+  session, the server writes a row to the new `cc_profile_events` table: the
+  conversation, the session id and the profile (`claude_profiles` name) the
+  process was started under. Two new `brenn` subcommands work with it; see
+  `docs/claude-accounts.md`.
+  - `brenn cc-profile-export --db <PATH>` prints the record as account
+    intervals, one JSON object per line (`conversation_id`, `app_slug`,
+    `session_id`, `profile`, `from`, `until`, `origin`). Read-only; runs
+    beside the server.
+  - `brenn cc-profile-backfill --db <PATH> [--dry-run] <LOG>...` fills in
+    the history from the `CC session initialized` lines of `brenn.log` files
+    (`-` reads stdin). It only inserts and skips lines already recorded, so
+    any set of files is safe to name. **Run it once after deploying this
+    version**, over every log file on the host, and again after any time an
+    older server ran against the store. It runs only with the server
+    stopped, and is refused while the server has the store open.
+
+- The WASM host's runtime moves from `wasmtime` 48.0.10 to 48.0.11 (with
+  `cranelift` 0.135.11 and `pulley` 48.0.11), which carries the fixes for
+  RUSTSEC-2026-0633 to -0643 and -0646 to -0648: among them guest-triggerable
+  host panics and segfaults in the component model, missing Spectre guards on
+  bulk memory operations, and hostcall fuel that a guest could evade.
+
 - **New for remote daemons: every remote attach client can now raise operator
   alerts.** A daemon that attaches to Brenn from another machine (a "remote")
   could publish and subscribe but had no way to page the operator. The

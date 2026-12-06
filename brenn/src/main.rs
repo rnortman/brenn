@@ -12,10 +12,10 @@ async fn main() -> ExitCode {
         error.exit();
     }
 
-    // The four tools that read no config run before anything loads one: the two
+    // The tools that read no config run before anything loads one: the two
     // config tools name the files they read, so neither reads `--config`,
-    // `mounts` reads only the mounts document, and `config-status` reads only
-    // the store.
+    // `mounts` reads only the mounts document, and `config-status` and the two
+    // profile-record tools read only the store (and the backfill its logs).
     match &cli.command {
         Some(cli::Commands::Mounts) => {
             let path = cli
@@ -26,6 +26,12 @@ async fn main() -> ExitCode {
         }
         Some(cli::Commands::ConfigStatus { db }) => {
             return ExitCode::from(bootstrap::run_config_status(db));
+        }
+        Some(cli::Commands::CcProfileExport { db }) => {
+            return verdict(bootstrap::run_cc_profile_export(db));
+        }
+        Some(cli::Commands::CcProfileBackfill { db, dry_run, logs }) => {
+            return verdict(bootstrap::run_cc_profile_backfill(db, *dry_run, logs));
         }
         Some(cli::Commands::ConfigDiff { a, b }) => {
             let roots = check_roots(&cli);
@@ -53,7 +59,9 @@ async fn main() -> ExitCode {
         cli::Commands::Mounts
         | cli::Commands::ConfigStatus { .. }
         | cli::Commands::ConfigDiff { .. }
-        | cli::Commands::ConfigCheck { .. } => {
+        | cli::Commands::ConfigCheck { .. }
+        | cli::Commands::CcProfileExport { .. }
+        | cli::Commands::CcProfileBackfill { .. } => {
             unreachable!("handled above, before the config loads")
         }
     }

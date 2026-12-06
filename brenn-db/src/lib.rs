@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 use tokio::sync::Mutex;
 
 pub mod auth;
+pub mod cc_profile_events;
 pub mod conversation;
 pub mod cost_samples;
 pub mod push_subscriptions;
@@ -80,6 +81,33 @@ pub fn open_connection_read_only(path: &Path) -> Result<Connection, rusqlite::Er
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+/// Open an existing database read-write and hold it exclusively, for a writer
+/// out of process that must not run while any other connection, the server's
+/// included, has the store open.
+///
+/// Never creates and never migrates: without `SQLITE_OPEN_CREATE` a missing
+/// file is an error rather than a fresh empty store. Sets `foreign_keys` and the
+/// shared busy timeout; the journal mode is the file's own (the server sets
+/// WAL).
+///
+/// The lock is taken here, under the busy timeout, and held until the
+/// connection is dropped. Every open WAL connection holds a shared lock on the
+/// file, so while the server runs this returns `SQLITE_BUSY` after the timeout.
+/// That refusal is the point: a server transaction that reads before it writes
+/// does not wait on another process's write lock, it fails at once, so no
+/// writer may run beside the server.
+///
+/// Returns the sqlite error rather than panicking, for the command-line tool
+/// that reports it.
+pub fn open_connection_existing(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
     Ok(conn)
 }
 
@@ -263,6 +291,23 @@ pub fn run_base_migrations(conn: &Connection) {
         CREATE INDEX IF NOT EXISTS idx_cost_samples_created
             ON cost_samples(created_at);
 
+        -- One row per CC init frame observed: the conversation's CC process
+        -- reported `cc_session_id` while running under `profile`. The state
+        -- holds until the conversation's next row (by observed_at_ms, id).
+        -- `profile` NULL: the app declares no claude_profiles.
+        -- `observed_at_ms` is Unix epoch milliseconds, UTC.
+        -- `origin`: 'live' written by the server, 'log' by the log backfill.
+        CREATE TABLE IF NOT EXISTS cc_profile_events (
+            id              INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+            cc_session_id   TEXT    NOT NULL,
+            profile         TEXT,
+            observed_at_ms  INTEGER NOT NULL,
+            origin          TEXT    NOT NULL CHECK (origin IN ('live', 'log'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_cc_profile_events_conv
+            ON cc_profile_events(conversation_id, observed_at_ms, id);
+
         -- Persistent per-browser-profile device records.
         -- `token` is a 64-char hex CSPRNG value (32 bytes), globally unique.
         -- `guessed_slug` is computed once at creation from UA + platform; globally unique.
@@ -395,6 +440,16 @@ pub fn run_base_migrations(conn: &Connection) {
          WHERE unenrolled_at IS NULL;",
     )
     .expect("create active_devices view");
+}
+
+/// Whether a table named `table` exists. Returns an error rather than
+/// panicking, so callers may run it on a file not yet confirmed to be a store.
+pub fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )
 }
 
 /// Check whether a column exists in a table (via PRAGMA table_info).
@@ -719,16 +774,6 @@ fn row_to_pending_tool_request(row: &rusqlite::Row) -> PendingToolRequest {
 mod tests {
     use super::*;
 
-    fn table_exists(conn: &Connection, table: &str) -> bool {
-        conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap()
-            == 1
-    }
-
     #[test]
     fn migrations_drop_the_location_table_and_the_browser_zone_column() {
         let conn = open_connection_memory();
@@ -745,11 +790,11 @@ mod tests {
              ALTER TABLE device_users ADD COLUMN browser_tz TEXT;",
         )
         .unwrap();
-        assert!(table_exists(&conn, "device_locations"));
+        assert!(table_exists(&conn, "device_locations").unwrap());
         assert!(column_exists(&conn, "device_users", "browser_tz"));
 
         run_migrations(&conn);
-        assert!(!table_exists(&conn, "device_locations"));
+        assert!(!table_exists(&conn, "device_locations").unwrap());
         assert!(!column_exists(&conn, "device_users", "browser_tz"));
         let index: i64 = conn
             .query_row(
@@ -762,8 +807,118 @@ mod tests {
 
         // Idempotent on a database that no longer has either.
         run_migrations(&conn);
-        assert!(!table_exists(&conn, "device_locations"));
+        assert!(!table_exists(&conn, "device_locations").unwrap());
         assert!(column_exists(&conn, "device_users", "tz_override"));
+    }
+
+    #[test]
+    fn migrations_create_cc_profile_events_idempotently() {
+        let conn = open_connection_memory();
+        run_migrations(&conn);
+        run_migrations(&conn);
+        assert!(table_exists(&conn, "cc_profile_events").unwrap());
+        let uid = auth::user::create_user(&conn, "alice", "$argon2id$fake");
+        let conv = conversation::create_conversation(&conn, uid, "demo", false);
+        conn.execute(
+            "INSERT INTO cc_profile_events
+                 (conversation_id, cc_session_id, profile, observed_at_ms, origin)
+             VALUES (?1, 's', 'alpha', 1, 'live'), (?1, 's', 'alpha', 2, 'log')",
+            [conv],
+        )
+        .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO cc_profile_events
+                     (conversation_id, cc_session_id, profile, observed_at_ms, origin)
+                 VALUES (?1, 's', 'alpha', 3, 'other')",
+                [conv],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{err}");
+    }
+
+    #[test]
+    fn open_connection_existing_refuses_a_missing_path_and_creates_nothing() {
+        let path =
+            std::env::temp_dir().join(format!("brenn-db-missing-{}.db", uuid::Uuid::new_v4()));
+        assert!(open_connection_existing(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn open_connection_existing_opens_a_store_read_write_with_foreign_keys() {
+        let path =
+            std::env::temp_dir().join(format!("brenn-db-existing-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = open_connection(&path);
+            run_migrations(&conn);
+        }
+        let conn = open_connection_existing(&path).unwrap();
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        // A row naming no conversation is refused by the foreign key.
+        let err = conn
+            .execute(
+                "INSERT INTO cc_profile_events
+                     (conversation_id, cc_session_id, profile, observed_at_ms, origin)
+                 VALUES (999, 's', NULL, 1, 'log')",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
+        drop(conn);
+        remove_store(&path);
+    }
+
+    #[test]
+    fn open_connection_existing_is_refused_while_another_connection_holds_the_store() {
+        let path = std::env::temp_dir().join(format!("brenn-db-held-{}.db", uuid::Uuid::new_v4()));
+        let server = open_connection(&path);
+        run_migrations(&server);
+
+        // An idle WAL connection still holds its shared lock on the file.
+        let err = open_connection_existing(&path).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{err}"
+        );
+        // The refused open left the holder free to write.
+        server
+            .execute(
+                "INSERT INTO users (username, password_hash, created_at) VALUES ('alice', 'x', 'now')",
+                [],
+            )
+            .unwrap();
+        drop(server);
+
+        // With the holder gone the exclusive open succeeds, and keeps others out.
+        let holder = open_connection_existing(&path).unwrap();
+        let other = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        other.pragma_update(None, "busy_timeout", 0).unwrap();
+        let err = other
+            .query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{err}"
+        );
+        drop(other);
+        drop(holder);
+        remove_store(&path);
+    }
+
+    fn remove_store(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            if Path::new(&p).exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
     }
 
     #[test]

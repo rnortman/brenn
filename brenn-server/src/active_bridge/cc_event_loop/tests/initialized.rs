@@ -5,16 +5,20 @@
 
 use super::super::super::ActiveBridges;
 use super::super::super::test_support::{
-    await_fence, drain_broadcast, drop_and_drain_alerts, event_fence, test_bridge,
-    test_bridge_with_dispatcher,
+    await_fence, drain_broadcast, drop_and_drain_alerts, event_fence, make_bridge_no_loop,
+    test_bridge, test_bridge_with_dispatcher,
 };
 use super::super::*;
 
 use brenn_cc::session::SessionInfo;
-use brenn_obs::alerting::{AlertDispatcher, CountingAlerter, RateLimiter, make_capturing_alerter};
+use brenn_obs::alerting::{
+    AlertDispatcher, CountingAlerter, RateLimiter, make_capturing_alerter, noop_alert_dispatcher,
+};
 use brenn_ws_types::PermissionModeValue;
 
 use crate::active_bridge::test_fixtures::TestBridgeConfig;
+use crate::agent_status::AgentStatusReporter;
+use crate::agent_status::tests::profiles;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::broadcast;
@@ -577,5 +581,108 @@ async fn init_seed_none_on_cache_miss() {
         *bridge.seed_max_tokens.lock().expect("lock"),
         None,
         "seed_max_tokens must be None on cache miss — no guessed default"
+    );
+}
+
+// -----------------------------------------------------------------------
+// cc_profile_events: one live row per init frame
+// -----------------------------------------------------------------------
+
+fn init_info(session_id: &str) -> SessionInfo {
+    SessionInfo {
+        session_id: session_id.into(),
+        tools: vec![],
+        model: "sonnet".into(),
+        cwd: "/tmp".into(),
+        claude_code_version: Some("2.1.123".into()),
+        mcp_servers: Vec::new(),
+        permission_mode: Some(PermissionModeValue::Auto),
+    }
+}
+
+/// Every `cc_profile_events` row of the conversation in storage order:
+/// (session, profile, origin).
+async fn profile_rows(bridge: &ActiveBridge) -> Vec<(String, Option<String>, String)> {
+    let conn = bridge.db.lock().await;
+    let mut stmt = conn
+        .prepare(
+            "SELECT cc_session_id, profile, origin FROM cc_profile_events
+             WHERE conversation_id = ?1 ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([bridge.conversation_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// A running bridge whose status reporter knows the profiles `personal` and
+/// `work-key`, so the bridge may run under either.
+async fn profiled_bridge() -> (Arc<ActiveBridge>, mpsc::Sender<SessionEvent>) {
+    let reporter = AgentStatusReporter::start(&profiles(), None);
+    let (bridge, event_tx, event_rx, _broadcast_rx, alert_dispatcher, _ab) = make_bridge_no_loop(
+        "test",
+        noop_alert_dispatcher().0,
+        TestBridgeConfig {
+            agent_status: Some(reporter),
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::spawn(cc_event_loop(event_rx, bridge.clone(), alert_dispatcher));
+    (bridge, event_tx)
+}
+
+#[tokio::test]
+async fn initialized_records_a_profile_row_per_init_frame() {
+    let (bridge, event_tx) = profiled_bridge().await;
+    *bridge.cc_profile.lock().expect("cc_profile lock") = Some("personal".into());
+
+    for _ in 0..2 {
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::Initialized(init_info("sess-a")))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+    }
+
+    // A swap sets the bridge's profile name before the replacement's init.
+    *bridge.cc_profile.lock().expect("cc_profile lock") = Some("work-key".into());
+    let fence = event_fence(&bridge);
+    event_tx
+        .send(SessionEvent::Initialized(init_info("sess-a")))
+        .await
+        .unwrap();
+    await_fence(fence).await;
+
+    let live = |p: &str| {
+        (
+            "sess-a".to_string(),
+            Some(p.to_string()),
+            "live".to_string(),
+        )
+    };
+    assert_eq!(
+        profile_rows(&bridge).await,
+        vec![live("personal"), live("personal"), live("work-key")]
+    );
+}
+
+#[tokio::test]
+async fn initialized_records_a_null_profile_when_the_app_has_none() {
+    let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge().await;
+    let fence = event_fence(&bridge);
+    event_tx
+        .send(SessionEvent::Initialized(init_info("sess-n")))
+        .await
+        .unwrap();
+    await_fence(fence).await;
+
+    assert_eq!(
+        profile_rows(&bridge).await,
+        vec![("sess-n".to_string(), None, "live".to_string())]
     );
 }

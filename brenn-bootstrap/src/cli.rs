@@ -85,6 +85,38 @@ pub enum Commands {
     /// integration registry and the runtime dir are the boot's business — so
     /// `ok` means the file is a config, not that it will boot on every host.
     ConfigCheck { file: PathBuf },
+    /// Print which Claude profile each conversation's CC process ran under, as
+    /// JSON Lines on stdout: one object per span of one session and profile.
+    /// Exits 0 (an empty record prints nothing), 1 when the store cannot be
+    /// read or has no profile record. Read-only: it runs while the server holds
+    /// the store.
+    CcProfileExport {
+        /// The sqlite store the server was started against.
+        #[arg(long, value_name = "PATH")]
+        db: PathBuf,
+    },
+    /// Add the profile observations recorded in `brenn.log` files to the
+    /// store's profile record. Only inserts; a line already recorded is
+    /// skipped, so any set of files is safe to name, and naming one again
+    /// inserts nothing. Runs only with the server stopped: it holds the store
+    /// exclusively and is refused while any other process has it open. Exits
+    /// 0 on success, 1 on a store that cannot be opened or has no profile
+    /// record, a malformed init line, or logs naming conversations the store
+    /// does not have.
+    // TODO(cc-profile-backfill-retire): remove this subcommand, its log
+    // parser, `insert_from_log` and `open_connection_existing` once the
+    // production store has been backfilled.
+    CcProfileBackfill {
+        /// The sqlite store the server was started against.
+        #[arg(long, value_name = "PATH")]
+        db: PathBuf,
+        /// Report what would be inserted, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Plain-text `brenn.log` files, in any order; `-` reads stdin.
+        #[arg(value_name = "LOG", required = true)]
+        logs: Vec<PathBuf>,
+    },
 }
 
 impl Commands {
@@ -97,6 +129,8 @@ impl Commands {
             Self::ConfigStatus { .. } => "config-status",
             Self::ConfigDiff { .. } => "config-diff",
             Self::ConfigCheck { .. } => "config-check",
+            Self::CcProfileExport { .. } => "cc-profile-export",
+            Self::CcProfileBackfill { .. } => "cc-profile-backfill",
         }
     }
 
@@ -403,5 +437,90 @@ mod tests {
         assert!(cli.modules.is_empty());
         assert!(cli.mounts.is_none());
         cli.validate().expect("a dev server declares no mount");
+    }
+
+    #[test]
+    fn the_profile_export_parses_with_its_store() {
+        let cli = Cli::try_parse_from(["brenn", "cc-profile-export", "--db", "/srv/brenn.db"])
+            .expect("it parses");
+        cli.validate()
+            .expect("a host operation without workstation flags");
+        let Some(Commands::CcProfileExport { db }) = cli.command else {
+            panic!("the export subcommand");
+        };
+        assert_eq!(db, PathBuf::from("/srv/brenn.db"));
+        assert!(
+            Cli::try_parse_from(["brenn", "cc-profile-export"]).is_err(),
+            "--db is required"
+        );
+    }
+
+    /// `-` is stdin, the form a `zcat … |` pipeline spells, and is kept in its
+    /// place among the files.
+    #[test]
+    fn the_profile_backfill_parses_its_store_flag_and_logs() {
+        let cli = Cli::try_parse_from([
+            "brenn",
+            "cc-profile-backfill",
+            "--db",
+            "/srv/brenn.db",
+            "--dry-run",
+            "-",
+            "/var/log/brenn.log",
+        ])
+        .expect("it parses");
+        cli.validate()
+            .expect("a host operation without workstation flags");
+        let Some(Commands::CcProfileBackfill { db, dry_run, logs }) = cli.command else {
+            panic!("the backfill subcommand");
+        };
+        assert_eq!(db, PathBuf::from("/srv/brenn.db"));
+        assert!(dry_run);
+        assert_eq!(
+            logs,
+            [PathBuf::from("-"), PathBuf::from("/var/log/brenn.log")]
+        );
+
+        let Some(Commands::CcProfileBackfill { dry_run, .. }) =
+            Cli::try_parse_from(["brenn", "cc-profile-backfill", "--db", "x", "a.log"])
+                .expect("it parses")
+                .command
+        else {
+            panic!("the backfill subcommand");
+        };
+        assert!(!dry_run, "a run commits unless asked not to");
+    }
+
+    #[test]
+    fn the_profile_backfill_needs_at_least_one_log() {
+        let error = Cli::try_parse_from(["brenn", "cc-profile-backfill", "--db", "x"])
+            .err()
+            .expect("no log file is a parse error");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    /// Both read a store, never module roots.
+    #[test]
+    fn the_profile_tools_refuse_the_workstation_flags() {
+        for subcommand in [
+            vec!["cc-profile-export", "--db", "x"],
+            vec!["cc-profile-backfill", "--db", "x", "a.log"],
+        ] {
+            for flag in [
+                ["--modules", "/srv/modules"],
+                ["--mounted", "a=b=/srv/stub"],
+            ] {
+                let argv: Vec<&str> = ["brenn"]
+                    .into_iter()
+                    .chain(flag)
+                    .chain(subcommand.iter().copied())
+                    .collect();
+                let error = Cli::try_parse_from(&argv)
+                    .expect("it parses; it does not validate")
+                    .validate()
+                    .expect_err(&format!("{argv:?} names roots a store tool never reads"));
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            }
+        }
     }
 }

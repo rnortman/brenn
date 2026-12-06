@@ -391,6 +391,13 @@ pub fn release_due_for_channel(
 ) -> Vec<ReleasedRow> {
     let now_str = format_ts_for_db(now);
     let channel_bytes = channel_uuid.as_bytes().to_vec();
+    // TODO(correctness-out-of-process-commit-fails-server-read-first-transactions):
+    // this transaction reads before it writes, so a commit from another process
+    // between the two fails its first write at once, with no busy wait. That
+    // write is `allocate_retained_seq` in the loop below, whose panic then reads
+    // "allocate_retained_seqs: channel … has no row" though the row exists.
+    // `brenn invite` and `brenn-cli device` commit to this file while the server
+    // runs. Whether they can hit this is not tested.
     let tx = conn
         .unchecked_transaction()
         .expect("messaging: begin release_due_for_channel tx");

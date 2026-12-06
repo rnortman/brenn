@@ -244,6 +244,102 @@ agent's previous goal stands
 channel and their allowed sets differ, one may accept what another rejects; the
 alert names the agent.
 
+## Which account ran when: the profile record
+
+The log lines above say what happened; the store keeps it. Every time a
+conversation's Claude Code process reports a session (each `system/init`
+frame, the same event the `CC session initialized` line records), the server
+writes one row to `cc_profile_events`: the conversation, the session id
+Claude Code reported, the profile the process was started under (none for an
+app that declares no `claude_profiles`) and the time in milliseconds. A row is
+written for every such frame, whether or not anything changed since the last
+one. Rows are never updated or deleted. An observed state holds until that
+conversation's next row.
+
+### Exporting it
+
+```
+brenn cc-profile-export --db /var/lib/brenn/brenn.db
+```
+
+Read-only, so it runs while the server holds the store. It prints one JSON
+object per line, one per **span**:
+
+```json
+{"conversation_id":7,"app_slug":"demo","session_id":"0b6e…","profile":"alpha","from":"2026-12-05T21:40:48.460Z","until":"2026-12-05T23:02:11.004Z","origin":"live"}
+```
+
+- Adjacent rows of one conversation with the same session and profile are one
+  span, from the first of them to the first row of a different state. A
+  state that returns after a different one is a new span.
+- `from` and `until` are RFC 3339 UTC with milliseconds and `Z`. `until` is
+  `null` for a conversation's current state.
+- `profile` is `null` when the app declares no profiles: Claude Code ran on
+  the home's own credential.
+- `origin` is `"live"` when the server itself recorded at least one of the
+  span's rows, and `"log"` when every one of them came from the backfill
+  below, so the span rests on the log alone.
+- Lines are ordered by conversation, then time. An empty record prints
+  nothing and exits 0; a store that cannot be read, or that no server of this
+  version has booted against, exits 1.
+
+To attribute an API call made in session `S` at time `t`: it belongs to the
+span with `session_id` `S` and `from <= t < until` (or `until` null). A call
+matching no span has no recorded account; the export does not guess one.
+The format has no compatibility promise beyond its consumer: it changes
+together with the tool that reads it.
+
+### Backfilling it from the logs
+
+The server records only what it saw after the version carrying the record
+was deployed. Earlier history, and any period a server older than that ran
+against the store, is in `brenn.log` alone. Fill it in with:
+
+```
+systemctl stop brenn
+zcat /var/log/brenn/brenn.log-*.gz | \
+  brenn cc-profile-backfill --db /var/lib/brenn/brenn.db - \
+    /var/log/brenn/brenn.log-20261129 /var/log/brenn/brenn.log
+systemctl start brenn
+```
+
+Each argument is a plain-text log file, or `-` for stdin; order does not
+matter. Every `CC session initialized` line becomes one `log` row unless an
+identical row (same conversation, millisecond, session and profile) is
+already stored. The run only inserts: it never changes or removes a row, so
+any set of files is safe to name, and naming a file twice, or again in a
+later run, inserts nothing.
+
+Stop the server first, `--dry-run` included. The run holds the store
+exclusively and is refused, after five seconds and with nothing written,
+while the server or any other process has it open. Running beside the server
+is not safe: a server transaction that reads before it writes fails at once
+on another process's write lock instead of waiting for it, and the server
+panics on that failure. Stopping the server ends every conversation's Claude
+Code process, as a restart does.
+
+- Run it once after the first deploy of this version has booted (the boot
+  creates the table), over every log file still on the host.
+- Run it again after any time a server older than this version ran against
+  the store (a binary-only rollback), over the log files of that period.
+  Until then the export is wrong for that period without saying so: the last
+  row before the rollback stands across it.
+- `--dry-run` prints the same report and writes nothing. Run it first: a run
+  cannot be undone except by restoring the store.
+- Lines written before the server logged `cc_profile` are counted as
+  old-format and skipped; the account they ran under is not in the log. Any
+  other malformed init line stops the run, naming the file and line, before
+  anything is written. Logs naming a conversation the store does not have
+  are from another store, and are refused with the list.
+- Over a period the server also recorded, each frame gets a `log` row a few
+  milliseconds ahead of its `live` row. They fall in one span, which reads
+  `origin: "live"`.
+
+The report gives init lines seen, old-format lines skipped, observations
+given, rows inserted, observations already recorded, conversations that
+gained a row, the first and last observation time given, and whether it
+committed. It does not report gaps between the files it was given.
+
 ## Spend, refusals and the account ledger
 
 Brenn keeps a **ledger** with one record per configured profile. To publish it,

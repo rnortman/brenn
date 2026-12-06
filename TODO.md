@@ -62,6 +62,23 @@ does; a retry is not a fix. Code site
 (`TODO(python-bus-server-test-not-attached-after-reattach)`): the publish
 after the reattach in that test.
 
+## `quality-misleading-panic-text-documented-instead-of-corrected`
+
+`allocate_retained_seqs` (`brenn-messaging-store/src/db/bus.rs`) panics with
+"messaging: allocate_retained_seqs: channel <uuid> has no row: " followed by
+the error for every error its `UPDATE messaging_channels … RETURNING` returns
+through `query_row`. Only `QueryReturnedNoRows` means a missing row; a busy or
+locked error, an I/O error or a full disk is reported as one too. The
+function's own doc comment says the row always exists, so the message sends
+whoever reads the crash after a broken foreign-key invariant that did not
+break. It is reached through `allocate_retained_seq` and
+`assign_retained_seqs`, inside transactions and outside them. Done = the error arm
+keeps "has no row" for `QueryReturnedNoRows` alone and panics with the channel
+and SQLite's error, without that claim, for every other error, with a test
+that the no-row case still reads as before. Code site
+(`TODO(quality-misleading-panic-text-documented-instead-of-corrected)`): the
+error arm of `allocate_retained_seqs`.
+
 ## `scheduling-component-managed`
 
 The automation engine (`brenn-automation`) is a host cron timer loop
@@ -284,6 +301,21 @@ recurrence caps measured and raised to what the margin holds, each with a
 real-host test at the bound; or a recorded decision that they stay. The
 comments sit at the description, attendee and recurrence constants in
 `brenn-wasm/components/google-calendar-write/src/logic.rs`.
+
+## `cc-profile-backfill-retire`
+
+Remove the `brenn cc-profile-backfill` subcommand, its log parser
+(`brenn-bootstrap/src/cc_profile_tool.rs`), `insert_from_log` in
+`brenn-db/src/cc_profile_events.rs`, `open_connection_existing` in
+`brenn-db/src/lib.rs` and its wrapper `open_existing` in
+`brenn-bootstrap/src/store_open.rs` once the production store has been backfilled from
+the `brenn.log` files written before the server recorded profiles. The
+`origin` column of `cc_profile_events` and its `log` rows stay, and so does
+`cc-profile-export`. Done when the owner confirms prod is backfilled and the
+code is gone, with the backfill paragraphs of `docs/claude-accounts.md`
+removed with it. Code sites (`TODO(cc-profile-backfill-retire)`): the
+`CcProfileBackfill` variant in `brenn-bootstrap/src/cli.rs` and `open_existing`
+in `brenn-bootstrap/src/store_open.rs`.
 
 ## `chrono-unmaintained`
 
@@ -2166,13 +2198,115 @@ database. The blob directory's lock is not this guard: it covers the blob store 
 taken after every step named above, and is not taken at all without a
 messaging configuration. `brenn invite` and `brenn-cli device` open and write
 the same database while the server runs, by design, so the guard is `serve`'s
-alone. Decide what the guard is keyed on — the database, the Unix user the
+alone; whether those writes are safe beside a running server is not settled,
+see `correctness-out-of-process-commit-fails-server-read-first-transactions`.
+Decide what the guard is keyed on — the database, the Unix user the
 container sweep already assumes, or both — and what holds it. Done = a second
 `brenn serve` against a database a running `brenn serve` holds refuses to start
 before it overwrites the PID file, runs a startup hook, removes a container or
 closes a usage session, with a test. The
 `TODO(correctness-no-single-instance-guard-before-startup-side-effects)`
 comment sits in `run_server`, above the PID file write.
+
+## `correctness-out-of-process-commit-fails-server-read-first-transactions`
+
+A commit to the store from another process may panic a running server, and
+two shipped commands commit to it by design. Some server transactions open
+DEFERRED (`unchecked_transaction()`), read, then write, and panic when the
+write fails. `release_due_for_channel`
+(`brenn-messaging-store/src/db/deferral.rs`) is one: it selects the due
+messages, then for each allocates a retention sequence and updates the
+message row, and it runs whenever a `deliver_after` message comes due. Its
+first write is the allocation: `allocate_retained_seq`, whose `UPDATE
+messaging_channels … RETURNING` is in `allocate_retained_seqs`
+(`brenn-messaging-store/src/db/bus.rs`). Under WAL, a transaction that has read
+does not get the busy handler when it upgrades to a write: it fails at once
+with `SQLITE_BUSY` if another connection holds the write lock, and with
+`SQLITE_BUSY_SNAPSHOT` if another connection committed after its snapshot,
+whatever `busy_timeout` says. The server opens the store once (`run_server`,
+`brenn-bootstrap/src/lib.rs`) and makes its writes through that one
+connection behind a mutex, so it does not do this to itself. A second
+process is another connection.
+
+Established: the SQLite behaviour, observed with two WAL connections on a
+5 s timeout (a read-then-write transaction failed with no wait in both
+cases; a write-first one waited). `brenn cc-profile-backfill` was made to
+refuse a store any other connection has open for this reason
+(`open_connection_existing`, `brenn-db/src/lib.rs`), and a test pins that
+refusal. Read from the source and not run: that in
+`release_due_for_channel` the statement that fails is the allocation's
+`UPDATE messaging_channels`, and that the server then dies in
+`allocate_retained_seqs`, which panics on any error with "messaging:
+allocate_retained_seqs: channel <uuid> has no row: " followed by SQLite's
+error text. If that reading is right, a server killed by this hazard reports
+a missing channel row, which is not what happened: a crash with that message
+and a busy or locked error after it is this entry, not a lost row. The
+`.expect("messaging: release message row")` on the message update comes
+after the allocation and is not where the failure would surface. No test
+drives a server transaction against a commit from a second process.
+
+Not established: that `brenn invite` and `brenn-cli device` do this to a
+live server. Both open the store with `open_connection` (no exclusive lock)
+while the server runs. `brenn invite` (`run_invite`,
+`brenn-bootstrap/src/lib.rs`) opens through `brenn_server::db::init_db`,
+which runs the server's full migration set against the live store on every
+run, before the invite's own autocommit insert. That set commits on every
+open, whether or not the store is already migrated: `ensure_text_body_fts`
+drops and recreates the FTS triggers in one transaction, and
+`ensure_blob_tables` recreates the blob tables' triggers in another
+(`brenn-messaging-store/src/db/schema.rs`). `normalize_released_messages`
+then always runs an `UPDATE messaging_messages`, which takes the write lock
+whether or not a row matches. So every `brenn invite` commits schema DDL to
+the live store at least twice, not just one insert. `brenn-cli device
+unenroll` commits one IMMEDIATE transaction (`unenroll_device`,
+`brenn-db/src/auth/device.rs`), which orders its own read and write and does
+nothing for a server transaction whose snapshot predates its commit. Whether
+either command ever hits a server transaction between its read and its
+write is the open question. `brenn-cli device` opens through
+`brenn_lib::db::init_db`, which runs only `brenn_db::run_migrations` and
+`run_usage_migrations`, for `device list` too; whether those write anything
+to a store already migrated is not known, and if they do, `device list` is
+a writer as well.
+
+A second effect of the same open, apart from the panic: when a durable
+channel's message is due and the server's release sweep has not yet reached
+it, `normalize_released_messages` in the `brenn invite` process releases
+that message and assigns its retention sequence (`assign_retained_seqs`).
+The server's next `Messenger::release_due_messages`
+(`brenn-messaging/src/lib.rs`) then finds nothing due on that channel, so it
+never fans the message out to attached sessions or pushes the surface view
+for it. The message is in retention, but no live subscriber gets it, and
+nothing logs this. A fix that keeps `brenn invite` running beside the server
+but makes server transactions take the write lock at `BEGIN` does not
+address this effect; one that stops `brenn invite` from running beside the
+server, or from running the server's migrations, does.
+
+Other server transactions open DEFERRED in the same way and have not been
+classified as read-first or write-first: `delete_deferred`, `edit_deferred`
+and `take_deferred_for_channel` beside `release_due_for_channel`,
+`bus_gc_evict_channel` and `update_parked_message` in
+`brenn-messaging-store/src/db/bus.rs`, and the transaction sites in
+`brenn-messaging`, `brenn-usage-db`, `brenn-db` and `brenn-server`. Find
+every one afresh when doing this work.
+
+Done = a test settles whether a commit from a second process can panic a
+running server: a server read-first transaction that has read, a commit on a
+second connection to the same file, then the transaction's first write (in
+`release_due_for_channel`, the allocation, so the test needs a message due).
+If it can, one of two things holds afterwards, each with its test: every
+server transaction that reads before it writes is safe against such a commit
+(taking the write lock at `BEGIN`, as `unenroll_device` does, makes it wait
+on the busy handler), or `brenn invite` and `brenn-cli device` refuse to run
+while the server holds the store. If it cannot, this entry and its comment
+are removed and the test stays. Either way the sentence about those two
+commands in `correctness-no-single-instance-guard-before-startup-side-effects`
+is brought into line with the result. Whichever branch holds, this entry is
+not removed while `brenn invite`'s open can still release a due message
+behind the server (the paragraph on the second effect above): either the
+chosen fix stops that, with its test, or that effect first moves to an entry
+of its own. The
+`TODO(correctness-out-of-process-commit-fails-server-read-first-transactions)`
+comment sits in `release_due_for_channel`, on the transaction's `BEGIN`.
 
 ## `kit-payload-reader-cannot-read-304`
 
