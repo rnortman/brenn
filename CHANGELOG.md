@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-05
+
 - **New: the store records which Claude account each conversation ran under,
   and when.** Every time a conversation's Claude Code process reports its
   session, the server writes a row to the new `cc_profile_events` table: the
