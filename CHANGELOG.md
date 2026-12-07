@@ -4,6 +4,15 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Security: serde_json upgraded to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650).** serde_json is the JSON library the server uses to
+  parse what the browser and other sources send it. Before 1.0.157, crafted
+  JSON could get past its nesting-depth limit and overflow the stack, which
+  aborts the server process; a second flaw let one kind of value skip
+  validation. These advisories also made `make check` fail. No configuration
+  change is needed.
+- Three dependencies that had been withdrawn ("yanked") from crates.io —
+  `chacha20`, `pin-project-lite` and `spin` — moved to current releases.
 - **Fixed: an agent that has conversations can now be removed from config.**
   Previously, deleting an agent's `new <slug>: <Class>;` line while its
   conversations were still in the database could fail at startup: pending

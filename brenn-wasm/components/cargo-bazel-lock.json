@@ -1,5 +1,5 @@
 {
-  "checksum": "40ff4f31f35e2733fd594bfe447c29ef933ac79adf0efac8c2ad385a978c831a",
+  "checksum": "5c8af1d8002cdeb5ca0e847cb603d450046755661dc7b381fa3a6cc84da4aaaf",
   "crates": {
     "anyhow 1.0.104": {
       "name": "anyhow",
@@ -283,7 +283,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -318,7 +318,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -349,7 +349,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -376,7 +376,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -403,7 +403,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -430,7 +430,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -457,7 +457,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -484,7 +484,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -511,7 +511,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -555,7 +555,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -603,7 +603,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -737,7 +737,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -827,7 +827,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -854,7 +854,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -966,7 +966,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -1011,7 +1011,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -1042,7 +1042,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -1109,7 +1109,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -1163,7 +1163,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -1221,7 +1221,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -1269,7 +1269,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -1331,7 +1331,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -1740,7 +1740,7 @@
               "target": "futures_task"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             }
           ],
@@ -2339,14 +2339,14 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "pin-project-lite 0.2.17": {
+    "pin-project-lite 0.2.19": {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "package_url": "https://github.com/taiki-e/pin-project-lite",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/pin-project-lite/0.2.17/download",
-          "sha256": "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+          "url": "https://static.crates.io/crates/pin-project-lite/0.2.19/download",
+          "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
         }
       },
       "targets": [
@@ -2369,7 +2369,7 @@
           "**"
         ],
         "edition": "2018",
-        "version": "0.2.17"
+        "version": "0.2.19"
       },
       "license": "Apache-2.0 OR MIT",
       "license_ids": [
@@ -2992,14 +2992,14 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "serde_json 1.0.151": {
+    "serde_json 1.0.157": {
       "name": "serde_json",
-      "version": "1.0.151",
+      "version": "1.0.157",
       "package_url": "https://github.com/serde-rs/json",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/serde_json/1.0.151/download",
-          "sha256": "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+          "url": "https://static.crates.io/crates/serde_json/1.0.157/download",
+          "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
         }
       },
       "targets": [
@@ -3075,7 +3075,7 @@
           "selects": {}
         },
         "edition": "2021",
-        "version": "1.0.151"
+        "version": "1.0.157"
       },
       "build_script_attrs": {
         "compile_data_glob": [
@@ -4416,7 +4416,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4527,7 +4527,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.151",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4688,7 +4688,7 @@
     "base64ct 1.8.3",
     "chrono 0.4.45",
     "serde 1.0.229",
-    "serde_json 1.0.151",
+    "serde_json 1.0.157",
     "uuid 1.24.0",
     "wit-bindgen 0.60.0",
     "wit-bindgen-rt 0.44.0"

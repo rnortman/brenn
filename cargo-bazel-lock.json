@@ -1,5 +1,5 @@
 {
-  "checksum": "97a8f20f5de73e5e2fd48e7681e0ab2cce71756bf78794a44b39f753c4b777aa",
+  "checksum": "cea73776572130231131551eeb92ba321528e6e4d9ce1d11d18f43a57d621c02",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -1272,7 +1272,7 @@
               "target": "log"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -1686,7 +1686,7 @@
               "target": "percent_encoding"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -1694,7 +1694,7 @@
               "target": "serde_core"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -1811,7 +1811,7 @@
               "target": "mime"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -1882,7 +1882,7 @@
               "target": "http"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -2434,7 +2434,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -2519,7 +2519,7 @@
               "target": "chrono"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -2567,7 +2567,7 @@
               "target": "futures_util"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -2696,7 +2696,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -2836,7 +2836,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -2937,7 +2937,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3022,7 +3022,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3204,7 +3204,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3309,7 +3309,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -3352,7 +3352,7 @@
               "target": "rusqlite"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3527,7 +3527,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3595,7 +3595,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3664,7 +3664,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3755,7 +3755,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3807,7 +3807,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -3876,7 +3876,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -3932,7 +3932,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4050,7 +4050,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4193,7 +4193,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4304,7 +4304,7 @@
               "target": "anyhow"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -4341,7 +4341,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -4403,7 +4403,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4512,7 +4512,7 @@
               "target": "rusqlite"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4603,7 +4603,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4664,7 +4664,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -4750,7 +4750,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -4870,7 +4870,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5063,7 +5063,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5111,7 +5111,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5180,7 +5180,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -5228,7 +5228,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -5318,7 +5318,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5534,7 +5534,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5681,7 +5681,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5804,7 +5804,7 @@
         "deps_dev": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -5860,7 +5860,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -5956,7 +5956,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6022,7 +6022,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6095,7 +6095,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6152,7 +6152,7 @@
               "target": "chrono"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6187,7 +6187,7 @@
               "target": "clap"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6239,7 +6239,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -6305,7 +6305,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6374,7 +6374,7 @@
               "target": "clap"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -6430,7 +6430,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6499,7 +6499,7 @@
               "target": "rusqlite"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             }
           ],
@@ -6581,7 +6581,7 @@
         "deps_dev": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6651,7 +6651,7 @@
               "target": "rusqlite"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -6794,7 +6794,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -7089,7 +7089,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -7200,14 +7200,14 @@
       ],
       "license_file": "LICENSE"
     },
-    "chacha20 0.10.0": {
+    "chacha20 0.10.2": {
       "name": "chacha20",
-      "version": "0.10.0",
+      "version": "0.10.2",
       "package_url": "https://github.com/RustCrypto/stream-ciphers",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/chacha20/0.10.0/download",
-          "sha256": "6f8d983286843e49675a4b7a2d174efe136dc93a18d69130dd18198a6c167601"
+          "url": "https://static.crates.io/crates/chacha20/0.10.2/download",
+          "sha256": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
         }
       },
       "targets": [
@@ -7256,7 +7256,7 @@
           }
         },
         "edition": "2024",
-        "version": "0.10.0"
+        "version": "0.10.2"
       },
       "license": "MIT OR Apache-2.0",
       "license_ids": [
@@ -11932,7 +11932,7 @@
               "target": "futures_sink"
             },
             {
-              "id": "spin 0.9.8",
+              "id": "spin 0.9.9",
               "target": "spin",
               "alias": "spin1"
             }
@@ -12778,7 +12778,7 @@
               "target": "memchr"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -13668,7 +13668,7 @@
               "target": "serde_saphyr"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -14657,7 +14657,7 @@
               "target": "http_body"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             }
           ],
@@ -14970,7 +14970,7 @@
               "target": "itoa"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -15119,7 +15119,7 @@
               "target": "hyper_util"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -15242,7 +15242,7 @@
               "target": "libc"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -18223,7 +18223,7 @@
               "target": "mime"
             },
             {
-              "id": "spin 0.9.8",
+              "id": "spin 0.9.9",
               "target": "spin"
             }
           ],
@@ -19805,14 +19805,14 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "pin-project-lite 0.2.17": {
+    "pin-project-lite 0.2.19": {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "package_url": "https://github.com/taiki-e/pin-project-lite",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/pin-project-lite/0.2.17/download",
-          "sha256": "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+          "url": "https://static.crates.io/crates/pin-project-lite/0.2.19/download",
+          "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
         }
       },
       "targets": [
@@ -19835,7 +19835,7 @@
           "**"
         ],
         "edition": "2018",
-        "version": "0.2.17"
+        "version": "0.2.19"
       },
       "license": "Apache-2.0 OR MIT",
       "license_ids": [
@@ -21417,7 +21417,7 @@
               "target": "bytes"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -21967,7 +21967,7 @@
         "deps": {
           "common": [
             {
-              "id": "chacha20 0.10.0",
+              "id": "chacha20 0.10.2",
               "target": "chacha20"
             },
             {
@@ -22962,7 +22962,7 @@
                 "target": "percent_encoding"
               },
               {
-                "id": "pin-project-lite 0.2.17",
+                "id": "pin-project-lite 0.2.19",
                 "target": "pin_project_lite"
               },
               {
@@ -25041,7 +25041,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -25653,14 +25653,14 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "serde_json 1.0.150": {
+    "serde_json 1.0.157": {
       "name": "serde_json",
-      "version": "1.0.150",
+      "version": "1.0.157",
       "package_url": "https://github.com/serde-rs/json",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/serde_json/1.0.150/download",
-          "sha256": "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+          "url": "https://static.crates.io/crates/serde_json/1.0.157/download",
+          "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
         }
       },
       "targets": [
@@ -25744,7 +25744,7 @@
           "selects": {}
         },
         "edition": "2021",
-        "version": "1.0.150"
+        "version": "1.0.157"
       },
       "build_script_attrs": {
         "compile_data_glob": [
@@ -26876,14 +26876,14 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "spin 0.9.8": {
+    "spin 0.9.9": {
       "name": "spin",
-      "version": "0.9.8",
+      "version": "0.9.9",
       "package_url": "https://github.com/mvdnes/spin-rs.git",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/spin/0.9.8/download",
-          "sha256": "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+          "url": "https://static.crates.io/crates/spin/0.9.9/download",
+          "sha256": "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
         }
       },
       "targets": [
@@ -26930,7 +26930,7 @@
           "selects": {}
         },
         "edition": "2015",
-        "version": "0.9.8"
+        "version": "0.9.9"
       },
       "license": "MIT",
       "license_ids": [
@@ -28734,7 +28734,7 @@
               "target": "parking_lot"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             }
           ],
@@ -29008,7 +29008,7 @@
               "target": "futures_core"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -29147,7 +29147,7 @@
               "target": "futures_sink"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -29637,7 +29637,7 @@
               "target": "indexmap"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -29804,7 +29804,7 @@
               "target": "percent_encoding"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -30110,7 +30110,7 @@
               "target": "log"
             },
             {
-              "id": "pin-project-lite 0.2.17",
+              "id": "pin-project-lite 0.2.19",
               "target": "pin_project_lite"
             },
             {
@@ -30500,7 +30500,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -30745,7 +30745,7 @@
         "deps": {
           "common": [
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -32314,7 +32314,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -36634,7 +36634,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -36727,7 +36727,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -36833,7 +36833,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -36936,7 +36936,7 @@
               "target": "serde"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -37170,7 +37170,7 @@
               "target": "ruzstd"
             },
             {
-              "id": "serde_json 1.0.150",
+              "id": "serde_json 1.0.157",
               "target": "serde_json"
             },
             {
@@ -38297,7 +38297,7 @@
     "saphyr-parser 0.2.1",
     "semver 1.0.28",
     "serde 1.0.228",
-    "serde_json 1.0.150",
+    "serde_json 1.0.157",
     "sha2 0.10.9",
     "sha2 0.11.0",
     "signal-hook 0.3.18",

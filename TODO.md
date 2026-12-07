@@ -2397,24 +2397,21 @@ consumer's tool grants, validated at the component-load site.
 
 ## `xtask-deny-warnings`
 
-`make check`'s `xtask-deny` step prints three kinds of warning that are not failures.
-(1) `chacha20 0.10.0` in the root `Cargo.lock` is yanked; it arrives through
-`rand 0.10.1`, and the index has 0.10.1 and 0.10.2. Repin it with
-`CARGO_BAZEL_REPIN=chacha20 CARGO_BAZEL_REPIN_ONLY=crates bazel mod deps` (the
-root hub only; the other two lockfiles do not carry it) and regenerate
-`cargo-bazel-lock.json`, as `MODULE.bazel` requires. (2) `unmatched-source` on
+`make check`'s `xtask-deny` step prints two kinds of warning that are not failures.
+The `unmatched-source` warning, on
 the `graf.git` line of `deny.toml`'s `allow-git`: one `deny.toml` is applied to
 all three workspace units, `brenn-graf` in the root unit uses that source, and
 the `brenn-wasm/components` and `tools/scrub` units do not, so cargo-deny warns
 in those two. Deleting the line breaks the root unit (`unknown-git = "deny"`).
-(3) `advisory-not-detected` on the two `ignore` entries of `deny.toml`, for
+The `advisory-not-detected` warning, on the two `ignore` entries of `deny.toml`, for
 the same reason: `chrono-tz` is absent from the `brenn-wasm/components` unit
 and both crates from `tools/scrub`; these go when `chrono-unmaintained` is
 done.
 Decide between a per-unit config passed by `xtask deny` and keeping one shared
 file with the warning documented beside the line. Done is `xtask-deny`
-printing none of these warnings, or (2) resolved as "documented, kept" with
-the comment at the line saying so and (3) gone with its `ignore` entries.
+printing none of these warnings, or the `unmatched-source` warning resolved as
+"documented, kept" with the comment at the line saying so and the
+`advisory-not-detected` warning gone with its `ignore` entries.
 
 ## `brenn-tool-requires-approval-dead-gate`
 
