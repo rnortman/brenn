@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.41.1] — 2026-12-07
+
 - **Security: serde_json upgraded to 1.0.157 (RUSTSEC-2026-0649,
   RUSTSEC-2026-0650).** serde_json is the JSON library the server uses to
   parse what the browser and other sources send it. Before 1.0.157, crafted
