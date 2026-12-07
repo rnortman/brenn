@@ -402,7 +402,7 @@ impl Messenger {
 
         let mut provisioned = 0;
         for (id, app_slug) in rows {
-            if !self.apps.load().contains_key(&app_slug) {
+            if !self.app_configured(&app_slug) {
                 continue;
             }
             self.provision_conversation_chat_channels(conn, &app_slug, id);

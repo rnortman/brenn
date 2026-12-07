@@ -4,6 +4,19 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Fixed: an agent that has conversations can now be removed from config.**
+  Previously, deleting an agent's `new <slug>: <Class>;` line while its
+  conversations were still in the database could fail at startup: pending
+  deliveries owed to those conversations (an ingress row, e.g. a repo-sync
+  or automation error report) reached a dispatcher that had no route for
+  them, and the server panicked. Now the dispatcher holds such deliveries
+  back, logging one warning per conversation, and the server starts. Nothing
+  in the database is deleted: conversations and history are kept, and
+  restoring the agent (the inverse edit plus a restart) brings them back with
+  the held deliveries. Removal still needs a restart; a reload refuses it. The
+  new "Removing an agent" section of `docs/config-dsl.md` lists what a boot
+  without the agent does with each kind of stored row.
+
 ## [0.41.0] — 2026-12-05
 
 - **New: the store records which Claude account each conversation ran under,

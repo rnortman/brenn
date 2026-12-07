@@ -91,6 +91,9 @@ mod ingress_bytes_tests;
 #[cfg(test)]
 mod mqtt_egress_tests;
 
+#[cfg(test)]
+mod agent_removal_boot_tests;
+
 /// Reload's MQTT convergence against a real broker. Filtered out of the
 /// hermetic test target and run by one that spawns `mosquitto`.
 #[cfg(test)]

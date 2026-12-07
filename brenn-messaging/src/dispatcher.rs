@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use tokio::sync::Notify;
+use tracing::Instrument;
 
 use super::WakeRouter;
 use super::db;
 use super::publish::DispatchOutcome;
-use super::{DeliveryShape, Messenger, WakeEconomics, registration_key};
+use super::{DeliveryShape, Messenger, SubscriberEntryKind, WakeEconomics, registration_key};
 use brenn_db::Db;
 
 /// Polling fallback interval: maximum delay between automatic wake-ups even
@@ -143,6 +144,19 @@ pub fn spawn_dispatcher_task(
     tokio::spawn(dispatcher_loop(db, router, kick, messenger))
 }
 
+/// [`spawn_dispatcher_task`] with the loop instrumented by the caller's span,
+/// so a `#[traced_test]` case's span-scoped capture sees the lines the loop
+/// and its fan-out tasks log.
+#[cfg(any(test, feature = "testutils"))]
+pub fn spawn_dispatcher_task_in_current_span(
+    db: Db,
+    router: Arc<dyn WakeRouter>,
+    kick: Arc<Notify>,
+    messenger: Arc<Messenger>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(dispatcher_loop(db, router, kick, messenger).instrument(tracing::Span::current()))
+}
+
 async fn dispatcher_loop(
     db: Db,
     router: Arc<dyn WakeRouter>,
@@ -160,6 +174,11 @@ async fn dispatcher_loop(
     // running task finishes, at which point the next scan picks up any remaining rows
     // (including rows published while the task was mid-flight) in publish_ts_ns order.
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    // Subscribers whose held-back ingress rows were already logged by this
+    // process, so a row owed to an agent config no longer declares is reported
+    // once rather than on every pass.
+    let mut reported_unconfigured: HashSet<String> = HashSet::new();
 
     // The urgency gate NEVER suppresses a delivery attempt: every due group
     // still gets its fan-out and per-row dispatch_row, so a live bridge is
@@ -255,11 +274,24 @@ async fn dispatcher_loop(
         // The skipped rows remain undelivered in the DB and will be picked up on the
         // next scan after the running task completes and removes the subscriber from
         // in_flight.
+        //
+        // A conversation whose agent config no longer declares has no delivery
+        // binding, so its rows are held back before grouping: not dispatched,
+        // not woken, not marked delivered, and the subscriber never enters
+        // in_flight. A restart that restores the agent offers them again.
         let mut groups: HashMap<String, Vec<db::PendingPushRow>> = HashMap::new();
+        let mut held: HashMap<String, (String, usize)> = HashMap::new();
         {
             let mut inflight = in_flight.lock().expect("in_flight poisoned");
             for row in due_rows {
                 let sub_key = row.target_subscriber.as_str().to_string();
+                if let SubscriberEntryKind::App(slug) =
+                    registration_key(&row.target_subscriber, &row.target_app_slug)
+                    && !messenger.app_configured(&slug)
+                {
+                    held.entry(sub_key).or_insert((slug, 0)).1 += 1;
+                    continue;
+                }
                 if inflight.contains(&sub_key) {
                     // Subscriber already has a running fan-out task — skip all its rows.
                     // They will be re-scanned after the current task completes.
@@ -272,6 +304,16 @@ async fn dispatcher_loop(
             // the loop cannot re-enter a group between grouping and spawning.
             for sub_key in groups.keys() {
                 inflight.insert(sub_key.clone());
+            }
+        }
+        for (subscriber, (slug, rows)) in held {
+            if reported_unconfigured.insert(subscriber.clone()) {
+                tracing::warn!(
+                    subscriber = %subscriber,
+                    app_slug = %slug,
+                    rows,
+                    "ingress rows held back: agent is not in config; the rows wait for it"
+                );
             }
         }
 
@@ -311,33 +353,38 @@ async fn dispatcher_loop(
             // Clone Arcs for the supervisor task (fan-out task gets its own clones below).
             let in_flight_supervisor = in_flight.clone();
 
-            let fan_out_handle = tokio::spawn(async move {
-                let mut delivered_ids: Vec<i64> = Vec::new();
+            // The fan-out and supervisor tasks carry the loop's span, so their
+            // lines are attributed wherever the loop's are.
+            let fan_out_handle = tokio::spawn(
+                async move {
+                    let mut delivered_ids: Vec<i64> = Vec::new();
 
-                for row in &rows {
-                    match dispatch_row(router_clone.as_ref(), row, wake_gated).await {
-                        DispatchOutcome::Delivered(id) => {
-                            delivered_ids.push(id);
-                        }
-                        DispatchOutcome::Parked { woke } => {
-                            // Row stays stored (sleeping bridge, eager-wake fired if needed).
-                            tracing::debug!(
-                                push_id = row.push_id,
-                                target_subscriber = row.target_subscriber.as_str(),
-                                eager_wake = row.eager_wake,
-                                woke,
-                                "dispatch_row parked"
-                            );
+                    for row in &rows {
+                        match dispatch_row(router_clone.as_ref(), row, wake_gated).await {
+                            DispatchOutcome::Delivered(id) => {
+                                delivered_ids.push(id);
+                            }
+                            DispatchOutcome::Parked { woke } => {
+                                // Row stays stored (sleeping bridge, eager-wake fired if needed).
+                                tracing::debug!(
+                                    push_id = row.push_id,
+                                    target_subscriber = row.target_subscriber.as_str(),
+                                    eager_wake = row.eager_wake,
+                                    woke,
+                                    "dispatch_row parked"
+                                );
+                            }
                         }
                     }
-                }
 
-                // Batch mark-delivered under one lock.
-                if !delivered_ids.is_empty() {
-                    let conn = db_clone.lock().await;
-                    db::mark_pending_pushes_delivered(&conn, &delivered_ids);
+                    // Batch mark-delivered under one lock.
+                    if !delivered_ids.is_empty() {
+                        let conn = db_clone.lock().await;
+                        db::mark_pending_pushes_delivered(&conn, &delivered_ids);
+                    }
                 }
-            });
+                .instrument(tracing::Span::current()),
+            );
 
             // Supervisor task: awaits the fan-out JoinHandle and cleans up regardless
             // of whether the task completed normally or panicked.
@@ -350,45 +397,48 @@ async fn dispatcher_loop(
             // On normal completion: remove subscriber from in_flight. That is the
             // whole of it — nothing here paces a wake, so a completed fan-out
             // leaves no bookkeeping behind.
-            tokio::spawn(async move {
-                match fan_out_handle.await {
-                    Ok(()) => {
-                        // TODO(dispatcher-completion-kick): a scan that skipped
-                        // this subscriber because its key was in_flight left
-                        // rows behind, and nothing kicks the dispatcher here, so
-                        // those rows wait out the full POLL_INTERVAL.
-                        // Normal completion: clean up in_flight.
-                        in_flight_supervisor
-                            .lock()
-                            .expect("in_flight poisoned")
-                            .remove(&subscriber_key);
-                    }
-                    Err(join_err) if join_err.is_panic() => {
-                        // Fan-out task panicked. The global panic hook already fired a
-                        // Critical alert. Remove the subscriber from in_flight so the
-                        // affected rows can re-enter the scan on the next dispatcher pass
-                        // rather than being permanently stranded for this process lifetime.
-                        tracing::error!(
-                            subscriber = %subscriber_key,
-                            "dispatcher fan-out task panicked; removing subscriber from \
-                             in-flight set so affected rows can be retried"
-                        );
-                        in_flight_supervisor
-                            .lock()
-                            .expect("in_flight poisoned")
-                            .remove(&subscriber_key);
-                    }
-                    Err(_) => {
-                        // Task was cancelled (JoinError::is_cancelled). This should not
-                        // happen in production (we never cancel fan-out tasks), but if it
-                        // does, clean up in_flight the same way.
-                        in_flight_supervisor
-                            .lock()
-                            .expect("in_flight poisoned")
-                            .remove(&subscriber_key);
+            tokio::spawn(
+                async move {
+                    match fan_out_handle.await {
+                        Ok(()) => {
+                            // TODO(dispatcher-completion-kick): a scan that skipped
+                            // this subscriber because its key was in_flight left
+                            // rows behind, and nothing kicks the dispatcher here, so
+                            // those rows wait out the full POLL_INTERVAL.
+                            // Normal completion: clean up in_flight.
+                            in_flight_supervisor
+                                .lock()
+                                .expect("in_flight poisoned")
+                                .remove(&subscriber_key);
+                        }
+                        Err(join_err) if join_err.is_panic() => {
+                            // Fan-out task panicked. The global panic hook already fired a
+                            // Critical alert. Remove the subscriber from in_flight so the
+                            // affected rows can re-enter the scan on the next dispatcher pass
+                            // rather than being permanently stranded for this process lifetime.
+                            tracing::error!(
+                                subscriber = %subscriber_key,
+                                "dispatcher fan-out task panicked; removing subscriber from \
+                                 in-flight set so affected rows can be retried"
+                            );
+                            in_flight_supervisor
+                                .lock()
+                                .expect("in_flight poisoned")
+                                .remove(&subscriber_key);
+                        }
+                        Err(_) => {
+                            // Task was cancelled (JoinError::is_cancelled). This should not
+                            // happen in production (we never cancel fan-out tasks), but if it
+                            // does, clean up in_flight the same way.
+                            in_flight_supervisor
+                                .lock()
+                                .expect("in_flight poisoned")
+                                .remove(&subscriber_key);
+                        }
                     }
                 }
-            });
+                .instrument(tracing::Span::current()),
+            );
         }
     }
 }
@@ -412,18 +462,39 @@ mod tests {
 
     /// Counting router: `deliver_ingress` returns whatever `active` says,
     /// `spawn_eager_wake` increments `eager_wakes`, `deliver_calls` counts
-    /// `deliver_ingress` invocations.
+    /// `deliver_ingress` invocations, and `calls` records every
+    /// `delivery_shape`, `deliver_ingress` and `spawn_eager_wake` call with its
+    /// registration key.
     #[derive(Default)]
     struct FakeRouter {
         active: AtomicU64,
         eager_wakes: AtomicU64,
         deliver_calls: AtomicU64,
+        calls: Mutex<Vec<(&'static str, crate::SubscriberEntryKind)>>,
     }
 
     impl FakeRouter {
         fn set_active(&self, active: bool) {
             self.active
                 .store(if active { 1 } else { 0 }, Ordering::SeqCst);
+        }
+
+        /// The calls recorded against `key`, in order.
+        fn calls_for(&self, key: &crate::SubscriberEntryKind) -> Vec<&'static str> {
+            self.calls
+                .lock()
+                .expect("calls poisoned")
+                .iter()
+                .filter(|(_, k)| k == key)
+                .map(|(what, _)| *what)
+                .collect()
+        }
+
+        fn record(&self, what: &'static str, key: &crate::SubscriberEntryKind) {
+            self.calls
+                .lock()
+                .expect("calls poisoned")
+                .push((what, key.clone()));
         }
     }
 
@@ -439,21 +510,24 @@ mod tests {
         }
         async fn deliver_ingress(
             &self,
-            _key: &crate::SubscriberEntryKind,
+            key: &crate::SubscriberEntryKind,
             _subscriber: &crate::ParticipantId,
             _event: &super::super::ingress::Event,
         ) -> Result<bool, String> {
+            self.record("deliver_ingress", key);
             self.deliver_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.active.load(Ordering::SeqCst) == 1)
         }
         fn spawn_eager_wake(
             &self,
-            _key: &crate::SubscriberEntryKind,
+            key: &crate::SubscriberEntryKind,
             _subscriber: &crate::ParticipantId,
         ) {
+            self.record("spawn_eager_wake", key);
             self.eager_wakes.fetch_add(1, Ordering::SeqCst);
         }
         fn delivery_shape(&self, key: &crate::SubscriberEntryKind) -> crate::DeliveryShape {
+            self.record("delivery_shape", key);
             crate::default_delivery_shape(key)
         }
         fn alarm(&self, _channel: &str, _subscriber: &crate::ParticipantId, _count: u64) {}
@@ -498,10 +572,21 @@ mod tests {
     /// These are the only rows the dispatcher still dispatches: what a subscriber
     /// is owed on a channel is its cursor position, walked by the wake pass.
     fn insert_ingress_row(conn: &rusqlite::Connection, publish_ts_ns: i64) -> i64 {
+        insert_ingress_row_for(conn, 1, "target", publish_ts_ns)
+    }
+
+    /// [`insert_ingress_row`] for conversation `conv_id`, published to
+    /// `app_slug`.
+    fn insert_ingress_row_for(
+        conn: &rusqlite::Connection,
+        conv_id: i64,
+        app_slug: &str,
+        publish_ts_ns: i64,
+    ) -> i64 {
         let (_, push_id) = crate::db::insert_ingress_message(
             conn,
-            &ParticipantId::for_conversation(1),
-            "target",
+            &ParticipantId::for_conversation(conv_id),
+            app_slug,
             "mqtt:acceptance",
             "acceptance-test-summary",
             "acceptance-test-body",
@@ -1230,23 +1315,7 @@ mod tests {
     /// Build a `Messenger` whose single app "target" carries a delivery policy for
     /// `brenn:` channels, with the directory the loop tests dispatch against.
     fn make_messenger_with_policy(db: &Db, dir: MessagingDirectory) -> Arc<Messenger> {
-        use crate::MessagingGlobalConfig;
-        use indexmap::IndexMap;
-        let mut app = crate::test_support::test_app_config("target", None, vec!["u".to_string()]);
-        app.policy = std::sync::Arc::new(crate::test_support::brenn_delivery_policy(
-            brenn_lib::access::acl::ChannelMatcher::Prefix(String::new()),
-        ));
-        let mut apps: IndexMap<String, brenn_lib::config::AppConfig> = IndexMap::new();
-        apps.insert("target".to_string(), app);
-        let router: Arc<dyn super::super::WakeRouter> = Arc::new(FakeRouter::default());
-        Messenger::new(
-            db.clone(),
-            Arc::new(dir),
-            Arc::from("https://test.example"),
-            Arc::new(apps),
-            router,
-            MessagingGlobalConfig::default(),
-        )
+        make_messenger_with_apps(db, Arc::new(dir), &["target"])
     }
 
     // -------------------------------------------------------------------------
@@ -1349,5 +1418,176 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    // -------------------------------------------------------------------------
+    // Ingress rows owed to an agent config no longer declares
+    // -------------------------------------------------------------------------
+
+    /// The agent the hold-back tests remove from config. Unique to these tests
+    /// so the log lines they look for cannot come from another case.
+    const ABSENT_AGENT: &str = "departed-holdback-agent";
+
+    /// A [`FakeRouter`] whose bridge is active, so every inline delivery
+    /// succeeds.
+    fn live_router() -> Arc<FakeRouter> {
+        let router = Arc::new(FakeRouter::default());
+        router.set_active(true);
+        router
+    }
+
+    /// A `Messenger` over `db` whose agent table holds exactly `slugs`, each
+    /// carrying a delivery policy for every channel.
+    fn make_messenger_with_apps(
+        db: &Db,
+        dir: Arc<MessagingDirectory>,
+        slugs: &[&str],
+    ) -> Arc<Messenger> {
+        use crate::MessagingGlobalConfig;
+        use indexmap::IndexMap;
+        let mut apps: IndexMap<String, brenn_lib::config::AppConfig> = IndexMap::new();
+        for slug in slugs {
+            let mut app = crate::test_support::test_app_config(slug, None, vec!["u".to_string()]);
+            app.policy = std::sync::Arc::new(crate::test_support::brenn_delivery_policy(
+                brenn_lib::access::acl::ChannelMatcher::Prefix(String::new()),
+            ));
+            apps.insert(slug.to_string(), app);
+        }
+        let router: Arc<dyn super::super::WakeRouter> = Arc::new(FakeRouter::default());
+        Messenger::new(
+            db.clone(),
+            dir,
+            Arc::from("https://test.example"),
+            Arc::new(apps),
+            router,
+            MessagingGlobalConfig::default(),
+        )
+    }
+
+    /// How many of `lines` are a held-back report for `subscriber`.
+    fn held_back_reports(lines: &[&str], subscriber: &ParticipantId) -> usize {
+        let field = format!("subscriber={} ", subscriber.as_str());
+        lines
+            .iter()
+            .filter(|line| line.contains("ingress rows held back") && line.contains(&field))
+            .count()
+    }
+
+    /// Seat conversation 1 for [`ABSENT_AGENT`] and conversation 2 for the
+    /// configured "target", then publish an ingress row to each, the absent
+    /// agent's first. Returns `(absent_row, configured_row)`.
+    async fn seat_absent_and_configured(db: &Db) -> (Arc<MessagingDirectory>, i64, i64) {
+        let conn = db.lock().await;
+        insert_conv_with_app_slug(&conn, 1, ABSENT_AGENT);
+        insert_conv_with_app_slug(&conn, 2, "target");
+        let dir = Arc::new(make_directory_and_channel(&conn).0);
+        let ts = utc_to_ns(Utc::now());
+        let absent = insert_ingress_row_for(&conn, 1, ABSENT_AGENT, ts);
+        let configured = insert_ingress_row_for(&conn, 2, "target", ts + 1);
+        (dir, absent, configured)
+    }
+
+    /// A conversation whose agent is absent from the live agent table has its
+    /// ingress rows held back: the router is never asked anything about the
+    /// agent's key, the row stays undelivered, and the hold-back is reported
+    /// once per subscriber per process however many passes see it.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn dispatcher_holds_back_ingress_rows_owed_to_an_unconfigured_agent() {
+        let db = init_db_memory();
+        let (dir, absent_row, configured_row) = seat_absent_and_configured(&db).await;
+        let messenger = make_messenger_with_apps(&db, dir, &["target"]);
+        let recorder = live_router();
+        let kick = Arc::new(Notify::new());
+        let handle = spawn_dispatcher_task_in_current_span(
+            db.clone(),
+            recorder.clone(),
+            kick.clone(),
+            messenger,
+        );
+
+        // The configured row's delivery proves a pass ran over both rows.
+        kick.notify_one();
+        wait_delivered(&db, configured_row, "the configured agent's row").await;
+        let absent_key = crate::SubscriberEntryKind::App(ABSENT_AGENT.to_string());
+        assert!(
+            recorder.calls_for(&absent_key).is_empty(),
+            "the router must see no call keyed by the absent agent; saw {:?}",
+            recorder.calls_for(&absent_key),
+        );
+        assert!(
+            get_delivered_at(&*db.lock().await, absent_row).is_none(),
+            "the absent agent's row stays undelivered",
+        );
+
+        // A second pass sees the held row again and reports nothing new.
+        let second = {
+            let conn = db.lock().await;
+            insert_ingress_row_for(&conn, 2, "target", utc_to_ns(Utc::now()) + 2)
+        };
+        kick.notify_one();
+        wait_delivered(&db, second, "the configured agent's second row").await;
+        assert!(recorder.calls_for(&absent_key).is_empty());
+        assert!(get_delivered_at(&*db.lock().await, absent_row).is_none());
+        logs_assert(|lines: &[&str]| {
+            let absent = held_back_reports(lines, &ParticipantId::for_conversation(1));
+            let configured = held_back_reports(lines, &ParticipantId::for_conversation(2));
+            // Once per subscriber, not once per pass; a configured agent's
+            // subscriber never.
+            match (absent, configured) {
+                (1, 0) => Ok(()),
+                _ => Err(format!(
+                    "held-back reports: absent agent {absent} (want 1), \
+                     configured agent {configured} (want 0)"
+                )),
+            }
+        });
+
+        handle.abort();
+    }
+
+    /// A held-back row is delivered once the agent is back in the agent table:
+    /// the same database and row, under a dispatcher whose messenger's table
+    /// has the agent and whose router has a live bridge.
+    #[tokio::test]
+    async fn a_held_back_row_is_delivered_once_its_agent_is_restored() {
+        let db = init_db_memory();
+        let (dir, absent_row, configured_row) = seat_absent_and_configured(&db).await;
+        let absent_key = crate::SubscriberEntryKind::App(ABSENT_AGENT.to_string());
+
+        // Held under the table without the agent.
+        let without = make_messenger_with_apps(&db, dir.clone(), &["target"]);
+        let recorder = live_router();
+        let kick = Arc::new(Notify::new());
+        let first = spawn_dispatcher_task_in_current_span(
+            db.clone(),
+            recorder.clone(),
+            kick.clone(),
+            without,
+        );
+        kick.notify_one();
+        wait_delivered(&db, configured_row, "the configured agent's row").await;
+        first.abort();
+        assert!(get_delivered_at(&*db.lock().await, absent_row).is_none());
+        assert!(recorder.calls_for(&absent_key).is_empty());
+
+        // Restored: the agent is in the table again.
+        let restored = make_messenger_with_apps(&db, dir, &["target", ABSENT_AGENT]);
+        let recorder = live_router();
+        let kick = Arc::new(Notify::new());
+        let second = spawn_dispatcher_task_in_current_span(
+            db.clone(),
+            recorder.clone(),
+            kick.clone(),
+            restored,
+        );
+        kick.notify_one();
+        wait_delivered(&db, absent_row, "the restored agent's held row").await;
+        assert!(
+            recorder.calls_for(&absent_key).contains(&"deliver_ingress"),
+            "the restored row is delivered through the agent's key",
+        );
+
+        second.abort();
     }
 }

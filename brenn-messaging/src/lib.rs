@@ -2683,6 +2683,13 @@ impl Messenger {
         self.targets.wake_economics(kind)
     }
 
+    /// Whether `slug` names an agent in the live agent table. A conversation
+    /// whose agent is absent outlives its config: its rows stay stored and
+    /// nothing is delivered to it.
+    pub fn app_configured(&self, slug: &str) -> bool {
+        self.apps.load().contains_key(slug)
+    }
+
     pub fn router(&self) -> &Arc<dyn WakeRouter> {
         &self.router
     }

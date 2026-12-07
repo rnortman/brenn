@@ -3347,7 +3347,8 @@ What converges is components, surfaces and their wiring:
   `claude_profiles`, `conversation_epoch` — boot folds each of those into
   another subsystem's tables or runs an operator script for it — and adding,
   removing, renaming or reordering an agent, which is its existence rather than
-  its configuration.
+  its configuration ([Removing an agent](#removing-an-agent) says what a restart
+  does with a removed agent's rows).
   A *dynamic* subscription — one a running session created with
   `MessageSubscribe`, which no document declares — is re-authorized against the
   new document exactly as a restart would re-authorize it: one the new ACLs no
@@ -3520,3 +3521,48 @@ The outcome vocabulary, on `brenn:config.status` and in the journal:
 The operator's sequence is unchanged from what it was before there was a reload,
 with one step added: sync the config tree, run `brenn config-check` on it, then
 reload, then read the outcome.
+
+## Removing an agent
+
+Removing an agent is a document edit applied by a restart. A reload refuses it
+(`apps[<slug>] removed: this change needs a restart`), as it refuses adding,
+renaming or reordering one.
+
+Deleting the agent's instantiation (`new <slug>: <Class>;`) is the whole
+required edit when nothing else in the document names the instance. The
+declarations only that agent used — its class, a `container`, the `repo`s it
+mounts, top-level channels — may stay or go. When one goes, everything that
+names it goes with it: a `uuid_pins` entry for a removed disk-backed channel (an
+unused pin is a compile error), another block's reference, a grant or ACL clause
+naming it. `brenn config-check` is the arbiter of whether the edit compiles.
+
+The database is not touched by the edit. What a boot without the agent does
+with the rows it left:
+
+- **Conversations** — kept. Their chat channels are not provisioned, so they are
+  not in the directory and nothing can publish to or read them; their
+  `messaging_channels` rows and history are kept. A request to wake one of the
+  agent's conversations is answered `unknown app`.
+- **Channels the agent's declarations brought** — rows kept, not in the
+  directory while no document declares them.
+- **Dynamic subscriptions** — kept and dormant, with a warning at boot; they are
+  folded back in if a later document authorizes them again.
+- **Cursors** on its channels — deleted at the first boot without it, with a
+  warning. A restored agent re-primes at each channel's retained tail rather
+  than resuming where it left off.
+- **Automation jobs** — the enabled ones are disabled at boot, with a warning,
+  and a restore does not enable them again.
+- **Model choices, approval rules and usage records** — kept; boot does not read
+  them against the document.
+- **Pending ingress deliveries** to its conversations — kept and undelivered.
+  The dispatcher holds them back with one warning per conversation per process
+  and offers them to nothing. Repo-sync deliveries are retired by the hourly
+  janitor once the conversation has been idle past the repo-sync staleness
+  window; any other kind (an automation error report, say) stays until the
+  agent is restored or an operator deletes the row.
+
+Restoring the agent is the inverse edit plus a restart. Its conversations and
+their history are intact because nothing deleted them; their chat channels are
+provisioned again at boot, and the held ingress deliveries are delivered when
+the conversation next has a live session, as any ingress delivery to a
+sleeping conversation is.

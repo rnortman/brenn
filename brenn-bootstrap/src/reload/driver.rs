@@ -2933,8 +2933,10 @@ channel scratch at "ephemeral:scratch" {{
         // matching `run_server`: a row owed to a subscriber at boot — one a
         // previous process over the same database left — is dispatched by the
         // first sweep.
+        // Spawned in the caller's span, so a `#[traced_test]` case sees the
+        // dispatcher's lines through `logs_assert`.
         let dispatcher = dispatcher.then(|| {
-            let handle = brenn_messaging::dispatcher::spawn_dispatcher_task(
+            let handle = brenn_messaging::dispatcher::spawn_dispatcher_task_in_current_span(
                 db.clone(),
                 router.clone() as Arc<dyn brenn_messaging::WakeRouter>,
                 messenger.dispatch_kick_notify(),
@@ -3046,9 +3048,13 @@ channel scratch at "ephemeral:scratch" {{
             .expect("an outcome was published")
     }
 
-    /// Seat the user and conversation an app-origin publish requires (the send
-    /// budget row is foreign-keyed to a real conversation).
-    pub(crate) async fn seat_a_conversation(db: &brenn_db::Db, conversation_id: i64) {
+    /// Seat the user and a conversation of `app_slug`, as an app-origin publish
+    /// requires (the send budget row is foreign-keyed to a real conversation).
+    pub(crate) async fn seat_a_conversation(
+        db: &brenn_db::Db,
+        conversation_id: i64,
+        app_slug: &str,
+    ) {
         let conn = db.lock().await;
         conn.execute(
             "INSERT INTO users (id, username, password_hash, created_at) \
@@ -3059,7 +3065,7 @@ channel scratch at "ephemeral:scratch" {{
         conn.execute(
             "INSERT INTO conversations (id, user_id, status, app_slug, created_at, updated_at) \
              VALUES (?1, 1, 'active', ?2, '2024-01-01', '2024-01-01')",
-            rusqlite::params![conversation_id, READER],
+            rusqlite::params![conversation_id, app_slug],
         )
         .expect("the conversation seats");
     }
@@ -6258,7 +6264,7 @@ remote pod {{
             },
         )
         .await;
-        seat_a_conversation(&booted.db, 1).await;
+        seat_a_conversation(&booted.db, 1, READER).await;
         let app = SubscriberEntryKind::App(READER.to_string());
         let consumer = SubscriberEntryKind::Wasm("prober".to_string());
         // The agent's cursor on the shared channel, distinct from its
@@ -6376,7 +6382,7 @@ remote pod {{
             },
         )
         .await;
-        seat_a_conversation(&booted.db, 1).await;
+        seat_a_conversation(&booted.db, 1, READER).await;
         let kind = SubscriberEntryKind::Wasm("prober".to_string());
 
         probe(&booted.messenger).await;
@@ -7233,7 +7239,7 @@ channel extra at "brenn:extra" {
         assert!(!live_addresses(&messenger).contains(&"brenn:extra".to_string()));
 
         tree.write(&one_more_channel());
-        seat_a_conversation(&db, 1).await;
+        seat_a_conversation(&db, 1, READER).await;
 
         let published = messenger
             .publish(
@@ -8351,7 +8357,7 @@ new sifter: Sifter {{
         .await;
         // The directive's own sender, seated first so it takes user id 1 as
         // `probe` assumes, and the agent's owner after it.
-        seat_a_conversation(&booted.db, 1).await;
+        seat_a_conversation(&booted.db, 1, READER).await;
         let alice = seat_user(&booted, "alice").await;
         // Seated before the reload: the attach publishes the chat roster,
         // and with the dispatcher running that wakes the conversation. A

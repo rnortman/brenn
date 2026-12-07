@@ -1021,9 +1021,10 @@ pub async fn run_server(
     // Register the remaining delivery bindings: every configured app delivers
     // inline through its conversation bridge, and every surface and remote fans
     // out to its attached sessions. Together with the WASM/system ParkedNotify
-    // bindings above, this covers every subscriber the dispatcher can target — a
-    // missing binding at dispatch time is a host-wiring invariant violation and
-    // panics.
+    // bindings above, this covers every subscriber config declares. Ingress rows
+    // owed to a conversation of an agent config no longer declares are held back
+    // by the dispatcher and never reach the router; any other missing binding at
+    // dispatch time is a host-wiring invariant violation and panics.
     if let Some(ref router) = messaging_result.router {
         use brenn_lib::messaging::SubscriberEntryKind;
         use brenn_server::messaging_router::DeliveryBinding;

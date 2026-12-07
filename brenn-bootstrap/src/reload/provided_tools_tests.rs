@@ -323,7 +323,7 @@ fn stage_caller(tree: &Tree, components: &std::path::Path) {
 /// Publish one trigger on the work channel, as the reader agent's
 /// conversation.
 async fn trigger(booted: &Booted) {
-    seat_a_conversation(&booted.db, 1).await;
+    seat_a_conversation(&booted.db, 1, READER).await;
     let published = booted
         .messenger
         .publish(

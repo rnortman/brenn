@@ -1706,7 +1706,7 @@ async fn publishing_across_a_consumers_retirement_never_panics() {
     let tree = Tree::holding(&document_with_a_consumer());
     install_package(components.path(), &staged_module(&tree));
     let mut booted = boot(&tree, vec![components.path().to_path_buf()]).await;
-    seat_a_conversation(&booted.db, 1).await;
+    seat_a_conversation(&booted.db, 1, READER).await;
 
     let stop = Arc::new(AtomicBool::new(false));
     let published = Arc::new(AtomicUsize::new(0));
@@ -1784,7 +1784,7 @@ async fn a_retune_takes_the_send_rate_buckets_with_it() {
         .expect("the work channel is declared")
         .uuid;
 
-    seat_a_conversation(&booted.db, 1).await;
+    seat_a_conversation(&booted.db, 1, READER).await;
     assert!(matches!(
         publish_work(&booted.messenger).await,
         brenn_messaging::PublishResult::Ok { .. }

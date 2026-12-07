@@ -130,7 +130,7 @@ impl Messenger {
     ///
     /// Takes the database lock itself, so a caller must not be holding it.
     pub async fn publish_chat_roster(&self, app_slug: &str) -> Option<PublishResult> {
-        if !self.apps.load().contains_key(app_slug) {
+        if !self.app_configured(app_slug) {
             return None;
         }
         let address = chat_roster_address(&self.llm_chat.prefix, app_slug);

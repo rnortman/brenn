@@ -361,7 +361,7 @@ async fn read_past_newest(booted: &Booted, address: &str, slug: &str) {
 /// for the triggers.
 async fn live(rig: &Rig) -> Booted {
     let booted = rig.boot(None, true).await;
-    seat_a_conversation(&booted.db, 1).await;
+    seat_a_conversation(&booted.db, 1, READER).await;
     booted
 }
 
