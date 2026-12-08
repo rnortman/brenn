@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.42.0] — 2026-12-08
+
 - **Breaking: a page's shell must subscribe to the three status planes.** A
   page's shell is the component stamped `chrome = true`. If it does not
   subscribe its own ports to `local:brenn/link-state`,
