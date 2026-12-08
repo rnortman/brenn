@@ -4,6 +4,7 @@
 # Usage: bundle_assemble.sh --out DIR --names FILE --stage-lib FILE
 #                           [--manifest FILE]
 #                           [--package FILE]... [--surface-stage DIR]...
+#                           [--skin-stage DIR]...
 #                           [--spec FILE]... [--library-module FILE]...
 #
 # `--stage-lib` is `bazel/release/stage_lib.sh`, the staging body this script
@@ -16,7 +17,9 @@
 # subdirectories brenn's own tarball carries, and nothing else. `components/`
 # holds one package directory per shipped backend component beside the manifest
 # naming them; `surface/` holds `processor/<kind>/` per page-hosted kind, with
-# that kind's documentation sidecars flat beside `processor/`; `modules/` holds the authored module of every one of them, flat, which is what
+# that kind's documentation sidecars flat beside `processor/`, and
+# `skin/<name>/` per skin package; `modules/` holds the authored module of every
+# component and kind, flat, which is what
 # a deployment's `use @<name>::…` imports resolve against. Each installs into a
 # root of its own on the target host, named by one boot flag apiece.
 #
@@ -67,6 +70,7 @@ stage_lib=""
 manifest=""
 packages=()
 stages=()
+skin_stages=()
 specs=()
 library_modules=()
 
@@ -78,6 +82,7 @@ while [ "$#" -gt 0 ]; do
         --manifest) manifest="$2"; shift 2 ;;
         --package) packages+=("$2"); shift 2 ;;
         --surface-stage) stages+=("$2"); shift 2 ;;
+        --skin-stage) skin_stages+=("$2"); shift 2 ;;
         --spec) specs+=("$2"); shift 2 ;;
         --library-module) library_modules+=("$2"); shift 2 ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 2 ;;
@@ -99,8 +104,8 @@ fi
 # shellcheck source=/dev/null
 . "$stage_lib"
 
-if [ "${#packages[@]}" -eq 0 ] && [ "${#stages[@]}" -eq 0 ]; then
-    echo "ERROR: no --package and no --surface-stage; a bundle with neither ships nothing" >&2
+if [ "${#packages[@]}" -eq 0 ] && [ "${#stages[@]}" -eq 0 ] && [ "${#skin_stages[@]}" -eq 0 ]; then
+    echo "ERROR: no --package, no --surface-stage and no --skin-stage; a bundle with none ships nothing" >&2
     exit 2
 fi
 if [ "${#packages[@]}" -gt 0 ] && [ -z "$manifest" ]; then
@@ -196,6 +201,42 @@ for stage in ${stages[@]+"${stages[@]}"}; do
         cp -L "$stage/$entry" "$out/surface/$entry"
         chmod u+w "$out/surface/$entry"
     done
+done
+
+# A `surface_skin` output directory holds `skin/<name>/` and nothing beside it.
+# A skin has no module, no specification and no sidecar, so it reaches neither
+# the harvest below nor the sidecar rule above. Skin names are one namespace
+# across every mount, so two stages shipping one name is refused here rather
+# than at the host's boot.
+for stage in ${skin_stages[@]+"${skin_stages[@]}"}; do
+    if [ ! -d "$stage" ]; then
+        echo "ERROR: $stage is not a directory" >&2
+        exit 1
+    fi
+    outside="$(cd "$stage" && find -L . -mindepth 1 -maxdepth 1 ! -name skin -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')"
+    if [ -n "$outside" ]; then
+        echo "ERROR: the skin stage $stage carries entries beside skin/: $outside" >&2
+        exit 1
+    fi
+    shipped=0
+    for skin_dir in "$stage"/skin/*/; do
+        [ -d "$skin_dir" ] || continue
+        shipped=1
+        skin="$(basename "$skin_dir")"
+        dest="$out/surface/skin/$skin"
+        if [ -e "$dest" ]; then
+            echo "ERROR: two staging targets ship the skin $skin;" \
+                 "skin names are one namespace across every mount" >&2
+            exit 1
+        fi
+        mkdir -p "$dest"
+        cp -RL "$skin_dir." "$dest/"
+        chmod -R u+w "$dest"
+    done
+    if [ "$shipped" -eq 0 ]; then
+        echo "ERROR: the skin stage $stage ships no skin/<name>/ directory" >&2
+        exit 1
+    fi
 done
 
 # Off the staged tree rather than off each stage, so one harvest serves this

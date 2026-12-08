@@ -40,6 +40,7 @@ const SDK_COMPONENTS: &[&str] = &[
     "processor-params-test",
     "processor-provider-test",
     "processor-sdk-bytes-test",
+    "processor-shell-test",
     "processor-store-rt",
     "processor-transplant",
 ];

@@ -1,0 +1,54 @@
+load("//bazel/platforms:defs.bzl", "HOST_ONLY")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
+
+policy_srcs()
+
+exports_files(["Cargo.toml"])
+
+# The host graph's build: the kernel and the server reach it through
+# `brenn-surface-schema`'s re-exports, and the components' host halves name it
+# directly.
+rust_library(
+    name = "wire",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "brenn_surface_wire",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "wire_test",
+    crate = ":wire",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    target_compatible_with = HOST_ONLY,
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_doc_test(
+    name = "wire_doc_test",
+    crate = ":wire",
+    target_compatible_with = HOST_ONLY,
+)
+
+# The guest graph's build of the same sources, against the guest hub's serde.
+# It carries no platform constraint: a page-hosted component's wasm32 half links
+# it, and so does an out-of-tree crate's host test, whose serde is the guest
+# hub's too.
+#
+# Its one dependency is named by the hub's alias rather than looked up under
+# `brenn-wasm/components/host-crates/wire`: the guest hub keys a first-party
+# crate's entry only where a guest-workspace member names it by path, and none
+# does.
+rust_library(
+    name = "wire_guest",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "brenn_surface_wire",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@wasm_crates//:serde"],
+)

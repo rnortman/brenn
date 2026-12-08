@@ -2,7 +2,7 @@
 # Emit the boot-validation manifest for one jco-transpiled processor kind.
 #
 # Usage: emit-processor-manifest.sh <kind> <source-component.wasm> <out-dir> \
-#            <jco-version> <spec-path>
+#            <jco-version> <spec-path> [<stylesheet-path>]
 #
 # WASM_TOOLS names the `wasm-tools` binary; unset, one is looked up on PATH.
 # WIT_LIB names the shared WIT-scraping library; unset, it is read from its path
@@ -31,6 +31,14 @@
 # else, so a caller that could state a name and a path separately could write a
 # record hashing one file and naming another. It is copied into the staged tree
 # before this runs, so it joins the observed `files` list.
+#
+# With a stylesheet the record is v4: v3 plus `stylesheet` and
+# `stylesheet_sha256`, bound the way the specification is and under the one
+# name the reader derives, `<kind>.css`. A kind without one records v3 byte for
+# byte, because it needs nothing a v3 host lacks; a kind with one records v4 so
+# that a host which cannot link the sheet withholds the kind rather than render
+# it unstyled. Each field is one scalar on its own line, which the release
+# checker's line scraper reads.
 set -euo pipefail
 
 kind="$1"
@@ -38,6 +46,7 @@ component="$2"
 out_dir="$3"
 jco_version="$4"
 spec_path="$5"
+sheet_path="${6:-}"
 
 # The one name the boot reader will accept, and the one this record may state.
 spec_name="$(basename "$spec_path")"
@@ -49,6 +58,18 @@ fi
 
 sha=$(sha256sum "$component" | awk '{print $1}')
 spec_sha=$(sha256sum "$spec_path" | awk '{print $1}')
+
+record_v=3
+if [ -n "$sheet_path" ]; then
+    sheet_name="$(basename "$sheet_path")"
+    if [ "$sheet_name" != "$kind.css" ]; then
+        echo "emit-processor-manifest: $kind packages its stylesheet as $sheet_name, but the" \
+             "reader derives $kind.css and reads no other file." >&2
+        exit 1
+    fi
+    sheet_sha=$(sha256sum "$sheet_path" | awk '{print $1}')
+    record_v=4
+fi
 
 # The world's import list, fully qualified — package namespace included — so
 # the server's profile check can reject a foreign-namespace import (a stray
@@ -79,12 +100,16 @@ json_array() {
 
 {
     printf '{\n'
-    printf '  "v": 3,\n'
+    printf '  "v": %s,\n' "$record_v"
     printf '  "kind": "%s",\n' "$(json_escape "$kind")"
     printf '  "source_sha256": "%s",\n' "$(json_escape "$sha")"
     printf '  "jco_version": "%s",\n' "$(json_escape "$jco_version")"
     printf '  "spec": "%s",\n' "$(json_escape "$spec_name")"
     printf '  "spec_sha256": "%s",\n' "$(json_escape "$spec_sha")"
+    if [ "$record_v" = 4 ]; then
+        printf '  "stylesheet": "%s",\n' "$(json_escape "$sheet_name")"
+        printf '  "stylesheet_sha256": "%s",\n' "$(json_escape "$sheet_sha")"
+    fi
     printf '  "imports": '
     printf '%s\n' "$imports" | json_array
     printf ',\n'

@@ -149,6 +149,8 @@ pub fn test_app_with_surface_roots(
         kernel: Some(brenn_surface_server::KernelRoot::for_test(tmp.path())),
         kinds,
         withheld: Default::default(),
+        skins: Default::default(),
+        withheld_skins: Default::default(),
     }));
     let app = build_router(state, None, 0, 2576)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9999))));

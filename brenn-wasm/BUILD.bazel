@@ -42,6 +42,7 @@ COMPONENT_NAMES = [
     "processor-params-test",
     "processor-provider-test",
     "processor-sdk-bytes-test",
+    "processor-shell-test",
     "processor-stale-contract-test",
     "processor-store-rt",
     "processor-tool-test",
@@ -238,6 +239,7 @@ native_test(
         for name in COMPONENT_NAMES + [
             "guest",
             "provider-kit-guest",
+            "shell-kit-page",
         ]
     ],
     out = "wit_gates.run",
@@ -361,6 +363,7 @@ WASM_TEST_SUITES = [
             "processor-params-test",
             "processor-provider-test",
             "processor-sdk-bytes-test",
+            "processor-shell-test",
             "processor-store-rt",
             "processor-tool-test",
             "processor-transplant",
@@ -381,6 +384,7 @@ WASM_TEST_SUITES = [
             "mode-clock",
             "processor-config",
             "processor-log",
+            "processor-shell-test",
             "protobar",
         ],
         [
@@ -389,11 +393,13 @@ WASM_TEST_SUITES = [
             "//:config/specs/meeting.brenn",
             "//:config/specs/mode-clock.brenn",
             "//:config/specs/protobar.brenn",
+            "//brenn-wasm/components/processor-shell-test:spec/processor-shell-test.brenn",
         ],
         [
             "//surface/chrome",
             "//surface/components/meeting",
             "//surface/page-harness",
+            "//surface/wire",
         ],
         [],
     ),

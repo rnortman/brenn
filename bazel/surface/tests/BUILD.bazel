@@ -37,6 +37,24 @@ native_test(
     target_compatible_with = HOST_ONLY,
 )
 
+native_test(
+    name = "skin_stage_test",
+    size = "small",
+    src = "skin_stage_test.sh",
+    args = [
+        "$(rootpath //bazel/surface:skin_stage.sh)",
+        "$(rootpath //bazel/release:stage_lib.sh)",
+        "$(rootpath //surface/skins:core-tokens.txt)",
+    ],
+    data = [
+        "//bazel/release:stage_lib.sh",
+        "//bazel/surface:skin_stage.sh",
+        "//surface/skins:core-tokens.txt",
+    ],
+    out = "skin_stage_test.run",
+    target_compatible_with = HOST_ONLY,
+)
+
 # Driven over the real transplant artifact: the emitter reads a component's own
 # imports, so a synthetic `.wasm` would exercise the arm that finds nothing and
 # none of the arms that matter.

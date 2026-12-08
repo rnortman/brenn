@@ -1324,6 +1324,8 @@ mod tests {
         let roots = brenn_surface_server::SurfaceRoots {
             kernel: None,
             withheld: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             kinds: [
                 ("zeta".to_string(), root(V0_1)),
                 ("frames".to_string(), root(V0_2)),

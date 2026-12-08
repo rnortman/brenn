@@ -29,10 +29,34 @@ import {
  *  9. A click on a scrollback entry reaches the component through the one
  *     delegating listener on the scrollback, the gesture body's `child` naming
  *     the entry it came through.
+ * 10. A kind's stylesheet is linked once in the head, before the skin's, and
+ *     its rule applies to the kind's subtree.
+ * 11. Each brenn skin's entry sheet is the last stylesheet link, its tokens
+ *     reach `body`, and its first face loads through the import under the
+ *     page's CSP.
+ * 12. `bar-plain` wears `plain`, a skin offered by a second mount whose surface
+ *     tree holds that skin alone.
+ * 13. A kind's unlayered sheet wins over the skin layer and `Chrome`'s shell
+ *     layer on a property each sets on the kind's host element with higher
+ *     specificity.
+ * 14. `bar` links the kernel's sheet, `Chrome`'s, protobar's and the skin's, in
+ *     that order, and each applies; with `Chrome`'s sheet disabled, nothing
+ *     else brenn links restores `Chrome`'s layout or viewport lock.
+ * 15. A skin's rule wins over `Chrome`'s shell layer.
+ * 16. The `meeting` page links the meeting kind's sheet and its structure
+ *     applies.
+ * 17. Under `Chrome` the panels end as far from the bottom edge as they start
+ *     from the top: the toast container takes no grid row.
+ * 18. The toast container floats over the panels' bottom-right corner, and a
+ *     toast in it takes the tap.
+ * 19. An instance's `position: fixed` descendant is clipped to its panel: the
+ *     wrapper has a box, so the kernel's `contain: paint` acts.
  *
  * Runs single-worker in declaration order (playwright.config.ts) against the
- * `brenn.e2e.brenn` bar surfaces (`bar`, `bar-pixel`, `bar-feeder`) and the
- * `loopback` surface, one echo-stub reading its own output back. The bar
+ * `brenn.e2e.brenn` bar surfaces (`bar`, `bar-pixel`, `bar-plain`,
+ * `bar-feeder`), the
+ * `loopback` surface, one echo-stub reading its own output back, and the
+ * `meeting` surface, one idle meeting panel. The bar
  * channels are durable with `retain_depth = 1` (latest-wins) and persist for
  * the whole server run, so spec 1 must run first against pristine empty
  * channels (this file sorts before `bytes.spec.ts` and
@@ -99,10 +123,14 @@ test("bar and bar-pixel each carry their own skin", async ({ context }) => {
     timeout: CHAIN_TIMEOUT,
   });
   await expect(
-    bench.locator('link[rel="stylesheet"][href*="skins/bench.css"]'),
+    bench.locator(
+      'link[rel="stylesheet"][href^="/surface-static/skin/bench/bench.css?v="]',
+    ),
   ).toHaveCount(1);
   await expect(
-    bench.locator('link[rel="stylesheet"][href*="skins/foundry.css"]'),
+    bench.locator(
+      'link[rel="stylesheet"][href^="/surface-static/skin/foundry/foundry.css?v="]',
+    ),
   ).toHaveCount(0);
 
   const foundry = await context.newPage();
@@ -111,10 +139,14 @@ test("bar and bar-pixel each carry their own skin", async ({ context }) => {
     timeout: CHAIN_TIMEOUT,
   });
   await expect(
-    foundry.locator('link[rel="stylesheet"][href*="skins/foundry.css"]'),
+    foundry.locator(
+      'link[rel="stylesheet"][href^="/surface-static/skin/foundry/foundry.css?v="]',
+    ),
   ).toHaveCount(1);
   await expect(
-    foundry.locator('link[rel="stylesheet"][href*="skins/bench.css"]'),
+    foundry.locator(
+      'link[rel="stylesheet"][href^="/surface-static/skin/bench/bench.css?v="]',
+    ),
   ).toHaveCount(0);
 
   await bench.close();
@@ -167,7 +199,7 @@ test("the LLM switches the layout at runtime through the layout channel", async 
   await openSurface(feeder, "bar-feeder");
 
   // single: only slot a (p1) is assigned; the other instances stay mounted but
-  // their sections lose data-panel and the base CSS hides them.
+  // their sections lose data-panel and chrome's sheet hides them.
   await publishVia(
     feeder,
     "feed-layout",
@@ -473,4 +505,379 @@ test("a click on a scrollback entry names it to the component through the delega
   });
 
   await loopback.close();
+});
+
+test("a kind's stylesheet is linked once before the skin and applies to its subtree", async ({
+  context,
+}) => {
+  // echo-stub ships a sheet that sets `text-decoration-line` on its status
+  // line, a property no brenn sheet sets there, so the computed value is the
+  // kind's sheet and nothing else.
+  const loopback = await context.newPage();
+  await openSurface(loopback, "loopback");
+  const sheet = loopback.locator(
+    'head link[rel="stylesheet"][href*="processor/echo-stub/echo-stub.css"]',
+  );
+  await expect(sheet).toHaveCount(1);
+  const hrefs = await loopback
+    .locator('head link[rel="stylesheet"]')
+    .evaluateAll((links: Element[]) =>
+      links.map((link) => link.getAttribute("href") ?? ""),
+    );
+  const kindAt = hrefs.findIndex((href) => href.includes("echo-stub.css"));
+  const skinAt = hrefs.findIndex((href) =>
+    href.startsWith("/surface-static/skin/"),
+  );
+  expect(skinAt).toBeGreaterThan(kindAt);
+
+  const status = echoStubHost(loopback, "echo-stub").locator(
+    "[data-echo-status]",
+  );
+  await expect(status).toBeAttached({ timeout: CHAIN_TIMEOUT });
+  await expect(status).toHaveCSS("text-decoration-line", "overline");
+
+  await loopback.close();
+});
+
+/** Every stylesheet link's `href` in the page head, in document order. */
+async function stylesheetHrefs(page: Page): Promise<string[]> {
+  return page
+    .locator('head link[rel="stylesheet"]')
+    .evaluateAll((links: Element[]) =>
+      links.map((link) => link.getAttribute("href") ?? ""),
+    );
+}
+
+/** A custom property's computed value on `body`, trimmed. */
+async function bodyToken(page: Page, token: string): Promise<string> {
+  return page.evaluate(
+    (name: string) =>
+      getComputedStyle(document.body).getPropertyValue(name).trim(),
+    token,
+  );
+}
+
+for (const { slug, skin, face } of [
+  { slug: "bar", skin: "bench", face: '16px "B612"' },
+  { slug: "bar-pixel", skin: "foundry", face: '16px "Chivo"' },
+]) {
+  test(`${slug} links ${skin} last, reads its tokens and loads its first face`, async ({
+    page,
+  }) => {
+    await openSurface(page, slug);
+    await expect(surfaceRoot(page)).toHaveAttribute("data-skin", skin, {
+      timeout: CHAIN_TIMEOUT,
+    });
+    const hrefs = await stylesheetHrefs(page);
+    expect(hrefs.at(-1)).toMatch(
+      new RegExp(`^/surface-static/skin/${skin}/${skin}\\.css\\?v=[0-9a-f]{16}$`),
+    );
+
+    // The entry sheet only imports the authored one, so a token on `body` is
+    // the import having landed.
+    await expect.poll(() => bodyToken(page, "--accent")).not.toBe("");
+
+    // A face is fetched only when something asks for it; asking names the
+    // `@font-face` rule inside the skin layer and fetches its `url()` relative
+    // to the authored sheet, under `default-src 'self'`. A refused or missing
+    // font leaves `load` with no faces and `check` false.
+    const fonts = await page.evaluate(async (spec: string) => {
+      const loaded = await document.fonts.load(spec);
+      await document.fonts.ready;
+      return {
+        loaded: loaded.length,
+        statuses: loaded.map((f) => f.status),
+        check: document.fonts.check(spec),
+      };
+    }, face);
+    expect(fonts.loaded).toBeGreaterThan(0);
+    expect(fonts.statuses.every((status) => status === "loaded")).toBe(true);
+    expect(fonts.check).toBe(true);
+  });
+}
+
+test("bar-plain wears a skin offered by a mount holding only that skin", async ({
+  page,
+}) => {
+  const statuses = new Map<string, number>();
+  page.on("response", (response) => {
+    const path = new URL(response.url()).pathname;
+    if (path.startsWith("/surface-static/skin/plain/")) {
+      statuses.set(path, response.status());
+    }
+  });
+
+  await openSurface(page, "bar-plain");
+  await expect(surfaceRoot(page)).toHaveAttribute("data-skin", "plain", {
+    timeout: CHAIN_TIMEOUT,
+  });
+  const hrefs = await stylesheetHrefs(page);
+  expect(hrefs.at(-1)).toMatch(
+    /^\/surface-static\/skin\/plain\/plain\.css\?v=[0-9a-f]{16}$/,
+  );
+
+  // `--accent` is the fixture's own value, which neither brenn skin uses.
+  await expect.poll(() => bodyToken(page, "--accent")).toBe("#c0ffee");
+  expect(statuses.get("/surface-static/skin/plain/plain.css")).toBe(200);
+  expect(statuses.get("/surface-static/skin/plain/plain.src.css")).toBe(200);
+});
+
+test("a kind's sheet outranks the skin and shell layers on its host element", async ({
+  context,
+}) => {
+  // `loopback` wears `bench`. On echo-stub's host element, `bench` sets
+  // `scrollbar-width: thin` and `Chrome`'s fill-and-scroll rule `min-height: 0`,
+  // each from an ID-rooted selector; echo-stub's sheet sets `auto` and `1px`
+  // from a lower specificity. Its winning on both is the layer order: unlayered
+  // over `skin` and over `shell`. A skin import that landed unlayered would
+  // leave `thin`, being linked later at higher specificity, and `Chrome`'s sheet
+  // left unlayered would leave `0`.
+  const loopback = await context.newPage();
+  await openSurface(loopback, "loopback");
+  await expect(surfaceRoot(loopback)).toHaveAttribute("data-skin", "bench", {
+    timeout: CHAIN_TIMEOUT,
+  });
+  const content = echoStubHost(loopback, "echo-stub").locator("> *").first();
+  await expect(content).toBeAttached({ timeout: CHAIN_TIMEOUT });
+  // The skin's sheet has arrived through its import before the comparison.
+  await expect.poll(() => bodyToken(loopback, "--accent")).not.toBe("");
+  await expect(content).toHaveCSS("scrollbar-width", "auto");
+  await expect(content).toHaveCSS("min-height", "1px");
+
+  await loopback.close();
+});
+
+test("bar links each party's sheet in order, and Chrome's layout comes from Chrome's sheet alone", async ({
+  page,
+}) => {
+  await openSurface(page, "bar");
+  await expect(surfaceRoot(page)).toHaveAttribute("data-skin", "bench", {
+    timeout: CHAIN_TIMEOUT,
+  });
+  const hrefs = await stylesheetHrefs(page);
+  expect(hrefs).toHaveLength(4);
+  expect(hrefs[0]).toMatch(/^\/static\/surface\.css\?v=/);
+  expect(hrefs[1]).toMatch(
+    /^\/surface-static\/processor\/chrome\/chrome\.css\?v=[0-9a-f]{16}$/,
+  );
+  expect(hrefs[2]).toMatch(
+    /^\/surface-static\/processor\/protobar\/protobar\.css\?v=[0-9a-f]{16}$/,
+  );
+  expect(hrefs[3]).toMatch(
+    /^\/surface-static\/skin\/bench\/bench\.css\?v=[0-9a-f]{16}$/,
+  );
+
+  await expect(surfaceRoot(page)).toHaveCSS("display", "grid");
+  await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
+  await expect(panelMessage(page, "p1")).toHaveCSS("white-space", "pre-wrap", {
+    timeout: CHAIN_TIMEOUT,
+  });
+  // `Chrome` gives every wrapper it places a box, which is what the kernel's
+  // inline `contain: paint` acts on.
+  const wrapper = panel(page, "p1").locator('> [data-kind="protobar"]');
+  await expect(wrapper).toHaveCSS("display", "flex");
+
+  // A page whose shell is not `Chrome` cannot be stood in brenn's tree without
+  // a fixture shell kind, so this takes `Chrome`'s sheet away instead. The
+  // kernel's sheet, protobar's and the skin's stay applied, and none of them
+  // sets `display`, `overflow` or `height` on `<body>` or `#surface-root`.
+  await page
+    .locator('head link[rel="stylesheet"][href*="processor/chrome/chrome.css"]')
+    .evaluate((link: Element) => {
+      (link as HTMLLinkElement).disabled = true;
+    });
+  await expect(page.locator("body")).toHaveCSS("overflow", "visible");
+  await expect(surfaceRoot(page)).toHaveCSS("display", "block");
+  // With no shell rule on it, a placed wrapper is the browser's block box.
+  await expect(wrapper).toHaveCSS("display", "block");
+  await expect(panelMessage(page, "p1")).toHaveCSS("white-space", "pre-wrap");
+});
+
+test("a skin's rule outranks Chrome's shell layer", async ({ page }) => {
+  // `plain` sets `min-width: 1px` on chrome's sections, where `Chrome`'s sheet
+  // sets `0` from a selector of the same specificity linked earlier. The skin
+  // winning is the layer order: `skin` over `shell`.
+  await openSurface(page, "bar-plain");
+  await expect(surfaceRoot(page)).toHaveAttribute("data-skin", "plain", {
+    timeout: CHAIN_TIMEOUT,
+  });
+  await expect.poll(() => bodyToken(page, "--accent")).toBe("#c0ffee");
+  await expect(panel(page, "p1")).toHaveCSS("min-width", "1px", {
+    timeout: CHAIN_TIMEOUT,
+  });
+});
+
+test("the meeting page links the meeting kind's sheet and its structure applies", async ({
+  page,
+}) => {
+  await openSurface(page, "meeting");
+  await expect(
+    page.locator(
+      'head link[rel="stylesheet"][href*="processor/meeting/meeting.css"]',
+    ),
+  ).toHaveCount(1);
+  const root = page.locator("[data-meeting-root]");
+  await expect(root).toBeAttached({ timeout: CHAIN_TIMEOUT });
+  await expect(root).toHaveCSS("display", "flex");
+  await expect(root).toHaveCSS("row-gap", "12px");
+});
+
+/** Opens `bar` and waits for a layout and the skin's tokens to be applied. */
+async function openLaidOutBar(page: Page): Promise<void> {
+  await openSurface(page, "bar");
+  await expect(surfaceRoot(page)).toHaveAttribute("data-layout", /.+/, {
+    timeout: CHAIN_TIMEOUT,
+  });
+  await expect(surfaceRoot(page)).toHaveAttribute("data-skin", "bench");
+  await expect.poll(() => bodyToken(page, "--accent")).not.toBe("");
+  await expect(panel(page, "p1")).toBeVisible({ timeout: CHAIN_TIMEOUT });
+}
+
+test("the panels end as far from the bottom edge as they start from the top", async ({
+  page,
+}) => {
+  // The toast container is a child of `Chrome`'s grid; unless the kit's sheet
+  // fixes it in a corner, out of the grid's flow, it takes an implicit row and
+  // one gap below the panels. Measured over whatever layout the bar channel
+  // holds, since every layout's panels span the grid's height.
+  await openLaidOutBar(page);
+  const margins = await page.evaluate(() => {
+    const boxes = [
+      ...document.querySelectorAll("#surface-root > section[data-panel]"),
+    ]
+      .map((section) => section.getBoundingClientRect())
+      .filter((box) => box.height > 0);
+    return {
+      top: Math.min(...boxes.map((box) => box.top)),
+      bottom: window.innerHeight - Math.max(...boxes.map((box) => box.bottom)),
+    };
+  });
+  expect(margins.top).toBeGreaterThan(0);
+  expect(Math.abs(margins.top - margins.bottom)).toBeLessThan(0.5);
+});
+
+test("the toast container floats over the panels' corner and a toast in it takes the tap", async ({
+  page,
+}) => {
+  await openLaidOutBar(page);
+  const container = page.locator("[data-surface-toasts]");
+  await expect(container).toHaveCount(1);
+  await expect(container).toHaveCSS("position", "fixed");
+  await expect(container).toHaveCSS("pointer-events", "none");
+
+  // No browser case can raise a kernel toast, so a toast-shaped element placed
+  // in the real container stands in for one; what is under test is the
+  // container's placement and hit-testing, not the toast's life.
+  const probe = await page.evaluate(() => {
+    const toasts = document.querySelector("[data-surface-toasts]");
+    if (!toasts) throw new Error("no toast container");
+    const toast = document.createElement("div");
+    toast.setAttribute("data-surface-toast", "");
+    toast.setAttribute("data-e2e-probe", "");
+    toast.textContent = "a stand-in toast";
+    toasts.appendChild(toast);
+    const box = toast.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      box.left + box.width / 2,
+      box.top + box.height / 2,
+    );
+    return {
+      left: box.left,
+      top: box.top,
+      right: box.right,
+      bottom: box.bottom,
+      width: box.width,
+      height: box.height,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      hitIsToast: hit !== null && toast.contains(hit),
+    };
+  });
+  try {
+    await expect(page.locator("[data-e2e-probe]")).toBeVisible();
+    expect(probe.width).toBeGreaterThan(0);
+    expect(probe.height).toBeGreaterThan(0);
+    expect(probe.left).toBeGreaterThanOrEqual(probe.innerWidth / 2);
+    expect(probe.top).toBeGreaterThanOrEqual(probe.innerHeight / 2);
+    expect(probe.right).toBeLessThanOrEqual(probe.innerWidth);
+    expect(probe.bottom).toBeLessThanOrEqual(probe.innerHeight);
+    expect(probe.hitIsToast).toBe(true);
+  } finally {
+    await page.evaluate(() =>
+      document.querySelector("[data-e2e-probe]")?.remove(),
+    );
+  }
+});
+
+test("an instance's fixed descendant is clipped to its panel", async ({
+  page,
+}) => {
+  // The kernel declares `contain: paint` inline on every wrapper, which makes
+  // a boxed wrapper the containing block for its `position: fixed`
+  // descendants. A box-less wrapper would leave this element the viewport's.
+  await openLaidOutBar(page);
+  const boxes = await page.evaluate(() => {
+    const section = document.querySelector(
+      '#surface-root > section[data-instance="p1"]',
+    );
+    const wrapper = section?.querySelector(':scope > [data-kind="protobar"]');
+    const host = wrapper?.firstElementChild;
+    if (!section || !wrapper || !host) throw new Error("p1 is not placed");
+    const fixed = document.createElement("div");
+    fixed.style.position = "fixed";
+    fixed.style.inset = "0";
+    host.appendChild(fixed);
+    const rect = (element: Element) => {
+      const box = element.getBoundingClientRect();
+      return {
+        left: box.left,
+        top: box.top,
+        right: box.right,
+        bottom: box.bottom,
+      };
+    };
+    const style = getComputedStyle(section);
+    const px = (property: string) =>
+      parseFloat(style.getPropertyValue(property)) || 0;
+    const outer = rect(section);
+    const result = {
+      fixed: rect(fixed),
+      wrapper: rect(wrapper),
+      host: rect(host),
+      content: {
+        left: outer.left + px("border-left-width") + px("padding-left"),
+        right: outer.right - px("border-right-width") - px("padding-right"),
+        bottom: outer.bottom - px("border-bottom-width") - px("padding-bottom"),
+      },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+    };
+    fixed.remove();
+    return result;
+  });
+
+  const near = (a: number, b: number) => Math.abs(a - b) < 0.5;
+  for (const edge of ["left", "top", "right", "bottom"] as const) {
+    expect(
+      near(boxes.fixed[edge], boxes.wrapper[edge]),
+      `the fixed element's ${edge} is the wrapper's: ${JSON.stringify(boxes)}`,
+    ).toBe(true);
+    expect(
+      near(boxes.host[edge], boxes.wrapper[edge]),
+      `the host fills the wrapper at its ${edge}: ${JSON.stringify(boxes)}`,
+    ).toBe(true);
+  }
+  expect(
+    boxes.fixed.right - boxes.fixed.left,
+    "the fixed element is narrower than the viewport",
+  ).toBeLessThan(boxes.viewport.width);
+
+  // The wrapper fills the section's content box. Its top is not compared: the
+  // label header and the section's gap sit above it, and those are the skin's
+  // and the label's.
+  for (const edge of ["left", "right", "bottom"] as const) {
+    expect(
+      near(boxes.wrapper[edge], boxes.content[edge]),
+      `the wrapper's ${edge} is the section's content edge: ${JSON.stringify(boxes)}`,
+    ).toBe(true);
+  }
 });

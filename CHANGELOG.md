@@ -4,6 +4,216 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking: a page's shell must subscribe to the three status planes.** A
+  page's shell is the component stamped `chrome = true`. If it does not
+  subscribe its own ports to `local:brenn/link-state`,
+  `local:brenn/surface-state` and `local:brenn/toast`, the configuration is
+  now refused — at boot, on reload (which keeps the running configuration) and
+  by `config-check` — with every missing plane named. It is also refused when
+  the shell's class has no port for a plane, leaves an `optional` port for it
+  unbound, or binds that port to a different channel. The theme and takeover
+  planes stay optional. `StandardChrome`, and a longhand `Chrome` block wired
+  to the planes, already comply.
+- **Breaking: a page shell that reads takeover requests must also report
+  overlay state.** A page's shell (its `chrome = true` component) that
+  subscribes to `local:brenn/takeover` but binds no output to
+  `local:brenn/overlay-state` is now refused at boot, on reload and by
+  `config-check`, with both channels named. Such a shell used to boot and then
+  fail its activation at the first takeover or overlay request, and at every
+  one after. Bind both halves of the pair or neither; `StandardChrome` binds
+  both.
+- **New: a page's instances are told their tab's viewport.** The kernel
+  publishes `{"v":1,"width":…,"height":…}`, the window's size in CSS pixels, on
+  a new page-local plane (a channel that lives only in that browser tab, so a
+  phone and a desktop never see each other's reading), `local:brenn/viewport`:
+  once when the page first connects, and again shortly after a resize ends on
+  a changed size. Any instance may
+  subscribe with `in viewport <- "local:brenn/viewport" { push_depth = 1; }`
+  and finds the current reading in its mount activation; none may publish.
+  This lets a shell or a kind choose its structure in Rust code, for example a
+  different arrangement on a phone. The shell kit (below) folds it as a sixth
+  plane: a shell that routes a port to
+  `Plane::Viewport` reads `core.viewport()`, and its `arrange` runs when the
+  size changes. Binding it is optional; nothing existing is refused or behaves
+  differently. See
+  `docs/component-packages.md`, *The viewport plane*.
+- **New: the shell kit, for writing a page shell outside brenn.** What every
+  shell decides the same way — the connection banner, the toasts, the theme,
+  the takeover and overlay arbitration, the roster and the shell's own name in
+  it, and the order of an activation — is in three crates a shell links:
+  `@brenn//surface/shell-kit:shell-kit_guest` (`brenn_shell_kit`, the DOM-free
+  core and the furniture's marker names), `@brenn//surface/wire:wire_guest`
+  and `@brenn//brenn-wasm/components/shell-kit-page:brenn-shell-kit-page`
+  (`brenn_shell_kit_page`, the page half). A shell's `receive` is one
+  `activate` call, and the shell supplies its port routing, where its
+  furniture hangs and its own arrangement through the `Shell` trait.
+  `Chrome` is built on the kit, and its pages render as before. See
+  `docs/component-packages.md`, *A page shell on the kit*.
+- **Changed: `Chrome` lays out its panels, toasts and banner differently.**
+  Pages that stamp `StandardChrome` change in four ways:
+  - **Every instance is now clipped to its panel.** `Chrome` used to place
+    each instance's wrapper element with `display: contents`, which switched
+    off the `contain: paint` the kernel sets on it. It now gives every wrapper
+    a box, so the containment takes effect: an out-of-tree kind that drew
+    outside its panel, or positioned `position: fixed` content against the
+    viewport, is now clipped to its panel.
+  - **Toasts float in the bottom-right corner**, up to `28rem` wide and
+    `0.75rem` from the edges, above the panels and above an overlay scene,
+    rather than taking a full-width row under the panels while shown.
+  - **Fixed: the page no longer loses one gap of height at the bottom.** The
+    empty toast container used to take an extra row in the page grid, with a
+    gap above it; a page's panels now end as far from the bottom edge as they
+    start from the top.
+  - The connection banner clears a phone's status bar and sensor housing (the
+    top unsafe area).
+- **New: an optional furniture sheet in the shell kit.** The shell kit's
+  "furniture" is the connection banner, the toast container and the section
+  of an instance holding the page in overlay mode.
+  `surface/shell-kit/furniture.css` places all three, and a shell built on the
+  kit takes it with a new macro, `shell_kit_stylesheet` in
+  `@brenn//bazel/surface:dist.bzl`, whose output it passes as
+  `surface_processor_assets`' `stylesheet`. The kit's rules are prepended to
+  the shell's own sheet at build, in the `shell` cascade layer, so the shell's
+  rules can override them and the page fetches nothing more. A shell that
+  does not call the macro gets none of them. `Chrome` takes it. See
+  `docs/component-packages.md`, *The kit's furniture sheet*.
+- **New: `brenn_shell_kit::section_marks`**, the kit's rule for what the
+  takeover holder means to each instance's section: whether it holds the
+  takeover, whether another instance's takeover hides it, and whether it is
+  the overlay holder. A shell that arranges its instances without a layout
+  document applies it in `arrange`; brenn's test shell now does. See
+  `docs/component-packages.md`, *Taking the takeover plane*, which also lists
+  the rest of what a shell does to serve takeover.
+- **New: the control-plane bodies have one spelling, linkable by a page-hosted
+  component.** `@brenn//surface/wire:wire_guest` (`brenn_surface_wire`) holds
+  the reserved `local:brenn/*` bodies — theme, takeover, link-state,
+  surface-state, toast and overlay-state — with `CONTROL_PLANE_VERSION`, the
+  two theme strings and a `Theme` enum, built against brenn's guest serde. It
+  carries no platform constraint, so a kind's wasm32 half and its host tests
+  both link it. Every `brenn_surface_schema` path to those items is unchanged:
+  the schema crate re-exports them. `Chrome`, `ModeClock` and `Meeting` no
+  longer carry copies of their own; no body's wire format changes.
+- **Changed: brenn's base surface sheet is divided by owner.**
+  `/static/surface.css` now holds only what every page needs whatever its
+  shell: the reset, the body's token fill, the kernel's staging pen and the
+  error card. `Chrome`'s layout — the non-scrolling viewport, the
+  `#surface-root` grid, its sections and the banner's placement — ships as
+  `Chrome`'s own kind sheet, `processor/chrome/chrome.css`, linked only on pages
+  whose shell is `Chrome`. Protobar's and meeting's structure ship as
+  `processor/protobar/protobar.css` and `processor/meeting/meeting.css`. Pages
+  that stamp `StandardChrome` look the same. See `docs/component-packages.md`,
+  *The cascade*.
+  - The cascade gains a layer: `@layer base, shell, skin;`. A shell's sheet may
+    put the structure a skin is meant to dress in `shell`; `Chrome` puts all of
+    its layout there.
+  - **For skin authors.** Protobar's and meeting's structural declarations are
+    now unlayered kind sheets and outrank a skin on the properties they set,
+    where they used to lose to it; a skin overriding them needs `!important`.
+    The `[data-channel-unavailable]` note, which nothing stamped, is gone from
+    every brenn sheet, and so is its core token `--channel-note-color`.
+  - The contract now says what the kernel guarantees a shell about an
+    instance's wrapper, and that the wrapper's `contain: paint` acts only where
+    the shell gives the wrapper a box — which `Chrome` now does (above).
+- **New: a skin is a package any mounted bundle can ship.** A surface's
+  `skin = "<name>"` now selects any skin an installed mount's `surface/` tree
+  offers, and the table of two names compiled into the server is gone. A new
+  Bazel macro, `surface_skin`, stages a skin — one stylesheet plus the fonts
+  and images it names by relative URL — as `surface/skin/<name>/` with a
+  `manifest.json` record, and `component_bundle` takes `surface_skins = […]`.
+  brenn's own `bench` and `foundry` are now two such packages in brenn's
+  surface tree. See `docs/component-packages.md`, *Skin packages*.
+  - Every page now puts brenn's base sheet and the skin into CSS cascade
+    layers, and a kind's or shell's stylesheet outranks both whatever its
+    selectors; the skin outranks the base sheet. In-tree pages look the same.
+    The page needs a browser with CSS cascade layers (Chromium 99, Firefox 97,
+    Safari 15.4).
+  - A skin must declare every token in `surface/skins/core-tokens.txt`, the
+    vocabulary kinds and shells read; `foundry` now declares the full set.
+  - `config-check` no longer catches a misspelt skin: it reads no mounts, so it
+    checks only that the name is well formed. Boot and reload still refuse a
+    surface wearing a skin no installed tree offers.
+  - A reload that installs a skin with different bytes reloads the pages
+    wearing it. The reload status body gains `skins_changed`.
+  - **For whoever installs brenn releases and bundles.** The installed trees
+    are described in the bundle layout and mount tree tables of
+    `docs/component-packages.md`. Three changes an installer may need to
+    follow:
+    - A bundle may now carry skins (`surface/skin/<name>/`) and no kind at all.
+      An installer check that requires at least one
+      `surface/processor/<kind>/` refuses a valid bundle; the check that
+      matches brenn's is at least one kind or one skin, with `manifest.json`
+      and `<name>.css` in each skin directory.
+    - Skin names are one namespace across every mount, and brenn refuses a
+      name two mounts offer, at boot and at reload. An installer that checks
+      only kind names for collisions installs the duplicate and leaves the
+      refusal to the host.
+    - brenn's own skins moved from `frontend/skins/` to `surface/skin/`. An
+      installer that copies `frontend/` over the previous one without deleting
+      leaves a stale `frontend/skins/` that nothing links; it can be removed.
+- **New: `bench`'s faces are a public label.**
+  `@brenn//surface/skins:bench_faces` holds `bench`'s four B612 and B612 Mono
+  font files, for a skin in another bundle that sets its type in them; such a
+  skin copies them into its own package and names them as `assets`. See
+  `docs/component-packages.md`, *Skin packages*. The label also holds B612's
+  licence text, `b612-OFL.txt`: a skin that copies the faces copies and stages
+  that file with them, because the font licence requires its text to travel
+  with every copy.
+- **Fixed: brenn's skin fonts now ship with their licence.** The fonts in the
+  `bench` skin (B612, B612 Mono) and the `foundry` skin (Chivo, Silkscreen) are
+  under the SIL Open Font License 1.1, but earlier releases shipped them with no
+  licence text. Each skin now ships its families' licence texts beside the font
+  files (`fonts/b612-OFL.txt`, `fonts/chivo-OFL.txt`,
+  `fonts/silkscreen-OFL.txt`, unmodified copies of upstream's), and `NOTICE`
+  names each family, its copyright holder and its licence file. An installer
+  that copies the release tree over the previous one picks the files up; no
+  configuration changes.
+- **New: a surface component kind can ship its own stylesheet.**
+  `surface_processor_assets` takes an optional `stylesheet` (one `.css` file),
+  staged as `processor/<kind>/<kind>.css`, and every surface page that places
+  the kind links it in its head, once, between brenn's `surface.css` and the
+  skin. A kind can now put its layout in CSS — media queries and `:hover`
+  included — instead of writing it property by property from its wasm. The
+  sheet is not scoped: a mounted bundle's kind may style anything on a page it
+  is placed on, and mounting the bundle is the consent. The exception is a kind
+  from a mount with an `under` clause: its sheet is served but not linked, and
+  the server logs a warning naming it on every asset scan. The exception
+  follows the mount that installs the kind: such a mount's fragment placing
+  another mount's kind links that kind's sheet as any placement does. See
+  `docs/component-packages.md` and `docs/security-posture.md`.
+  - A kind with a sheet records `manifest.json` v4 (two new fields,
+    `stylesheet` and `stylesheet_sha256`); a kind without one still records
+    v3, and the server reads both. Existing bundles need no rebuild. A bundle
+    whose kinds ship sheets is withheld by an older brenn, with the existing
+    version-skew alert, rather than served unstyled.
+  - A release that changes only a kind's sheet reloads the pages showing it,
+    as a change to its component bytes does.
+- **New: brenn's skins dress toasts.** `bench` and `foundry` give a toast a
+  plate in the skin's panel colours, and an `error` toast the skin's alarm
+  colours, under any shell built on the shell kit. A bundle's own skin dresses
+  them by the same two markers, `[data-surface-toast]` and
+  `[data-toast-severity]`. Where the toasts sit on the page is still the
+  shell's to say.
+- **Changed, for kind tests: the page harness gives each port's deliveries
+  their own message ids, and exports its entry builder.** The page harness
+  (`surface/page-harness`, the library a kind's tests use to run the compiled
+  kind against scripted activations) now labels the entries `delivery_on` and
+  `delivery_of` build `{port}/c{i}` (already seen) and `{port}/m{i}` (new),
+  rather than `c{i}` and `m{i}`, so deliveries on two ports combined into one
+  activation no longer share message ids. A test that asserts
+  `message_id("m0")` on such an entry now asserts `message_id("<port>/m0")`.
+  A test that needs entries labelled its own way no longer has to copy the
+  harness's private code: `brenn_page_harness::envelope(label, &body)` builds
+  one window entry whose message id is
+  `brenn_envelope::testutils::message_id(label)`, and `Body::to_wit` is now
+  public. See `docs/component-packages.md`, *Testing a component against the
+  hosts*.
+- `surface/test-fixtures` gains `style_rules` and `declarations`, for tests
+  that assert on what a stylesheet's rules declare, `@media`/`@container`
+  blocks included; `core_tokens`, which reads `core-tokens.txt` by the rule
+  `surface_skin`'s stage reads it by; `tokens_read`, the tokens a sheet reads;
+  and `assert_colour_is_a_token`, which holds a sheet dressed by a skin to
+  taking its colours from tokens.
+
 ## [0.41.1] — 2026-12-07
 
 - **Security: serde_json upgraded to 1.0.157 (RUSTSEC-2026-0649,

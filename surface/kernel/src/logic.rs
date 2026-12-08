@@ -17,8 +17,8 @@ use crate::schema::bindings::BindingsDocument;
 use crate::schema::telemetry::{InstanceReport, MAX_INSTANCE_REASON_BYTES};
 use crate::schema::{
     CONTROL_PLANE_VERSION, InstanceState, LOCAL_LINK_STATE_CHANNEL, LOCAL_SURFACE_STATE_CHANNEL,
-    LinkState, LinkStateBody, LogLevel, MAX_LOG_MESSAGE_BYTES, SurfaceStateBody,
-    SurfaceStateInstance,
+    LOCAL_VIEWPORT_CHANNEL, LinkState, LinkStateBody, LogLevel, MAX_LOG_MESSAGE_BYTES,
+    SurfaceStateBody, SurfaceStateInstance, ViewportBody,
 };
 use crate::session::Event;
 use crate::uploads::LossKind;
@@ -805,6 +805,11 @@ pub struct KernelCore {
     /// device rotating and rotating back, a debounce coalescing a jitter) emits
     /// nothing.
     last_geometry: Option<Geometry>,
+    /// The last viewport reading for the page's own instances, `(width,
+    /// height)` in CSS pixels; `None` until the platform half takes a usable
+    /// one. Separate from `last_geometry`: the plane and telemetry are two facts
+    /// with their own debounces and their own rules about which readings count.
+    viewport: Option<(u32, u32)>,
     /// Per-instance mount status in configured order, populated on first connect
     /// and mutated at the mount/attach/panic/terminal decision points. The body
     /// of a status report; the kernel reports these raw facts and the server
@@ -880,6 +885,7 @@ impl KernelCore {
             alert_granted: false,
             instance_facts: HashMap::new(),
             last_geometry: None,
+            viewport: None,
             instances: Vec::new(),
             registered: HashSet::new(),
             chrome_instance: None,
@@ -1613,7 +1619,7 @@ impl KernelCore {
 
     /// First-connect handling: store the bindings, build the instance-status
     /// table, hand the loader this page's instances, publish the connected link
-    /// state, and emit `EmitReady` **last**.
+    /// state and the viewport reading held, and emit `EmitReady` **last**.
     ///
     /// Nothing mounts here. Every configured component is a page-hosted
     /// processor whose element, if it draws at all, is created when its
@@ -1628,7 +1634,8 @@ impl KernelCore {
     ///
     /// On a reconnect (a document already stored) the page has already reconciled
     /// its stores and resubscribed with resume, so this republishes the connected
-    /// link state and nothing else. A document that differs from the one in force
+    /// link state and nothing else: the viewport plane's store outlives the link
+    /// and still holds the last reading. A document that differs from the one in force
     /// arrives as its own [`Event::WiringChanged`], which is what reloads.
     fn on_connected(&mut self, bindings: &BindingsDocument) -> Vec<KernelAction> {
         if self.bindings.is_some() {
@@ -1703,6 +1710,13 @@ impl KernelCore {
             actions.push(KernelAction::StartProcessors { instances });
         }
         actions.extend(self.set_link_state(LinkState::Connected));
+        // The reading taken before the page had its identity, which a publish
+        // then would have lost. Ordered before any instance can register (the
+        // loader's registrations follow this fold's actions), so a mount
+        // activation finds it in its window.
+        if let Some((width, height)) = self.viewport {
+            actions.push(viewport_action(width, height));
+        }
         // Publish the freshly built status once, so the retained status channel
         // carries this surface's real mount state right after connect (including
         // any module-missing failure) rather than waiting a full interval. Ordered
@@ -1842,6 +1856,21 @@ impl KernelCore {
         }]
     }
 
+    /// Fold a viewport reading for the page's own instances. Publishes on
+    /// `local:brenn/viewport` when the reading differs from the one held and the
+    /// page has its first bindings document; before that the reading is held and
+    /// `on_connected` publishes it. Never touches telemetry.
+    pub fn on_viewport_reading(&mut self, width: u32, height: u32) -> Vec<KernelAction> {
+        if self.viewport == Some((width, height)) {
+            return Vec::new();
+        }
+        self.viewport = Some((width, height));
+        if self.bindings.is_none() {
+            return Vec::new();
+        }
+        vec![viewport_action(width, height)]
+    }
+
     /// Emit the periodic status snapshot: a [`KernelAction::SendStatus`] carrying
     /// the current table.
     pub fn on_status_tick(&mut self) -> Vec<KernelAction> {
@@ -1932,6 +1961,18 @@ impl KernelCore {
         actions.push(self.status_action());
         actions
     }
+}
+
+/// A publish of `(width, height)` on `local:brenn/viewport`.
+fn viewport_action(width: u32, height: u32) -> KernelAction {
+    control_action(
+        LOCAL_VIEWPORT_CHANNEL,
+        &ViewportBody {
+            v: CONTROL_PLANE_VERSION,
+            width,
+            height,
+        },
+    )
 }
 
 /// A [`KernelAction::PublishControl`] carrying `body` serialized as JSON.
@@ -2682,6 +2723,137 @@ mod tests {
         assert_eq!(
             control_body(&actions, LOCAL_LINK_STATE_CHANNEL),
             r#"{"v":1,"state":"connected"}"#
+        );
+    }
+
+    // ── the viewport plane ───────────────────────────────────────────────
+
+    /// The position of the first publish on `channel` in `actions`.
+    fn publish_position(actions: &[KernelAction], channel: &str) -> usize {
+        actions
+            .iter()
+            .position(
+                |a| matches!(a, KernelAction::PublishControl { channel: c, .. } if c == channel),
+            )
+            .unwrap_or_else(|| panic!("expected a publish on {channel} in {actions:?}"))
+    }
+
+    #[test]
+    fn a_reading_before_the_first_connect_is_published_by_its_fold() {
+        // Before the page has its identity a publish would be dropped, so the
+        // reading is held; the first `Connected` fold carries it after the
+        // connected link state and before `EmitReady`, ahead of any registration.
+        let mut core = KernelCore::new();
+        assert_eq!(core.on_viewport_reading(1280, 800), vec![]);
+        assert_eq!(core.on_viewport_reading(390, 844), vec![]);
+        let actions = core.on_event(&connected_event(entries(&["echo-stub"])));
+        assert_eq!(
+            control_body(&actions, LOCAL_VIEWPORT_CHANNEL),
+            r#"{"v":1,"width":390,"height":844}"#
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, KernelAction::PublishControl { channel, .. } if channel == LOCAL_VIEWPORT_CHANNEL))
+                .count(),
+            1,
+            "the newest held reading is published once"
+        );
+        let viewport = publish_position(&actions, LOCAL_VIEWPORT_CHANNEL);
+        assert!(publish_position(&actions, LOCAL_LINK_STATE_CHANNEL) < viewport);
+        let ready = actions
+            .iter()
+            .position(|a| *a == KernelAction::EmitReady)
+            .expect("the fold emits EmitReady");
+        assert!(viewport < ready);
+    }
+
+    #[test]
+    fn a_first_connect_with_no_reading_publishes_no_viewport() {
+        let mut core = KernelCore::new();
+        let actions = core.on_event(&connected_event(entries(&["echo-stub"])));
+        assert!(!publishes_control(&actions, LOCAL_VIEWPORT_CHANNEL));
+    }
+
+    #[test]
+    fn a_reading_after_connect_publishes_only_when_it_changes() {
+        let mut core = KernelCore::new();
+        core.on_viewport_reading(1280, 800);
+        core.on_event(&connected_event(entries(&["echo-stub"])));
+        assert_eq!(core.on_viewport_reading(1280, 800), vec![]);
+        let actions = core.on_viewport_reading(390, 844);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            control_body(&actions, LOCAL_VIEWPORT_CHANNEL),
+            r#"{"v":1,"width":390,"height":844}"#
+        );
+        // Back where it was: each publish is the reading of its moment.
+        let actions = core.on_viewport_reading(1280, 800);
+        assert_eq!(
+            control_body(&actions, LOCAL_VIEWPORT_CHANNEL),
+            r#"{"v":1,"width":1280,"height":800}"#
+        );
+        // Height alone is a change.
+        let actions = core.on_viewport_reading(1280, 700);
+        assert_eq!(
+            control_body(&actions, LOCAL_VIEWPORT_CHANNEL),
+            r#"{"v":1,"width":1280,"height":700}"#
+        );
+    }
+
+    #[test]
+    fn a_first_reading_after_connect_publishes_at_once() {
+        let mut core = KernelCore::new();
+        core.on_event(&connected_event(entries(&["echo-stub"])));
+        let actions = core.on_viewport_reading(390, 844);
+        assert_eq!(
+            control_body(&actions, LOCAL_VIEWPORT_CHANNEL),
+            r#"{"v":1,"width":390,"height":844}"#
+        );
+    }
+
+    #[test]
+    fn a_reconnect_republishes_no_viewport() {
+        // The plane's store outlives the link and still holds the reading.
+        let mut core = KernelCore::new();
+        core.on_viewport_reading(390, 844);
+        core.on_event(&connected_event(entries(&["echo-stub"])));
+        core.on_event(&Event::Disconnected {
+            reason: DetachReason::LivenessTimeout,
+        });
+        let actions = core.on_event(&connected_event(entries(&["echo-stub"])));
+        assert!(!publishes_control(&actions, LOCAL_VIEWPORT_CHANNEL));
+    }
+
+    #[test]
+    fn a_reading_while_the_link_is_down_still_publishes() {
+        let mut core = KernelCore::new();
+        core.on_event(&connected_event(entries(&["echo-stub"])));
+        core.on_event(&Event::Disconnected {
+            reason: DetachReason::LivenessTimeout,
+        });
+        let actions = core.on_viewport_reading(390, 844);
+        assert!(publishes_control(&actions, LOCAL_VIEWPORT_CHANNEL));
+    }
+
+    #[test]
+    fn the_viewport_plane_and_geometry_telemetry_are_separate_facts() {
+        let mut core = KernelCore::new();
+        core.on_event(&connected_event(entries(&["echo-stub"])));
+        let plane = core.on_viewport_reading(390, 844);
+        assert!(
+            !plane
+                .iter()
+                .any(|a| matches!(a, KernelAction::SendGeometry { .. }))
+        );
+        let telemetry = core.on_viewport_changed(390, 844, 3.0);
+        assert_eq!(
+            telemetry,
+            vec![KernelAction::SendGeometry {
+                width: 390,
+                height: 844,
+                device_pixel_ratio: 3.0,
+            }]
         );
     }
 

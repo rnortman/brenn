@@ -658,10 +658,11 @@ dependencies = [
 name = "brenn-chrome"
 version = "0.1.0"
 dependencies = [
- "brenn-envelope",
+ "brenn-shell-kit",
  "brenn-surface-contract",
  "brenn-surface-schema",
  "brenn-surface-test-fixtures",
+ "brenn-surface-wire",
  "serde",
  "serde_json",
 ]
@@ -920,6 +921,7 @@ dependencies = [
  "brenn-surface-contract",
  "brenn-surface-schema",
  "brenn-surface-test-fixtures",
+ "brenn-surface-wire",
  "chrono",
  "serde",
  "serde_json",
@@ -1014,6 +1016,7 @@ dependencies = [
  "brenn-surface-contract",
  "brenn-surface-schema",
  "brenn-surface-test-fixtures",
+ "brenn-surface-wire",
  "serde",
  "serde_json",
 ]
@@ -1309,6 +1312,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brenn-shell-kit"
+version = "0.1.0"
+dependencies = [
+ "brenn-surface-wire",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "brenn-surface-contract"
 version = "0.1.0"
 dependencies = [
@@ -1354,6 +1366,7 @@ name = "brenn-surface-schema"
 version = "0.1.0"
 dependencies = [
  "brenn-envelope",
+ "brenn-surface-wire",
  "chrono",
  "serde",
  "serde_json",
@@ -1411,6 +1424,14 @@ dependencies = [
  "chrono",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "brenn-surface-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1512,6 +1533,7 @@ dependencies = [
  "brenn-meeting",
  "brenn-messaging-store",
  "brenn-page-harness",
+ "brenn-surface-wire",
  "chrono",
  "rusqlite",
  "semver",

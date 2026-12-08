@@ -11,11 +11,12 @@ crate-type = ["cdylib"]
 # The DOM-free config/schedule state machine (logic.rs) is compiled and
 # unit-tested on the host, and compiled again into the wasm32 guest artifact.
 # It therefore names only crates both crate universes carry: serde, serde_json,
-# and the envelope carrier. The help generator (help.rs) is host-only and
-# reaches the surface crates freely; the component glue (component.rs) is
-# wasm32-only and reaches the guest SDK.
+# the envelope carrier and the control-plane bodies. The help generator
+# (help.rs) is host-only and reaches the surface crates freely; the component
+# glue (component.rs) is wasm32-only and reaches the guest SDK.
 [dependencies]
 brenn-envelope = { version = "0.1.0", path = "../../../brenn-envelope" }
+brenn-surface-wire = { path = "../../wire" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.149"
 

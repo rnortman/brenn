@@ -69,6 +69,11 @@ done
 if ! grep -qE '^[[:space:]]*"v"[[:space:]]*:[[:space:]]*3,' "$record"; then
     fail "the record does not declare v = 3: $(cat "$record")"
 fi
+# A kind with no sheet writes neither sheet field: that is what keeps its record
+# readable by every host that reads v3.
+if grep -qF '"stylesheet' "$record"; then
+    fail "a record emitted without a stylesheet carries a stylesheet field: $(cat "$record")"
+fi
 
 # The specification is staged before this runs, so it joins the observed file
 # list by construction — and boot validation checks its existence from there.
@@ -109,6 +114,40 @@ cp "$dest/$spec_name" "$dest/elsewhere.brenn"
 if "$emit" "$kind" "$dest/$kind.component.wasm" "$dest" 1.4.0 \
         "$dest/elsewhere.brenn" > "$tmp/emit3.log" 2>&1; then
     fail "a specification outside the derived name was accepted: $(cat "$tmp/emit3.log")"
+fi
+
+# With a sheet the record is v4, names it under the derived name and hashes its
+# bytes, and the sheet — staged before this runs — is in the observed file list.
+printf '[data-kind="%s"] { color: red; }\n' "$kind" > "$dest/$kind.css"
+sheet_sha="$(sha256sum "$dest/$kind.css" | awk '{print $1}')"
+if ! "$emit" "$kind" "$dest/$kind.component.wasm" "$dest" 1.4.0 \
+        "$dest/$spec_name" "$dest/$kind.css" > "$tmp/emit4.log" 2>&1; then
+    fail "a kind directory with a stylesheet should emit: $(cat "$tmp/emit4.log")"
+else
+    if ! grep -qE '^[[:space:]]*"v"[[:space:]]*:[[:space:]]*4,' "$record"; then
+        fail "a record with a stylesheet does not declare v = 4: $(cat "$record")"
+    fi
+    if [ "$(record_field "$record" stylesheet)" != "$kind.css" ]; then
+        fail "stylesheet is $(record_field "$record" stylesheet), expected $kind.css"
+    fi
+    if [ "$(record_field "$record" stylesheet_sha256)" != "$sheet_sha" ]; then
+        fail "stylesheet_sha256 is $(record_field "$record" stylesheet_sha256), expected $sheet_sha"
+    fi
+    if [ "$(record_field "$record" spec_sha256)" != "$edited_sha" ]; then
+        fail "the v4 record lost the spec hash: $(cat "$record")"
+    fi
+    if ! grep -qF "\"$kind.css\", " "$record" && ! grep -qF "\"$kind.css\"]" "$record"; then
+        fail "the file list does not hold the stylesheet: $(cat "$record")"
+    fi
+fi
+
+# The reader derives `<kind>.css`; a sheet under another name is refused.
+cp "$dest/$kind.css" "$dest/other.css"
+if out_text=$("$emit" "$kind" "$dest/$kind.component.wasm" "$dest" 1.4.0 \
+        "$dest/$spec_name" "$dest/other.css" 2>&1); then
+    fail "a stylesheet outside the derived name was accepted: $out_text"
+elif ! grep -qF "other.css" <<< "$out_text"; then
+    fail "the stylesheet-name rejection does not name the file: $out_text"
 fi
 
 if [ "$failures" -ne 0 ]; then

@@ -1089,6 +1089,9 @@ component Widget {{
 
 component Shell {{
     {}
+    in link-state;
+    in surface-state;
+    in toast;
 }}
 "#,
             processor_header(widget_requires),
@@ -1097,13 +1100,69 @@ component Shell {{
     }
 
     /// Every surface needs exactly one chrome; these fixtures are about other
-    /// gates, so theirs binds nothing and is granted only the page authority a
-    /// chrome designation requires.
+    /// gates, so theirs binds only the planes a shell must bind and is granted
+    /// only the page authority a chrome designation requires.
     const CHROME: &str = r#"    new shell: Shell {
         grants = [dom, page-dom];
         chrome = true;
+        in link-state <- "local:brenn/link-state" { push_depth = 1; }
+        in surface-state <- "local:brenn/surface-state" { push_depth = 1; }
+        in toast <- "local:brenn/toast" { push_depth = 8; }
     }
 "#;
+
+    /// The `(port, address)` pairs a fixture's DSL text binds with
+    /// `in <port> <- "<address>"`.
+    fn bindings_in(text: &str) -> std::collections::BTreeSet<(String, String)> {
+        text.lines()
+            .filter_map(|line| {
+                let (port, rest) = line.trim().strip_prefix("in ")?.split_once(" <- \"")?;
+                let (address, _) = rest.split_once('"')?;
+                Some((port.to_string(), address.to_string()))
+            })
+            .collect()
+    }
+
+    /// The shell fixtures here and in the reload driver spell the planes a
+    /// shell must bind as DSL text, so a document reads as one; this holds the
+    /// text to the `shell_must_bind` rows of `RESERVED_LOCAL_CHANNELS`, so a
+    /// plane joining or leaving the set fails here by name before it fails
+    /// every fixture's plan.
+    #[test]
+    fn the_shell_fixtures_bind_exactly_the_planes_a_shell_must_bind() {
+        use crate::reload::driver::tests::{SHELL_PLANE_BINDINGS, SHELL_PLANE_PORTS};
+
+        let expected: std::collections::BTreeSet<(String, String)> =
+            brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+                .iter()
+                .filter(|plane| plane.shell_must_bind)
+                .map(|plane| {
+                    let port = plane
+                        .address
+                        .rsplit('/')
+                        .next()
+                        .expect("rsplit yields at least one segment");
+                    (port.to_string(), plane.address.to_string())
+                })
+                .collect();
+        assert_eq!(bindings_in(CHROME), expected, "CHROME");
+        assert_eq!(
+            bindings_in(SHELL_PLANE_BINDINGS),
+            expected,
+            "SHELL_PLANE_BINDINGS"
+        );
+
+        let declared: std::collections::BTreeSet<String> = SHELL_PLANE_PORTS
+            .lines()
+            .filter_map(|line| {
+                let port = line.trim().strip_prefix("optional in ")?;
+                Some(port.strip_suffix(';')?.to_string())
+            })
+            .collect();
+        let ports: std::collections::BTreeSet<String> =
+            expected.into_iter().map(|(port, _)| port).collect();
+        assert_eq!(declared, ports, "SHELL_PLANE_PORTS");
+    }
 
     #[test]
     fn a_takeover_binding_without_the_instance_grant_is_refused() {
@@ -1123,6 +1182,48 @@ surface panel {{
         assert!(message.contains("takeover"), "{message}");
         assert!(
             message.contains("\"w\"") || message.contains("`w`"),
+            "{message}"
+        );
+    }
+
+    /// A shell whose class has no port for a plane it must bind is a verdict on
+    /// the document: the refusal is reported as the planner's, naming the
+    /// plane, and not re-raised as a host defect. The class declares no `toast`
+    /// port, which is the shell the front end cannot catch: one that declares
+    /// the port and leaves it unbound is refused there first.
+    #[test]
+    fn a_shell_omitting_a_plane_it_must_bind_is_refused() {
+        let message = boot_gate_refusal(&format!(
+            r#"{preamble}
+component ThinShell {{
+    {thin}
+    in link-state;
+    in surface-state;
+}}
+
+surface panel {{
+    grants = [subscribe];
+    new w: Widget {{
+        grants = [log];
+        in messages <- feed {{ push_depth = 4; }}
+    }}
+    new shell: ThinShell {{
+        grants = [dom, page-dom];
+        chrome = true;
+        in link-state <- "local:brenn/link-state" {{ push_depth = 1; }}
+        in surface-state <- "local:brenn/surface-state" {{ push_depth = 1; }}
+    }}
+}}
+"#,
+            preamble = preamble("log"),
+            thin = processor_header("dom, page-dom"),
+        ));
+        assert!(
+            message.starts_with("config: [[surface]] \"panel\": component \"shell\""),
+            "{message}"
+        );
+        assert!(
+            message.contains("does not subscribe to [\"local:brenn/toast\"]"),
             "{message}"
         );
     }
@@ -1811,6 +1912,40 @@ new alice: Assistant();
         (brenn_surface_schema::LOCAL_TOAST_CHANNEL, "toast", 8),
     ];
 
+    /// The reserved planes `Chrome` does not read. The viewport plane is for a
+    /// shell that chooses its arrangement in code; `Chrome`'s arrangement is
+    /// chosen by its layout document.
+    const CHROME_UNREAD_PLANES: &[&str] = &[brenn_surface_schema::LOCAL_VIEWPORT_CHANNEL];
+
+    /// The reserved addresses among `reserved` a chrome instance must bind,
+    /// sorted: every one not in [`CHROME_UNREAD_PLANES`], so a plane in neither
+    /// list is expected of chrome until someone decides which list it joins.
+    fn planes_chrome_binds<'a>(reserved: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut planes: Vec<&str> = reserved
+            .into_iter()
+            .filter(|address| !CHROME_UNREAD_PLANES.contains(address))
+            .collect();
+        planes.sort_unstable();
+        planes
+    }
+
+    #[test]
+    fn a_reserved_plane_in_neither_chrome_list_is_expected_of_chrome() {
+        let table = brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+            .iter()
+            .map(|plane| plane.address);
+        let expected = planes_chrome_binds(table.clone());
+        for unread in CHROME_UNREAD_PLANES {
+            assert!(
+                brenn_surface_schema::reserved_local_channel(unread).is_some(),
+                "{unread} is not a reserved plane"
+            );
+            assert!(!expected.contains(unread));
+        }
+        let with_new = planes_chrome_binds(table.chain(["local:brenn/nonesuch"]));
+        assert!(with_new.contains(&"local:brenn/nonesuch"));
+    }
+
     /// The capability words a chrome instance holds, in `ComponentGrant`'s own
     /// order.
     const CHROME_GRANTS: &[ComponentGrant] = &[
@@ -1825,10 +1960,11 @@ new alice: Assistant();
     /// the wiring needs.
     ///
     /// The in-tree chromes are one `StandardChrome` body, so one edit
-    /// reaches every page here and every downstream root that stamps it — and
-    /// an omitted plane is not refused anywhere
-    /// (`TODO(chrome-missing-reserved-plane-silent)`): deleting a binding from
-    /// the assembly boots, renders, and goes quiet. The grants half is the same
+    /// reaches every page here and every downstream root that stamps it. The
+    /// planner refuses a shell that omits a plane it must bind, but the theme
+    /// plane and the takeover pair are a shell's to leave out, so deleting one
+    /// of those bindings from the assembly boots, renders, and goes quiet. The
+    /// grants half is the same
     /// argument about authority: widening the set the assembly reaches is
     /// mechanical across the stamps, so the widening must cost a deliberate
     /// edit here rather than passing green.
@@ -1864,9 +2000,10 @@ new alice: Assistant();
                  a chrome's authority is the widest on a page and moves only on purpose",
             );
 
-            // Every reserved plane, in either direction, against the contract's
-            // own list — so a plane the kernel adds goes red here instead of
-            // going quiet on every page.
+            // Every reserved plane `Chrome` reads, in either direction, against
+            // the contract's own list less the ones it does not read — so a
+            // plane the kernel adds goes red here instead of going quiet on
+            // every page.
             let mut bound: Vec<&str> = surface
                 .subscriptions
                 .iter()
@@ -1883,15 +2020,16 @@ new alice: Assistant();
                 .collect();
             bound.sort_unstable();
             bound.dedup();
-            let mut expected: Vec<&str> = brenn_surface_schema::RESERVED_LOCAL_CHANNELS
-                .iter()
-                .map(|plane| plane.address)
-                .collect();
-            expected.sort_unstable();
+            let expected = planes_chrome_binds(
+                brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+                    .iter()
+                    .map(|plane| plane.address),
+            );
             assert_eq!(
                 bound, expected,
                 "{filename}: surface {slug}'s chrome {instance} does not bind every reserved \
-                 control plane; an omitted one boots and goes quiet",
+                 control plane it reads; the planner refuses only the three a shell must bind, \
+                 so any other omitted one boots and goes quiet",
             );
 
             for (address, port, push) in CHROME_INBOUND_PLANES {

@@ -10,7 +10,11 @@ surface_processor_component(
         "//brenn-envelope",
         "//surface/contract",
         "//surface/schema",
+        "//surface/wire",
     ],
     test_deps = ["//surface/test-fixtures"],
-    wasm_deps = ["//brenn-envelope:brenn-envelope_wasm"],
+    wasm_deps = [
+        "//brenn-envelope:brenn-envelope_wasm",
+        "//surface/wire:wire_guest",
+    ],
 )

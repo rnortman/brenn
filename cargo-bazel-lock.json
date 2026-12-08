@@ -1,5 +1,5 @@
 {
-  "checksum": "cea73776572130231131551eeb92ba321528e6e4d9ce1d11d18f43a57d621c02",
+  "checksum": "568038084d48b0487e0637a18f5bdbfe3b6d440ec978e837c3b5cea8151619a6",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -5768,6 +5768,50 @@
       "license_ids": [],
       "license_file": null
     },
+    "brenn-shell-kit 0.1.0": {
+      "name": "brenn-shell-kit",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_shell_kit",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_shell_kit",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.228",
+              "target": "serde"
+            },
+            {
+              "id": "serde_json 1.0.157",
+              "target": "serde_json"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
     "brenn-surface-contract 0.1.0": {
       "name": "brenn-surface-contract",
       "version": "0.1.0",
@@ -6158,6 +6202,55 @@
             {
               "id": "uuid 1.24.0",
               "target": "uuid"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-surface-wire 0.1.0": {
+      "name": "brenn-surface-wire",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_surface_wire",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_surface_wire",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.228",
+              "target": "serde"
+            }
+          ],
+          "selects": {}
+        },
+        "deps_dev": {
+          "common": [
+            {
+              "id": "serde_json 1.0.157",
+              "target": "serde_json"
             }
           ],
           "selects": {}
@@ -38001,12 +38094,14 @@
     "brenn-remote-server 0.1.0": "brenn-remote-server",
     "brenn-render 0.1.0": "brenn-render",
     "brenn-server 0.1.0": "brenn-server",
+    "brenn-shell-kit 0.1.0": "surface/shell-kit",
     "brenn-surface-contract 0.1.0": "surface/contract",
     "brenn-surface-kernel 0.1.0": "surface/kernel",
     "brenn-surface-schema 0.1.0": "surface/schema",
     "brenn-surface-server 0.1.0": "surface/server",
     "brenn-surface-test-fixtures 0.1.0": "surface/test-fixtures",
     "brenn-surface-test-peer 0.1.0": "surface/test-fixtures/peer",
+    "brenn-surface-wire 0.1.0": "surface/wire",
     "brenn-tool 0.1.0": "brenn-tool",
     "brenn-tool-proto 0.1.0": "brenn-tool-proto",
     "brenn-tool-registry 0.1.0": "brenn-tool-registry",

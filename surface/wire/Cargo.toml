@@ -1,0 +1,12 @@
+[package]
+name = "brenn-surface-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The reserved `local:brenn/*` control-plane bodies, compiled once for the host crate graph and once for the guest graph, so the kernel and every page-hosted component read and write one spelling"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.149"

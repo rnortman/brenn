@@ -11,8 +11,9 @@
 #
 # Three subdirectories are checked, each only if it is there: `components/` with
 # its manifest and one package directory per entry, `surface/` with one record
-# per `processor/<kind>/` and the kinds' flat documentation sidecars, and `modules/`, which is always required because a
-# tree that ships either of the other two ships importable vocabulary.
+# per `processor/<kind>/`, the kinds' flat documentation sidecars and one record
+# per `skin/<name>/`, and `modules/`, which is required whenever a package or a
+# kind ships a specification, because that is importable vocabulary.
 #
 # A package is a directory named for the component, holding its `package.json`
 # binding record, the artifact that record names, and — for a processor-world
@@ -146,8 +147,9 @@ check_recorded_file() {
 # compares the configuration's hash against that record at boot.
 #
 # Called from the package loop and the surface loop, which is where a name and
-# its packaged copy are already in hand. A tree with no module root at all has
-# been refused once by then, so this says nothing more about it.
+# its packaged copy are already in hand. With no module root at all it only
+# counts what is owed and checks nothing: the missing root is refused once,
+# after both loops, when `modules_owed` is known.
 #
 # `$1` is the packaged copy, `$2` the name, `$3` the copy's label in messages.
 check_staged_module() {
@@ -177,8 +179,11 @@ modules_root=1
 # components are named by a `replay_protection` block's `component =`, not by
 # an import, and an empty module root is that bundle's correct shape.
 modules_owed=0
+# A missing root is refused below, once the loops have counted what is owed: a
+# tree that owes no module (replay packages or skins alone) stages an empty
+# `modules/`, and an empty directory does not survive into a runfiles tree, so
+# the gate cannot tell that tree's root from an absent one and need not.
 if [ ! -d "$pkg/modules" ]; then
-    fail "modules/ is missing; a deployment importing @<name> has nothing to resolve against"
     modules_root=0
 fi
 
@@ -306,6 +311,7 @@ fi
 # ---------------------------------------------------------------------------
 
 kinds=0
+skins=0
 if [ -d "$pkg/surface" ]; then
     # A processor kind's record lives inside its transpile directory and binds
     # the component bytes the transpile consumed as well as the specification.
@@ -320,9 +326,23 @@ if [ -d "$pkg/surface" ]; then
         fi
         label="surface/processor/$kind/manifest.json"
         stated_v="$(record_number "$record" v)"
-        if [ "$stated_v" != "3" ]; then
-            fail "$label states record version ${stated_v:-none}; the host reads 3 and refuses anything else"
-        fi
+        # v3 is a kind with no stylesheet and v4 one with: the host reads both,
+        # and holds the sheet's two fields present exactly when the record is v4.
+        sheet_fields="$(grep -cE '^[[:space:]]*"stylesheet(_sha256)?"[[:space:]]*:' "$record" || true)"
+        case "$stated_v" in
+            3)
+                if [ "$sheet_fields" != 0 ]; then
+                    fail "$label is a v3 record carrying a stylesheet field; the host reads those only in a v4 record"
+                fi
+                ;;
+            4)
+                check_recorded_file "$record" "$label" "$kind_dir" \
+                    stylesheet stylesheet_sha256 "$kind.css"
+                ;;
+            *)
+                fail "$label states record version ${stated_v:-none}; the host reads 3 and 4 and refuses anything else"
+                ;;
+        esac
         stated_kind="$(record_field "$record" kind)"
         if [ "$stated_kind" != "$kind" ]; then
             fail "$label carries a record for kind $stated_kind, but it is staged under $kind"
@@ -370,6 +390,68 @@ if [ -d "$pkg/surface" ]; then
             fail "surface/$name is empty; kind $owner would serve it as its documentation"
         fi
     done
+
+    # A skin package: the entry sheet, the authored sheet, its assets and the
+    # record. The entry sheet is held byte-equal to the one import line the
+    # stage writes, which is what certifies that the skin's rules are in the
+    # `skin` cascade layer and nowhere else; the digest binds every other file.
+    # The record lists its files sorted, and the host hashes them in the order
+    # listed, so an unsorted list is refused even when the set is right.
+    if [ -d "$pkg/surface/skin" ]; then
+        stray="$(cd "$pkg/surface/skin" && find -L . -mindepth 1 -maxdepth 1 ! -type d -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')"
+        if [ -n "$stray" ]; then
+            fail "surface/skin/ holds files beside the skin directories: $stray"
+        fi
+    fi
+    for skin_dir in "$pkg"/surface/skin/*/; do
+        [ -d "$skin_dir" ] || continue
+        skins=$((skins + 1))
+        skin="$(basename "$skin_dir")"
+        label="surface/skin/$skin/manifest.json"
+        record="$skin_dir/manifest.json"
+        if ! stage_skin_name_ok "$skin"; then
+            fail "surface/skin/$skin/ is not named in the skin grammar; the host refuses it"
+        fi
+        if [ ! -s "$record" ]; then
+            fail "$label is missing or empty; the host refuses a skin with no record"
+            continue
+        fi
+        stated_v="$(record_number "$record" v)"
+        if [ "$stated_v" != 1 ]; then
+            fail "$label states record version ${stated_v:-none}; the host reads 1 and withholds or refuses anything else"
+            continue
+        fi
+        stated_skin="$(record_field "$record" skin)"
+        if [ "$stated_skin" != "$skin" ]; then
+            fail "$label carries a record for skin $stated_skin, but it is staged under $skin"
+        fi
+        listed="$(record_list "$record" files)"
+        stated_sheet="$(record_field "$record" stylesheet)"
+        if [ "$stated_sheet" != "$skin.css" ]; then
+            fail "$label names ${stated_sheet:-no file} as its stylesheet, but the page links $skin.css and no other file"
+        fi
+        for own in "$skin.css" "$skin.src.css"; do
+            if ! printf '%s\n' "$listed" | grep -qxF "$own"; then
+                fail "$label does not list $own; every skin package carries it"
+            fi
+        done
+        if ! cmp -s "$skin_dir/$skin.css" <(stage_skin_entry "$skin"); then
+            fail "surface/skin/$skin/$skin.css is not the one import line placing $skin.src.css in the skin layer"
+        fi
+        observed="$(stage_skin_files "$skin_dir")"
+        if [ "$listed" != "$observed" ]; then
+            fail "surface/skin/$skin/ does not hold exactly the files its record lists, in sorted order."
+            diff -u <(echo "$listed") <(echo "$observed") \
+                --label "$label" --label "surface/skin/$skin/" || true
+        fi
+        stated_digest="$(record_field "$record" content_sha256)"
+        actual_digest="$(stage_skin_digest "$skin_dir")"
+        if [ -z "$stated_digest" ]; then
+            fail "$label states no content_sha256"
+        elif [ "$stated_digest" != "$actual_digest" ]; then
+            fail "surface/skin/$skin/ hashes to $actual_digest, but $label binds $stated_digest"
+        fi
+    done
 fi
 
 # ---------------------------------------------------------------------------
@@ -378,6 +460,10 @@ fi
 # loop, the surface half in the surface loop — so what is left is the other way
 # round: a stray or tampered module is text no package stands behind.
 # ---------------------------------------------------------------------------
+
+if [ "$modules_root" -eq 0 ] && [ "$modules_owed" -gt 0 ]; then
+    fail "modules/ is missing; a deployment importing @<name> has nothing to resolve against"
+fi
 
 library_list="$pkg/modules/$STAGE_LIBRARY_LIST"
 listed_modules=""
@@ -451,4 +537,4 @@ if [ "$failures" -ne 0 ]; then
     exit 1
 fi
 
-echo "staged tree: $(echo "$expected" | grep -c '[^[:space:]]' || true) package(s), $kinds surface kind(s)"
+echo "staged tree: $(echo "$expected" | grep -c '[^[:space:]]' || true) package(s), $kinds surface kind(s), $skins skin(s)"

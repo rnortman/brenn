@@ -4,7 +4,7 @@
 
 use super::test_fixtures::{
     brenn_entry, brenn_entry_with, dir_of, local_sub_raw, make_brenn_dir, minimal_surface_raw,
-    surface_sub_raw,
+    own_subscriptions, shell_planes, surface_sub_raw, with_shell_planes,
 };
 use super::*;
 use brenn_lib::config::AppConfig;
@@ -334,11 +334,15 @@ fn valid_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
                 ..SurfaceComponentRaw::minimal("chrome")
             },
         ],
-        subscriptions: vec![surface_sub_raw(
-            "ephemeral:protobar-demo",
-            "protobar",
-            "messages",
-        )],
+        subscriptions: [
+            vec![surface_sub_raw(
+                "ephemeral:protobar-demo",
+                "protobar",
+                "messages",
+            )],
+            shell_planes("chrome"),
+        ]
+        .concat(),
         outputs: vec![SurfaceOutputRaw {
             instance: "protobar".to_string(),
             port: "out".to_string(),
@@ -376,7 +380,7 @@ fn durable_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
     use brenn_lib::access::raw::ChannelMatcherRaw;
     use brenn_lib::messaging::AttachGrant;
     use brenn_lib::messaging::config::{Depth, SurfaceConfigRaw, SurfaceSubscriptionRaw};
-    SurfaceConfigRaw {
+    with_shell_planes(SurfaceConfigRaw {
         grants: vec![AttachGrant::Subscribe],
         subscribe_acl: vec![ChannelMatcherRaw::Exact("alerts".to_string())],
         subscriptions: vec![SurfaceSubscriptionRaw {
@@ -385,7 +389,7 @@ fn durable_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
             ..surface_sub_raw("brenn:alerts", "protobar", "messages")
         }],
         ..minimal_surface_raw()
-    }
+    })
 }
 
 /// A declared component instance whose `instance` id is stated explicitly, so a
@@ -517,7 +521,7 @@ fn surface_resolves_happy_path() {
             },
         ]
     );
-    assert_eq!(s.subscriptions.len(), 1);
+    assert_eq!(own_subscriptions(s).len(), 1);
     assert_eq!(
         s.subscriptions[0].channel_address,
         "ephemeral:protobar-demo"
@@ -1245,7 +1249,7 @@ fn surface_durable_subscription_inherits_channel_defaults() {
     let resolved = resolve_surfaces(&[raw], &dir, &test_globals());
     let s = &resolved[0];
     assert_eq!(
-        s.subscriptions.len(),
+        own_subscriptions(s).len(),
         1,
         "SurfaceBinding carries the binding"
     );
@@ -1798,8 +1802,9 @@ fn surface_one_instance_two_ports_share_a_subscription_folded_by_max() {
     let resolved = resolve_surfaces(&[raw], &dir, &test_globals());
 
     // Each port queue takes its own binding's depth — the queue is the port's.
-    assert_eq!(resolved[0].subscriptions[0].push_depth, 6);
-    assert_eq!(resolved[0].subscriptions[1].push_depth, 9);
+    let ports = own_subscriptions(&resolved[0]);
+    assert_eq!(ports[0].push_depth, 6);
+    assert_eq!(ports[1].push_depth, 9);
 
     // One subscription, its window covering the hungriest port on it.
     assert_eq!(resolved[0].wire_subscriptions.len(), 1);
@@ -1998,14 +2003,35 @@ fn surface_skin_carries_through() {
     assert_eq!(resolved[0].skin, "foundry");
 }
 
-/// An unknown skin name is dead config — the page handler would link a
-/// nonexistent stylesheet — so boot panics.
+/// An absent skin resolves to the default, which brenn's own tree offers.
 #[test]
-#[should_panic(expected = "unknown skin")]
-fn surface_unknown_skin_panics() {
+fn surface_absent_skin_resolves_to_bench() {
+    let dir = surface_dir();
+    let mut raw = valid_surface_raw();
+    raw.skin = None;
+    let resolved = resolve_surfaces(&[raw], &dir, &test_globals());
+    assert_eq!(resolved[0].skin, "bench");
+}
+
+/// Resolution holds the name to the grammar and nothing more: which skins
+/// exist is a fact about the installed trees, asked by the asset pass.
+#[test]
+fn surface_skin_no_table_knows_resolves() {
     let dir = surface_dir();
     let mut raw = valid_surface_raw();
     raw.skin = Some("nonesuch".to_string());
+    let resolved = resolve_surfaces(&[raw], &dir, &test_globals());
+    assert_eq!(resolved[0].skin, "nonesuch");
+}
+
+/// The name becomes a URL path segment and an attribute value, so one outside
+/// the grammar is refused at resolution, where an offline check still sees it.
+#[test]
+#[should_panic(expected = "is not a valid skin name")]
+fn surface_skin_outside_the_grammar_panics() {
+    let dir = surface_dir();
+    let mut raw = valid_surface_raw();
+    raw.skin = Some("../bench".to_string());
     resolve_surfaces(&[raw], &dir, &test_globals());
 }
 
@@ -3135,7 +3161,7 @@ fn surface_unreferenced_ephemeral_channel_allowed() {
     ]);
     let resolved = resolve_surfaces(&[valid_surface_raw()], &dir, &test_globals());
     assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].subscriptions.len(), 1);
+    assert_eq!(own_subscriptions(&resolved[0]).len(), 1);
 }
 
 // --- `local:` bindings ---
@@ -3146,7 +3172,7 @@ fn surface_unreferenced_ephemeral_channel_allowed() {
 /// transport grant or ACL can (or should) authorize it.
 fn local_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
     use brenn_lib::messaging::config::{SurfaceConfigRaw, SurfaceOutputRaw};
-    SurfaceConfigRaw {
+    with_shell_planes(SurfaceConfigRaw {
         subscriptions: vec![local_sub_raw("local:page-bus", "protobar", "in")],
         outputs: vec![
             SurfaceOutputRaw {
@@ -3171,7 +3197,7 @@ fn local_surface_raw() -> brenn_lib::messaging::config::SurfaceConfigRaw {
             },
         ],
         ..minimal_surface_raw()
-    }
+    })
 }
 
 /// A surface port stating `non_text` on a transportable channel declared
@@ -3210,25 +3236,26 @@ fn a_surface_output_stating_non_text_on_a_text_only_channel_panics() {
 fn local_bindings_resolve_without_a_directory_entry_or_acl() {
     let resolved = resolve_surfaces(&[local_surface_raw()], &dir_of(vec![]), &test_globals());
     let s = &resolved[0];
-    assert_eq!(s.subscriptions.len(), 1);
+    assert_eq!(own_subscriptions(s).len(), 1);
     assert_eq!(s.subscriptions[0].channel_address, "local:page-bus");
     assert_eq!(s.outputs.len(), 2);
     // Both directions of the operator channel collapse to one router channel,
-    // and the reserved plane joins it. Order is first-binding order:
-    // `local:page-bus` is bound by the subscription first.
+    // and the reserved planes join it. Order is first-binding order:
+    // `local:page-bus` is bound by the subscription first, the shell's planes
+    // by the subscriptions after it, and the theme plane by an output.
+    let ring = |address: &str, ring_depth: u64| ResolvedLocalChannel {
+        address: address.to_string(),
+        ring_depth,
+        non_text: false,
+    };
     assert_eq!(
         s.local_channels,
         vec![
-            ResolvedLocalChannel {
-                address: "local:page-bus".to_string(),
-                ring_depth: 1,
-                non_text: false,
-            },
-            ResolvedLocalChannel {
-                address: "local:brenn/theme".to_string(),
-                ring_depth: 1,
-                non_text: false,
-            },
+            ring("local:page-bus", 1),
+            ring("local:brenn/link-state", 1),
+            ring("local:brenn/surface-state", 1),
+            ring("local:brenn/toast", 0),
+            ring("local:brenn/theme", 1),
         ]
     );
     // The surface's policy authorizes nothing on the bus, which is the point: a
@@ -3262,7 +3289,7 @@ fn a_local_channel_is_non_text_iff_any_binding_on_it_says_so() {
         non_text: true,
         mqtt: Default::default(),
     });
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     let facts: Vec<(&str, bool)> = resolved[0]
         .local_channels
         .iter()
@@ -3273,6 +3300,9 @@ fn a_local_channel_is_non_text_iff_any_binding_on_it_says_so() {
         vec![
             ("local:page-bus", true),
             ("local:quiet", false),
+            ("local:brenn/link-state", false),
+            ("local:brenn/surface-state", false),
+            ("local:brenn/toast", false),
             ("local:brenn/theme", false),
             ("local:frames", true),
         ]
@@ -3318,7 +3348,7 @@ fn local_ring_depth_is_the_max_over_bindings() {
             ..local_sub_raw("local:page-bus", "protobar", "in3")
         },
     ];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(resolved[0].local_channels[0].ring_depth, 9);
 }
 
@@ -3332,7 +3362,7 @@ fn local_ring_depth_floors_at_one() {
         retain_depth: Some(Depth::Bounded(0)),
         ..local_sub_raw("local:page-bus", "protobar", "in")
     }];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(resolved[0].local_channels[0].ring_depth, 1);
 }
 
@@ -3343,13 +3373,22 @@ fn local_ring_depth_floors_at_one() {
 fn local_output_only_channel_is_declared_to_the_router() {
     let mut raw = local_surface_raw();
     raw.subscriptions = vec![];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     let addrs: Vec<&str> = resolved[0]
         .local_channels
         .iter()
         .map(|c| c.address.as_str())
         .collect();
-    assert_eq!(addrs, vec!["local:page-bus", "local:brenn/theme"]);
+    assert_eq!(
+        addrs,
+        vec![
+            "local:brenn/link-state",
+            "local:brenn/surface-state",
+            "local:brenn/toast",
+            "local:page-bus",
+            "local:brenn/theme",
+        ]
+    );
 }
 
 /// The ring lives in page memory. "Unbounded" here is not a retention policy,
@@ -3376,7 +3415,7 @@ fn local_binding_honours_push_depth() {
         push_depth: Some(Depth::Bounded(2)),
         ..local_sub_raw("local:page-bus", "protobar", "in")
     }];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(resolved[0].subscriptions[0].push_depth, 2);
     // The ring is a separate knob on a separate axis: `push_depth` bounds the
     // port's queue, `retain_depth` the channel's replay ring. Setting one must
@@ -3427,6 +3466,20 @@ fn local_retain_depth_on_a_reserved_channel_panics() {
     resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
 }
 
+/// The output binding a shell reporting overlay holdership carries.
+fn overlay_state_out(instance: &str) -> brenn_lib::messaging::config::SurfaceOutputRaw {
+    brenn_lib::messaging::config::SurfaceOutputRaw {
+        instance: instance.to_string(),
+        port: "overlay-state".to_string(),
+        channel: Some("local:brenn/overlay-state".to_string()),
+        urgency: None,
+        publish_per_activation: None,
+        publish_capacity: None,
+        non_text: false,
+        mqtt: Default::default(),
+    }
+}
+
 /// The contract-fixed depths, pinned end-to-end through resolution: the four
 /// control planes floor their store at their last value (what makes a
 /// late-attaching chrome gap-free); toast floors at zero, promising no retention
@@ -3443,7 +3496,7 @@ fn reserved_local_channels_carry_their_contract_fixed_ring_depths() {
         local_sub_raw("local:brenn/surface-state", "protobar", "p4"),
         local_sub_raw("local:brenn/toast", "protobar", "p5"),
     ];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     let depths: Vec<(&str, u64)> = resolved[0]
         .local_channels
         .iter()
@@ -3480,10 +3533,54 @@ fn local_takeover_binding_with_the_grant_resolves() {
     raw.components[0].grants.push(ComponentGrant::Takeover);
     raw.subscriptions = vec![local_sub_raw("local:brenn/takeover", "protobar", "t")];
     raw.outputs = vec![];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(
         resolved[0].local_channels[0].address,
         "local:brenn/takeover"
+    );
+}
+
+/// The page's shell granted takeover, reading the takeover plane and, when
+/// `reports` is set, publishing holdership on the overlay-state plane.
+fn shell_with_takeover(reports: bool) -> brenn_lib::messaging::config::SurfaceConfigRaw {
+    let mut raw = minimal_surface_raw();
+    raw.components[1].grants.push(ComponentGrant::Takeover);
+    raw.subscriptions
+        .push(local_sub_raw("local:brenn/takeover", "chrome", "takeover"));
+    if reports {
+        raw.outputs.push(overlay_state_out("chrome"));
+    }
+    raw
+}
+
+/// The shell's takeover pair half-bound: it reads the takeover plane and
+/// reports holdership nowhere, so its first holder would fail its activation.
+#[test]
+#[should_panic(
+    expected = "config: [[surface]] \"deskbar\": component \"chrome\" is the surface's shell \
+                (`chrome = true`) and subscribes to \"local:brenn/takeover\" but publishes \
+                nothing to \"local:brenn/overlay-state\""
+)]
+fn a_shell_reading_the_takeover_plane_and_reporting_no_overlay_state_panics() {
+    resolve_surfaces(
+        &[shell_with_takeover(false)],
+        &dir_of(vec![]),
+        &test_globals(),
+    );
+}
+
+#[test]
+fn a_shell_binding_the_whole_takeover_pair_resolves() {
+    let resolved = resolve_surfaces(
+        &[shell_with_takeover(true)],
+        &dir_of(vec![]),
+        &test_globals(),
+    );
+    assert!(
+        resolved[0]
+            .outputs
+            .iter()
+            .any(|o| o.instance == "chrome" && o.channel_address == "local:brenn/overlay-state")
     );
 }
 
@@ -3547,7 +3644,7 @@ fn a_takeover_output_binding_with_the_grant_resolves() {
         non_text: false,
         mqtt: Default::default(),
     }];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(
         resolved[0].outputs[0].channel_address,
         "local:brenn/takeover"
@@ -3561,6 +3658,80 @@ fn a_takeover_output_binding_with_the_grant_resolves() {
 fn a_takeover_grant_with_no_takeover_binding_panics() {
     let mut raw = local_surface_raw();
     raw.components[0].grants.push(ComponentGrant::Takeover);
+    resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+}
+
+/// The page's shell that misses one of the planes it must bind is refused, and
+/// the refusal names the plane.
+#[test]
+#[should_panic(
+    expected = "config: [[surface]] \"deskbar\": component \"chrome\" is the surface's shell \
+                (`chrome = true`) but does not subscribe to [\"local:brenn/toast\"]"
+)]
+fn a_shell_missing_one_plane_it_must_bind_panics() {
+    let mut raw = minimal_surface_raw();
+    raw.subscriptions
+        .retain(|b| b.channel.as_deref() != Some("local:brenn/toast"));
+    resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+}
+
+/// Every missing plane is named in the one refusal.
+#[test]
+#[should_panic(expected = "but does not subscribe to [\"local:brenn/link-state\", \
+                \"local:brenn/surface-state\", \"local:brenn/toast\"]")]
+fn a_shell_missing_every_plane_it_must_bind_names_all_three() {
+    let mut raw = minimal_surface_raw();
+    raw.subscriptions = vec![];
+    resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+}
+
+/// The three planes are the whole requirement: a shell binding them and
+/// neither the theme plane nor the takeover pair resolves, and a component that
+/// is not the shell binds none of them and is not asked.
+#[test]
+fn a_shell_binding_the_three_planes_and_nothing_else_resolves() {
+    let raw = minimal_surface_raw();
+    assert!(raw.subscriptions.iter().all(|b| b.instance == "chrome"));
+    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let mut planes: Vec<&str> = resolved[0]
+        .subscriptions
+        .iter()
+        .map(|b| b.channel_address.as_str())
+        .collect();
+    planes.sort_unstable();
+    assert_eq!(
+        planes,
+        vec![
+            "local:brenn/link-state",
+            "local:brenn/surface-state",
+            "local:brenn/toast",
+        ]
+    );
+}
+
+/// The rule asks for the subscription and nothing about its depth.
+#[test]
+fn a_shell_binding_a_plane_at_any_depth_resolves() {
+    use brenn_lib::messaging::config::Depth;
+    let mut raw = minimal_surface_raw();
+    for binding in &mut raw.subscriptions {
+        binding.push_depth = Some(Depth::Bounded(1));
+    }
+    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    assert!(resolved[0].subscriptions.iter().all(|b| b.push_depth == 1));
+}
+
+/// The plane must be the shell's own subscription: another instance binding it
+/// does not stand in for the shell.
+#[test]
+#[should_panic(expected = "but does not subscribe to [\"local:brenn/toast\"]")]
+fn a_plane_bound_by_another_instance_does_not_satisfy_the_shell() {
+    let mut raw = minimal_surface_raw();
+    for binding in &mut raw.subscriptions {
+        if binding.channel.as_deref() == Some("local:brenn/toast") {
+            binding.instance = "protobar".to_string();
+        }
+    }
     resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
 }
 
@@ -3591,10 +3762,68 @@ fn local_subscription_to_a_kernel_only_plane_resolves() {
     let mut raw = local_surface_raw();
     raw.subscriptions = vec![local_sub_raw("local:brenn/link-state", "protobar", "ls")];
     raw.outputs = vec![];
-    let resolved = resolve_surfaces(&[raw], &dir_of(vec![]), &test_globals());
+    let resolved = resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
     assert_eq!(
         resolved[0].local_channels[0].address,
         "local:brenn/link-state"
+    );
+}
+
+/// The viewport plane is the kernel's reading of the tab; the refusal names
+/// every kernel-only plane from the table.
+#[test]
+#[should_panic(expected = "kernel-publish-only — only the surface kernel publishes \
+                           [\"local:brenn/link-state\", \"local:brenn/surface-state\", \
+                           \"local:brenn/toast\", \"local:brenn/viewport\"]")]
+fn local_output_to_the_viewport_plane_panics() {
+    use brenn_lib::messaging::config::SurfaceOutputRaw;
+    let mut raw = local_surface_raw();
+    raw.subscriptions = vec![];
+    raw.outputs = vec![SurfaceOutputRaw {
+        instance: "protobar".to_string(),
+        port: "out".to_string(),
+        channel: Some("local:brenn/viewport".to_string()),
+        urgency: None,
+        publish_per_activation: None,
+        publish_capacity: None,
+        non_text: false,
+        mqtt: Default::default(),
+    }];
+    resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
+}
+
+/// Any instance may read the viewport, at a waking or a context-only depth,
+/// with no grant beyond `ports`.
+#[test]
+fn a_non_shell_subscription_to_the_viewport_plane_resolves_at_either_depth() {
+    for depth in [1, 0] {
+        let mut raw = local_surface_raw();
+        let mut binding = local_sub_raw("local:brenn/viewport", "protobar", "viewport");
+        binding.push_depth = Some(Depth::Bounded(depth));
+        raw.subscriptions = vec![binding];
+        raw.outputs = vec![];
+        let resolved =
+            resolve_surfaces(&[with_shell_planes(raw)], &dir_of(vec![]), &test_globals());
+        let viewport = resolved[0]
+            .subscriptions
+            .iter()
+            .find(|b| b.channel_address == "local:brenn/viewport")
+            .expect("the viewport binding resolves");
+        assert_eq!(viewport.instance, "protobar");
+        assert_eq!(viewport.push_depth, depth);
+        assert_eq!(viewport.retain_depth, 1, "the plane's ring depth");
+    }
+}
+
+/// A shell need not read the viewport: its arrangement may not vary by it.
+#[test]
+fn a_shell_with_no_viewport_port_resolves() {
+    let resolved = resolve_surfaces(&[minimal_surface_raw()], &dir_of(vec![]), &test_globals());
+    assert!(
+        resolved[0]
+            .subscriptions
+            .iter()
+            .all(|b| b.channel_address != "local:brenn/viewport")
     );
 }
 
@@ -4084,11 +4313,12 @@ fn a_free_io_port_without_the_ports_grant_panics() {
 fn a_free_io_port_with_the_ports_grant_resolves() {
     let resolved = resolve_lowered(io_surface_raw(vec![ComponentGrant::Ports]));
     let s = &resolved[0];
+    let subscriptions = own_subscriptions(s);
     assert_eq!(s.outputs.len(), 1);
-    assert_eq!(s.subscriptions.len(), 1);
+    assert_eq!(subscriptions.len(), 1);
     assert_eq!(
         s.outputs[0].channel_address,
-        s.subscriptions[0].channel_address
+        subscriptions[0].channel_address
     );
     assert_eq!(s.outputs[0].instance, "protobar");
 }
@@ -4110,7 +4340,7 @@ fn an_instance_bound_only_to_its_own_state_port_resolves_and_says_nothing() {
     raw.io_ports[0].retain_depth = Some(Depth::Bounded(1));
 
     let resolved = resolve_lowered(raw);
-    assert_eq!(resolved[0].subscriptions.len(), 1);
+    assert_eq!(own_subscriptions(&resolved[0]).len(), 1);
     assert!(!logs_contain("activates once at mount"));
 }
 

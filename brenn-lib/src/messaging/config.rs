@@ -1142,9 +1142,9 @@ pub struct SurfaceConfigRaw {
     /// surface: the raw config's shape names the instance a binding belongs to
     /// rather than nesting it.
     pub calls: Vec<SurfaceCallRaw>,
-    /// Skin (CSS pack + vendored fonts) this surface wears. Absent ⇒ `"bench"`.
-    /// Validated at resolution against the compiled-in skin registry; an unknown
-    /// name is a boot panic.
+    /// Skin package this surface wears. Absent ⇒ `"bench"`. A name outside the
+    /// kind grammar is refused at resolution; one no installed surface tree
+    /// offers is refused by the surface asset pass at boot and at reload.
     pub skin: Option<String>,
     /// Usernames permitted to attach. Empty/absent = any authenticated user
     /// (mirrors `AppConfig::user_has_access`). Resolution rejects empty strings
@@ -1989,8 +1989,9 @@ pub struct ResolvedWireChannel {
 pub struct ResolvedSurface {
     /// `surface:<slug>` participant identity source.
     pub slug: String,
-    /// Skin (CSS pack + vendored fonts) this surface wears; resolved default is
-    /// `"bench"`, validated against the compiled-in registry.
+    /// Skin package this surface wears; resolved default is `"bench"`. Held to
+    /// the kind grammar here; the surface asset pass requires an installed tree
+    /// to offer it.
     pub skin: String,
     /// Declared component instances, in declaration order.
     pub components: Vec<ResolvedComponent>,

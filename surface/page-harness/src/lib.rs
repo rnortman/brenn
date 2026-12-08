@@ -142,7 +142,10 @@ impl Body {
         }
     }
 
-    fn to_wit(&self) -> bus::Body {
+    /// The body as the world carries it, for a record the harness has no
+    /// builder for — a `bus::DeferredEntry` in a scripted deferred window, or
+    /// a window a suite builds itself around [`envelope`].
+    pub fn to_wit(&self) -> bus::Body {
         bus::Body {
             content_type: self.content_type.clone(),
             bytes: self.bytes.clone(),
@@ -907,6 +910,26 @@ struct RetainedState {
     body: Option<Body>,
 }
 
+impl RetainedState {
+    /// The port's window: the retained body, if any, as one entry labelled
+    /// `state`.
+    fn window(&self) -> bus::PortWindow {
+        let envelopes: Vec<bus::Envelope> = self
+            .body
+            .iter()
+            .map(|body| envelope("state", body))
+            .collect();
+        bus::PortWindow {
+            port: self.port.clone(),
+            // Wholly context: a sampled port holds no position, so nothing on
+            // it is ever new to the instance that wrote it.
+            new_from: envelopes.len() as u32,
+            envelopes,
+            dropped: 0,
+        }
+    }
+}
+
 impl Harness {
     /// Compile `artifact` against the one class `spec` declares and mount one
     /// instance of it over `page`.  Grants, port directions and sync vocabulary
@@ -1007,6 +1030,11 @@ impl Harness {
     /// A kind whose specification declares one needs this whether the script
     /// drives one instance or one per activation — the port is where its state
     /// lives either way.
+    ///
+    /// The window the harness appends on that port carries its one entry
+    /// labelled `state`, so its message id is `message_id("state")`. It is the
+    /// one harness-minted entry a suite cannot script: a scripted window on the
+    /// state port is refused.
     pub fn retaining_state(mut self, port: &str) -> Harness {
         let declared = self.store.data().declared();
         assert!(
@@ -1149,19 +1177,7 @@ impl Harness {
         // The WIT records derive `Clone`; a harness that appends a window of
         // its own must not edit the caller's script.
         let mut activation = activation.clone();
-        let envelopes: Vec<bus::Envelope> = state
-            .body
-            .iter()
-            .map(|body| wit_envelope("state", body))
-            .collect();
-        activation.ports.push(bus::PortWindow {
-            port: state.port.clone(),
-            // Wholly context: a sampled port holds no position, so nothing on
-            // it is ever new to the instance that wrote it.
-            new_from: envelopes.len() as u32,
-            envelopes,
-            dropped: 0,
-        });
+        activation.ports.push(state.window());
         activation
     }
 
@@ -1221,13 +1237,21 @@ impl Harness {
     }
 }
 
-/// One fixture envelope as the world carries it: the header of the fixture
-/// frame minted under `id`, and `body`.
-fn wit_envelope(id: &str, body: &Body) -> bus::Envelope {
+/// One window entry as the world carries it, the one every builder here mints:
+/// the header of the fixture frame
+/// ([`brenn_envelope::testutils::fixture_envelope`] on [`FIXTURE_CHANNEL`],
+/// published at [`NOW_MS`]) minted under `label`, beside `body` as given. The
+/// message id a guest reads off it is
+/// [`brenn_envelope::testutils::message_id`]`(label)`.
+///
+/// For a suite that asserts a message id it chose, or that builds a window the
+/// builders do not make: a window pushed onto an activation at a chosen
+/// instant, or several entries on one port under labels of its own.
+pub fn envelope(label: &str, body: &Body) -> bus::Envelope {
     bus::Envelope {
         // The header carries no body field, so the frame is minted around an
         // empty one.
-        header: fixture_envelope(FIXTURE_CHANNEL, id, MessageBody::text("")).to_header_json(),
+        header: fixture_envelope(FIXTURE_CHANNEL, label, MessageBody::text("")).to_header_json(),
         body: body.to_wit(),
     }
 }
@@ -1239,11 +1263,11 @@ pub fn sync_call(port: &str, request: &str) -> bus::Activation {
     sync_call_as(port, "request", request)
 }
 
-fn sync_call_as(port: &str, id: &str, request: &str) -> bus::Activation {
+fn sync_call_as(port: &str, label: &str, request: &str) -> bus::Activation {
     bus::Activation {
         ports: vec![bus::PortWindow {
             port: port.to_string(),
-            envelopes: vec![wit_envelope(id, &Body::text(request))],
+            envelopes: vec![envelope(label, &Body::text(request))],
             new_from: 0,
             dropped: 0,
         }],
@@ -1312,6 +1336,8 @@ pub fn gesture_body(port: &str, body: &GestureBody) -> bus::Activation {
 /// An ordinary delivery on `port`: `context` is what the instance has already
 /// seen, `new` is what this activation brings, `dropped` is what the window
 /// lost. Every body is untyped text.
+///
+/// Entries are labelled as [`delivery_of`] labels them.
 pub fn delivery_on(port: &str, context: &[&str], new: &[&str], dropped: u32) -> bus::Activation {
     let context: Vec<Body> = context.iter().map(|body| Body::text(body)).collect();
     let new: Vec<Body> = new.iter().map(|body| Body::text(body)).collect();
@@ -1319,17 +1345,24 @@ pub fn delivery_on(port: &str, context: &[&str], new: &[&str], dropped: u32) -> 
 }
 
 /// [`delivery_on`] with any bodies: typed text, or bytes.
+///
+/// Each entry is an [`envelope`] labelled by port and position in the window:
+/// context `{port}/c{i}`, news `{port}/m{i}`. Two results on different ports
+/// composed into one activation therefore carry distinct message ids, as a
+/// page delivers them; a suite asserts such an entry's id as
+/// `message_id("{port}/m0")`, and one choosing its own labels builds entries
+/// with [`envelope`].
 pub fn delivery_of(port: &str, context: &[Body], new: &[Body], dropped: u32) -> bus::Activation {
     let mut envelopes: Vec<bus::Envelope> = context
         .iter()
         .enumerate()
-        .map(|(i, body)| wit_envelope(&format!("c{i}"), body))
+        .map(|(i, body)| envelope(&format!("{port}/c{i}"), body))
         .collect();
     let new_from = envelopes.len() as u32;
     envelopes.extend(
         new.iter()
             .enumerate()
-            .map(|(i, body)| wit_envelope(&format!("m{i}"), body)),
+            .map(|(i, body)| envelope(&format!("{port}/m{i}"), body)),
     );
     bus::Activation {
         ports: vec![bus::PortWindow {
@@ -1503,6 +1536,99 @@ mod tests {
             serde_json::from_str(&window.envelopes[1].header).expect("header JSON");
         assert_eq!(header["channel"], FIXTURE_CHANNEL);
         assert!(header.get("body").is_none(), "{header}");
+    }
+
+    /// An entry's header and body, comparable: the generated records derive
+    /// no `PartialEq`.
+    fn entry(envelope: &bus::Envelope) -> (String, Body) {
+        (
+            envelope.header.clone(),
+            Body::from_wit(envelope.body.clone()),
+        )
+    }
+
+    #[test]
+    fn an_entry_is_the_fixture_frame_under_its_label() {
+        let body = Body::typed("application/json", br#"{"scene":1}"#.to_vec());
+        let entry = envelope("scene", &body);
+        let header: serde_json::Value = serde_json::from_str(&entry.header).expect("header JSON");
+        assert_eq!(header["channel"], FIXTURE_CHANNEL);
+        assert_eq!(
+            header["message_id"],
+            brenn_envelope::testutils::message_id("scene").to_string()
+        );
+        assert!(header.get("body").is_none(), "{header}");
+        assert_eq!(Body::from_wit(entry.body), body);
+    }
+
+    /// The builders mint their entries through `envelope`, labelled by port,
+    /// so deliveries on two ports composed into one activation do not share a
+    /// message id.
+    #[test]
+    fn the_builders_label_their_entries_by_port() {
+        let (a, b, c) = (
+            Body::text("a"),
+            Body::typed("text/markdown", b"b".to_vec()),
+            Body::typed("application/octet-stream", vec![0xc0]),
+        );
+        let activation = delivery_of("p", std::slice::from_ref(&a), &[b.clone(), c.clone()], 0);
+        let built: Vec<_> = activation.ports[0].envelopes.iter().map(entry).collect();
+        let expected: Vec<_> = [
+            envelope("p/c0", &a),
+            envelope("p/m0", &b),
+            envelope("p/m1", &c),
+        ]
+        .iter()
+        .map(entry)
+        .collect();
+        assert_eq!(built, expected);
+
+        let id = |activation: bus::Activation| -> serde_json::Value {
+            let header: serde_json::Value =
+                serde_json::from_str(&activation.ports[0].envelopes[0].header)
+                    .expect("header JSON");
+            header["message_id"].clone()
+        };
+        assert_ne!(
+            id(delivery_on("p", &[], &["x"], 0)),
+            id(delivery_on("q", &[], &["x"], 0))
+        );
+    }
+
+    /// The retained-state window holds its body as one context entry labelled
+    /// `state`, and is empty before there is a body.
+    #[test]
+    fn the_state_window_carries_its_body_as_context_labelled_state() {
+        let body = Body::text(r#"{"view":1}"#);
+        let mut state = RetainedState {
+            port: "s".to_string(),
+            body: None,
+        };
+        let empty = state.window();
+        assert_eq!(empty.port, "s");
+        assert!(empty.envelopes.is_empty());
+        assert_eq!(empty.new_from, 0);
+
+        state.body = Some(body.clone());
+        let window = state.window();
+        assert_eq!(window.port, "s");
+        let built: Vec<_> = window.envelopes.iter().map(entry).collect();
+        assert_eq!(built, vec![entry(&envelope("state", &body))]);
+        assert_eq!(window.new_from, 1);
+        assert_eq!(window.dropped, 0);
+    }
+
+    #[test]
+    fn to_wit_carries_a_body_unchanged() {
+        for body in [
+            Body::text("untyped"),
+            Body::typed("application/octet-stream", vec![0x00, 0xff, 0x80]),
+        ] {
+            let wit = body.to_wit();
+            assert_eq!(wit.content_type, body.content_type);
+            assert_eq!(wit.bytes, body.bytes);
+            assert_eq!(Body::from_wit(wit), body);
+        }
     }
 
     /// Every host function reads the page's vocabulary, so a page nobody

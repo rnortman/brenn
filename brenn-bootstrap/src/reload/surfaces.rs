@@ -80,8 +80,8 @@ impl SurfacePlatform<'_> {
 /// Both are *closures* in the sense the consumer delta already uses: a surface
 /// whose inputs moved is re-derived against what moved, because that is what a
 /// fresh boot would give it. The channel half is the directory entries the
-/// channel delta names; the kind half is the fingerprints two scans of the
-/// declared mounts disagree about.
+/// channel delta names; the kind and skin halves are the fingerprints two scans
+/// of the declared mounts disagree about.
 pub(crate) struct SurfaceClosure<'a> {
     /// Uuids of every entry in the channel delta.
     pub moved_channels: &'a HashSet<Uuid>,
@@ -90,6 +90,9 @@ pub(crate) struct SurfaceClosure<'a> {
     pub moved_addresses: &'a HashSet<String>,
     /// Kinds whose installed bytes or root moved between the two scans.
     pub kinds_changed: &'a BTreeSet<String>,
+    /// Skins whose installed bytes, mount or standing moved between the two
+    /// scans.
+    pub skins_changed: &'a BTreeSet<String>,
     /// What a surface's platform channels are derived from.
     pub platform: SurfacePlatform<'a>,
 }
@@ -109,12 +112,14 @@ pub(crate) fn surface_delta(
             Some(previous) => {
                 // Both sides' bindings are consulted: a channel a surface
                 // stopped binding is named only by the old value, one it
-                // started binding only by the new. Same for kinds.
+                // started binding only by the new. Same for kinds and skins.
                 let moved = *previous != surface
                     || touches_moved_channel(previous, closure)
                     || touches_moved_channel(surface, closure)
                     || instantiates_moved_kind(previous, closure)
-                    || instantiates_moved_kind(surface, closure);
+                    || instantiates_moved_kind(surface, closure)
+                    || wears_moved_skin(previous, closure)
+                    || wears_moved_skin(surface, closure);
                 if moved {
                     delta.changed.push(SurfaceChange {
                         old: (*previous).clone(),
@@ -167,6 +172,13 @@ fn instantiates_moved_kind(surface: &ResolvedSurface, closure: &SurfaceClosure<'
         .components
         .iter()
         .any(|comp| closure.kinds_changed.contains(&comp.kind))
+}
+
+/// Whether the skin this surface wears was installed differently by the
+/// candidate's mounts than by the baseline's. Its open pages link the skin's
+/// sheet by digest, so they are closed to reload onto the new link.
+fn wears_moved_skin(surface: &ResolvedSurface, closure: &SurfaceClosure<'_>) -> bool {
+    closure.skins_changed.contains(&surface.skin)
 }
 
 fn by_slug(surfaces: &[ResolvedSurface]) -> HashMap<&str, &ResolvedSurface> {
@@ -562,6 +574,7 @@ mod tests {
                 moved_channels: &moved_channels,
                 moved_addresses,
                 kinds_changed,
+                skins_changed: &BTreeSet::new(),
                 platform: PLATFORM,
             },
         )
@@ -1083,6 +1096,7 @@ mod tests {
                 moved_channels: &HashSet::new(),
                 moved_addresses: &moved_addresses,
                 kinds_changed: &BTreeSet::new(),
+                skins_changed: &BTreeSet::new(),
                 platform: SurfacePlatform {
                     error_channel: None,
                     ..PLATFORM
@@ -1115,6 +1129,47 @@ mod tests {
         assert!(
             closed_delta(&before, &after, &HashSet::new(), &kinds).is_empty(),
             "a kind no surface instantiates promotes nobody",
+        );
+    }
+
+    /// Skin closure: a re-released skin moves only the surfaces wearing it,
+    /// on either side — one that switched away from it is changed by value
+    /// anyway, and one wearing another skin is untouched.
+    #[test]
+    fn a_surface_wearing_a_moved_skin_is_changed() {
+        let worn = |slug: &str, skin: &str| SurfaceFixture::new(slug, "chart").skin(skin).build();
+        let before = vec![worn("wall", "foundry"), worn("kiosk", "bench")];
+        let after = before.clone();
+        let skins: BTreeSet<String> = ["foundry".to_string()].into_iter().collect();
+        let moved_channels = HashSet::new();
+        let moved_addresses = HashSet::new();
+        let no_kinds = BTreeSet::new();
+        let closed = |skins: &BTreeSet<String>| {
+            surface_delta(
+                &before,
+                &after,
+                &SurfaceClosure {
+                    moved_channels: &moved_channels,
+                    moved_addresses: &moved_addresses,
+                    kinds_changed: &no_kinds,
+                    skins_changed: skins,
+                    platform: PLATFORM,
+                },
+            )
+        };
+        let delta = closed(&skins);
+        assert_eq!(
+            delta
+                .changed
+                .iter()
+                .map(|c| c.new.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wall"],
+        );
+        let skins: BTreeSet<String> = ["plain".to_string()].into_iter().collect();
+        assert!(
+            closed(&skins).is_empty(),
+            "a skin no surface wears promotes nobody"
         );
     }
 

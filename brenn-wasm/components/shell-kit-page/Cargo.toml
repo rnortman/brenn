@@ -1,0 +1,15 @@
+[package]
+name = "brenn-shell-kit-page"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The page half of brenn-shell-kit: one activation of a page shell — the furniture, the plane folds and the toast sweep — served through brenn-guest"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+brenn-guest = { path = "../guest" }
+brenn-shell-kit = { version = "0.1.0", path = "../host-crates/shell-kit" }
+brenn-surface-wire = { version = "0.1.0", path = "../host-crates/wire" }
+serde = { version = "1", features = ["derive"] }

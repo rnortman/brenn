@@ -31,7 +31,8 @@ use brenn_mqtt::test_support::{
 
 use super::super::super::driver::TriggerSource;
 use super::super::super::driver::tests::{
-    BootFixture, Booted, READER, Tree, boot_with, description_channels, document,
+    BootFixture, Booted, READER, SHELL_PLANE_BINDINGS, SHELL_PLANE_PORTS, Tree, boot_with,
+    description_channels, document,
 };
 use super::super::{
     BROKER_WAIT_SECS, CLIENT, await_filter_at_broker, await_unsubscribe_at_broker, trusted_ca,
@@ -93,7 +94,7 @@ const WORDS: &str = "ports, calls, dom, page-dom";
 /// The class [`INSTANCE`] runs: one input and one output.
 fn class_spec() -> String {
     format!(
-        "component Lamp {{\n    {}\n    in state;\n    out command;\n}}\n",
+        "component Lamp {{\n    {}\n    in state;\n    out command;\n{SHELL_PLANE_PORTS}}}\n",
         brenn_dsl::fixture_text::processor_header(WORDS),
     )
 }
@@ -223,7 +224,7 @@ surface {SURFACE} {{
         chrome = true;
         {state}
         {command}
-    }}
+{SHELL_PLANE_BINDINGS}    }}
 }}
 "#,
         client = client_block(CLIENT, port, ca_file, 1, 1),

@@ -276,10 +276,84 @@ reject "a name reached twice with differing bytes" "one name is one authored mod
     --manifest "$manifest" "${pkg_args[@]}" --surface-stage "$tmp/stage-a"
 
 # ---------------------------------------------------------------------------
+# The skin arm. A `surface_skin` stage is `skin/<name>/` and nothing beside it,
+# and lands at `surface/skin/<name>/`. A skin owes no module.
+# ---------------------------------------------------------------------------
+
+# A skin stage: the record is opaque here, as the kinds' are.
+build_skin_stage() {
+    local stage="$1" skin="$2"
+    mkdir -p "$stage/skin/$skin/fonts"
+    printf '@import url("%s.src.css") layer(skin);\n' "$skin" > "$stage/skin/$skin/$skin.css"
+    printf 'body { --accent: red; }\n' > "$stage/skin/$skin/$skin.src.css"
+    printf 'wOF2\n' > "$stage/skin/$skin/fonts/f.woff2"
+    printf '{"v": 1}\n' > "$stage/skin/$skin/manifest.json"
+}
+
+setup
+rm -rf "$tmp/skin-a" "$tmp/skin-b"
+build_skin_stage "$tmp/skin-a" plain
+if ! out=$(run --surface-stage "$tmp/stage-b" --skin-stage "$tmp/skin-a" --spec "$panel_spec" 2>&1); then
+    fail "a bundle with a kind and a skin should stage: $out"
+else
+    for file in plain.css plain.src.css fonts/f.woff2 manifest.json; do
+        if ! cmp -s "$tmp/skin-a/skin/plain/$file" "$tmp/out/surface/skin/plain/$file"; then
+            fail "surface/skin/plain/$file is not the staged file: $(entries)"
+        fi
+    done
+fi
+
+# A bundle may ship skins and nothing else: the surface tree offers a skin, and
+# the module root is empty because nothing owes it a module.
+setup
+rm -rf "$tmp/skin-a"
+build_skin_stage "$tmp/skin-a" plain
+if ! out=$(run --skin-stage "$tmp/skin-a" 2>&1); then
+    fail "a skins-only bundle should stage: $out"
+else
+    want="$(printf '%s\n' modules surface surface/skin surface/skin/plain \
+        surface/skin/plain/fonts surface/skin/plain/fonts/f.woff2 \
+        surface/skin/plain/manifest.json surface/skin/plain/plain.css \
+        surface/skin/plain/plain.src.css | LC_ALL=C sort)"
+    got="$(entries)"
+    if [ "$got" != "$want" ]; then
+        fail "the skins-only tree is not the skin and an empty module root:
+$(diff -u <(echo "$want") <(echo "$got") --label expected --label staged)"
+    fi
+fi
+
+setup
+rm -rf "$tmp/skin-a" "$tmp/skin-b"
+build_skin_stage "$tmp/skin-a" plain
+build_skin_stage "$tmp/skin-b" plain
+reject "two skin stages shipping one name" "two staging targets ship the skin plain" \
+    --skin-stage "$tmp/skin-a" --skin-stage "$tmp/skin-b"
+
+setup
+rm -rf "$tmp/skin-a"
+build_skin_stage "$tmp/skin-a" plain
+mkdir -p "$tmp/skin-a/processor/demo-panel"
+reject "a skin stage carrying a kind beside skin/" "carries entries beside skin/: processor" \
+    --skin-stage "$tmp/skin-a"
+
+setup
+rm -rf "$tmp/skin-a"
+build_skin_stage "$tmp/skin-a" plain
+printf 'x\n' > "$tmp/skin-a/notes.txt"
+reject "a skin stage carrying a loose file" "carries entries beside skin/: notes.txt" \
+    --skin-stage "$tmp/skin-a"
+
+setup
+rm -rf "$tmp/skin-a"
+mkdir -p "$tmp/skin-a/skin"
+reject "a skin stage shipping no skin" "ships no skin/<name>/ directory" \
+    --skin-stage "$tmp/skin-a"
+
+# ---------------------------------------------------------------------------
 # The assembler's own preconditions.
 # ---------------------------------------------------------------------------
 setup
-reject "a bundle staging neither tree" "a bundle with neither ships nothing"
+reject "a bundle staging nothing" "a bundle with none ships nothing"
 
 setup
 reject "a stage that is not a directory" "is not a directory" \

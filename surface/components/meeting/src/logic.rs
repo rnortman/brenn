@@ -872,64 +872,6 @@ pub fn snooze_body(target: &AckTarget, until: DateTime<Utc>) -> String {
     .to_string()
 }
 
-/// The control-plane version every takeover body carries.
-pub const CONTROL_PLANE_VERSION: u8 = 1;
-
-/// The action a [`TakeoverBody`] asks chrome to take on the overlay.
-///
-/// Spelled here rather than taken from the host crate that defines the takeover
-/// plane: this module compiles for wasm32 against the guest crate universe,
-/// which that crate is not built for today.
-/// `the_takeover_body_is_the_shared_shape` holds the two equal on the host side.
-///
-/// TODO(surface-guest-wire-crate): the second build the sharing would need is a
-/// mechanism this repo already has for `brenn-envelope`; nobody has tried it for
-/// the surface schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TakeoverAction {
-    Request,
-    Release,
-}
-
-impl TakeoverAction {
-    /// The `TakeoverBody.action` wire value.
-    pub fn as_wire_str(self) -> &'static str {
-        match self {
-            TakeoverAction::Request => "request",
-            TakeoverAction::Release => "release",
-        }
-    }
-}
-
-/// The `TakeoverBody.mode` the meeting always sends: replace the layout, and
-/// preempt any overlay-mode holder.
-pub const TAKEOVER_MODE: &str = "takeover";
-
-/// The body published on the `takeover` port.
-///
-/// `instance` is always empty here: the kernel's local router overwrites it with
-/// the publishing instance's authenticated identity, so a value this component
-/// supplied would never be trusted on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct TakeoverBody {
-    pub v: u8,
-    pub action: &'static str,
-    pub mode: &'static str,
-    pub instance: &'static str,
-}
-
-impl TakeoverBody {
-    /// The body asking chrome for `action`.
-    pub fn of(action: TakeoverAction) -> TakeoverBody {
-        TakeoverBody {
-            v: CONTROL_PLANE_VERSION,
-            action: action.as_wire_str(),
-            mode: TAKEOVER_MODE,
-            instance: "",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2071,30 +2013,6 @@ mod tests {
         })
         .to_string();
         assert!(parse_ack(&bogus).is_err());
-    }
-
-    /// The takeover body this module spells serializes to what chrome's parser
-    /// reads, field for field. The two live in different crate universes — this
-    /// module compiles for wasm32 against the guest SDK's — so the equality is
-    /// asserted rather than had by construction.
-    #[test]
-    fn the_takeover_body_is_the_shared_shape() {
-        for action in [TakeoverAction::Request, TakeoverAction::Release] {
-            let shared = brenn_surface_schema::TakeoverBody {
-                v: brenn_surface_schema::CONTROL_PLANE_VERSION,
-                action: match action {
-                    TakeoverAction::Request => brenn_surface_schema::TakeoverAction::Request,
-                    TakeoverAction::Release => brenn_surface_schema::TakeoverAction::Release,
-                },
-                mode: brenn_surface_schema::TakeoverMode::Takeover,
-                instance: String::new(),
-            };
-            assert_eq!(
-                serde_json::to_string(&TakeoverBody::of(action))
-                    .expect("a takeover body serializes"),
-                serde_json::to_string(&shared).expect("a TakeoverBody serializes"),
-            );
-        }
     }
 
     /// The malformed-body log line, pinned where it is spelled.

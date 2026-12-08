@@ -1,0 +1,20 @@
+# A second page shell, built on the shell kit as an out-of-tree shell builds:
+# the three public kit labels, the guest SDK and the guest serde. Driven by the
+# recording page host in brenn-wasm's `surface_dom` suite.
+# Not listed in brenn-wasm/deployed-components.txt.
+
+[package]
+name = "brenn-processor-shell-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+brenn-guest = { path = "../guest" }
+brenn-shell-kit = { version = "0.1.0", path = "../host-crates/shell-kit" }
+brenn-shell-kit-page = { path = "../shell-kit-page" }
+brenn-surface-wire = { version = "0.1.0", path = "../host-crates/wire" }
+serde = { version = "1", features = ["derive"] }

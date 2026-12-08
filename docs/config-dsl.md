@@ -1389,14 +1389,16 @@ component Chrome {
   io state;
 }
 
-/// Every reserved `local:brenn/*` control plane bound at the depth its shape
-/// takes, the takeover pair among them, and the page's layout channel handed
-/// in by the caller.
+/// Every reserved `local:brenn/*` control plane `Chrome` reads, bound at the
+/// depth its shape takes, the takeover pair among them, and the page's layout
+/// channel handed in by the caller. The viewport plane is not among them:
+/// `Chrome`'s arrangement is chosen by its layout document.
 ///
-/// The reserved names are the kernel's, not the author's, and an omitted plane
-/// boots and goes quiet rather than refusing. The layout channel is a parameter
-/// because one channel may drive several pages and belongs where its publishers
-/// are.
+/// The reserved names are the kernel's, not the author's. A shell that omits
+/// link-state, surface-state or toast is refused at plan; one that omits the
+/// theme plane or the takeover pair boots and goes quiet. The layout channel
+/// is a parameter because one channel may drive several pages and belongs
+/// where its publishers are.
 ///
 /// The takeover pair is unconditional: every page that stamps this holds
 /// `takeover` and binds both of its planes. A page that must not reach the
@@ -2145,23 +2147,50 @@ surface bar {
   acl subscribe [prefix "brenn:alice-desk."];
   acl publish [prefix "brenn:alice-desk.out."];
   new p1: Protobar {
-    grants = [ports, log];
+    grants = [ports, log, dom];
     in messages <- bar_a;
-    io tick;
+    io tick { push_depth = 1; retain_depth = 2; }
     io state { push_depth = 0; retain_depth = 1; }
   }
   new chrome: Chrome {
-    grants = [ports, log];
+    grants = [ports, log, dom, page-dom];
     chrome = true;
-    in theme <- "local:brenn/theme";
-    in link-state <- "local:brenn/link-state";
-    in surface-state <- "local:brenn/surface-state";
-    in toast <- "local:brenn/toast";
-    io toast-tick;
+    in theme <- "local:brenn/theme" { push_depth = 1; }
+    in link-state <- "local:brenn/link-state" { push_depth = 1; }
+    in surface-state <- "local:brenn/surface-state" { push_depth = 1; }
+    in toast <- "local:brenn/toast" { push_depth = 8; }
+    io toast-tick { push_depth = 1; retain_depth = 2; }
     io state { push_depth = 0; retain_depth = 1; }
   }
 }
 ```
+
+Any instance on a surface may subscribe to `local:brenn/viewport`, the tab's
+viewport as `{"v":1,"width":…,"height":…}` in CSS pixels, so a kind or a shell
+can choose its structure in code; no instance may publish on it, and an `out`
+bound to it is refused. The kernel writes it at the page's first connection and
+on the trailing edge of each resize that changes the size. The binding states
+its `push_depth` and no `retain_depth`:
+
+```
+in viewport <- "local:brenn/viewport" { push_depth = 1; }
+```
+
+At `push_depth = 1` the instance's mount activation carries the current reading
+as new, when the browser gave one, and each change wakes it once;
+`push_depth = 0` shows the latest reading as context without waking.
+`component-packages.md`, *The viewport plane*, has what a guest is shown.
+
+`skin` names the skin the page wears, and defaults to `bench`. It may name any
+skin an installed mount's `surface/` tree offers — brenn's own `bench` and
+`foundry`, or one a bundle ships (`component-packages.md`, *Skin packages*).
+The name is held to the kind grammar when the document compiles; whether an
+installed tree offers it is checked at boot and at every reload, against the
+trees the mounts declare, so `config-check`, which reads no mounts, does not
+catch a misspelt skin. A surface wearing a skin no tree offers refuses the boot
+or the reload, naming the skins that are offered. A skin whose record this host
+does not read is withheld: the surface is served without a skin sheet and an
+alert says why.
 
 #### A surface bound to MQTT
 
@@ -2436,14 +2465,14 @@ assembly Deskbar(slug: String, driver: Agent) {
     slug = f"{slug}";
     grants = [subscribe, publish];
     new chrome: Chrome {
-      grants = [ports, log];
+      grants = [ports, log, dom, page-dom];
       chrome = true;
       in layout <- layout;
-      in theme <- "local:brenn/theme";
-      in link-state <- "local:brenn/link-state";
-      in surface-state <- "local:brenn/surface-state";
-      in toast <- "local:brenn/toast";
-      io toast-tick;
+      in theme <- "local:brenn/theme" { push_depth = 1; }
+      in link-state <- "local:brenn/link-state" { push_depth = 1; }
+      in surface-state <- "local:brenn/surface-state" { push_depth = 1; }
+      in toast <- "local:brenn/toast" { push_depth = 8; }
+      io toast-tick { push_depth = 1; retain_depth = 2; }
       io state { push_depth = 0; retain_depth = 1; }
     }
   }
@@ -3291,8 +3320,8 @@ What converges is components, surfaces and their wiring:
   `api_key_providers_changed` say what moved.
 - `surface` instances — added, removed, and changed. A surface is *changed* when
   its own block moved, when a channel it binds moved, or when the installed
-  bytes of a kind it instantiates moved, which is what a bundle upgrade under a
-  declared mount looks like. Its live pages are closed with a reason they
+  bytes of a kind it instantiates or of the skin it wears moved, which is what
+  a bundle upgrade under a declared mount looks like. Its live pages are closed with a reason they
   understand: a replaced surface's pages reload themselves once onto the new
   runtime, a retired surface's pages say so and stop, and the slug `404`s
   afterwards. A page that arrives during the swap is answered `503` with a
@@ -3302,9 +3331,10 @@ What converges is components, surfaces and their wiring:
   on an error page for the width of the swap.
   The rebuilt self-description and bindings documents are republished as part of
   the same walk, and the status body's `surfaces_added`, `surfaces_removed`,
-  `surfaces_changed` and `kinds_changed` say what moved. A bundle whose upgrade
-  moved only kinds no surface mounts yet is `unchanged` — the projection really
-  did not move — and the body still carries `kinds_changed`, so the install that
+  `surfaces_changed`, `kinds_changed` and `skins_changed` say what moved. A
+  bundle whose upgrade moved only kinds no surface mounts yet, or skins no
+  surface wears, is `unchanged` — the projection really did not move — and the
+  body still carries `kinds_changed` and `skins_changed`, so the install that
   swapped the tree in has the retained evidence that the new bytes are the ones
   being served.
   An instance's `out` port bound to MQTT changes its surface when the binding

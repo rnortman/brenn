@@ -13,8 +13,9 @@ with the generated files substituted for their committed copies, and it is what
 the type-check, the bundles and the tests read. Generation is therefore a
 dependency edge, not a step that has to have run first.
 
-`dist` is the served asset tree: the four bundles plus the stylesheets, skins
-and PWA assets that are copied verbatim.
+`dist` is the served asset tree: the four bundles plus the stylesheets and PWA
+assets that are copied verbatim. Skins are surface packages, under
+`//surface/skins`.
 """
 
 load("@aspect_bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
@@ -38,14 +39,13 @@ exports_files([
 
 npm_link_all_packages(name = "node_modules")
 
-# The surface stylesheets, read as compile data by the component tests that pin
-# a glue-stamped marker attribute to the selectors dressing it. A selector that
-# matches nothing is silent in every other gate.
+# The kernel's surface stylesheet, read as test data by chrome's parity test,
+# which holds it free of chrome's layout: it is linked on every surface page
+# whatever the shell, so a layout rule drifting back into it is silent in every
+# other gate.
 filegroup(
     name = "surface_stylesheets",
     srcs = [
-        "skins/bench.css",
-        "skins/foundry.css",
         "src/surface.css",
     ],
     visibility = ["//visibility:public"],
@@ -246,8 +246,8 @@ js_binary(
     ]
 ]
 
-# `src/` files land at the root of the tree and `skins/` keeps its directory:
-# the longest matching root path wins, so the two entries below do both.
+# Source files under `src/` and the bundles built in this package both land at
+# the root of the tree: the longest matching root path wins.
 copy_to_directory(
     name = "dist",
     srcs = [
@@ -261,7 +261,7 @@ copy_to_directory(
         ":bundle_nav-on-message",
         ":bundle_surface",
         ":bundle_sw",
-    ] + glob(["skins/**"]),
+    ],
     root_paths = [
         "frontend/src",
         "frontend",
@@ -271,7 +271,7 @@ copy_to_directory(
 )
 
 # Nothing else reads this tree. The bundles are inputs to no test and the lint
-# invocations only build them, so a stylesheet, a skin or a whole bundle could
+# invocations only build them, so a stylesheet or a whole bundle could
 # leave the served set with everything green.
 native_test(
     name = "dist_paths",

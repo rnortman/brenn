@@ -22,18 +22,40 @@ use std::path::{Path, PathBuf};
 
 use crate::AssetContext;
 
-/// Manifest schema version this server understands. A tree written by a
-/// different version is a deploy/toolchain mismatch, not something to
-/// best-effort parse.
+/// The newest manifest schema version this server reads. Together with
+/// [`OLDEST_MANIFEST_VERSION`] it closes the range read; a tree written outside
+/// it is a deploy/toolchain mismatch, not something to best-effort parse.
 ///
 /// The number is the hosting contract the artifact was built against, not just
 /// the record's own shape. v3 is the per-activation instance: the transpile is
 /// `--instantiation sync` and the page names the core modules from the record's
-/// file list instead of letting the glue discover them. A kind built against v2
-/// may keep state in linear memory across activations, which no host gives it
-/// any more, so its record is refused rather than run under a lifetime it was
-/// not written for.
-pub const MANIFEST_VERSION: u32 = 3;
+/// file list instead of letting the glue discover them. v4 is v3 plus the kind's
+/// stylesheet, by name and hash ([`STYLESHEET_MANIFEST_VERSION`]): the build
+/// writes it only for a kind that ships one, so that a host which cannot link
+/// the sheet withholds the kind instead of rendering it unstyled, and a kind
+/// without one stays v3 and installable on every host that reads v3.
+pub const MANIFEST_VERSION: u32 = 4;
+
+/// The record version that carries a kind's stylesheet: a record at this
+/// version states the sheet's name and hash, and a record at any other version
+/// read states neither. A separate fact from [`MANIFEST_VERSION`], which is
+/// only the top of the range read.
+pub const STYLESHEET_MANIFEST_VERSION: u32 = 4;
+
+// A newer record version has to decide whether it carries the stylesheet's
+// fields, which `assert_stylesheet_fields` holds to one version; this stops the
+// build until that decision is written there.
+const _: () = assert!(
+    MANIFEST_VERSION == STYLESHEET_MANIFEST_VERSION,
+    "a new newest record version must decide, in `assert_stylesheet_fields`, whether it carries \
+     the stylesheet's fields"
+);
+
+/// The oldest manifest schema version this server reads: the record of a kind
+/// that ships no stylesheet. A kind built against v2 may keep state in linear
+/// memory across activations, which no host gives it any more, so its record is
+/// refused rather than run under a lifetime it was not written for.
+pub const OLDEST_MANIFEST_VERSION: u32 = 3;
 
 /// The package namespace every processor host interface lives under. An import
 /// outside this namespace (a stray `wasi:*` a dependency dragged in, or a future
@@ -166,15 +188,33 @@ struct RecordVersion {
     v: u32,
 }
 
+/// The schema version a record's text declares, read off a shape that is only
+/// the one field.
+///
+/// Every record reader takes this verdict before it parses the record's shape:
+/// a record from a version that added or dropped a field would otherwise be
+/// refused by the shape's `deny_unknown_fields`, naming a key instead of the
+/// version skew that is the real cause — and a mismatch has to read as a
+/// mismatch wherever the tree was found, because that is what decides between
+/// a panic and a withheld package.
+pub(crate) fn declared_version(raw: &str) -> Result<u32, serde_json::Error> {
+    serde_json::from_str::<RecordVersion>(raw).map(|declared| declared.v)
+}
+
 /// The build manifest emitted beside a transpiled processor kind.
 ///
 /// `deny_unknown_fields` is deliberate: an unrecognized key means the build
 /// wrote a manifest this server does not understand, and silently ignoring it
 /// would let a newer build's semantics pass validation under older rules.
+///
+/// One shape reads both versions. The two stylesheet fields are present exactly
+/// when `v` is [`STYLESHEET_MANIFEST_VERSION`], which the reader holds after the
+/// parse.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessorManifest {
-    /// Manifest schema version; must equal [`MANIFEST_VERSION`].
+    /// Manifest schema version, from [`OLDEST_MANIFEST_VERSION`] to
+    /// [`MANIFEST_VERSION`].
     pub v: u32,
     /// The kind this tree backs. Must match the directory it was found in.
     pub kind: String,
@@ -196,6 +236,13 @@ pub struct ProcessorManifest {
     /// kind compiled against a copy of the same file, so byte equality between
     /// the two carries every compile-time check over to the installed artifact.
     pub spec_sha256: String,
+    /// The kind's stylesheet, by name inside the kind directory; v4 only. Stated
+    /// and checked against the derived name `<kind>.css`, as `spec` is.
+    #[serde(default)]
+    pub stylesheet: Option<String>,
+    /// SHA-256 of that stylesheet, hex-encoded; v4 only.
+    #[serde(default)]
+    pub stylesheet_sha256: Option<String>,
     /// The component world's import list, extracted from the artifact at build
     /// time. This is the import profile.
     pub imports: Vec<String>,
@@ -243,6 +290,12 @@ fn component_artifact(kind: &str) -> String {
 /// the kind exactly as the component artifact is.
 fn spec_artifact(kind: &str) -> String {
     format!("{kind}.spec.brenn")
+}
+
+/// The kind's stylesheet in a v4 tree, named from the kind as the specification
+/// is.
+fn stylesheet_artifact(kind: &str) -> String {
+    format!("{kind}.css")
 }
 
 /// Validate one processor kind's deployed tree, returning its manifest so the
@@ -331,13 +384,7 @@ pub fn read_processor_record_or_version_in(
             manifest_path.display(),
         )
     });
-    // The version verdict comes first, off a shape that is only the one field:
-    // a record from a version that added or dropped a field would otherwise be
-    // refused by `deny_unknown_fields` below, naming a key instead of the
-    // version skew that is the real cause — and a mismatch has to read as a
-    // mismatch wherever the tree was found, because that is what decides
-    // between a panic and a withheld kind.
-    let declared: RecordVersion = serde_json::from_str(&raw).unwrap_or_else(|err| {
+    let declared = declared_version(&raw).unwrap_or_else(|err| {
         panic!(
             "{when}: processor component {kind:?} asset manifest at {} declares no readable schema \
              version ({err}) — every record carries an integer `v` as its first promise. Rebuild \
@@ -345,10 +392,10 @@ pub fn read_processor_record_or_version_in(
             manifest_path.display(),
         )
     });
-    if declared.v != MANIFEST_VERSION {
+    if !(OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&declared) {
         return Err(UnservedRecord {
-            record_v: declared.v,
-            reason: version_mismatch_reason(kind, declared.v),
+            record_v: declared,
+            reason: version_mismatch_reason(kind, declared),
         });
     }
 
@@ -382,6 +429,7 @@ pub fn read_processor_record_or_version_in(
     }
 
     assert_spec_name_derives(cx, kind, &manifest);
+    assert_stylesheet_fields(cx, kind, &manifest);
     assert_import_profile(cx, kind, &manifest);
     // The page's glue is generated from the artifact's own types and checks
     // nothing against the host, so a 0.2.0 kind is held to the host's shapes
@@ -428,20 +476,31 @@ pub fn read_processor_record_or_version_in(
     Ok(manifest)
 }
 
-/// Why a record this server does not read is refused or withheld, in one
-/// sentence naming both versions and the migration.
+/// Why a record this server does not read is refused or withheld, naming both
+/// the version found and the versions read, and the remedy for the direction
+/// of the skew.
 ///
 /// One text for both dispositions: the operator reads the same cause whether
 /// the stale tree is brenn's own (a boot panic) or a bundle's (withheld), and
 /// the two would otherwise drift into describing the same skew differently.
 pub fn version_mismatch_reason(kind: &str, found: u32) -> String {
-    format!(
-        "processor component {kind:?} asset manifest declares v = {found}, but this server reads \
-         v = {MANIFEST_VERSION} — the deployed surface assets were built by a different version. \
-         v3 is the per-activation instance: a component's linear memory lives for one activation, \
-         and a kind built before that keeps state across activations it will no longer get. \
-         Rebuild the kind against this brenn (state moves to a retained `io` port) and redeploy."
-    )
+    if found > MANIFEST_VERSION {
+        format!(
+            "processor component {kind:?} asset manifest declares v = {found}, but this server \
+             reads v = {OLDEST_MANIFEST_VERSION} to v = {MANIFEST_VERSION} — the kind was built \
+             by a newer brenn than this server. Upgrade brenn, or rebuild the kind against this \
+             one and redeploy."
+        )
+    } else {
+        format!(
+            "processor component {kind:?} asset manifest declares v = {found}, but this server \
+             reads v = {OLDEST_MANIFEST_VERSION} to v = {MANIFEST_VERSION} — the deployed surface \
+             assets were built by an older brenn. v3 is the per-activation instance: a \
+             component's linear memory lives for one activation, and a kind built before that \
+             keeps state across activations it will no longer get. Rebuild the kind against this \
+             brenn (state moves to a retained `io` port) and redeploy."
+        )
+    }
 }
 
 /// The byte half: the two digests that bind the record to the artifacts beside
@@ -454,7 +513,8 @@ pub fn version_mismatch_reason(kind: &str, found: u32) -> String {
 ///
 /// # Panics
 ///
-/// On an unreadable or divergent component artifact or packaged specification.
+/// On an unreadable or divergent component artifact, packaged specification or
+/// stylesheet.
 pub fn verify_processor_artifacts_in(
     cx: AssetContext,
     surface_root: &Path,
@@ -464,6 +524,7 @@ pub fn verify_processor_artifacts_in(
     let dir = kind_dir(surface_root, kind);
     assert_source_hash_matches(cx, &dir, kind, manifest);
     assert_spec_hash_matches(cx, &dir, kind, manifest);
+    assert_stylesheet_hash_matches(cx, &dir, kind, manifest);
 }
 
 /// The stale-transpile check: the manifest's `source_sha256` was computed from
@@ -498,55 +559,149 @@ fn assert_source_hash_matches(
     );
 }
 
-/// The record states the specification it hashed and the kind derives that
-/// name, so a stated name the kind does not derive is drift in the emitter
-/// rather than a stale deploy. No file is read to answer it, which is why it
-/// belongs with the record checks and is asked before any byte is hashed.
-fn assert_spec_name_derives(cx: AssetContext, kind: &str, manifest: &ProcessorManifest) {
+/// A recorded file's name: the record states it and the kind derives it, so a
+/// stated name the kind does not derive is drift in the emitter rather than a
+/// stale deploy. No file is read to answer it, which is why it belongs with the
+/// record checks and is asked before any byte is hashed. `what` is the file as
+/// the refusal calls it.
+fn assert_recorded_name_derives(
+    cx: AssetContext,
+    kind: &str,
+    what: &str,
+    stated: &str,
+    derived: &str,
+) {
     let AssetContext { when, verdict } = cx;
-    let derived = spec_artifact(kind);
     assert!(
-        manifest.spec == derived,
-        "{when}: processor component {kind:?} asset manifest names its specification {:?}, but this \
-         kind's packaged specification is {derived:?} — the record and the tree's naming disagree, \
-         which is build drift. Rebuild the surface assets with a matching toolchain.{verdict}",
-        manifest.spec,
+        stated == derived,
+        "{when}: processor component {kind:?} asset manifest names its {what} {stated:?}, but \
+         this kind's {what} is {derived:?} — the record and the tree's naming disagree, which is \
+         build drift. Rebuild the surface assets with a matching toolchain.{verdict}",
+    );
+}
+
+/// A recorded file's bytes: `file` under `dir` hashes to the `stated` digest
+/// its record was written from. `what` is the file as the refusal calls it, and
+/// `binds` is what its hash binds, for the refusal of an unreadable file.
+///
+/// The window between this check and any later read of the tree is not defended:
+/// this is anti-drift, not anti-attacker — a writer to the surface asset
+/// directory already owns the host. The backend record's statement of the same
+/// stance is in `wasm_package.rs`.
+fn assert_recorded_file_matches(
+    cx: AssetContext,
+    dir: &Path,
+    kind: &str,
+    file: &str,
+    stated: &str,
+    what: &str,
+    binds: &str,
+) {
+    let AssetContext { when, verdict } = cx;
+    let path = dir.join(file);
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "{when}: processor component {kind:?} {what} {file} is unreadable at {} ({err}) — \
+             without it {binds} cannot be bound to this tree. Rebuild the surface assets \
+             (`make build`) and redeploy.{verdict}",
+            path.display(),
+        )
+    });
+    let actual = brenn_lib::util::sha256_hex(&bytes);
+    assert!(
+        actual == stated,
+        "{when}: processor component {kind:?} has a {what} that does not match its record: \
+         {file} hashes to {actual}, but its manifest was written from {stated} — the tree was \
+         assembled from mismatched parts, or the {what} was edited in place. Rebuild the \
+         surface assets and redeploy the whole surface root.{verdict}",
+    );
+}
+
+/// The record names the packaged specification the kind derives.
+fn assert_spec_name_derives(cx: AssetContext, kind: &str, manifest: &ProcessorManifest) {
+    assert_recorded_name_derives(
+        cx,
+        kind,
+        "packaged specification",
+        &manifest.spec,
+        &spec_artifact(kind),
     );
 }
 
 /// The spec-binding half of the record: the packaged specification is the
 /// author's file verbatim, and its hash is what a configured instance's own
 /// spec hash is bound to.
-///
-/// The window between this check and any later read of the tree is not defended:
-/// this is anti-drift, not anti-attacker — a writer to the surface asset
-/// directory already owns the host. The backend record's statement of the same
-/// stance is in `wasm_package.rs`.
 fn assert_spec_hash_matches(
     cx: AssetContext,
     dir: &Path,
     kind: &str,
     manifest: &ProcessorManifest,
 ) {
+    assert_recorded_file_matches(
+        cx,
+        dir,
+        kind,
+        &spec_artifact(kind),
+        &manifest.spec_sha256,
+        "packaged specification",
+        "the configuration's specification",
+    );
+}
+
+/// The stylesheet's fields are present exactly when the record is
+/// [`STYLESHEET_MANIFEST_VERSION`], and such a record names the sheet the kind
+/// derives and lists it in `files`, which is what puts the sheet under the
+/// existence check every listed file gets. A record that breaks any of this is
+/// one no build writes, so it is refused under any mount rather than withheld.
+fn assert_stylesheet_fields(cx: AssetContext, kind: &str, manifest: &ProcessorManifest) {
     let AssetContext { when, verdict } = cx;
-    let derived = spec_artifact(kind);
-    let path = dir.join(&derived);
-    let bytes = std::fs::read(&path).unwrap_or_else(|err| {
-        panic!(
-            "{when}: processor component {kind:?} packaged specification {derived} is unreadable at \
-             {} ({err}) — without it the configuration's specification cannot be bound to this \
-             tree. Rebuild the surface assets (`make build`) and redeploy.{verdict}",
-            path.display(),
-        )
-    });
-    let actual = brenn_lib::util::sha256_hex(&bytes);
+    let sheeted = manifest.v == STYLESHEET_MANIFEST_VERSION;
+    for (field, present) in [
+        ("stylesheet", manifest.stylesheet.is_some()),
+        ("stylesheet_sha256", manifest.stylesheet_sha256.is_some()),
+    ] {
+        assert!(
+            present == sheeted,
+            "{when}: processor component {kind:?} asset manifest is v = {} and {} `{field}` — a \
+             record carries the stylesheet's fields exactly when it is \
+             v = {STYLESHEET_MANIFEST_VERSION}, so no build wrote this one. Rebuild the surface \
+             assets with a matching toolchain.{verdict}",
+            manifest.v,
+            if present { "states" } else { "lacks" },
+        );
+    }
+    let Some(stated) = &manifest.stylesheet else {
+        return;
+    };
+    let derived = stylesheet_artifact(kind);
+    assert_recorded_name_derives(cx, kind, "stylesheet", stated, &derived);
     assert!(
-        actual == manifest.spec_sha256,
-        "{when}: processor component {kind:?} has a specification that does not match its record: \
-         {derived} hashes to {actual}, but its manifest was written from {} — the tree was \
-         assembled from mismatched parts, or the packaged specification was edited in place. \
-         Rebuild the surface assets and redeploy the whole surface root.{verdict}",
-        manifest.spec_sha256,
+        manifest.files.contains(&derived),
+        "{when}: processor component {kind:?} asset manifest names its stylesheet {derived:?} but \
+         does not list it among its files — the record cannot have been written over the tree it \
+         describes. Rebuild the surface assets with a matching toolchain.{verdict}",
+    );
+}
+
+/// The stylesheet-binding half of a sheeted record: the sheet a page links is
+/// the bytes the build hashed. Nothing to check for a kind that ships none.
+fn assert_stylesheet_hash_matches(
+    cx: AssetContext,
+    dir: &Path,
+    kind: &str,
+    manifest: &ProcessorManifest,
+) {
+    let Some(stated) = &manifest.stylesheet_sha256 else {
+        return;
+    };
+    assert_recorded_file_matches(
+        cx,
+        dir,
+        kind,
+        &stylesheet_artifact(kind),
+        stated,
+        "stylesheet",
+        "the stylesheet a page links",
     );
 }
 
@@ -747,6 +902,166 @@ mod tests {
     use brenn_envelope::grants::{ComponentGrant, ComponentHost, ProcessorContract};
 
     use super::{KNOWN_IMPORTS, SURFACE_IMPORTS};
+    use crate::AssetContext;
+    use crate::test_fixtures::{
+        stylesheet_bytes_for, write_processor_tree, write_sheeted_processor_tree,
+    };
+
+    /// A kind with no sheet records v3 and a kind with one records v4, and this
+    /// server reads both: the v4 record carries the sheet's name and hash, the
+    /// v3 one neither.
+    #[test]
+    fn both_record_versions_are_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_processor_tree(dir.path(), "plain", &[], |_| {});
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |_| {});
+
+        let plain = super::validate_processor_kind(dir.path(), "plain");
+        assert_eq!(plain.v, super::OLDEST_MANIFEST_VERSION);
+        assert_eq!(plain.stylesheet, None);
+        assert_eq!(plain.stylesheet_sha256, None);
+
+        let panel = super::validate_processor_kind(dir.path(), "panel");
+        assert_eq!(panel.v, super::STYLESHEET_MANIFEST_VERSION);
+        assert_eq!(panel.stylesheet.as_deref(), Some("panel.css"));
+        assert_eq!(
+            panel.stylesheet_sha256,
+            Some(brenn_lib::util::sha256_hex(&stylesheet_bytes_for("panel"))),
+        );
+    }
+
+    /// Below the oldest version read and above the newest, the record is
+    /// unserved, with the remedy for its direction: an older kind is rebuilt
+    /// against this brenn, a newer one waits for brenn to catch up.
+    #[test]
+    fn a_version_outside_the_range_read_is_unserved_with_its_directions_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let behind = super::OLDEST_MANIFEST_VERSION - 1;
+        let ahead = super::MANIFEST_VERSION + 1;
+        write_processor_tree(dir.path(), "old", &[], |m| {
+            m["v"] = serde_json::json!(behind)
+        });
+        write_processor_tree(dir.path(), "new", &[], |m| {
+            m["v"] = serde_json::json!(ahead)
+        });
+
+        let old = super::read_processor_record_or_version_in(AssetContext::BOOT, dir.path(), "old")
+            .expect_err("a v2 record is not read");
+        assert_eq!(old.record_v, behind);
+        assert!(
+            old.reason.contains("v = 2") && old.reason.contains("built by an older brenn"),
+            "{}",
+            old.reason
+        );
+
+        let new = super::read_processor_record_or_version_in(AssetContext::BOOT, dir.path(), "new")
+            .expect_err("a v5 record is not read");
+        assert_eq!(new.record_v, ahead);
+        assert!(
+            new.reason.contains("v = 5")
+                && new.reason.contains("built by a newer brenn")
+                && new.reason.contains("Upgrade brenn"),
+            "{}",
+            new.reason
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is v = 3 and states `stylesheet`")]
+    fn a_v3_record_stating_a_stylesheet_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m["v"] = serde_json::json!(3);
+        });
+        super::validate_processor_kind(dir.path(), "panel");
+    }
+
+    #[test]
+    #[should_panic(expected = "is v = 3 and states `stylesheet_sha256`")]
+    fn a_v3_record_stating_only_a_stylesheet_hash_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m["v"] = serde_json::json!(3);
+            m.as_object_mut().expect("object").remove("stylesheet");
+        });
+        super::validate_processor_kind(dir.path(), "panel");
+    }
+
+    #[test]
+    #[should_panic(expected = "is v = 4 and lacks `stylesheet`")]
+    fn a_v4_record_without_a_stylesheet_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m.as_object_mut().expect("object").remove("stylesheet");
+        });
+        super::validate_processor_kind(dir.path(), "panel");
+    }
+
+    #[test]
+    #[should_panic(expected = "is v = 4 and lacks `stylesheet_sha256`")]
+    fn a_v4_record_without_a_stylesheet_hash_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m.as_object_mut()
+                .expect("object")
+                .remove("stylesheet_sha256");
+        });
+        super::validate_processor_kind(dir.path(), "panel");
+    }
+
+    /// The record half refuses these whether or not anything configures the
+    /// kind, so they are asked of the record read alone.
+    #[test]
+    #[should_panic(
+        expected = "names its stylesheet \"style.css\", but this kind's stylesheet is \"panel.css\""
+    )]
+    fn a_stylesheet_under_another_name_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m["stylesheet"] = serde_json::json!("style.css");
+        });
+        super::read_processor_record_in(AssetContext::BOOT, dir.path(), "panel");
+    }
+
+    #[test]
+    #[should_panic(expected = "does not list it among its files")]
+    fn a_stylesheet_the_record_does_not_list_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |m| {
+            m["files"]
+                .as_array_mut()
+                .expect("files")
+                .retain(|file| file != "panel.css");
+        });
+        super::read_processor_record_in(AssetContext::BOOT, dir.path(), "panel");
+    }
+
+    /// Listed, so its existence is the check every listed file gets.
+    #[test]
+    #[should_panic(expected = "lists \"panel.css\", which is missing")]
+    fn a_listed_stylesheet_missing_from_the_tree_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |_| {});
+        std::fs::remove_file(super::kind_dir(dir.path(), "panel").join("panel.css"))
+            .expect("remove the sheet");
+        super::read_processor_record_in(AssetContext::BOOT, dir.path(), "panel");
+    }
+
+    /// The byte half: the sheet a page links is the bytes the build hashed.
+    #[test]
+    #[should_panic(
+        expected = "has a stylesheet that does not match its record: panel.css hashes to"
+    )]
+    fn a_stylesheet_edited_in_place_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_sheeted_processor_tree(dir.path(), "panel", &[], |_| {});
+        std::fs::write(
+            super::kind_dir(dir.path(), "panel").join("panel.css"),
+            b"[data-kind=\"panel\"] { color: blue; }\n",
+        )
+        .expect("edit the sheet");
+        super::validate_processor_kind(dir.path(), "panel");
+    }
 
     /// The core list is the transpile's own `.wasm` output and nothing else.
     /// The source component is copied in beside it as provenance and is not a
@@ -755,12 +1070,14 @@ mod tests {
     #[test]
     fn cores_are_the_emitted_wasm_files_without_the_source_artifact() {
         let manifest = super::ProcessorManifest {
-            v: super::MANIFEST_VERSION,
+            v: super::OLDEST_MANIFEST_VERSION,
             kind: "panel".to_string(),
             source_sha256: String::new(),
             jco_version: String::new(),
             spec: "panel.spec.brenn".to_string(),
             spec_sha256: String::new(),
+            stylesheet: None,
+            stylesheet_sha256: None,
             imports: Vec::new(),
             files: [
                 "panel.js",
@@ -909,12 +1226,14 @@ mod tests {
     #[test]
     fn a_records_contract_is_read_off_its_bare_imports() {
         let record = |imports: &[&str]| super::ProcessorManifest {
-            v: super::MANIFEST_VERSION,
+            v: super::OLDEST_MANIFEST_VERSION,
             kind: "panel".to_string(),
             source_sha256: String::new(),
             jco_version: String::new(),
             spec: "panel.spec.brenn".to_string(),
             spec_sha256: String::new(),
+            stylesheet: None,
+            stylesheet_sha256: None,
             imports: imports.iter().map(|i| (*i).to_string()).collect(),
             files: Vec::new(),
         };

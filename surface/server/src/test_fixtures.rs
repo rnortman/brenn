@@ -346,10 +346,14 @@ fn touch(dir: &std::path::Path, name: &str) {
 }
 
 /// The kernel module pair every surface page references, at the root of a
-/// release's surface tree. Empty files: nothing reads their contents.
+/// release's surface tree, and the two skins a release's tree offers beside it,
+/// `bench` and `foundry`, so a configured surface finds the skin it wears. The
+/// kernel files are empty: nothing reads their contents.
 pub fn write_kernel_pair(dir: &std::path::Path) {
     touch(dir, "brenn_surface_kernel.js");
     touch(dir, "brenn_surface_kernel_bg.wasm");
+    write_skin(dir, crate::DEFAULT_SKIN);
+    write_skin(dir, "foundry");
 }
 
 /// A conforming transpiled tree for `kind` that imports nothing, so it
@@ -394,6 +398,54 @@ pub fn write_processor_tree(
         true,
         tweak,
     );
+}
+
+/// Write a conforming transpiled tree for `kind` that ships a stylesheet: the
+/// tree [`write_processor_tree`] writes, plus `<kind>.css` with
+/// [`stylesheet_bytes_for`]'s bytes, recorded by [`sheet_record`]. `tweak` runs
+/// after those edits, so a caller can perturb any of them.
+pub fn write_sheeted_processor_tree(
+    dist: &std::path::Path,
+    kind: &str,
+    imports: &[&str],
+    tweak: impl FnOnce(&mut serde_json::Value),
+) {
+    let bytes = stylesheet_bytes_for(kind);
+    write_processor_tree(dist, kind, imports, |manifest| {
+        sheet_record(manifest, kind, &bytes);
+        tweak(manifest);
+    });
+    write_stylesheet(dist, kind, &bytes);
+}
+
+/// Turn a kind's unsheeted record into the record of the same tree shipping
+/// `sheet` as `<kind>.css`: the stylesheet's version, the sheet's name and
+/// hash, and the name listed in `files`. The sheet itself is written by
+/// [`write_stylesheet`].
+pub fn sheet_record(manifest: &mut serde_json::Value, kind: &str, sheet: &[u8]) {
+    let name = format!("{kind}.css");
+    manifest["v"] = serde_json::json!(crate::processor_assets::STYLESHEET_MANIFEST_VERSION);
+    manifest["stylesheet"] = serde_json::json!(name);
+    manifest["stylesheet_sha256"] = serde_json::json!(brenn_lib::util::sha256_hex(sheet));
+    manifest["files"]
+        .as_array_mut()
+        .expect("the fixture record lists its files")
+        .push(serde_json::json!(name));
+}
+
+/// Write `sheet` as `<kind>.css` in `kind`'s installed tree under `dist`.
+pub fn write_stylesheet(dist: &std::path::Path, kind: &str, sheet: &[u8]) {
+    std::fs::write(
+        crate::processor_assets::kind_dir(dist, kind).join(format!("{kind}.css")),
+        sheet,
+    )
+    .expect("write stylesheet");
+}
+
+/// A stand-in stylesheet for `kind`. Nothing on the host parses CSS, so a
+/// per-kind byte string is a faithful stand-in.
+pub fn stylesheet_bytes_for(kind: &str) -> Vec<u8> {
+    format!("[data-kind=\"{kind}\"] {{ color: red; }}\n").into_bytes()
 }
 
 /// A stand-in authored specification for `kind`. Boot validation binds
@@ -467,3 +519,43 @@ pub fn write_processor_tree_from_bytes(
 /// Provenance only — boot validation never checks it (the source hash is the
 /// staleness authority), so any well-formed value serves.
 const PINNED_JCO_VERSION_FOR_TESTS: &str = "1.4.0";
+
+/// Write a conforming skin package `skin/<name>/` under the surface root
+/// `dist`, as `surface_skin` stages one: the entry sheet's import line, an
+/// authored sheet naming one font, the font, and a v1 record whose digest
+/// matches them. Returns the record's `content_sha256`.
+pub fn write_skin(dist: &std::path::Path, name: &str) -> String {
+    write_skin_with(dist, name, b"body { --accent: #c0ffee; }\n")
+}
+
+/// [`write_skin`] with the authored sheet's bytes given, so two installations
+/// of one skin can differ in content.
+pub fn write_skin_with(dist: &std::path::Path, name: &str, authored: &[u8]) -> String {
+    let dir = crate::skin_assets::skin_dir(dist, name);
+    std::fs::create_dir_all(dir.join("fonts")).expect("create skin dir");
+    let entry = format!("{name}.css");
+    let source = format!("{name}.src.css");
+    std::fs::write(
+        dir.join(&entry),
+        format!("@import url(\"{source}\") layer(skin);\n"),
+    )
+    .expect("write entry sheet");
+    std::fs::write(dir.join(&source), authored).expect("write authored sheet");
+    std::fs::write(dir.join("fonts/face.woff2"), b"wOF2 fixture face").expect("write font");
+    let mut files = vec!["fonts/face.woff2".to_string(), entry.clone(), source];
+    files.sort();
+    let digest = crate::skin_assets::skin_content_sha256(crate::AssetContext::BOOT, &dir, &files);
+    let record = serde_json::json!({
+        "v": 1,
+        "skin": name,
+        "stylesheet": entry,
+        "files": files,
+        "content_sha256": digest,
+    });
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string(&record).expect("serialize skin record"),
+    )
+    .expect("write skin record");
+    digest
+}

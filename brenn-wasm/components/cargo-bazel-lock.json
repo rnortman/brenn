@@ -1,5 +1,5 @@
 {
-  "checksum": "5c8af1d8002cdeb5ca0e847cb603d450046755661dc7b381fa3a6cc84da4aaaf",
+  "checksum": "82ecde49275a1b4f07ad2bef47757ef9b75212970662603995a872ea0977c89a",
   "crates": {
     "anyhow 1.0.104": {
       "name": "anyhow",
@@ -1122,6 +1122,33 @@
       "license_ids": [],
       "license_file": null
     },
+    "brenn-processor-shell-test 0.1.0": {
+      "name": "brenn-processor-shell-test",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [],
+      "library_target_name": null,
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.229",
+              "target": "serde"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
     "brenn-processor-stale-contract-test 0.1.0": {
       "name": "brenn-processor-stale-contract-test",
       "version": "0.1.0",
@@ -1396,6 +1423,139 @@
           "selects": {}
         },
         "edition": "2021",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-shell-kit 0.1.0": {
+      "name": "brenn-shell-kit",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_shell_kit",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_shell_kit",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.229",
+              "target": "serde"
+            },
+            {
+              "id": "serde_json 1.0.157",
+              "target": "serde_json"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-shell-kit-page 0.1.0": {
+      "name": "brenn-shell-kit-page",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_shell_kit_page",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_shell_kit_page",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.229",
+              "target": "serde"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-surface-wire 0.1.0": {
+      "name": "brenn-surface-wire",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_surface_wire",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_surface_wire",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "serde 1.0.229",
+              "target": "serde"
+            }
+          ],
+          "selects": {}
+        },
+        "deps_dev": {
+          "common": [
+            {
+              "id": "serde_json 1.0.157",
+              "target": "serde_json"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
         "version": "0.1.0"
       },
       "license": null,
@@ -4665,6 +4825,7 @@
     "brenn-processor-params-test 0.1.0": "brenn-wasm/components/processor-params-test",
     "brenn-processor-provider-test 0.1.0": "brenn-wasm/components/processor-provider-test",
     "brenn-processor-sdk-bytes-test 0.1.0": "brenn-wasm/components/processor-sdk-bytes-test",
+    "brenn-processor-shell-test 0.1.0": "brenn-wasm/components/processor-shell-test",
     "brenn-processor-stale-contract-test 0.1.0": "brenn-wasm/components/processor-stale-contract-test",
     "brenn-processor-store-rt 0.1.0": "brenn-wasm/components/processor-store-rt",
     "brenn-processor-tool-test 0.1.0": "brenn-wasm/components/processor-tool-test",
@@ -4673,7 +4834,10 @@
     "brenn-provider-kit-guest 0.1.0": "brenn-wasm/components/provider-kit-guest",
     "brenn-replay 0.1.0": "brenn-wasm/components/replay",
     "brenn-replay-fault-test 0.1.0": "brenn-wasm/components/replay-fault-test",
-    "brenn-replay-generic 0.1.0": "brenn-wasm/components/replay-generic"
+    "brenn-replay-generic 0.1.0": "brenn-wasm/components/replay-generic",
+    "brenn-shell-kit 0.1.0": "brenn-wasm/components/host-crates/shell-kit",
+    "brenn-shell-kit-page 0.1.0": "brenn-wasm/components/shell-kit-page",
+    "brenn-surface-wire 0.1.0": "brenn-wasm/components/host-crates/wire"
   },
   "conditions": {
     "cfg(any())": [],

@@ -1,0 +1,43 @@
+# The core token vocabulary of a surface skin.
+#
+# One token per line: the custom property's name, then what it means. Every
+# skin declares every token listed here, and `surface_skin` refuses a sheet
+# that does not; a kind or a shell sheet reads these bare. A declaration is the
+# name followed by `:`; a `var()` use is not one.
+#
+# A token serving one kind (`--meeting-*`, `--motion-1` … `--motion-5`,
+# `--motion-blend`) is not core: a skin may declare it, and the kind reads it
+# with a fallback, `var(--motion-1, var(--accent))`. Anything else a skin
+# declares is private to that skin.
+#
+# A token added here later is absent from every skin already installed, so a
+# sheet or kind that reads a token newer than a deployed skin could know reads
+# it with a fallback.
+
+--surface-bg              the field behind everything
+--surface-gap             gutter between a shell's panels
+--surface-pad             a shell's padding around its panels
+--panel-bg                a panel's fill
+--panel-border            a panel's edge colour
+--panel-pad               a panel's interior padding
+--panel-inset             a box-shadow value marking a recess inside a panel
+--inset-line              a hairline or divider colour on a panel
+--text-color              body text, legible on the field and on a panel
+--heading-color           emphasised text
+--text-font               the prose face, a font-family value
+--mono-font               the fixed-width face
+--label-color             a label or caption
+--accent                  the colour of state
+--countdown               the colour of a time remaining
+--muted                   de-emphasised text
+--code-bg                 a code block's fill
+--code-border             a code block's edge
+--scrollbar-thumb         a scrollbar's thumb
+--scrollbar-thumb-hover   a scrollbar's thumb under the pointer
+--banner-bg               the connection banner's fill
+--banner-text             the connection banner's text
+--alarm-color             alarm text, legible on a panel and on --alarm-bg
+--alarm-bg                an alarm card's fill
+--alarm-border            an alarm card's edge
+--alarm-inset             an alarm card's recess line
+--fatal-bg                the fill of a fatal state

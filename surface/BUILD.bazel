@@ -6,7 +6,7 @@ load("@surface_npm//:defs.bzl", "npm_link_all_packages")
 load("@surface_npm//surface:@bytecodealliance/jco/package_json.bzl", jco_bin = "bin")
 load("//bazel/platforms:defs.bzl", "HOST_ONLY")
 load("//bazel/policy:defs.bzl", "policy_srcs")
-load("//bazel/surface:dist.bzl", "surface_dist", "surface_processor_assets")
+load("//bazel/surface:dist.bzl", "surface_dist", "surface_processor_assets", "surface_skin")
 load("//bazel/wasm:defs.bzl", "component_bundle", "module_file_name")
 
 policy_srcs()
@@ -75,6 +75,15 @@ _PROCESSOR_KINDS = [
     ("chrome", "//surface/chrome:chrome_component"),
 ]
 
+# The kinds that ship a stylesheet, by kind. A kind absent here ships none and
+# records v3.
+_PROCESSOR_STYLESHEETS = {
+    "chrome": "//surface/chrome:chrome_sheet",
+    "echo-stub": "//surface/components/echo-stub:echo-stub.css",
+    "meeting": "//surface/components/meeting:meeting.css",
+    "protobar": "//surface/components/protobar:protobar.css",
+}
+
 # Where a kind's authored specification lives, written once: the staging targets
 # below name the file, and the list of names beside them reads the same string,
 # so the two cannot disagree about which file a kind ships.
@@ -101,6 +110,7 @@ write_file(
         component = component,
         kind = kind,
         spec = _KIND_SPEC.format(kind = kind),
+        stylesheet = _PROCESSOR_STYLESHEETS.get(kind),
     )
     for (kind, component) in _PROCESSOR_KINDS
 ]
@@ -123,6 +133,27 @@ component_bundle(
         ":echo-stub_assets",
         ":mode-clock_fixture_assets",
     ],
+    surface_skins = [":plain_skin"],
+)
+
+# The fixture skin, through the macro a consumer calls: its record reaches the
+# contract test above beside the kinds', and the bundle below ships it alone.
+# Not served by `dist`; `make e2e` mounts the stage alone and its `bar-plain`
+# page wears it.
+surface_skin(
+    name = "plain_skin",
+    assets = ["//surface/test-fixtures:skins/plain/img/grain.svg"],
+    skin = "plain",
+    stylesheet = "//surface/test-fixtures:skins/plain/plain.css",
+    visibility = ["//visibility:public"],
+)
+
+# A bundle of one skin and nothing else, which is legal: a skin may travel
+# without a kind. Its contract test certifies that shape through the macro.
+component_bundle(
+    name = "skin_bundle_fixture",
+    spec_root = [],
+    surface_skins = [":plain_skin"],
 )
 
 # A second staging of mode-clock, given the documentation sidecars an
@@ -221,10 +252,12 @@ _COMPONENT_STAGES = [
 
 # The two crates that are not under `components/`: the in-tree default chrome,
 # whose documentation sidecars stage like any other kind's, and the shell, which
-# is not a component at all.
+# is not a component at all; and brenn's two skin packages.
 _FIXED_STAGES = [
     "//surface/chrome:chrome_dist",
     "//surface/kernel:kernel_dist",
+    "//surface/skins:bench",
+    "//surface/skins:foundry",
 ]
 
 surface_dist(

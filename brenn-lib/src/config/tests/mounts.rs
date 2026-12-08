@@ -461,6 +461,53 @@ fn a_config_tree_derives_a_config_root_under_its_ceiling() {
     );
 }
 
+/// The config-carrying mount names are exactly the mounts declared `under` a
+/// principal, spelled as the surface root list names the same mount.
+#[test]
+fn the_config_mount_names_are_the_mounts_under_a_principal() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = install(
+        dir.path(),
+        "release",
+        "0.20.0",
+        &[MountTree::Surface, MountTree::Modules],
+    );
+    let automations = install(
+        dir.path(),
+        "automations",
+        "1",
+        &[MountTree::Config, MountTree::Surface],
+    );
+    let file = document(
+        dir.path(),
+        &format!(
+            "{}{}",
+            line("brenn", &release),
+            line_under("automations", "assistant-automations", &automations),
+        ),
+    );
+
+    let loaded = try_load_mounts(Some(&file)).expect("both mounts are installed");
+
+    let names = loaded.roots.config_mount_names();
+    assert_eq!(
+        names.into_iter().collect::<Vec<_>>(),
+        ["automations"],
+        "only the mount declared `under` a principal",
+    );
+    let surface = &loaded.roots.surface_roots;
+    let named: Vec<String> = surface
+        .paths()
+        .iter()
+        .map(|root| surface.source().name(root))
+        .collect();
+    assert_eq!(
+        named,
+        ["brenn", "automations"],
+        "the surface roots name each mount as the config mount names do",
+    );
+}
+
 /// The ceiling and the tree are one declaration written in two places: config
 /// under nobody is text the compiler has no ceiling for.
 #[test]

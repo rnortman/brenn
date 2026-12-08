@@ -1,0 +1,42 @@
+/* `plain`: the fixture skin. Declares every core token with a value no brenn
+ * skin uses, so a page wearing it is told apart from one wearing `bench` or
+ * `foundry`, and names one asset by a relative URL. Worn only by `make e2e`'s
+ * `bar-plain` page. */
+body {
+    --surface-bg: #fafaf7;
+    --surface-gap: 12px;
+    --surface-pad: 12px;
+    --panel-bg: #ffffff;
+    --panel-border: #d0d0c8;
+    --panel-pad: 12px;
+    --panel-inset: inset 0 1px 0 #e8e8e0;
+    --inset-line: #e8e8e0;
+    --text-color: #202020;
+    --heading-color: #000000;
+    --text-font: system-ui, sans-serif;
+    --mono-font: ui-monospace, monospace;
+    --label-color: #606060;
+    --accent: #c0ffee;
+    --countdown: #2a8a3a;
+    --muted: #808080;
+    --code-bg: #f0f0ea;
+    --code-border: #d0d0c8;
+    --scrollbar-thumb: #c8c8c0;
+    --scrollbar-thumb-hover: #a8a8a0;
+    --banner-bg: #202020;
+    --banner-text: #fafaf7;
+    --alarm-color: #b02010;
+    --alarm-bg: #fff0ec;
+    --alarm-border: #b02010;
+    --alarm-inset: #f0d0c8;
+    --fatal-bg: #f8d8d0;
+
+    background: var(--surface-bg) url("img/grain.svg");
+    color: var(--text-color);
+}
+
+/* Beats `Chrome`'s `min-width: 0` on its sections by layer order alone: the
+ * selector is the same, and `Chrome`'s sheet is in `shell`, below `skin`. */
+#surface-root > section[data-instance] {
+    min-width: 1px;
+}

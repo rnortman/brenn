@@ -50,14 +50,20 @@ a boot refusal on somebody else's machine:
   below);
 - the **backend package record** (`package.json`, below) — `v` is the whole
   story, and a bump re-releases every bundle;
-- the **surface record** `processor/<kind>/manifest.json` v3 and the served
-  layout `processor/<kind>/{<kind>.js, <kind>.component.wasm,
-  <kind>.spec.brenn, manifest.json, …}`;
+- the **surface record** `processor/<kind>/manifest.json`, v3 or v4, and the
+  served layout `processor/<kind>/{<kind>.js, <kind>.component.wasm,
+  <kind>.spec.brenn, manifest.json, …}`, plus `<kind>.css` for a kind that
+  ships a stylesheet. Both versions are read: v3 is the record of a kind with
+  no stylesheet, and a kind with one records v4 so that a host older than the
+  stylesheet support withholds it rather than serving it unstyled;
 - the grant-word set and the import→capability mapping both hosts reconcile
   (`capability_for_import`, `SURFACE_IMPORTS`);
 - the **packaged-module subset of the DSL** — `component` classes, `assembly`,
   `const`, `use @` — because the host's compiler reads a bundle's
   `modules/<name>.brenn` at boot.
+- the **furniture markers** the shell kit stamps (`brenn_shell_kit::markers`,
+  such as `data-surface-banner` and `data-banner-state`), because a skin
+  built earlier selects on them.
 
 A new class attribute arrives with a default, a new grant word is a new WIT
 interface, a new record field is a `v` bump, and no existing vocabulary in that
@@ -718,11 +724,12 @@ its own coordinated event with its own design, and nothing has been decided.
 **Build-time contracts are hard-cut, at the pin.** These are consumed against a
 commit the consumer names in its own `git_override`: the macros in
 `bazel/wasm/defs.bzl` and `bazel/surface/dist.bzl`, `brenn-guest`'s Rust API,
-`brenn-provider-kit`'s Rust API, and `brenn-provider-kit-guest`'s, the
-scaffold's generated module shape, `surface/page-harness`, `dsl_cli`'s
-subcommands, and the guest alias sets. A cut costs the consumer a migration
-when it next bumps that pin, and nothing before, because nothing that is
-already deployed reads them. `examples/component/` is the canary that a cut is
+`brenn-provider-kit`'s Rust API, and `brenn-provider-kit-guest`'s, the Rust
+APIs of `brenn-surface-wire`, `brenn-shell-kit` and `brenn-shell-kit-page`
+behind their three public labels, the scaffold's generated module shape,
+`surface/page-harness`, `dsl_cli`'s subcommands, and the guest alias sets. A
+cut costs the consumer a migration when it next bumps that pin, and nothing
+before, because nothing that is already deployed reads them. `examples/component/` is the canary that a cut is
 complete on brenn's side; a consumer repository's CI at its next pin bump is
 where the cut is paid.
 
@@ -1200,6 +1207,59 @@ the whole set — the external crates that appear in brenn-guest's API. Every
 other third-party crate a component wants comes from the consumer's own hub;
 its types never cross the boundary.
 
+A kind that reads or writes a reserved control plane takes the body from
+`@brenn//surface/wire:wire_guest` (`brenn_surface_wire`), which is built
+against the same serde instance and links both under wasm32 and in the kind's
+host tests, rather than spelling the body again.
+
+#### The viewport plane
+
+`local:brenn/viewport` carries this tab's viewport, so a kind or a shell can
+choose its structure in code. The kernel writes it and nothing else may: an
+`out` bound to it is refused at plan. It is page-local, so a phone and a desktop
+open on the same surface each see their own reading, and any instance on the
+surface may subscribe; it needs no grant beyond the binding.
+
+The body is `brenn_surface_wire::ViewportBody`, on the wire
+`{"v":1,"width":390,"height":844}`: the window's `innerWidth` and `innerHeight`
+in CSS pixels, each at least 1. The port's doctype tag is
+`"brenn.surface.viewport@1"`. The device pixel ratio, the pointer and hover are
+not in it: nothing the kernel listens to fires when they change, so a retained
+value would go stale. A sheet answers them continuously with `@media (pointer:
+coarse)`, `(hover: hover)` and `(resolution: …)`.
+
+```
+in viewport <- "local:brenn/viewport" { push_depth = 1; }
+```
+
+The binding states `push_depth` and nothing else: a `local:` binding has no
+default depth, and the plane's ring depth of 1 is the contract's, so
+`retain_depth` on it is refused. What the instance is shown:
+
+- at mount, the current reading as a new message, when one exists;
+- on each change, one activation carrying the newest reading as new; changes
+  that arrive between two activations coalesce to the newest;
+- on any other activation, the latest reading in the port's window as retained
+  context. A kind that renders from the viewport reads the window's newest
+  entry, new or not, on every activation;
+- with `{ push_depth = 0; }`, never woken by the plane, and shown the latest
+  reading as context whenever something else activates it;
+- when the browser gave no usable size at start and no resize has happened
+  since, an empty window. The guest takes its default arrangement and must not
+  trap.
+
+A reading changes when `innerWidth` or `innerHeight` changes: a resize, a
+rotation, a zoom step, and on a phone the URL bar collapsing or returning as the
+page scrolls, which changes the height alone. The kernel publishes on the
+trailing edge of a resize burst and never republishes an unchanged size, but a
+height-only change still wakes every bound instance once. Derive a discrete
+choice from the reading — a width class — compare it with the one last acted
+on, and return when it is the same.
+
+The division of labour: CSS in the kind's or shell's sheet for anything
+continuous (`@media`, `@container`); the plane for a choice of structure, which
+the code then tells the sheet by stamping an attribute.
+
 ### A tool provider on the kit
 
 A component that serves `provide`d tools by nested calls — `api-request`, or
@@ -1450,6 +1510,216 @@ which the host drops) and scripted `create` and `write` refusals
 stand in for the host's; and each nested call's body and each completion's
 attachments are recorded with their bytes.
 
+### A page shell on the kit
+
+A page's shell is the one instance stamped `chrome = true`: it holds `dom` and
+`page-dom`, places every other instance's wrapper, and draws the page's
+furniture — the connection banner, the toasts, the theme stamp, and the
+takeover and overlay flags. Everything a shell decides the same way as every
+other shell is in brenn's shell kit, and brenn's `Chrome` is built on it as any
+other shell is. A shell lists, beside the three guest labels above,
+
+```
+"@brenn//surface/shell-kit:shell-kit_guest",
+"@brenn//surface/wire:wire_guest",
+"@brenn//brenn-wasm/components/shell-kit-page:brenn-shell-kit-page",
+```
+
+and names none of them in its own `Cargo.toml`. `brenn-shell-kit` is DOM-free:
+it folds the six control planes into the banner state, the theme, the toasts,
+the roster (every instance but the shell's own, with its kind), the takeover
+holder and the viewport, and it holds the furniture's marker names as `markers`. With
+`brenn-surface-wire`, which holds the planes' bodies, it carries no platform
+constraint, so a shell's host test links both and can test the shell's own
+logic against a `ShellCore`. `brenn-shell-kit-page` is the SDK glue and is
+wasm32-only, like `brenn-guest`.
+
+The page half owns the activation. A shell's `receive` calls
+`brenn_shell_kit_page::activate` and nothing else of the kit's, and supplies
+what differs between shells through the `Shell` trait — which of its ports is
+which plane, where its furniture hangs, and how it arranges the instances:
+
+```rust
+#[derive(Default, Serialize, Deserialize)]
+struct Stack { kit: Kit, arrangement: Arrangement }
+
+#[derive(Default, Serialize, Deserialize)]
+struct Arrangement { sections: Sections }
+
+impl Shell for Arrangement {
+    fn mount(&mut self) -> Node { page_dom::root() }
+
+    fn route(&self, window: &PortWindow) -> Result<Route, Error> {
+        Ok(match InPort::of(window)? {
+            InPort::Theme => Route::Plane(Plane::Theme),
+            InPort::Takeover => Route::Plane(Plane::Takeover),
+            InPort::LinkState => Route::Plane(Plane::LinkState),
+            InPort::SurfaceState => Route::Plane(Plane::SurfaceState),
+            InPort::Toast => Route::Plane(Plane::Toast),
+            InPort::Viewport => Route::Plane(Plane::Viewport),
+            InPort::ToastTick => Route::Wake,
+            InPort::State => return Err(Error::failed("the state window reached the fold")),
+        })
+    }
+
+    fn arrange(&mut self, core: &ShellCore, root: Node) { /* the shell's own */ }
+}
+
+fn on_activation(activation: &Activation, stack: &mut Stack) -> Result<(), Error> {
+    let ports = Ports {
+        toast_dismiss: SyncPort::ToastDismiss,
+        toast_tick: TOAST_TICK,
+        overlay_state: Some(OVERLAY_STATE),
+    };
+    kit::activate(&mut stack.kit, &mut stack.arrangement, activation, ports)
+}
+```
+
+`Stack` rides the shell's retained `state` port (`RetainedState::around`), as
+any page kind's state does. `arrange` runs whenever the roster, the holder or
+the viewport changes: for each row of `core.roster()` it takes a section under
+`root`, the surface root, from `Sections` and moves the instance's wrapper into
+it with `adopt`, and does whatever the shell does about `core.holder()` and
+`core.viewport()`. A shell that shows its instances without a layout document
+takes the kit's holder rule, `brenn_shell_kit::section_marks` (*Taking the
+takeover plane*, below).
+
+A shell that arranges by viewport declares `optional in viewport:
+"brenn.surface.viewport@1";`, routes it `Route::Plane(Plane::Viewport)`, and is
+stamped with `in viewport <- "local:brenn/viewport" { push_depth = 1; }`. The
+kit folds new messages only, so at `push_depth = 0` the reading is never folded
+and `core.viewport()` stays `None`. `core.viewport()` is `None` until the first
+reading, and for ever on a shell that routes no port to the plane; `arrange`
+treats `None` as its default arrangement. On a mount activation whose
+surface-state window is folded before its viewport window, `arrange` runs
+twice, first with `None`; both run before the activation returns, so the page
+paints only the second, and `adopt` moves only a wrapper whose section changed.
+`arrange` runs on every change of size, so derive a discrete choice from the
+reading and act only when that choice changes.
+
+A port of the
+shell's own is routed `Route::Own` and handed to `Shell::own`, which reads it
+with `bodies`; a latest-wins port of its own is read with
+`brenn_shell_kit::latest_text`, whose reports `log_at` writes in the kit's
+words. A sync port other than the toast dismiss goes to `Shell::sync`. Both trap by
+default, so a port added to the specification and forgotten in the glue gives
+the shell its error card rather than going unread. An `Err` that an overriding
+`own` returns is logged and that window is dropped; the activation goes on,
+because earlier windows may already have changed the page and a failed
+activation stores no state. `activate` routes every window before it changes
+anything, so an `Err` from `route` or `sync` fails the activation with the page
+untouched. `brenn-wasm/components/processor-shell-test`
+in brenn's tree is a complete shell of this shape.
+
+The sequence is the kit's: the mount builds the shell's own structure and then
+the furniture as the last children of the node `mount` returns, and names the
+shell from `dom.instance`; a click on the toast container is handled before
+any fold; every plane window is folded through the kit's classification of the
+plane; the toast tick's payload is ignored; and every activation ends by
+sweeping expired toasts and re-parking the next expiry wake. Those steps are
+not public, so a shell cannot reorder them, and a step the kit gains is gained
+by every shell at its next pin bump. The five-toast cap, the eight-second
+lifetime, the error-sparing eviction and the takeover arbitration take no
+parameter.
+
+The furniture's markers (`markers::BANNER`, `BANNER_STATE`, `TOAST_CONTAINER`,
+`TOAST` and the toast's id, severity and source, `THEME`, `TAKEOVER`,
+`OVERLAY`, `SECTION_INSTANCE`) are the contract with skins: brenn's skins dress
+the banner by `[data-surface-banner]` and `[data-banner-state]`, and the toasts
+by `[data-surface-toast]` and `[data-toast-severity]`, with no shell named in
+the selector, so a shell on the kit is dressed by any skin with no rule of its
+own. A shell must subscribe to the link-state, surface-state and toast
+planes or the page is refused at plan (*The vocabulary a page stamps*, below).
+
+#### The kit's furniture sheet
+
+Where the furniture sits is the shell's to choose, and the kit offers a choice
+a shell takes or leaves. It ships `//surface/shell-kit:furniture.css`, which
+places the banner across the top below a phone's top unsafe area, the toast
+container in the bottom-right corner out of the shell's flow, and an
+overlay-mode holder's section full-viewport, transparent and inert to the
+pointer, with its wrapper and host filling it. A shell takes it with the
+`shell_kit_stylesheet` macro and passes the output as `surface_processor_assets`'
+`stylesheet`:
+
+```starlark
+load("@brenn//bazel/surface:dist.bzl", "shell_kit_stylesheet", "surface_processor_assets")
+
+shell_kit_stylesheet(name = "my_shell_sheet", stylesheet = "my-shell.css")
+
+surface_processor_assets(
+    name = "my_shell_assets",
+    # kind, component, spec, help as for any kind
+    stylesheet = ":my_shell_sheet",
+)
+```
+
+The output is the kit's sheet, a newline, then the shell's own, staged as the
+kind's one sheet. The kit's rules come first and sit in the `shell` cascade
+layer, so the worn skin dresses the furniture and a rule of the shell's own of
+equal or higher specificity overrides one of the kit's. The kit's rules are
+bound to the same pin as the kit's code, and the page fetches nothing more. A
+shell that does not call the macro gets none of them: the kernel's sheet places
+no furniture, and the banner's position and any rule for a section are then in
+the shell's own kind sheet (*The surface half*, below).
+
+#### Taking the takeover plane
+
+A shell serves the takeover plane by:
+
+- declaring `optional in takeover: "brenn.surface.takeover@1";` and `optional
+  out overlay-state: "brenn.surface.overlay-state@1";`, and holding `takeover`;
+- routing the takeover port to `Route::Plane(Plane::Takeover)`;
+- passing `overlay_state: Some(…)` in `Ports`;
+- in `arrange`, applying `section_marks(core.holder(), &row.instance)` to each
+  roster row's section: `HIDDEN` where the marks are `taken_over`, and
+  `markers::OVERLAY` where they are `overlay`;
+- opting into the kit's furniture sheet, which draws the overlay holder
+  full-viewport.
+
+The kit keeps a holder on the roster, so `section_marks` needs no case for a
+holder with no section; a shell layers its own rules over the marks, showing a
+`held` row it would otherwise hide. The kit stamps the page root's
+`data-takeover` and `data-overlay` itself and publishes overlay-state on every
+change of holder.
+
+A stanza binds the pair whole or not at all. Binding neither leaves the page
+with no takeover window. A shell that subscribes to `local:brenn/takeover` and
+binds no output to `local:brenn/overlay-state` is refused at plan, because the
+kit's publish on the unbound port would fail the shell's activation at the
+first change of holder and at every one after it.
+
+The kit's sheet sizes no takeover holder, because how big a holder is under
+takeover is the shell's arrangement. `Chrome` sizes it by its takeover layout
+document; a shell without one sizes it in its own sheet, under the page root's
+`data-takeover`. For a shell that sets `hidden` on every `taken_over` section,
+these three rules make the one section left, its wrapper and its host fill the
+viewport:
+
+```css
+@layer shell {
+    #surface-root[data-takeover] section[data-instance]:not([hidden]) {
+        display: flex;
+        flex-direction: column;
+        min-height: 100dvh;
+    }
+    #surface-root[data-takeover] section[data-instance]:not([hidden]) > [data-kind] {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+    #surface-root[data-takeover] section[data-instance]:not([hidden]) > [data-kind] > * {
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+}
+```
+
+A shell that pads the element its sections hang in subtracts that padding from
+the section's `min-height`. `min-height` rather than `height` lets a holder
+taller than the viewport grow and the page scroll.
+
 ### The gate set
 
 The example's `BUILD.bazel` is the list: `guest_spec_scaffold` generates the
@@ -1502,6 +1772,7 @@ surface_processor_assets(
     spec = "//spec:demo-panel.brenn",
     help = "//demo-panel:help.md",          # optional
     schema = "//demo-panel:schema.json",    # optional
+    stylesheet = "//demo-panel:demo-panel.css",  # optional
 )
 ```
 
@@ -1522,6 +1793,81 @@ record's file list stays exactly `processor/<kind>/`. A kind given no `help`
 boots with a warning and a generated stub page; a `schema` that is not JSON is a
 boot refusal, so a kind that generates its schema pins the committed copy with a
 parity test of its own.
+
+`stylesheet` is the kind's one stylesheet, staged as `processor/<kind>/<kind>.css`
+and recorded in the kind's record, which then is v4. A page that places the kind
+links it in its head, once however many instances it places: after brenn's base
+sheet, the shell's kind first and the placed kinds after it, and before the
+skin's sheet. An empty file is refused at staging. One sheet and no other asset:
+a font or image the sheet names by relative URL resolves under
+`/surface-static/processor/<kind>/`, where nothing else is staged, and 404s. A
+face or an image a page needs ships in a skin (*Skin packages* below).
+
+The sheet is an ordinary document-level stylesheet. Nothing scopes, prefixes,
+rewrites or validates its rules, so a mounted bundle's kind may style any
+element on a page it is placed on; the operator's mounting the bundle is the
+consent. By convention a placed kind roots every selector at
+`[data-kind="<kind>"]`, the kernel's wrapper around each of its instances,
+which is present under any shell. A shell's sheet is outside that convention:
+it exists to style what the shell builds outside its own wrapper, so it roots at
+that structure's own markers.
+
+A placed kind's sheet is unlayered, and brenn's kernel sheet and the worn skin
+each sit in a cascade layer (*The cascade*, under *Skin packages*). A shell's
+sheet may put the structure it wants a skin to dress in the `shell` layer, as
+brenn's `Chrome` does with all of its layout, and leave the rest unlayered.
+Unlayered rules outrank every layer, so an unlayered declaration — a placed
+kind's, or a shell's left out of `shell` — wins over the kernel sheet, the
+shell layer and the skin whatever their selectors are, for every declaration
+that is not `!important`. Between two unlayered sheets on one page — a shell's
+and a placed kind's — specificity and then the link order above decide.
+
+brenn's own sheets are where their parties are: the kernel's in
+`frontend/src/surface.css`, served at `/static/surface.css` and linked first on
+every page; the shell kit's furniture sheet in `surface/shell-kit/furniture.css`,
+which reaches a page only inside the kind sheet of a shell that takes it;
+`Chrome`'s in `surface/chrome/chrome.css`, staged with the kit's sheet
+prepended; protobar's and
+meeting's in `surface/components/<kind>/<kind>.css`. A page whose shell is not
+`Chrome` links none of `Chrome`'s sheet.
+
+What the kernel guarantees a shell, whichever shell a page stamps:
+
+- One wrapper per instance, `div#brenn-surface-wrapper-<instance>` with
+  `data-instance` and `data-kind`, holding exactly one child: the instance's
+  plain host `div` or an error card. The kernel creates it in its staging pen
+  and never moves it again; the shell places it.
+- Staging is hidden twice, by the `hidden` attribute and by the kernel's sheet,
+  so no shell or skin puts it on screen by resetting `[hidden]`.
+- The kernel's sheet sets nothing on a wrapper or a host element outside
+  staging beyond the page-wide reset: `margin: 0`, `padding: 0` and
+  `box-sizing: border-box` on every element, in `base`. A wrapper a shell has
+  placed is otherwise a block box by the browser's default; its place, its size and whether it has a box at all are the
+  shell's, set in the shell's sheet. What is inside the host element is the
+  kind's.
+- The wrapper declares `contain: paint` inline. It takes effect where the
+  wrapper has a box: there the wrapper clips its instance's painting and is the
+  containing block for the instance's `position: fixed` descendants. A shell
+  whose sheet removes the box gives the containment up for its pages. `Chrome`
+  gives every wrapper it places a box, the section's flex child below the
+  label header.
+- A placed kind's sheet roots at `[data-kind="<kind>"]`, which exists under
+  every shell.
+
+A kind installed by a config-carrying mount (one with an `under` clause) has its
+sheet staged, recorded and served, and linked by no page: such a mount decides
+what is on a page it may not re-skin, and a document-level sheet it shipped
+would be a re-skin. The asset scan logs a warning naming each such kind on every
+scan, because a kind whose layout is in its sheet renders without it. The rule
+follows the mount that installs the kind, not the document that places it: a
+config-carrying mount's fragment that places a kind another mount installs
+links that kind's sheet on the page it extends, as any placement does — the
+operator consented to that sheet by mounting the bundle that ships it.
+
+The page harness has no CSS engine and gains none for this. What a harness test
+holds for a kind with a sheet is the contract between guest and sheet — the
+`class` and `data-*` attributes the guest stamps, which `Element.attributes`
+exposes. Whether the sheet lays the page out is a browser test's question.
 
 One naming rule is worth stating because it used to be a build-green,
 boot-refusing trap: **the `kind` must be the wire fold of the component class's
@@ -1547,6 +1893,187 @@ is started with. If the two copies differ by so much as a comment, the host
 refuses to boot and says so. Nothing on the loading side knows or cares which
 path produced the bytes.
 
+## Skin packages
+
+A **skin** is one stylesheet plus the files it names by relative URL — fonts,
+images — and any licence text those files must carry, under a name. A surface
+wears exactly one, named by `skin = "<name>"` in its `surface` block
+(`config-dsl.md`), `bench` when it names none. On a page that wears it, the
+sheet supplies the token vocabulary and dresses whatever the page's shell and
+kinds leave undressed. brenn's own `bench` and `foundry` are
+skin packages in brenn's own surface tree; nothing about them is special, and a
+bundle ships a skin the same way. A skin dresses the shell kit's connection
+banner and toasts by the kit's markers — `[data-surface-banner]` and
+`[data-banner-state]`, `[data-surface-toast]` and `[data-toast-severity]` —
+with no shell named in the selector; where the banner and the toast container
+sit is the shell's, not the skin's.
+
+### The package
+
+A skin package is the directory `skin/<name>/` in a mount's `surface/` tree:
+
+| path | what it is |
+|---|---|
+| `<name>.css` | the entry sheet the page links: the one line `@import url("<name>.src.css") layer(skin);` |
+| `<name>.src.css` | the authored sheet, byte for byte |
+| `<asset path>` | each asset, at its path relative to the authored sheet |
+| `manifest.json` | the record |
+
+`<name>` is held to the kind grammar — `^[a-z0-9][a-z0-9-]*$` with no `--` run.
+Skin names are one namespace across every mount, as kind names are: a name two
+mounts offer is refused at boot and at reload.
+
+The record is version 1, one scalar per line: `v`; `skin`, equal to the
+directory; `stylesheet`, which is `<name>.css`; `files`, every file in the
+directory but the record, sorted bytewise; and `content_sha256`, the SHA-256 of
+the listing `sha256sum` prints for `files` in that order, run in the directory.
+One digest covers both sheets and every asset, so a font replaced under an
+unchanged sheet is a changed skin.
+
+The digest is also how a browser learns of the change. The page links the entry
+sheet with `?v=` set to the digest's first 16 hex digits, but the authored sheet
+and its assets are fetched by plain relative URLs. Every file under
+`/surface-static/skin/<name>/` is therefore served `no-cache` with no
+`Last-Modified` and an `ETag` of the full digest, a dot, and a stamp of the
+served file's length and modification time. A page reloaded after a re-release
+gets the new sheet and fonts whatever mtimes the install left on them, and
+bytes that changed on disk without the host adopting them (a refused reload, an
+edit in place) never answer to the tag of the bytes it did adopt. A `Range` on
+a skin file is ignored: the answer is always the whole file.
+
+**Compatibility.** A bundle built before skin packages carries no `skin/` and is
+read exactly as before. A record of another version is handled as a kind's
+record is: under the tree that holds the kernel it is a broken install and the
+process does not start; under any other mount the skin is *withheld* — a
+warning, a `surface skin withheld` alert, and its surfaces served with no skin
+sheet. A bundle that ships a skin, installed under a brenn older than skin
+packages, is invisible to that server, and a surface naming the skin fails its
+configuration as an unknown skin.
+
+### Authoring: `surface_skin`
+
+```
+surface_skin(
+    name = "fleet_skin",
+    skin = "fleet",
+    stylesheet = "skin/fleet.css",
+    assets = glob(["skin/fonts/*.woff2"]) + ["skin/fonts/example-OFL.txt"],
+)
+```
+
+`stylesheet` is one `.css` file; `assets` are the files it names by relative
+URL, plus files that travel with them unnamed, such as a font's licence text,
+each staged at its path relative to the directory holding the sheet. A skin in
+another bundle that sets its type in `bench`'s B612 faces takes them from
+`@brenn//surface/skins:bench_faces` and copies them into its own package with
+a rule, because its `url()` reaches only its own assets. The label holds the
+four faces and their licence text, `b612-OFL.txt`, and the copying rule stages
+all five: the SIL Open Font License asks that its text travel with every copy
+of the fonts. The
+target produces one stage directory holding `skin/<name>/`. Staging refuses,
+naming the file:
+
+- a `skin` outside the name grammar;
+- an empty sheet;
+- a sheet containing `@import`: a skin is one authored sheet, and a sheet it
+  pulled in would be held by nothing below;
+- a sheet that does not declare every core token (a declaration is the name
+  followed by `:`; a `var()` use is not one);
+- a `url(…)` with a scheme, a leading `/` or a `..` segment, or naming a file
+  `assets` does not carry. The page's content security policy is
+  `default-src 'self'`, so a `data:` or cross-origin font would be blocked in
+  the browser; this makes it a build failure, and a misspelt font path too;
+- an asset outside the sheet's directory, or one whose path holds anything
+  outside `[A-Za-z0-9._/-]`;
+- an asset staged at `manifest.json`, `<name>.css` or `<name>.src.css`.
+
+The checks read text; brenn does not parse CSS. A `url(` or `@import` inside a
+comment trips them — reword the comment. The authored sheet is staged unmodified
+as `<name>.src.css` whatever its source file is called, so the browser's line
+numbers are the source's, and relative URLs in it resolve exactly as they did
+beside the source.
+
+A skin has no module, no specification and no sidecar.
+
+### The cascade
+
+A page's sheets fall into three cascade layers and the unlayered rest,
+declared by the first sheet every page links:
+
+```css
+@layer base, shell, skin;
+```
+
+- `base` — brenn's kernel sheet, `frontend/src/surface.css`: the reset, the
+  body's token fill, the staging pen's hide and the error card's wrapping. It
+  gives the page no size and no scrolling, and sets nothing on a placed wrapper
+  or host element beyond the reset.
+- `shell` — a shell's structure that a skin is meant to dress. brenn's `Chrome`
+  puts its whole sheet in `@layer shell { … }`: the shell kit's furniture rules,
+  prepended at build — the banner's, the toasts' and an overlay holder's
+  placement — followed by its own viewport lock, `#surface-root` grid, sections
+  and wrappers.
+- `skin` — the worn skin's sheet. The entry sheet imports the authored one into
+  the layer, so nothing in the authored text can leave it: a surplus `}` is a
+  parse error inside that sheet, and its later rules are still in `skin`.
+- unlayered — every placed kind's sheet, and any shell rule its author leaves
+  out of `shell`, exactly as authored.
+
+Layer order outranks specificity and link order, and unlayered rules outrank
+every layer. So for one property on one element, an unlayered rule beats a
+skin's, a skin's beats a `shell` rule, and a `shell` rule beats a base rule,
+whatever the selectors. A kind that wants a skin to be able to re-dress
+something reads a token for it; a kind that writes a literal keeps it under
+every skin. A shell makes the same choice per rule: what it puts in `shell` a
+skin may re-dress, what it leaves unlayered it keeps under every skin.
+
+`shell` is the only layer a kind's sheet is offered. A layer name a sheet
+invents is not in the statement above, so the cascade appends it after `skin`,
+and it outranks the skin.
+
+A skin may set layout properties — `bench` pads `Chrome`'s sections — and keeps
+them wherever no unlayered rule declares the property: over `Chrome`'s
+layout, which is in `shell`, but not over a placed kind's sheet. **A skin that uses
+`!important` takes that property away from every kind**: an important
+declaration in a layer outranks every normal unlayered one. brenn does not
+police it.
+
+`@layer` and `@import … layer()` need Chromium 99, Firefox 97 or Safari 15.4. A
+browser without them drops the kernel sheet's block, `Chrome`'s and the skin's
+import and renders an unstyled page.
+
+### Tokens
+
+`surface/skins/core-tokens.txt` in brenn is the vocabulary: one token per line,
+name then meaning.
+
+- **Core tokens** — every skin declares each, `surface_skin` refuses a sheet
+  that misses one, and a kind or shell reads them bare.
+- **Kind tokens** — a token serving one kind (`--meeting-*`, `--motion-1` …
+  `--motion-5`, `--motion-blend`). A skin may declare one; the kind reads it with
+  a fallback, `var(--motion-1, var(--accent))`.
+- Anything else a skin declares is private to it.
+
+A token added to the core list later is absent from every skin already
+installed, so a sheet or kind reading a token newer than a deployed skin could
+know reads it with a fallback.
+
+### Themes
+
+`<body>` carries `data-skin="<name>"` and `data-theme`, which the page stamps
+`dark` and a shell may rewrite to `light`; `#surface-root` carries `data-skin`
+too. A skin with a second theme re-declares its tokens under
+`body[data-theme="light"]`; one without ignores the attribute. Declare tokens on
+`body` so they reach `body`'s own background. One skin is linked per page, so a
+skin's selectors need not name `data-skin`.
+
+### Trust
+
+A skin's sheet is document-level and unconfined, like a kind's. It reaches a
+page only where the deployment's own `surface` block names it — a fragment
+cannot write `skin` — so a skin shipped by a config-carrying mount is offered
+like any other, where that mount's kind sheets are not linked.
+
 ## Building a bundle
 
 A **bundle** is a component repository's release: the tree an installer unpacks
@@ -1561,10 +2088,12 @@ component_bundle(
     packages = [":demo-counter_package"],
     spec_root = ["//spec:modules"],
     surface_kinds = [":demo-panel_assets", ":demo-counter_assets"],
+    surface_skins = [":demo_skin"],                # optional
 )
 ```
 
-At least one of `packages` and `surface_kinds` is required; `manifest` is
+At least one of `packages`, `surface_kinds` and `surface_skins` is required, so
+a bundle may ship skins alone; `manifest` is
 required exactly when `packages` is non-empty, and refused otherwise.
 `spec_root` is required and may be empty. The tree lands under `<name>/`:
 
@@ -1576,9 +2105,13 @@ required exactly when `packages` is non-empty, and refused otherwise.
 - `surface/processor/<kind>/` per `surface_processor_assets`, each staging
   target's directory copied whole. No kernel; flat sidecars only as
   `brenn_<k>.help.md` / `brenn_<k>.schema.json` for a kind `k` staged in the
-  same bundle, copied from that kind's own stage to `surface/`. Exactly one
+  same bundle, copied from that kind's own stage to `surface/`. A kind's
+  `<kind>.css` travels inside its directory. Exactly one
   surface root holds the kernel and that one is brenn's; anything else beside
   `processor/` in a stage fails the assembly.
+- `surface/skin/<name>/` per `surface_skin`, the stage's `skin/<name>/` copied
+  whole. A skin stage holds `skin/` and nothing beside it, and a name two
+  stages ship fails the assembly.
 - `modules/<name>.brenn`, the packaged specification of every package and every
   kind, flat. A component shipped for both hostings is staged once and the two
   copies must be byte-identical or the build fails naming both.
@@ -1593,7 +2126,9 @@ its next boot.
 
 `<name>_contract` is declared beside it: `bundle_check.sh` over the staged tree,
 re-computing every hash, holding every record against the files beside it and
-the module root against both, in both directions. It is the same script
+the module root against both, in both directions. For a skin it also holds
+the entry sheet byte-equal to the one import line staging writes, which is what
+certifies the skin is in the `skin` layer and nowhere else. It is the same script
 `package_check.sh` runs over brenn's own tarball — one implementation, two
 callers — so a bundle is held to the tarball's contract and not to a second,
 looser one.
@@ -1656,6 +2191,16 @@ declare fails in the author's own suite rather than working in a test and
 refusing at boot. `Kind::compile(artifact, Declared)` is the same thing one
 level down, and `Declared` is hand-constructible for a fixture that has no
 `.brenn` at all.
+
+A script is built from the harness's activation builders — `mount`,
+`sync_call`, the `gesture*` family, `delivery_on` and `delivery_of` — each of
+which makes a one-window activation at `NOW_MS`. A suite composes several
+ports by appending one result's `ports` to another's; the deliveries' entries
+carry distinct message ids, because context is labelled `{port}/c{i}` and news
+`{port}/m{i}`. A suite asserting a message id it chose builds its entries with
+`envelope(label, &body)`, whose message id is
+`brenn_envelope::testutils::message_id(label)`, and a body record — for a
+deferred entry, say — with `Body::to_wit`.
 
 Both hosts take the artifact as a path, and the page harness takes the
 specification as a second one, which is what a `rust_test` has to be told:
@@ -1818,7 +2363,7 @@ naming it. brenn's own release is a mount like any other.
 | tree | what it holds | read by |
 |---|---|---|
 | `components/` | one `<name>/` package directory per backend component, plus `components/deployed-components.txt` and the `scripts/manifest_names.sh` an installer execs to read it | the WASM loader |
-| `surface/` | `processor/<kind>/` per page-hosted kind — the transpiled tree, the component bytes, the packaged spec, the record binding them | the HTTP server |
+| `surface/` | `processor/<kind>/` per page-hosted kind — the transpiled tree, the component bytes, the packaged spec, the kind's stylesheet where it ships one, the record binding them — and `skin/<name>/` per skin package | the HTTP server |
 | `modules/` | the authored module of every one of them, flat | the compiler |
 | `config/` | the mount's own deployment text, entry `main.brenn` | the compiler, at document compile |
 
@@ -1884,7 +2429,7 @@ depend on the mount.
 The host treats the union of the mounts' trees as one namespace with a rule: **a
 name may appear under exactly one mount.** A module basename present in two
 `modules/` trees, a package directory name present in two `components/` trees,
-or a surface kind present in two `surface/` trees is a refusal naming the name
+or a surface kind or skin present in two `surface/` trees is a refusal naming the name
 and both roots, whether or not the configuration imports or instantiates it — a
 broken install is refused independently of what today's configuration happens to
 touch. Identical bytes under two mounts are still refused: two releases shipping
@@ -1895,8 +2440,9 @@ since boot is checked against the ones that were already there.
 
 No kernel bundle; flat sidecars only as `brenn_<k>.help.md` /
 `brenn_<k>.schema.json` for a kind `k` the same mount ships, which is where the
-server reads that kind's documentation. Exactly one `surface/` tree holds the
-kernel, and that one is brenn's.
+server reads that kind's documentation; `skin/<name>/` beside `processor/`.
+Exactly one `surface/` tree holds the kernel, and that one is brenn's. A
+`surface/` tree holding a skin and no kind is a tree like any other.
 
 ### Bundles
 
@@ -1963,13 +2509,14 @@ bytes no installed root holds any more.
 Two things about the upgrade path are worth knowing before relying on it:
 
 - **A bundle whose `surface/` tree moved bounces the pages that mount its
-  kinds.** Surfaces converge, and a kind whose installed bytes moved promotes
-  every surface mounting it into the surface delta: those pages are closed with
-  the reconfigured code and reload onto the successor, and every other surface
-  is untouched. The one thing under `surface/` that does not converge is the
+  kinds or wear its skins.** Surfaces converge, and a kind whose installed bytes
+  moved promotes every surface mounting it into the surface delta, as a skin
+  whose installed bytes moved promotes every surface wearing it: those pages are
+  closed with the reconfigured code and reload onto the successor, and every
+  other surface is untouched. The one thing under `surface/` that does not converge is the
   kernel: every page loads it, so a kernel root that moved is a restart.
-- **A bundle upgrade that withdraws a kind a fragment places refuses the
-  reload.** The asset scan runs over the whole candidate surface list, so a kind
+- **A bundle upgrade that withdraws a kind a fragment places, or a skin a
+  surface wears, refuses the reload.** The asset scan runs over the whole candidate surface list, so a kind
   no installed mount offers any more is caught before anything is swapped, with
   the old document still running and the refusal naming the kind and the surface
   that would mount it. For a kind placed from a config-carrying mount's
@@ -1991,9 +2538,15 @@ modules a document imports, not as text it transcribes.
 
 A surface must hold exactly one chrome, and the block that wires the reserved
 `local:brenn/*` control planes plus `io toast-tick` used to be written
-out per page — an unrecognised reserved name is refused, a *missing* plane is
-not, so a page whose chrome omitted one booted and went quiet. It is
-`use @chrome::*;` and one stamp per page now:
+out per page. Both an unrecognised reserved name and a shell that does not
+subscribe to link-state, surface-state and toast are refused at plan: those
+three are the kernel's reports to the page's shell (the rows of
+`RESERVED_LOCAL_CHANNELS` marked `shell_must_bind`), and the kernel retires its
+own connection indicator once the shell registers. The theme plane and the
+takeover pair are not required, so a page whose chrome omits one of those boots
+and goes quiet. The takeover pair is not split: a shell reading the takeover
+plane that reports holdership on no `local:brenn/overlay-state` output is
+refused at plan. It is `use @chrome::*;` and one stamp per page now:
 
 ```
 use @chrome::*;
@@ -2088,6 +2641,15 @@ and only the carrier differs.
 `imports` and `files` plus `spec` and `spec_sha256`, with the packaged copy in
 the kind directory as `<kind>.spec.brenn`. The spec fields are required; there
 is no spec-less surface kind.
+
+A kind that ships a stylesheet records v4: v3 plus `stylesheet`, the file's
+name, which must be `<kind>.css` and listed in `files`, and `stylesheet_sha256`,
+its hash. The two fields are present exactly when the record is v4; a record
+breaking that either way is one no build writes, and boot refuses it under any
+mount. The server reads both versions, v3 being the standing shape of a kind
+with no sheet; a record outside them is withheld, with a reason that says
+whether the server is too new or too old for it. The sheet's bytes are
+re-hashed at boot with the rest of a configured kind's files.
 
 At boot `validate_surface_assets` reads the record for every configured kind,
 re-derives each stated filename from the kind, re-hashes each named file, and

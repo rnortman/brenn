@@ -7,17 +7,19 @@
 # `bazel/release/bundle_check.sh`, so the staging that produces them is one
 # implementation too: a packaging rule added to one half and not the other is a
 # green build and a tree the shared checker rejects. The checker sources it as
-# well, and so does `bazel/surface/processor_stage.sh`, for the sidecar names.
+# well, and so do `bazel/surface/processor_stage.sh`, for the sidecar names, and
+# `bazel/surface/skin_stage.sh`, for the skin package's shape.
 #
 # What is here is what both callers do with `components/` and `modules/`, and
-# the naming rule for a surface kind's documentation sidecars. What is not:
+# the naming rule for a surface kind's documentation sidecars, and the shape
+# of a skin package (`surface/skin/<name>/`). What is not:
 # brenn's binaries, asset trees and offer-all-ship-listed manifest loop, and the
 # bundle's manifest-equals-packages set check, per-stage shape checks and
 # authored-root equality. Those are each one caller's own.
 #
 # Every function refuses by writing to stderr and exiting non-zero, so a caller
-# reads a return value from none of them. The two sidecar functions answer on
-# stdout and refuse nothing.
+# reads a return value from none of them. The two sidecar functions and the
+# skin functions answer on stdout or by exit status and refuse nothing.
 #
 # Two globals carry the association from `stage_associate_packages` to
 # `stage_package`, because a bash array cannot cross a function boundary by
@@ -92,6 +94,47 @@ stage_sidecar_owner() {
             return 0
         fi
     done
+}
+
+# ---------------------------------------------------------------------------
+# Skin packages: `surface/skin/<name>/`
+# ---------------------------------------------------------------------------
+#
+# Stated here because three scripts hold a skin to them: the stage that writes
+# one (`bazel/surface/skin_stage.sh`), the bundle assembler that copies it, and
+# the checker that certifies it. The host's reader restates them in Rust.
+
+# Exit status 0 when `name` is a legal skin name: the kind grammar,
+# `^[a-z0-9][a-z0-9-]*$` with no `--` run. Prints nothing.
+stage_skin_name_ok() {
+    case "$1" in
+        *--*) return 1 ;;
+    esac
+    [[ "$1" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+}
+
+# The entry sheet the page links for skin `name`, with its trailing newline: one
+# import that places the authored sheet in the `skin` cascade layer. The layer
+# is assigned by the importing rule, so no text in the authored sheet can move
+# its rules out of it.
+stage_skin_entry() {
+    printf '@import url("%s.src.css") layer(skin);\n' "$1"
+}
+
+# Every file in the skin directory `dir` but its top-level `manifest.json`, as
+# paths relative to `dir`, sorted bytewise: the record's `files` list.
+stage_skin_files() {
+    (cd "$1" && find -L . -type f ! -path ./manifest.json -printf '%P\n' | LC_ALL=C sort)
+}
+
+# The skin's `content_sha256`: the SHA-256 of the listing `sha256sum` prints for
+# `stage_skin_files`, in that order, run in `dir`. One digest over every file,
+# so a font replaced under an unchanged sheet is a changed skin.
+stage_skin_digest() {
+    local dir="$1"
+    stage_skin_files "$dir" |
+        (cd "$dir" && while IFS= read -r file; do sha256sum -- "$file"; done) |
+        sha256sum | awk '{print $1}'
 }
 
 # One package directory, plus the module it owes. A processor-world package

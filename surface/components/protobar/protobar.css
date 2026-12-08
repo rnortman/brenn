@@ -1,0 +1,18 @@
+/* The protobar kind's stylesheet, linked in the head of every page that places
+ * it. Unlayered and rooted at the kernel's wrapper for this kind, so it beats
+ * the skin and the shell on the properties it sets.
+ *
+ * Two blocks the protobar component writes: the message subtree (plain text or
+ * a rendered-markdown tree) and a dimmed status line (drops / gap indicators).
+ * Skins own the type; this sheet only handles wrapping and the empty-status
+ * collapse.
+ */
+
+[data-kind="protobar"] [data-protobar-message] {
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+[data-kind="protobar"] [data-protobar-status]:empty {
+    display: none;
+}

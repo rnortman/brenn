@@ -62,6 +62,26 @@ does; a retry is not a fix. Code site
 (`TODO(python-bus-server-test-not-attached-after-reattach)`): the publish
 after the reattach in that test.
 
+## `quality-config-mounts-threaded-beside-root-list`
+
+`validate_surface_assets` and `validate_surface_assets_in`
+(`surface/server/src/lib.rs`) take the surface `RootList` and, beside it,
+`config_mounts: &BTreeSet<String>`, the names of the config-carrying mounts
+whose kinds' stylesheets are not linked. Every production caller builds both
+from one `Roots` (`roots.surface_roots` and `roots.config_mount_names()`), but
+nothing holds the two arguments to agree: an empty set type-checks, is what
+the tests pass, and links a config-carrying mount's sheet on every page that
+places its kind, which re-skins a page such a mount may not re-skin. The
+per-mount fact belongs on the value that already names each root's mount:
+`RootSource::Mounts` (`brenn-dsl/src/roots.rs`) carrying whether each mount is
+config-carrying, or a surface-owned roots type that only `Roots` builds. Which
+of the two is a layering decision, since `RootList` is shared by the module
+and components lists. Done = the asset pass learns which mounts carry config
+from the roots value itself, the flag form answers "none" by construction, and
+the separate parameter is gone. Code site
+(`TODO(quality-config-mounts-threaded-beside-root-list)`): the doc comment of
+`validate_surface_assets_in`.
+
 ## `quality-misleading-panic-text-documented-instead-of-corrected`
 
 `allocate_retained_seqs` (`brenn-messaging-store/src/db/bus.rs`) panics with
@@ -316,6 +336,20 @@ code is gone, with the backfill paragraphs of `docs/claude-accounts.md`
 removed with it. Code sites (`TODO(cc-profile-backfill-retire)`): the
 `CcProfileBackfill` variant in `brenn-bootstrap/src/cli.rs` and `open_existing`
 in `brenn-bootstrap/src/store_open.rs`.
+
+## `chrome-ignores-phone-unsafe-areas`
+
+Every surface page is served with `viewport-fit=cover`
+(`brenn-server/src/routes/surface/page.rs`), which lays the page out under a
+phone's status bar, sensor housing, rounded corners and home indicator and
+leaves the page to inset itself by `env(safe-area-inset-*)`. The shell kit's
+furniture sheet, which `Chrome` takes, clears them for the banner and the
+toasts. `Chrome`'s own sheet (`surface/chrome/chrome.css`) reads none of them:
+its grid fills the viewport edge to edge, and only the worn skin's padding
+keeps content off the housing in landscape. Decide where `Chrome` clears the
+unsafe areas at `#surface-root` without making a skin know the device, and
+assert it by the sheet's text, since the browser suite's chromium reports zero
+insets.
 
 ## `chrono-unmaintained`
 
@@ -3035,7 +3069,7 @@ Done when the planes uniformly either check `v == CONTROL_PLANE_VERSION`
 (drop-and-warn on mismatch) or drop the field until versioning is enforced.
 
 Code site (`TODO(plane-version-check)`):
-`surface/schema/src/lib.rs`, the `CONTROL_PLANE_VERSION` const.
+`surface/wire/src/lib.rs`, the `CONTROL_PLANE_VERSION` const.
 
 ---
 
@@ -3333,38 +3367,6 @@ Code site (`TODO(e2e-tag-scheme-tie)`): `e2e/tests/echo-stub.ts`, `echoStubHost`
 
 ---
 
-## `chrome-missing-reserved-plane-silent`
-
-A chrome that binds every reserved `local:brenn/*` plane is now vocabulary — the
-`StandardChrome` assembly in `config/specs/chrome.brenn` — but the underlying
-hole is unchanged: an *unrecognised* reserved name is refused at plan, a
-*missing* one is not, so a chrome that omits `in toast <- "local:brenn/toast"`
-boots, renders, and silently never shows a toast. Stamping the assembly routes
-around it by construction; every longhand block still has it, and longhand
-blocks are expected to exist — `brenn-component-demo/spec/demo-panel.brenn:53`
-and `:99`, the operator's prod tree, and any out-of-tree author who writes the
-block rather than importing `@chrome`.
-
-The check is symmetric with one that already exists. `resolve_surfaces` walks
-every resolved component's bindings and asserts that a component granted
-`takeover` binds a takeover plane, naming the plane list in the panic. The same
-loop over the same data can assert that a component with `chrome = true` binds
-every `RESERVED_LOCAL_CHANNELS` entry.
-
-What to decide first is refusal versus warning. A hard refusal retires every
-longhand chrome in the ecosystem at the release that lands it — including a prod
-document the operator has not migrated — which is a roll-forward cut a bundle
-author does not control; a structured warn naming the missing planes costs a
-boot line instead. That is the design call, which is why this is written down
-rather than done.
-
-Code site (`TODO(chrome-missing-reserved-plane-silent)`):
-`brenn-messaging-boot/src/surfaces.rs`, beside the takeover assert in the
-per-component coherence loop.
-
-Done = a chrome binding fewer than every reserved plane is refused or warned at
-plan, with the missing planes named, and the demo bundle's copies pass it.
-
 ## `chrome-no-layout-placeholder`
 
 `StandardChrome(slug, layout)` takes its layout channel as an entity parameter,
@@ -3439,10 +3441,12 @@ sites, and the reserved-plane literals are unaffected.
 ## `chrome-stale-sections-on-shrink`
 
 Chrome's `apply_layout` (wasm half) iterates only the *current* `instances`, and
-`ChromeCore.base_layout` is never re-validated when the arrangeable set changes.
-A layout section (its `data-panel` slot + label header) created for an instance
-that later leaves the set keeps its stamps forever, and a `base_layout` naming a
-departed instance stays the base with that panel silently unfilled.
+`ChromeLayout.base_layout` is never re-validated when the roster changes. A
+layout section (its `data-panel` slot + label header) created for an instance
+that later leaves the roster keeps its stamps forever, and a `base_layout`
+naming a departed instance stays the base with that panel silently unfilled.
+The shell kit's `Sections` never drops a section either, so a shell built on
+the kit inherits the same gap.
 
 Latent today: within a page lifetime the instance *set* is fixed (only mount
 states change), and any config change that adds/removes an instance forces a full
@@ -3452,7 +3456,8 @@ longer in `instances`, and drop `base_layout` when it fails re-validation agains
 the changed set.
 
 Code site (`TODO(chrome-stale-sections-on-shrink)`):
-`surface/chrome/src/logic.rs` (`ChromeCore::on_surface_state`).
+`surface/chrome/src/component.rs` (chrome's `Shell::arrange`, which handles the
+kit's `Step::Arrange`).
 
 ## `ingress-retirement`
 
@@ -5210,47 +5215,12 @@ Code sites (`TODO(surface-fault-report)`):
 `surface/components/mode-clock/src/logic.rs`, above the two local copies;
 `surface/components/protobar/src/logic.rs` and
 `surface/components/meeting/src/logic.rs`, above each one's own copy of the
-report; and `surface/chrome/src/logic.rs`, above chrome's latest-wins copy.
+report; and `surface/shell-kit/src/lib.rs`, above the shell kit's
+`latest_wins`, which links in both crate graphs and which chrome's layout fold
+reaches through the kit's `latest_text`.
 
 Done = one spelling of each line, reachable from a page-hosted component, and
 every migrated kind's copies deleted.
-
-## `surface-guest-wire-crate`
-
-A page-hosted kind cannot name `brenn-surface-schema`, so every wire shape it
-touches is re-typed inside its own crate and held to the real one by a host-side
-parity test: mode-clock re-spells `ThemeBody`, `CONTROL_PLANE_VERSION` and the
-`"dark"`/`"light"` strings (`the_wire_strings_are_the_shared_ones`,
-`the_theme_body_is_the_shared_shape`), and `FaultReport`/`ContractViolation` are
-duplicated per kind (see `surface-fault-report`). The tax scales with how much
-vocabulary a kind touches, and each parity test only catches drift on the fields
-somebody remembered to pin. chrome is the worst case ahead: theme, layout,
-`surface-state`, the toast and panel bodies.
-
-The mechanism this reaches for already exists and is unexplored for this crate:
-`brenn-envelope` is built twice, once per crate universe, as
-`//brenn-envelope:brenn-envelope` and `//brenn-envelope:brenn-envelope_wasm`,
-with a `brenn-wasm/components/host-crates/` symlink so the guest workspace can
-resolve it as a path dependency. `surface/schema`'s dependency set (envelope,
-chrono, serde, serde_json, uuid) is guest-shaped. What is unresolved, and is why
-this is not a mechanical change: adding it makes the guest workspace resolve a
-new first-party crate and repins the guest hub, and the alternative — carving a
-small wire-only crate out of `surface/schema` rather than twinning the whole of
-it — is a different cut of the same seam.
-
-The gate this entry set — decide it before meeting and chrome migrate — was
-crossed unresolved: both kinds migrated with their own re-spellings. The bill is
-now five kinds, roughly fifteen wire shapes and ten host-side parity tests, and
-`surface/chrome/src/wire.rs` alone is 278 lines of it held by six of those
-tests.
-
-Code sites (`TODO(surface-guest-wire-crate)`):
-`surface/components/mode-clock/src/logic.rs`, above the re-spelled control-plane
-vocabulary; `surface/components/meeting/src/logic.rs`, above its takeover
-vocabulary; and `surface/chrome/src/wire.rs`, at the head of the module.
-
-Done = a page-hosted kind imports the shared wire shapes, and the re-spellings
-and their parity tests are deleted.
 
 ## `surface-guest-mount-idiom`
 
@@ -6150,50 +6120,6 @@ Code sites (`TODO(variadic-ports)`):
 brenn-lib/src/config/dsl_lower.rs, at `wasm_bindings`;
 brenn-wasm/wit/processor.wit, at `port-window`.
 
-
-## `kind-stylesheets`
-
-A surface page links exactly two stylesheets, both brenn's: `surface.css` and
-the skin (`brenn-server/src/routes/surface/page.rs`, `surface_page`). brenn's
-own kinds put their layout there, so they hide by the `hidden` attribute alone
-and build with few property writes. An out-of-tree kind has no stylesheet: the
-`dom` interface offers one `set-style-property` per call, no `style` attribute,
-and no way to create a `<style>` or `<link>`. So it writes its whole layout
-inline from Rust — a stylesheet compiled into the guest — which costs on the
-order of a thousand host crossings to mount a modest table, and makes hiding
-an attribute *and* a `display` write, because an inline `display` beats the
-user-agent `[hidden]` rule and the kind must remember what to restore.
-
-A batched property setter would cut the crossings and fix nothing else; it is
-not this item.
-
-Fix = a per-kind stylesheet an out-of-tree kind ships in its bundle and the
-page loads when the kind is mounted. It is a design round, not an accessor:
-
-- **Scoping and trust.** The new authority is author-supplied selectors that
-  can reach elements outside the kind's own handles. `contain: paint` on the
-  instance wrapper does not confine a global rule, and the in-tree kinds'
-  `css_parity` checks are substring checks, not validators. Choose an enforced
-  shape — rules nested under the instance wrapper, a mandatory prefix with a
-  real check, or an explicit trust decision for bundles — before any staging
-  or server work.
-- **Staging and serving.** A CSS input on `surface_processor_assets`
-  (`bazel/surface/dist.bzl`) and `component_bundle` (`bazel/wasm/defs.bzl`); a
-  manifest field, which the reject-unknown-fields reader in older servers will
-  refuse; one `<link>` per mounted kind; a cache identity that changes with the
-  bundle's CSS rather than brenn's build ID.
-- **Layout, not a repair.** The sheet must be able to carry a kind's layout —
-  grids, flex, fonts, colours — not just a `[hidden]` fix; otherwise a kind
-  that keeps building rows inline still needs the `display` write.
-- **Testing.** The page harness records property calls and computes no CSS;
-  decide what it offers an author whose layout moved into a sheet.
-
-Done = an out-of-tree kind stages a scoped stylesheet with its bundle, the page
-links it when the kind is mounted, and the kind hides by attribute and sets
-only genuinely dynamic properties from code.
-
-Code sites (`TODO(kind-stylesheets)`):
-brenn-server/src/routes/surface/page.rs, at the page head in `surface_page`.
 
 ## `apple-touch-icon`
 

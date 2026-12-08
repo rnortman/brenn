@@ -5,7 +5,7 @@
  * Silkscreen (true bitmap) for labels and numerics; Chivo for prose. Pixel type
  * is earned, never body copy.
  *
- * Fills the token contract in surface.css and dresses the shell DOM. Panels are
+ * Declares the core tokens (`core-tokens.txt`) and dresses the shell DOM. Panels are
  * raised tiles; each of the three slots takes a distinct Sweetie-16 tile color
  * with a bright accent label, so a bar reads as palette-committed at a glance.
  */
@@ -41,8 +41,7 @@
 /* Token scope: declared on `body` (not `#surface-root`) so the tokens cascade up
  * to `body`'s own `background: var(--surface-bg, …)` chrome fill — a custom
  * property inherits downward only, so producing them on `#surface-root` (a child
- * of body) would leave the body background resolving the fallback. This is the
- * chrome-color fix: foundry's #1a1c2c navy now reaches the field between tiles.
+ * of body) would leave the body background resolving the fallback.
  * Foundry is dark-only — it ships no `[data-theme="light"]` block, so the theme
  * axis is a no-op here. */
 body[data-skin="foundry"] {
@@ -66,6 +65,32 @@ body[data-skin="foundry"] {
     --green: #38b764;
     --red: #b13e53;
     --slate: #94b0c2;
+
+    /* The rest of the core vocabulary, each from the value this sheet's own
+     * rules use for the same furniture. */
+    --panel-bg: #29366f;
+    --panel-border: var(--paper);
+    --panel-inset: 6px 6px 0 var(--shadow);
+    --inset-line: var(--shadow);
+    --heading-color: var(--paper);
+    --mono-font: var(--pixel-font);
+    --label-color: var(--cyan);
+    --accent: var(--yellow);
+    --countdown: var(--green);
+    --muted: var(--slate);
+    --code-bg: var(--ink);
+    --code-border: var(--paper);
+    --scrollbar-thumb: var(--slate);
+    --scrollbar-thumb-hover: var(--paper);
+    --banner-bg: var(--ink);
+    --banner-text: var(--paper);
+    /* Sweetie-16 orange: the error card's white-on-red does not read as an
+     * alarm on a tile. */
+    --alarm-color: #ef7d57;
+    --alarm-bg: var(--ink);
+    --alarm-border: var(--red);
+    --alarm-inset: var(--shadow);
+    --fatal-bg: var(--red);
 
     /* Motion palette, read by a kind as `var(--motion-N, var(--accent))`:
      * the palette's own accents, never its red, which is the meeting's.
@@ -196,7 +221,7 @@ body {
 }
 
 /* === Scrollbar: hard-edged pixel ===
- * The panel content region (surface.css) scrolls its own overflow. Dress its
+ * The panel content region (chrome.css) scrolls its own overflow. Dress its
  * scrollbar on-palette: a square Sweetie-16 slate thumb framed by an ink
  * border on an ink track — zero blur, zero rounding, no native arrow caps
  * (which otherwise clip the last content line). Covers Firefox (scrollbar-*)
@@ -244,6 +269,25 @@ body {
     border-bottom-color: #f4f4f4;
 }
 
+/* === Toasts ===
+ * The shell kit's toasts, by its markers; where the container sits is the
+ * shell's.
+ */
+[data-surface-toast] {
+    font-family: var(--text-font);
+    padding: 0.5rem 0.75rem;
+    cursor: pointer;
+    background: var(--panel-bg);
+    color: var(--text-color);
+    border: 1px solid var(--panel-border);
+}
+
+[data-surface-toast][data-toast-severity="error"] {
+    background: var(--alarm-bg);
+    color: var(--alarm-color);
+    border-color: var(--alarm-border);
+}
+
 /* === Error card === */
 #surface-root[data-skin="foundry"] [data-surface-error] {
     font-family: var(--pixel-font);
@@ -254,16 +298,6 @@ body {
     border: 3px solid var(--paper);
     box-shadow: 6px 6px 0 var(--shadow);
     padding: 0.8rem 1rem;
-}
-
-/* === Channel-unavailable note === */
-#surface-root[data-skin="foundry"] [data-channel-unavailable] {
-    font-family: var(--pixel-font);
-    font-size: 0.72rem;
-    color: var(--yellow);
-    border-left: 4px solid var(--yellow);
-    padding: 0.35rem 0.6rem;
-    margin-top: 0.6rem;
 }
 
 /* === Meeting component + escalation ladder ===
@@ -349,7 +383,8 @@ body {
 }
 
 /* Kiosk action buttons — flat tile, hard offset shadow. The actions row layout
- * lives in base (surface.css); these rules only dress the buttons. */
+ * lives in the kind's own sheet (meeting.css); these rules only dress the
+ * buttons. */
 #surface-root[data-skin="foundry"] [data-meeting-root] [data-meeting-dismiss],
 #surface-root[data-skin="foundry"] [data-meeting-root] [data-meeting-snooze] {
     flex: 1 1 0;

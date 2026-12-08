@@ -132,12 +132,14 @@ pub(crate) async fn not_found(
 ///
 /// The URL namespace is one tree; the filesystem behind it is several. A
 /// `processor/<kind>/…` path is served from the root that installed that kind,
-/// everything else from the root holding the kernel module pair and the flat
-/// sidecars. A kind no root offers — and every request at all on a surface-less
-/// deployment — is a 404 and a fail2ban signal: a page manifest never emits such
-/// a URL, so asking for one is a probe. A kind an installed root offers and this
-/// host withholds is a plain 404: the tree is real and the host's own decision
-/// is why nothing is served from it.
+/// a `skin/<name>/…` path from the root that installed that skin, everything
+/// else from the root holding the kernel module pair and the flat sidecars. A
+/// skin's files are revalidated by entity tag ([`serve_skin_file`]). A
+/// kind or skin no root offers — and every request at all on a surface-less
+/// deployment — is a 404 and a fail2ban signal: a page never emits such a URL,
+/// so asking for one is a probe. A kind or skin an installed root offers and
+/// this host withholds is a plain 404: the tree is real and the host's own
+/// decision is why nothing is served from it.
 async fn surface_static(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(client_ip::ClientIp(ip)): Extension<client_ip::ClientIp>,
@@ -150,6 +152,7 @@ async fn surface_static(
     // resolved against, which is the tree the page manifest was written for.
     let roots = state.surface_roots();
     let kind = brenn_surface_server::processor_kind_from_path(path);
+    let skin = brenn_surface_contract::skin_from_path(path);
     // A kind this host withholds is a declared kind it is deliberately not
     // serving, not an unrecognized URL: the page manifest named the instance as
     // withheld and brought nothing up, so the request is either a stale page or
@@ -165,8 +168,26 @@ async fn surface_static(
         );
         return StatusCode::NOT_FOUND.into_response();
     }
+    // The same for a withheld skin: the page linked nothing for it.
+    if let Some(skin) = skin
+        && let Some(withheld) = roots.withheld_skin(skin)
+    {
+        tracing::info!(
+            skin = %skin,
+            mount = %withheld.mount,
+            record_v = withheld.record_v,
+            "surface asset requested for a withheld skin"
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let (None, Some(skin)) = (kind, skin)
+        && let Some(held) = roots.skin(skin)
+    {
+        return serve_skin_file(&held.root, &held.content_sha256, req).await;
+    }
     let root = match kind {
         Some(kind) => roots.kind_root(kind),
+        None if skin.is_some() => None,
         None => roots.kernel.as_ref().map(|kernel| kernel.root.as_path()),
     };
     let Some(root) = root else {
@@ -180,6 +201,109 @@ async fn surface_static(
         .await
         .expect("ServeDir reports a missing or unreadable file as a response, never as an error")
         .map(Body::new)
+}
+
+/// One file of a served skin, revalidated by an entity tag rather than by
+/// `Last-Modified`.
+///
+/// The page versions only the entry sheet's URL, and that sheet's bytes are
+/// one import line that never changes; the authored sheet and its fonts are
+/// fetched by URLs that carry no version. `ServeDir`'s date revalidation would
+/// answer them with a 304 after any install that leaves the new files' mtimes
+/// no later than the cached ones (a rollback, an archive that normalises
+/// mtimes), so a reloaded page would keep the old skin.
+///
+/// The tag is `"<content_sha256>.<stamp>"`: the adopted record's digest, which
+/// moves on every re-release the host adopts, and a stamp of the length and
+/// modification time of the file `ServeDir` opened for this request. The
+/// digest alone would label bytes the host never verified: files replaced
+/// under a record whose reload was refused, or edited in place, are served
+/// from disk while the adopted digest stays put. The stamp moves with them.
+///
+/// The date conditionals are stripped, so a date never yields a 304, and a
+/// `Range` is ignored (as RFC 9110 permits): skin files are small, and a
+/// range answered against a tag known only once the file is open could splice
+/// two releases' bytes in a client resuming with `If-Range`.
+async fn serve_skin_file(
+    root: &std::path::Path,
+    content_sha256: &str,
+    mut req: Request<Body>,
+) -> Response {
+    let headers = req.headers_mut();
+    let if_none_match: Vec<_> = headers
+        .get_all(axum::http::header::IF_NONE_MATCH)
+        .iter()
+        .cloned()
+        .collect();
+    for conditional in [
+        axum::http::header::IF_MODIFIED_SINCE,
+        axum::http::header::IF_UNMODIFIED_SINCE,
+        axum::http::header::IF_RANGE,
+        axum::http::header::RANGE,
+    ] {
+        headers.remove(conditional);
+    }
+    let mut response = tower::ServiceExt::oneshot(tower_http::services::ServeDir::new(root), req)
+        .await
+        .expect("ServeDir reports a missing or unreadable file as a response, never as an error")
+        .map(Body::new);
+    if !response.status().is_success() {
+        return response;
+    }
+    let headers = response.headers_mut();
+    let etag = skin_file_etag(content_sha256, headers);
+    headers.remove(axum::http::header::LAST_MODIFIED);
+    headers.remove(axum::http::header::ACCEPT_RANGES);
+    let etag_value = axum::http::HeaderValue::from_str(&format!("\"{etag}\""))
+        .expect("a skin file's tag is hex digits and one dot, a valid header value");
+    if if_none_match
+        .iter()
+        .any(|value| if_none_match_hits(value, &etag))
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(axum::http::header::ETAG, etag_value)],
+        )
+            .into_response();
+    }
+    headers.insert(axum::http::header::ETAG, etag_value);
+    response
+}
+
+/// A skin file's opaque tag: the package digest, a dot, and the first 16 hex
+/// digits of the SHA-256 of the `Content-Length` and `Last-Modified` `ServeDir`
+/// read from the file it opened.
+fn skin_file_etag(content_sha256: &str, served: &axum::http::HeaderMap) -> String {
+    use sha2::Digest as _;
+    let field = |name| {
+        served
+            .get(name)
+            .map(axum::http::HeaderValue::as_bytes)
+            .unwrap_or_default()
+    };
+    let mut stamp = sha2::Sha256::new();
+    stamp.update(field(axum::http::header::CONTENT_LENGTH));
+    stamp.update(b"\n");
+    stamp.update(field(axum::http::header::LAST_MODIFIED));
+    let stamp = hex::encode(stamp.finalize());
+    format!("{content_sha256}.{}", &stamp[..16])
+}
+
+/// Whether an `If-None-Match` value names the entity tag `"<tag>"`, strong or
+/// weak, or is `*`. Weak comparison is what RFC 9110 prescribes for
+/// `If-None-Match`.
+fn if_none_match_hits(value: &axum::http::HeaderValue, tag: &str) -> bool {
+    value.to_str().is_ok_and(|value| {
+        value.split(',').map(str::trim).any(|candidate| {
+            candidate == "*"
+                || candidate
+                    .strip_prefix("W/")
+                    .unwrap_or(candidate)
+                    .strip_prefix('"')
+                    .and_then(|candidate| candidate.strip_suffix('"'))
+                    == Some(tag)
+        })
+    })
 }
 
 /// Middleware that detects global rate-limit rejections and emits a
@@ -2210,6 +2334,8 @@ mod tests {
         let state = test_state(&db);
         state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
             withheld: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             kernel: Some(brenn_surface_server::KernelRoot::for_test(brenn.path())),
             kinds: [
                 (
@@ -2285,9 +2411,11 @@ mod tests {
         state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
             kernel: Some(brenn_surface_server::KernelRoot::for_test(brenn.path())),
             kinds: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             withheld: [(
                 "fleet".to_string(),
-                brenn_surface_server::WithheldKind {
+                brenn_surface_server::Withheld {
                     mount: "fleet-bundle".to_string(),
                     root: brenn.path().to_path_buf(),
                     record_v: 2,
@@ -2329,6 +2457,191 @@ mod tests {
         );
     }
 
+    /// A skin is served from the root that installed it, its entry sheet as
+    /// `text/css` and a nested font beside it, `no-cache` like everything under
+    /// `/surface-static`, and revalidated by a tag of the package digest and the
+    /// served file rather than by date, with any `Range` ignored. A skin no root
+    /// offers is a probe; a withheld one is a plain 404.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn surface_static_serves_each_skin_from_the_root_that_installed_it() {
+        let brenn = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let write = |root: &std::path::Path, rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(brenn.path(), "brenn_surface_kernel.js", "export {};");
+        write(
+            bundle.path(),
+            "skin/plain/plain.css",
+            "@import url(\"plain.src.css\") layer(skin);\n",
+        );
+        write(bundle.path(), "skin/plain/fonts/p.woff2", "font");
+        // The same path under the kernel's root, which must not be the one served.
+        write(brenn.path(), "skin/plain/plain.css", "wrong tree");
+
+        let db = crate::test_support::init_db_memory();
+        let state = test_state(&db);
+        state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
+            withheld: Default::default(),
+            kinds: Default::default(),
+            kernel: Some(brenn_surface_server::KernelRoot::for_test(brenn.path())),
+            skins: [(
+                "plain".to_string(),
+                brenn_surface_server::SkinRoot::for_test(bundle.path(), "plain"),
+            )]
+            .into_iter()
+            .collect(),
+            withheld_skins: [(
+                "aged".to_string(),
+                brenn_surface_server::Withheld {
+                    mount: "old-bundle".to_string(),
+                    root: bundle.path().to_path_buf(),
+                    record_v: 2,
+                    reason: "skin record declares v = 2".to_string(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }));
+        let app = build_router(state, None, 0, 2576)
+            .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9999))));
+        let (session_token, _) = setup_authenticated_user(&db).await;
+        let fetch = async |path: &str| {
+            app.clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("cookie", format!("brenn_session={session_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+
+        let digest =
+            brenn_surface_server::SkinRoot::for_test(bundle.path(), "plain").content_sha256;
+        let mut tags = Vec::new();
+        for (path, content_type, expected) in [
+            (
+                "/surface-static/skin/plain/plain.css",
+                "text/css",
+                "@import url(\"plain.src.css\") layer(skin);\n",
+            ),
+            (
+                "/surface-static/skin/plain/fonts/p.woff2",
+                "font/woff2",
+                "font",
+            ),
+        ] {
+            let response = fetch(path).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            };
+            assert_eq!(
+                header("cache-control").as_deref(),
+                Some("no-cache"),
+                "{path}"
+            );
+            assert_eq!(
+                header("content-type").as_deref(),
+                Some(content_type),
+                "{path}"
+            );
+            let etag = header("etag").unwrap_or_else(|| panic!("{path}: no ETag"));
+            assert!(
+                etag.starts_with(&format!("\"{digest}.")) && etag.ends_with('"'),
+                "{path}: {etag}: the tag carries the package digest"
+            );
+            assert_eq!(header("last-modified"), None, "{path}");
+            assert_eq!(header("accept-ranges"), None, "{path}");
+            tags.push(etag);
+            assert_eq!(body_string(response.into_body()).await, expected, "{path}");
+        }
+        assert_ne!(tags[0], tags[1], "each file's tag stamps that file");
+        let font_tag = tags.pop().unwrap();
+
+        let font = "/surface-static/skin/plain/fonts/p.woff2";
+        let conditional = async |extra: &[(&str, &str)]| {
+            let mut request =
+                Request::get(font).header("cookie", format!("brenn_session={session_token}"));
+            for (name, value) in extra {
+                request = request.header(*name, *value);
+            }
+            app.clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        };
+        // A date the files predate (an install that kept or normalised old
+        // mtimes) still gets the bytes, as do a stale tag and the bare package
+        // digest; the file's current tag, strong or weak, is a 304.
+        let dated = conditional(&[("if-modified-since", "Fri, 31 Dec 9999 23:59:59 GMT")]).await;
+        assert_eq!(dated.status(), StatusCode::OK);
+        assert_eq!(body_string(dated.into_body()).await, "font");
+        for stale in [format!("\"{}\"", "0".repeat(64)), format!("\"{digest}\"")] {
+            let response = conditional(&[("if-none-match", &stale)]).await;
+            assert_eq!(response.status(), StatusCode::OK, "{stale}");
+        }
+        for tag in [font_tag.clone(), format!("W/\"x\", W/{font_tag}")] {
+            let current = conditional(&[("if-none-match", &tag)]).await;
+            assert_eq!(current.status(), StatusCode::NOT_MODIFIED, "{tag}");
+            assert_eq!(
+                current.headers().get("cache-control").unwrap(),
+                "no-cache",
+                "{tag}"
+            );
+            assert_eq!(current.headers().get("etag").unwrap(), &font_tag, "{tag}");
+        }
+
+        // A range is never served, whatever `If-Range` names: the whole file.
+        for extra in [
+            &[("range", "bytes=1-")][..],
+            &[("range", "bytes=1-"), ("if-range", &font_tag)][..],
+            &[("range", "bytes=1-"), ("if-range", "\"stale\"")][..],
+        ] {
+            let response = conditional(extra).await;
+            assert_eq!(response.status(), StatusCode::OK, "{extra:?}");
+            assert_eq!(response.headers().get("content-range"), None, "{extra:?}");
+            assert_eq!(body_string(response.into_body()).await, "font", "{extra:?}");
+        }
+
+        // Bytes changed on disk under the same adopted record (an install whose
+        // reload was refused, an edit in place) do not answer to the old tag.
+        write(bundle.path(), "skin/plain/fonts/p.woff2", "edited font");
+        let edited = conditional(&[("if-none-match", &font_tag)]).await;
+        assert_eq!(edited.status(), StatusCode::OK);
+        let edited_tag = edited.headers().get("etag").unwrap().to_str().unwrap();
+        assert!(
+            edited_tag.starts_with(&format!("\"{digest}.")),
+            "{edited_tag}"
+        );
+        assert_ne!(edited_tag, font_tag);
+        assert_eq!(body_string(edited.into_body()).await, "edited font");
+
+        let withheld = fetch("/surface-static/skin/aged/aged.css").await;
+        assert_eq!(withheld.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !logs_contain("security_event=true"),
+            "a withheld skin is a declared skin this host is not serving, not a probe"
+        );
+        assert!(logs_contain("surface asset requested for a withheld skin"));
+
+        let unknown = fetch("/surface-static/skin/nope/nope.css").await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert!(
+            logs_contain("security_event=true"),
+            "a skin no declared mount offers is fail2ban signal"
+        );
+    }
+
     #[tokio::test]
     async fn surface_static_serves_from_whichever_roots_are_installed() {
         let first = tempfile::tempdir().unwrap();
@@ -2344,6 +2657,8 @@ mod tests {
         let roots = |dir: &std::path::Path| {
             std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
                 withheld: Default::default(),
+                skins: Default::default(),
+                withheld_skins: Default::default(),
                 kernel: Some(brenn_surface_server::KernelRoot::for_test(dir)),
                 kinds: [(
                     "chrome".to_string(),
@@ -2431,8 +2746,21 @@ mod tests {
         let (app, db, _tmp) = test_app_with_surface_roots(&[
             ("brenn_surface_kernel.js", b"export {};"),
             ("brenn_surface_kernel_bg.wasm", b"\0asm\x01\0\0\0"),
+            (
+                "processor/sheeted/sheeted.css",
+                b"[data-kind=\"sheeted\"] {}",
+            ),
         ]);
         let (session_token, _) = setup_authenticated_user(&db).await;
+
+        // A kind's stylesheet, as a page head links it: text/css, no-cache.
+        assert_no_cache_static(
+            app.clone(),
+            "/surface-static/processor/sheeted/sheeted.css",
+            "text/css",
+            Some(&session_token),
+        )
+        .await;
 
         // (a) real JS file: 200 + no-cache.
         assert_no_cache_static(
@@ -2791,6 +3119,8 @@ mod tests {
         state.static_dir = tmp.path().to_path_buf();
         state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
             withheld: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             kernel: Some(brenn_surface_server::KernelRoot::for_test(tmp.path())),
             kinds: std::collections::BTreeMap::new(),
         }));

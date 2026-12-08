@@ -71,32 +71,8 @@ const MINUTES_PER_DAY: u16 = 24 * 60;
 pub(crate) const DEFAULT_LIGHT_START: u16 = 7 * 60;
 pub(crate) const DEFAULT_DARK_START: u16 = 19 * 60;
 
-/// The computed theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub enum Theme {
-    Dark,
-    Light,
-}
-
-impl Theme {
-    /// The `ThemeBody.theme` wire value.
-    ///
-    /// Spelled here rather than shared with the host crate that defines the
-    /// theme axis: this module compiles for wasm32 against the guest crate
-    /// universe, which that crate is not built for today.
-    /// `the_wire_strings_are_the_shared_ones` holds the two spellings equal on
-    /// the host side.
-    ///
-    /// TODO(surface-guest-wire-crate): the second build the sharing would need
-    /// is a mechanism this repo already has for `brenn-envelope`; nobody has
-    /// tried it for the surface schema.
-    pub fn as_wire_str(self) -> &'static str {
-        match self {
-            Theme::Dark => "dark",
-            Theme::Light => "light",
-        }
-    }
-}
+/// The computed theme, published as its wire string.
+pub use brenn_surface_wire::Theme;
 
 /// The effective operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -229,32 +205,6 @@ pub enum ConfigNote {
 pub struct ConfigWindow<'a> {
     pub port: &'a str,
     pub new: &'a [MessageEnvelope],
-}
-
-/// The body published on the `theme` port: the control-plane version and the
-/// active theme's wire value.
-///
-/// Spelled here rather than taken from the host crate that defines it, for the
-/// crate-universe reason [`Theme::as_wire_str`] gives — including its
-/// TODO(surface-guest-wire-crate); `the_theme_body_is_the_shared_shape` holds
-/// the two equal on the host side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct ThemeBody {
-    pub v: u8,
-    pub theme: &'static str,
-}
-
-/// The control-plane version every theme body carries.
-pub const CONTROL_PLANE_VERSION: u8 = 1;
-
-impl ThemeBody {
-    /// The body announcing `theme`.
-    pub fn of(theme: Theme) -> ThemeBody {
-        ThemeBody {
-            v: CONTROL_PLANE_VERSION,
-            theme: theme.as_wire_str(),
-        }
-    }
 }
 
 /// The result of a recompute: what to dispatch now and when to wake next.
@@ -608,24 +558,6 @@ mod tests {
         assert_eq!(fmt_hhmm(DEFAULT_DARK_START), "19:00");
     }
 
-    /// The wire values a dispatched theme carries into the `ThemeBody` the wasm
-    /// glue publishes on `local:brenn/theme` — the exact strings chrome parses.
-    #[test]
-    fn theme_wire_values_match_the_control_plane_body() {
-        use brenn_surface_schema::{CONTROL_PLANE_VERSION, ThemeBody};
-        for (theme, wire) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
-            assert_eq!(theme.as_wire_str(), wire);
-            let body = ThemeBody {
-                v: CONTROL_PLANE_VERSION,
-                theme: theme.as_wire_str().to_string(),
-            };
-            let json = serde_json::to_string(&body).unwrap();
-            let back: ThemeBody = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, body);
-            assert_eq!(back.theme, wire);
-        }
-    }
-
     #[test]
     fn default_is_auto_with_default_schedule() {
         let mut clock = ModeClock::new();
@@ -926,35 +858,6 @@ mod tests {
         assert_eq!(clock.faults(), 1);
         // Fixed dark from before the window, not the older `light` row.
         assert_eq!(clock.tick(m(12, 0)).dispatch, Some(Theme::Dark));
-    }
-
-    /// The wire strings this module spells are the ones the surface control
-    /// plane defines. The two live in different crate universes — this module
-    /// compiles for wasm32 against the guest SDK's — so the equality is asserted
-    /// rather than had by construction.
-    #[test]
-    fn the_wire_strings_are_the_shared_ones() {
-        assert_eq!(Theme::Dark.as_wire_str(), brenn_surface_schema::THEME_DARK);
-        assert_eq!(
-            Theme::Light.as_wire_str(),
-            brenn_surface_schema::THEME_LIGHT
-        );
-    }
-
-    /// And the body carrying them serializes to what chrome's parser reads,
-    /// field for field, for the same reason.
-    #[test]
-    fn the_theme_body_is_the_shared_shape() {
-        for theme in [Theme::Dark, Theme::Light] {
-            let shared = brenn_surface_schema::ThemeBody {
-                v: brenn_surface_schema::CONTROL_PLANE_VERSION,
-                theme: theme.as_wire_str().to_string(),
-            };
-            assert_eq!(
-                serde_json::to_string(&ThemeBody::of(theme)).expect("a theme body serializes"),
-                serde_json::to_string(&shared).expect("a ThemeBody serializes"),
-            );
-        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use super::test_fixtures::{
     app_raw_with_mqtt_subscription, boot_messaging_carrying, boot_messaging_with,
     boot_messaging_with_tools, io_port_raw, local_sub_raw, minimal_app_config, minimal_mqtt_client,
-    minimal_surface_raw, minimal_wasm_consumer, surface_description_channels,
-    surface_index_channel, surface_sub_raw, webhook_endpoint_raw,
+    minimal_surface_raw, minimal_wasm_consumer, own_subscriptions, surface_description_channels,
+    surface_index_channel, surface_sub_raw, webhook_endpoint_raw, with_shell_planes,
 };
 use super::*;
 use brenn_lib::config::AppConfig;
@@ -1965,7 +1965,7 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
             non_text: false,
             untyped_content_type: None,
         }],
-        surfaces: vec![SurfaceConfigRaw {
+        surfaces: vec![with_shell_planes(SurfaceConfigRaw {
             grants: vec![AttachGrant::EphemeralSubscribe],
             ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact("protobar-demo".to_string())],
             // The channel rung here is 1, which is not the page queue this
@@ -1975,7 +1975,7 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
                 ..surface_sub_raw("ephemeral:protobar-demo", "protobar", "messages")
             }],
             ..minimal_surface_raw()
-        }],
+        })],
         ..BrennConfig::default()
     };
     config.channels.extend(surface_description_channels(
@@ -2005,7 +2005,7 @@ async fn build_messaging_brings_up_surface_and_ephemeral_only_config() {
     );
     assert_eq!(result.surfaces.len(), 1);
     assert_eq!(result.surfaces[0].slug, "deskbar");
-    assert_eq!(result.surfaces[0].subscriptions.len(), 1);
+    assert_eq!(own_subscriptions(&result.surfaces[0]).len(), 1);
     assert_eq!(
         result.surfaces[0].subscriptions[0].channel_address,
         "ephemeral:protobar-demo"
@@ -2792,7 +2792,7 @@ async fn a_shared_local_name_across_the_two_realms_boots() {
             }
             .implying_its_vocabulary(),
         ],
-        surfaces: vec![SurfaceConfigRaw {
+        surfaces: vec![with_shell_planes(SurfaceConfigRaw {
             subscriptions: vec![brenn_lib::messaging::config::SurfaceSubscriptionRaw {
                 // The stock global push depth is unbounded, which no page queue
                 // can be, so a surface binding states its own.
@@ -2801,7 +2801,7 @@ async fn a_shared_local_name_across_the_two_realms_boots() {
                 ..local_sub_raw("local:etl.tick", "protobar", "snoop")
             }],
             ..minimal_surface_raw()
-        }],
+        })],
         ..BrennConfig::default()
     };
     config.channels.extend(surface_description_channels(
@@ -5208,7 +5208,7 @@ fn surface_reading_mqtt(address: &str) -> brenn_lib::messaging::config::SurfaceC
         .strip_prefix("mqtt:")
         .and_then(|rest| rest.split_once(':'))
         .expect("an mqtt:<client>:<filter> address");
-    SurfaceConfigRaw {
+    with_shell_planes(SurfaceConfigRaw {
         grants: vec![AttachGrant::MqttSubscribe],
         mqtt_subscribe_acl: vec![MqttMatcherRaw {
             client: client.to_string(),
@@ -5220,7 +5220,7 @@ fn surface_reading_mqtt(address: &str) -> brenn_lib::messaging::config::SurfaceC
             ..surface_sub_raw(address, "protobar", "state")
         }],
         ..minimal_surface_raw()
-    }
+    })
 }
 
 /// A `[[surface.subscription]]` naming an `mqtt:` address mints its ingress

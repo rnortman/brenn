@@ -11,15 +11,6 @@ main.js
 main.js.map
 manifest.webmanifest
 nav-on-message.js
-skins/bench.css
-skins/fonts/b612-400.woff2
-skins/fonts/b612-700.woff2
-skins/fonts/b612mono-400.woff2
-skins/fonts/b612mono-700.woff2
-skins/fonts/chivo-400.woff2
-skins/fonts/silkscreen-400.woff2
-skins/fonts/silkscreen-700.woff2
-skins/foundry.css
 surface.css
 surface.js
 surface.js.map

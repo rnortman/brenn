@@ -1,0 +1,12 @@
+[package]
+name = "brenn-shell-kit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The DOM-free decisions every page shell makes the same way — the connection banner, the toasts, the theme, the roster and the takeover arbitration — and the furniture markers a skin selects on, compiled once for the host crate graph and once for the guest graph"
+
+[dependencies]
+brenn-surface-wire = { path = "../wire" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+

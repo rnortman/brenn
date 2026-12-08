@@ -276,9 +276,10 @@ impl DomHost {
         Ok(())
     }
 
-    /// `dom.set-style-property`. The property name is unconstrained: painting is
-    /// confined by the wrapper's own containment rather than by inspecting
-    /// declarations.
+    /// `dom.set-style-property`. The property name is unconstrained:
+    /// declarations are not inspected. Painting is confined only by the
+    /// wrapper's `contain: paint`, which acts where the shell leaves the wrapper
+    /// a box.
     pub fn set_style_property(
         &self,
         instance: &str,

@@ -22,8 +22,9 @@
 //! stamp.
 
 use brenn_guest::{Activation, Body, Error, Processor, RetainedState, StateLoss, dom, log, repark};
+use brenn_surface_wire::{CONTROL_PLANE_VERSION, ThemeBody};
 
-use crate::logic::{ConfigNote, ConfigWindow, ModeClock, ThemeBody};
+use crate::logic::{ConfigNote, ConfigWindow, ModeClock};
 use crate::spec::{InPort, port::TICK};
 
 /// The body of a boundary wake. The tick's payload is irrelevant — the wake is
@@ -115,7 +116,11 @@ fn on_activation(activation: &Activation, clock: &mut ModeClock) -> Result<(), E
         // would be lost with nothing left to carry it. A structural refusal is a
         // deployment fault and traps; a quota refusal is the transient one, and
         // the next boundary or config delivery recomputes.
-        if let Err(err) = crate::spec::theme().publish(&ThemeBody::of(theme)) {
+        let body = ThemeBody {
+            v: CONTROL_PLANE_VERSION,
+            theme: theme.as_wire_str().to_string(),
+        };
+        if let Err(err) = crate::spec::theme().publish(&body) {
             assert!(
                 err.is_quota(),
                 "mode-clock: the theme publish was refused: {err:?}"

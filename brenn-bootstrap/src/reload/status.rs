@@ -86,6 +86,7 @@ impl From<&PlanDelta> for StatusDelta {
                 .map(|change| change.new.slug.clone())
                 .collect(),
             kinds_changed: delta.kinds_changed.iter().cloned().collect(),
+            skins_changed: delta.skins_changed.iter().cloned().collect(),
             webhook_endpoints_added: delta
                 .webhook
                 .added
@@ -251,6 +252,7 @@ mod tests {
                 }],
             },
             kinds_changed: ["chart".to_string()].into_iter().collect(),
+            skins_changed: ["foundry".to_string()].into_iter().collect(),
             webhook: super::super::webhook::WebhookDelta {
                 added: vec![endpoint("inbox")],
                 removed: vec![brenn_webhook::EndpointRuntime::new(
@@ -315,6 +317,7 @@ mod tests {
         assert_eq!(status.surfaces_removed, vec!["kiosk".to_string()]);
         assert_eq!(status.surfaces_changed, vec!["deskbar".to_string()]);
         assert_eq!(status.kinds_changed, vec!["chart".to_string()]);
+        assert_eq!(status.skins_changed, vec!["foundry".to_string()]);
         // Endpoints are reported by slug, a changed one at the slug it keeps.
         assert_eq!(status.webhook_endpoints_added, vec!["inbox".to_string()]);
         assert_eq!(

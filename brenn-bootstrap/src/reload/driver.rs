@@ -59,7 +59,7 @@ use crate::reload::agents::AgentInputs;
 use crate::reload::api_keys::api_keys_delta;
 use crate::reload::compare::non_convergible_differences;
 use crate::reload::delta::{
-    LiveFacts, PlanDelta, PlanFacts, convergibility_refusals, plan_delta,
+    AssetChanges, LiveFacts, PlanDelta, PlanFacts, convergibility_refusals, plan_delta,
     text_only_flips_under_remote_publishers, text_only_flips_under_surface_publishers,
 };
 use crate::reload::dynamic::DynamicSnapshot;
@@ -386,6 +386,9 @@ pub(crate) struct Projection {
     /// reported because the retained outcome is the installer's only evidence
     /// that the tree it just swapped in is the tree being served.
     pub kinds_changed: BTreeSet<String>,
+    /// The skins whose installed bytes or standing moved, reported for the
+    /// same reason: a mount re-released a skin no surface wears.
+    pub skins_changed: BTreeSet<String>,
 }
 
 /// What prepare decided.
@@ -622,6 +625,10 @@ impl ReloadDriver {
         // refuse the reload, and a refused reload leaves the serving roots —
         // and therefore what is withheld — exactly as they were.
         let kind_differences = serving_surface_roots.kind_differences(&candidate_surface_roots);
+        // A skin is convergible the same way: the surfaces wearing a moved one
+        // are promoted by the delta's skin closure and their pages reload
+        // onto the new link.
+        let skin_differences = serving_surface_roots.skin_differences(&candidate_surface_roots);
         if let Err(refusals) =
             surface_kernel_refusal(&serving_surface_roots, &candidate_surface_roots)
         {
@@ -722,7 +729,10 @@ impl ReloadDriver {
         let mut delta = plan_delta(
             &baseline_facts,
             &candidate_facts,
-            kind_differences.into_keys().collect(),
+            AssetChanges {
+                kinds: kind_differences.into_keys().collect(),
+                skins: skin_differences,
+            },
             &AgentInputs {
                 app_diffs: &app_diffs,
                 baseline_tools: &running_tools,
@@ -770,6 +780,7 @@ impl ReloadDriver {
                 records: candidate_records,
                 surface_roots: candidate_surface_roots,
                 kinds_changed: delta.kinds_changed,
+                skins_changed: delta.skins_changed,
             }));
         }
 
@@ -1327,6 +1338,7 @@ impl ReloadDriver {
             brenn_surface_server::validate_surface_assets_in(
                 brenn_surface_server::AssetContext::RELOAD,
                 &roots.surface_roots,
+                &roots.config_mount_names(),
                 surfaces,
             )
         }))
@@ -1451,6 +1463,7 @@ impl ReloadDriver {
                     records,
                     surface_roots,
                     kinds_changed,
+                    skins_changed,
                 } = *projection;
                 super::commit::refresh_records(&mut self.registry, &records);
                 super::commit::refresh_surface_roots(&self.env, surface_roots);
@@ -1471,6 +1484,7 @@ impl ReloadDriver {
                     Some(sha),
                     StatusDelta {
                         kinds_changed: kinds_changed.into_iter().collect(),
+                        skins_changed: skins_changed.into_iter().collect(),
                         ..StatusDelta::default()
                     },
                     Vec::new(),
@@ -2963,6 +2977,7 @@ channel scratch at "ephemeral:scratch" {{
 
         let surface_roots = brenn_surface_server::validate_surface_assets(
             &loaded_mounts.roots.surface_roots,
+            &loaded_mounts.roots.config_mount_names(),
             &plan.surfaces,
         );
         // Boot's own announcement, called here for the same reason the
@@ -6841,6 +6856,8 @@ channel spare at "brenn:spare" {
     fn roots_of(kernel: &str, kinds: &[(&str, &str, &str)]) -> brenn_surface_server::SurfaceRoots {
         brenn_surface_server::SurfaceRoots {
             withheld: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             kernel: Some(brenn_surface_server::KernelRoot::for_test(kernel)),
             kinds: kinds
                 .iter()
@@ -6854,6 +6871,7 @@ channel spare at "brenn:spare" {
                             spec_sha256: "p".to_string(),
                             cores: Vec::new(),
                             contract: brenn_envelope::grants::ProcessorContract::V0_1,
+                            stylesheet: None,
                         },
                     )
                 })
@@ -7018,8 +7036,11 @@ channel spare at "brenn:spare" {
     /// is what boot does before the driver is built.
     fn serve_current_roots(booted: &Booted) {
         let mounts = brenn_lib::config::load_mounts(Some(&booted.mounts.path()));
-        let serving =
-            brenn_surface_server::validate_surface_assets(&mounts.roots.surface_roots, &[]);
+        let serving = brenn_surface_server::validate_surface_assets(
+            &mounts.roots.surface_roots,
+            &mounts.roots.config_mount_names(),
+            &[],
+        );
         *booted
             .driver
             .env
@@ -9866,6 +9887,19 @@ channel spill at "ephemeral:spill" {
     /// derived address a surface-carrying document declares.
     const SURFACE_PREFIX: &str = "surface";
 
+    /// The planes a surface's shell must bind, as a fixture class declares
+    /// them. Optional, because the fixture classes are stamped as a shell and as
+    /// a plain instance alike.
+    pub(crate) const SHELL_PLANE_PORTS: &str =
+        "    optional in link-state;\n    optional in surface-state;\n    optional in toast;\n";
+
+    /// A fixture shell's bindings of the planes it must bind, at
+    /// `StandardChrome`'s depths.
+    pub(crate) const SHELL_PLANE_BINDINGS: &str = "        \
+        in link-state <- \"local:brenn/link-state\" { push_depth = 1; }\n        \
+        in surface-state <- \"local:brenn/surface-state\" { push_depth = 1; }\n        \
+        in toast <- \"local:brenn/toast\" { push_depth = 8; }\n";
+
     /// Write `kind`'s class module into the tree's module root and its deployed
     /// assets into `assets`, bound to each other by bytes.
     ///
@@ -9900,7 +9934,7 @@ channel spill at "ephemeral:spill" {
         let modules = tree.modules();
         std::fs::create_dir_all(&modules).expect("a module root");
         let spec = format!(
-            "component {class} {{\n    {}\n    in feed;\n}}\n",
+            "component {class} {{\n    {}\n    in feed;\n{SHELL_PLANE_PORTS}}}\n",
             brenn_dsl::fixture_text::processor_header(needs),
         );
         std::fs::write(modules.join(format!("{kind}.brenn")), &spec)
@@ -9976,8 +10010,8 @@ channel spill at "ephemeral:spill" {
                  retain_depth = 16;\n}}\n\n\
                  surface {slug} {{\n    grants = [subscribe];\n{attrs}\
                  \n    new panel: {class} {{\n        grants = [dom, page-dom];\n        \
-                 chrome = true;\n        in feed <- {slug}_feed {{ push_depth = 2; }}\n    \
-                 }}\n}}\n\n",
+                 chrome = true;\n        in feed <- {slug}_feed {{ push_depth = 2; }}\n\
+                 {SHELL_PLANE_BINDINGS}    }}\n}}\n\n",
             ));
         }
         format!("use @{kind}::*;\n{}", document(&extra))
@@ -10458,6 +10492,62 @@ channel spill at "ephemeral:spill" {
         );
     }
 
+    /// Rewrite `panel`'s installed tree with the bytes it booted with plus a
+    /// stylesheet holding `sheet`, in a sheeted record.
+    fn write_sheeted_panel(tree: &Tree, assets: &std::path::Path, sheet: &[u8]) {
+        use brenn_surface_server::test_fixtures as fixtures;
+        let spec = std::fs::read(tree.modules().join("panel.brenn")).expect("the class module");
+        fixtures::write_processor_tree_from_bytes(
+            assets,
+            "panel",
+            b"component-bytes-for-panel",
+            &spec,
+            Vec::new(),
+            true,
+            |manifest| fixtures::sheet_record(manifest, "panel", sheet),
+        );
+        fixtures::write_stylesheet(assets, "panel", sheet);
+    }
+
+    /// **A release that changes only a kind's stylesheet replaces every
+    /// surface mounting it.** The component and specification bytes are the
+    /// ones already served; the sheet's hash is the only witness, and the
+    /// pages reload so their heads link the new sheet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stylesheet_only_release_replaces_every_surface_mounting_it() {
+        let (tree, assets, mut booted) = boot_one_panel_surface("").await;
+        write_sheeted_panel(
+            &tree,
+            assets.path(),
+            b"[data-kind=\"panel\"] { color: red; }\n",
+        );
+        booted.driver.reload(TriggerSource::Signal).await;
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+        let page = attach_a_session(&booted, "deskbar");
+
+        let restyled = b"[data-kind=\"panel\"] { color: blue; }\n";
+        write_sheeted_panel(&tree, assets.path(), restyled);
+        booted.driver.reload(TriggerSource::Signal).await;
+
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+        assert_eq!(status.delta.kinds_changed, vec!["panel".to_string()]);
+        assert_eq!(status.delta.surfaces_changed, vec!["deskbar".to_string()]);
+        assert_eq!(
+            page.await.expect("the stand-in page task"),
+            brenn_surface_schema::SURFACE_RECONFIGURED_CLOSE_CODE,
+            "the page has to come back for the new stylesheet",
+        );
+        assert_eq!(
+            serving_roots(&booted)
+                .kind_stylesheet("panel")
+                .map(|sheet| sheet.sha256.clone()),
+            Some(brenn_lib::util::sha256_hex(restyled)),
+            "the served roots must be the ones the reload was decided against",
+        );
+    }
+
     // ── a withheld kind, and the two transitions a reload converges ─────────
     //
     // A kind whose record this binary does not read is withheld under a bundle
@@ -10483,7 +10573,7 @@ channel spill at "ephemeral:spill" {
         let modules = tree.modules();
         std::fs::create_dir_all(&modules).expect("a module root");
         let spec = format!(
-            "component Panel {{\n    {}\n    in feed;\n}}\n",
+            "component Panel {{\n    {}\n    in feed;\n{SHELL_PLANE_PORTS}}}\n",
             brenn_dsl::fixture_text::processor_header("dom, page-dom"),
         );
         std::fs::write(modules.join("panel.brenn"), &spec).expect("the class module is writable");
@@ -10624,6 +10714,98 @@ channel spill at "ephemeral:spill" {
         assert!(after.withheld.is_empty(), "{:?}", after.withheld);
     }
 
+    /// The bodies of every "surface skin withheld" alert raised so far, each
+    /// asserted a warning.
+    fn skin_withheld_alerts(booted: &Booted) -> Vec<String> {
+        booted
+            .captured
+            .lock()
+            .expect("alert capture")
+            .iter()
+            .filter(|(_, title, _)| title == brenn_surface_server::SKIN_WITHHELD_ALERT_TITLE)
+            .map(|(severity, _, body)| {
+                assert!(
+                    matches!(severity, brenn_obs::alerting::AlertSeverity::Warning),
+                    "a withheld skin is a warning, not {severity}: {body}",
+                );
+                body.clone()
+            })
+            .collect()
+    }
+
+    /// Poll until `wanted` withheld-skin alerts have drained, or panic.
+    async fn skin_withheld_alerts_until(booted: &Booted, wanted: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let seen = skin_withheld_alerts(booted);
+            if seen.len() >= wanted {
+                return seen;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "wanted {wanted} withheld skin alert(s), saw {:?}",
+            skin_withheld_alerts(booted)
+        );
+    }
+
+    /// Set the record version of the skin `name` under `root`.
+    fn set_skin_record_version(root: &std::path::Path, name: &str, v: u32) {
+        let path = brenn_surface_server::skin_assets::skin_dir(root, name).join("manifest.json");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the skin record"))
+                .expect("the skin record parses");
+        record["v"] = serde_json::json!(v);
+        std::fs::write(&path, record.to_string()).expect("the skin record is writable");
+    }
+
+    /// **A bundle's skin whose record this host does not read is alerted at
+    /// boot, and again only when the record moves.** A reload over the same
+    /// tree raises nothing; a re-release at another unread version is the
+    /// operator acting on the first alert with the skin still withheld, and is
+    /// told so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_withheld_skin_is_alerted_at_boot_and_again_when_its_record_moves() {
+        let tree = Tree::new();
+        let kernel = tempfile::tempdir().expect("brenn's own surface tree");
+        let bundle = tempfile::tempdir().expect("a bundle surface tree");
+        write_bundled_panel_kind(&tree, kernel.path(), bundle.path(), 3);
+        brenn_surface_server::test_fixtures::write_skin(bundle.path(), "plain");
+        set_skin_record_version(bundle.path(), "plain", 2);
+        tree.write(&surface_document("deskbar", "panel", "Panel", ""));
+        let mut booted = boot_with(
+            &tree,
+            BootFixture {
+                surface_assets: Some(kernel.path().to_path_buf()),
+                surface_bundle: Some(bundle.path().to_path_buf()),
+                ..BootFixture::default()
+            },
+        )
+        .await;
+        assert!(serving_roots(&booted).withheld_skins.contains_key("plain"));
+        let boot_alerts = skin_withheld_alerts_until(&booted, 1).await;
+        assert_eq!(boot_alerts.len(), 1, "{boot_alerts:?}");
+        assert!(
+            boot_alerts[0].contains("\"plain\"") && boot_alerts[0].contains(SURFACE_BUNDLE_MOUNT),
+            "the alert names the skin and its mount: {boot_alerts:?}",
+        );
+
+        booted.driver.reload(TriggerSource::Signal).await;
+        booted.last_status().await;
+        set_skin_record_version(bundle.path(), "plain", 3);
+        booted.driver.reload(TriggerSource::Signal).await;
+        booted.last_status().await;
+
+        // Alerts drain in order, so a second alert raised by the first reload
+        // would be the one read here, and would name v = 2.
+        let alerts = skin_withheld_alerts_until(&booted, 2).await;
+        assert!(alerts[1].contains("v = 3"), "{alerts:?}");
+        assert_eq!(
+            serving_roots(&booted).withheld_skins["plain"].record_v,
+            3,
+            "the adopted scan holds the re-released record"
+        );
+    }
+
     /// The words the bundled byte-carrying `panel` requires and is granted:
     /// the page's own two, and the two the bytes fixture imports. Its free
     /// `io` port is what `ports` reaches.
@@ -10641,7 +10823,7 @@ channel spill at "ephemeral:spill" {
         let modules = tree.modules();
         std::fs::create_dir_all(&modules).expect("a module root");
         let spec = format!(
-            "component Panel {{\n    {}\n    in feed;\n    io memo;\n}}\n",
+            "component Panel {{\n    {}\n    in feed;\n    io memo;\n{SHELL_PLANE_PORTS}}}\n",
             brenn_dsl::fixture_text::processor_header(BYTES_PANEL_WORDS),
         );
         std::fs::write(modules.join("panel.brenn"), &spec).expect("the class module is writable");
@@ -10871,12 +11053,15 @@ channel spill at "ephemeral:spill" {
                 .expect("the bindings document is retained");
             let document = brenn_surface_schema::bindings::BindingsDocument::parse(&body)
                 .expect("the retained document parses");
+            // The reserved planes the shell binds are text by contract; the
+            // flip is the declared channel's.
+            let declared: Vec<_> = document
+                .local_channels
+                .iter()
+                .filter(|c| !brenn_surface_schema::is_reserved_local_namespace(&c.channel))
+                .collect();
             assert!(
-                !document.local_channels.is_empty()
-                    && document
-                        .local_channels
-                        .iter()
-                        .all(|c| c.non_text == non_text),
+                !declared.is_empty() && declared.iter().all(|c| c.non_text == non_text),
                 "{body}"
             );
         }
@@ -11426,7 +11611,8 @@ channel spill at "ephemeral:spill" {
              retain_depth = 16;\n}}\n\n\
              surface {slug} {{\n    grants = [subscribe];\n{attrs}\
              \n    new panel-a: Panel {{\n        grants = [dom, page-dom];\n        \
-             chrome = true;\n        in feed <- {slug}_feed {{ push_depth = 2; }}\n    }}\n    \
+             chrome = true;\n        in feed <- {slug}_feed {{ push_depth = 2; }}\n\
+             {SHELL_PLANE_BINDINGS}    }}\n    \
              new aside-b: Aside {{\n        grants = [dom];\n        \
              in feed <- {slug}_feed {{ push_depth = 3; }}\n    }}\n}}\n\n",
         ));
@@ -11645,6 +11831,106 @@ channel spill at "ephemeral:spill" {
                 .contains_key("aside"),
             "the roots the doors serve from are the ones just scanned",
         );
+    }
+
+    /// **A re-released skin replaces every surface wearing it and no other.**
+    /// The document is untouched; the skin's digest is the only witness, and
+    /// the pages wearing it close so their heads link the new sheet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worn_skin_rereleased_replaces_only_the_surfaces_wearing_it() {
+        let tree = Tree::new();
+        let assets = tempfile::tempdir().expect("a surface asset tree");
+        write_surface_kind(&tree, assets.path(), "panel", "Panel");
+        tree.write(&surfaces_document(
+            "panel",
+            "Panel",
+            &[("deskbar", ""), ("sidebar", "    skin = \"foundry\";\n")],
+        ));
+        let mut booted = boot_with_panel(&tree, assets.path()).await;
+        let page = attach_a_session(&booted, "deskbar");
+
+        let digest = brenn_surface_server::test_fixtures::write_skin_with(
+            assets.path(),
+            "bench",
+            b"body { --accent: #000000; }\n",
+        );
+        booted.driver.reload(TriggerSource::Signal).await;
+
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+        assert_eq!(status.delta.skins_changed, vec!["bench".to_string()]);
+        assert!(
+            status.delta.kinds_changed.is_empty(),
+            "{:?}",
+            status.delta.kinds_changed
+        );
+        assert_eq!(
+            status.delta.surfaces_changed,
+            vec!["deskbar".to_string()],
+            "only the surface wearing the skin moves",
+        );
+        assert_eq!(
+            page.await.expect("the stand-in page task"),
+            brenn_surface_schema::SURFACE_RECONFIGURED_CLOSE_CODE,
+            "the page has to come back for the new skin link",
+        );
+        assert_eq!(
+            serving_roots(&booted).skins["bench"].content_sha256,
+            digest,
+            "the served roots must be the ones the reload was decided against",
+        );
+    }
+
+    /// **A skin no surface wears moves the served roots and nothing else, and
+    /// the retained outcome names it.** The skin's counterpart of
+    /// [`a_kind_no_surface_mounts_is_named_on_the_unchanged_outcome`]: the
+    /// body is the installer's evidence that the new tree is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skin_no_surface_wears_is_named_on_the_unchanged_outcome() {
+        let (_tree, assets, mut booted) = boot_one_panel_surface("").await;
+
+        brenn_surface_server::test_fixtures::write_skin(assets.path(), "plain");
+        booted.driver.reload(TriggerSource::Signal).await;
+
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Unchanged, "{:?}", status.refusals);
+        assert_eq!(
+            status.delta.skins_changed,
+            vec!["plain".to_string()],
+            "the one thing that moved has to be in the body",
+        );
+        assert!(status.delta.surfaces_changed.is_empty());
+        assert!(
+            serving_roots(&booted).skins.contains_key("plain"),
+            "the roots the doors serve from are the ones just scanned",
+        );
+    }
+
+    /// **A candidate whose surface wears a skin no tree offers any longer is
+    /// refused**, by the re-run asset pass, and the process goes on serving
+    /// the skin it booted with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_candidate_that_withdraws_a_worn_skin_is_refused() {
+        let (_tree, assets, mut booted) = boot_one_panel_surface("").await;
+
+        std::fs::remove_dir_all(brenn_surface_server::skin_assets::skin_dir(
+            assets.path(),
+            "bench",
+        ))
+        .expect("the installed skin is removable");
+        booted.driver.reload(TriggerSource::Signal).await;
+
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Refused);
+        assert!(
+            status
+                .refusals
+                .iter()
+                .any(|refusal| refusal.contains("wears skin \"bench\"")),
+            "{:?}",
+            status.refusals,
+        );
+        assert!(serving_roots(&booted).skins.contains_key("bench"));
     }
 
     /// **A kernel rewritten in place is refused.** The kernel carries no
@@ -13267,13 +13553,13 @@ principal curator {
     /// delegates to is dead config, so it arrives with the mount line.
     fn curated_document(kinds: &[&str], ceilings: &str) -> String {
         let mut extra = description_channels("deskbar", kinds);
-        extra.push_str(
-            "channel deskbar_feed at \"ephemeral:deskbar.feed\" {\n    push_depth = 4;\n    \
-             retain_depth = 16;\n}\n\n\
-             surface deskbar {\n    grants = [subscribe];\n    \
-             new shell: Panel {\n        grants = [dom, page-dom];\n        chrome = true;\n        \
-             in feed <- deskbar_feed { push_depth = 2; }\n    }\n}\n\n",
-        );
+        extra.push_str(&format!(
+            "channel deskbar_feed at \"ephemeral:deskbar.feed\" {{\n    push_depth = 4;\n    \
+             retain_depth = 16;\n}}\n\n\
+             surface deskbar {{\n    grants = [subscribe];\n    \
+             new shell: Panel {{\n        grants = [dom, page-dom];\n        chrome = true;\n        \
+             in feed <- deskbar_feed {{ push_depth = 2; }}\n{SHELL_PLANE_BINDINGS}    }}\n}}\n\n",
+        ));
         extra.push_str(ceilings);
         format!("use @panel::*;\n{}", document(&extra))
     }
@@ -13475,6 +13761,79 @@ extend surface "deskbar" {{
         assert_eq!(
             page.await.expect("the stand-in page task"),
             brenn_surface_schema::SURFACE_RECONFIGURED_CLOSE_CODE,
+        );
+    }
+
+    /// Write `tile`'s installed tree into `dist` with the bytes the curated
+    /// rig installs it with, plus a stylesheet, in a sheeted record.
+    fn write_sheeted_tile(tree: &Tree, dist: &std::path::Path, sheet: &[u8]) {
+        use brenn_surface_server::test_fixtures as fixtures;
+        let spec = std::fs::read(tree.modules().join("tile.brenn")).expect("the class module");
+        fixtures::write_processor_tree_from_bytes(
+            dist,
+            "tile",
+            b"component-bytes-for-tile",
+            &spec,
+            Vec::new(),
+            true,
+            |manifest| fixtures::sheet_record(manifest, "tile", sheet),
+        );
+        fixtures::write_stylesheet(dist, "tile", sheet);
+    }
+
+    /// **A config-carrying mount's own kind is served without its stylesheet;
+    /// another mount's kind it places keeps one.** The rule follows the mount
+    /// that installs the kind, read from the mounts document by the reload's
+    /// own asset scan. While `tile` is installed by the release mount, the
+    /// fragment placing it leaves its sheet linked; once the `under` mount
+    /// installs it, the same record serves with no sheet, and the change of
+    /// linked sheet is a reinstalled kind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_config_carrying_mounts_kind_is_served_without_its_stylesheet() {
+        let (tree, assets, mut booted) = boot_curated_surface().await;
+        let sheet = b"[data-kind=\"tile\"] { color: red; }\n";
+
+        write_sheeted_tile(&tree, assets.path(), sheet);
+        booted.driver.reload(TriggerSource::Signal).await;
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+        let roots = serving_roots(&booted);
+        assert_eq!(roots.kinds["tile"].mount, SURFACE_MOUNT);
+        assert_eq!(
+            roots
+                .kind_stylesheet("tile")
+                .map(|sheet| sheet.sha256.clone()),
+            Some(brenn_lib::util::sha256_hex(sheet)),
+            "a kind the release mount installs keeps its sheet wherever a fragment places it",
+        );
+
+        let bundle = tempfile::tempdir().expect("the config mount's surface tree");
+        write_sheeted_tile(&tree, bundle.path(), sheet);
+        std::fs::remove_dir_all(assets.path().join("processor").join("tile"))
+            .expect("the release mount's tile is removable");
+        booted
+            .mounts
+            .install(CONFIG_MOUNT, &[("surface", bundle.path())]);
+        let page = attach_a_session(&booted, "deskbar");
+        booted.driver.reload(TriggerSource::Signal).await;
+
+        let status = booted.last_status().await;
+        assert_eq!(status.outcome, Outcome::Applied, "{:?}", status.refusals);
+        assert_eq!(status.delta.kinds_changed, vec!["tile".to_string()]);
+        assert_eq!(
+            page.await.expect("the stand-in page task"),
+            brenn_surface_schema::SURFACE_RECONFIGURED_CLOSE_CODE,
+            "the page has to come back to drop the sheet from its head",
+        );
+        let roots = serving_roots(&booted);
+        assert_eq!(roots.kinds["tile"].mount, CONFIG_MOUNT);
+        assert!(
+            roots.kind_root("tile").is_some(),
+            "the kind is still served"
+        );
+        assert!(
+            roots.kind_stylesheet("tile").is_none(),
+            "a kind a config-carrying mount installs has its sheet linked by no page",
         );
     }
 

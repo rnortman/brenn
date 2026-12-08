@@ -1,0 +1,63 @@
+/* The meeting kind's stylesheet, linked in the head of every page that places
+ * it. Unlayered and rooted at the kernel's wrapper for this kind, so it beats
+ * the skin and the shell on the properties it sets.
+ *
+ * The meeting element is the instance's host element; its size comes from the
+ * shell that places the wrapper. These rules fix the meeting's own internal
+ * skeleton — the column stack, the actions row, and the empty-countdown
+ * collapse — so every skin dresses the same structure. The [hidden] repair keeps
+ * the flex actions row hidden outside the takeover phases, where the component
+ * toggles the `hidden` attribute; skins add only dressing.
+ *
+ * Anchored on the `data-meeting-root` marker the component stamps on its host
+ * element: the kernel names that element nothing a stylesheet could select, and
+ * the wrapper above it may hold an error card rather than this component.
+ */
+
+[data-kind="meeting"] [data-meeting-root] {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    height: 100%;
+}
+
+[data-kind="meeting"] [data-meeting-root] [data-meeting-countdown]:empty {
+    display: none;
+}
+
+[data-kind="meeting"] [data-meeting-root] [data-meeting-actions] {
+    display: flex;
+    gap: 16px;
+    margin-top: auto;
+}
+
+[data-kind="meeting"] [data-meeting-root] [data-meeting-actions][hidden] {
+    display: none;
+}
+
+/* Escalated phases draw a strobe/outline border at the meeting element's own
+ * edge (skin dressing). Inset the content by the panel pad so the label,
+ * countdown, subline, and action buttons clear that edge instead of colliding
+ * with it, and center the whole stack in the (fullscreen at takeover) panel so
+ * it reads as a centered alert rather than a top-left column. Ambient/idle have
+ * no edge border and keep the section's own padding + top-left flow so a meeting
+ * panel still aligns with its label header in a multi-panel layout.
+ */
+[data-kind="meeting"] [data-meeting-root][data-state="takeover"],
+[data-kind="meeting"] [data-meeting-root][data-state="critical"],
+[data-kind="meeting"] [data-meeting-root][data-state="overdue"] {
+    padding: var(--panel-pad, 24px);
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+}
+
+/* The centered group keeps the action row full-width (align-items:center would
+ * otherwise shrink it to content) and drops the bottom-pin above so Dismiss/Snooze
+ * join the centered stack instead of being pushed to the panel floor. */
+[data-kind="meeting"] [data-meeting-root][data-state="takeover"] [data-meeting-actions],
+[data-kind="meeting"] [data-meeting-root][data-state="critical"] [data-meeting-actions],
+[data-kind="meeting"] [data-meeting-root][data-state="overdue"] [data-meeting-actions] {
+    align-self: stretch;
+    margin-top: 0;
+}

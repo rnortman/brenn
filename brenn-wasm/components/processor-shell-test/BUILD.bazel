@@ -1,0 +1,45 @@
+load("@wasm_crates//:defs.bzl", "all_crate_deps")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+load("//bazel/wasm:defs.bzl", "grant_parity_test", "guest_spec_scaffold", "wasm_component", "wasm_guest_cdylib")
+
+policy_srcs()
+
+# Bindings come from the brenn-guest SDK's `generate!`; this crate names no
+# WIT of its own. The port surface is generated from the fixture's own
+# specification.
+guest_spec_scaffold(
+    name = "spec",
+    spec = "spec/processor-shell-test.brenn",
+)
+
+# The kit is named by its three public labels, as a shell outside this
+# repository names them.
+wasm_guest_cdylib(
+    name = "brenn-processor-shell-test",
+    generated_srcs = {"src/spec.rs": ":spec"},
+    visibility = ["//visibility:public"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
+        "//brenn-wasm/components/guest:brenn-guest",
+        "//brenn-wasm/components/shell-kit-page:brenn-shell-kit-page",
+        "//surface/shell-kit:shell-kit_guest",
+        "//surface/wire:wire_guest",
+    ],
+)
+
+wasm_component(
+    name = "component",
+    module = ":brenn-processor-shell-test",
+    visibility = ["//visibility:public"],
+)
+
+# The specification is held to the artifact's imports here rather than through
+# `COMPONENT_PACKAGES`: the fixture is test-only and never packaged.
+grant_parity_test(
+    name = "grant_parity",
+    component = ":component",
+    spec = "spec/processor-shell-test.brenn",
+)
+
+# `brenn-wasm`'s `surface_dom` suite links the harness against it.
+exports_files(["spec/processor-shell-test.brenn"])

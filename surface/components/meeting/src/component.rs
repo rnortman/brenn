@@ -24,12 +24,13 @@
 use brenn_guest::{
     Activation, Body, Error, Processor, RetainedState, StateLoss, dom, log, publish, repark,
 };
+use brenn_surface_wire::{CONTROL_PLANE_VERSION, TakeoverAction, TakeoverBody, TakeoverMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::logic::{
-    AckAction, AckTarget, ActivationWindow, MeetingState, Recompute, SNOOZE_SECS, TakeoverAction,
-    TakeoverBody, WarningLevel, dismiss_body, snooze_body,
+    AckAction, AckTarget, ActivationWindow, MeetingState, Recompute, SNOOZE_SECS, WarningLevel,
+    dismiss_body, snooze_body,
 };
 use crate::spec::{
     InPort, SyncPort,
@@ -41,7 +42,7 @@ use crate::spec::{
 const TICK_BODY: &str = "{}";
 
 /// The marker attribute on this instance's host element. Every meeting rule in
-/// `surface.css` and both skins descends from it, so dropping the stamp
+/// `meeting.css` and both skins descends from it, so dropping the stamp
 /// silently unstyles the panel with no error raised.
 const ROOT_MARKER: &str = "data-meeting-root";
 
@@ -220,10 +221,19 @@ fn announce_takeover(panel: &mut Panel, want_takeover: bool) {
     } else {
         TakeoverAction::Release
     };
+    // Always takeover mode: replace the layout, and preempt any overlay-mode
+    // holder. `instance` is left empty because the kernel's local router
+    // overwrites it with the publishing instance's identity.
+    let body = TakeoverBody {
+        v: CONTROL_PLANE_VERSION,
+        action,
+        mode: TakeoverMode::Takeover,
+        instance: String::new(),
+    };
     // The refusal taxonomy, not `?`: failing the activation would discard the
     // whole buffer, including the repark below, and stop the panel's clock. A
     // structural refusal is a deployment fault and traps.
-    match crate::spec::takeover().publish(&TakeoverBody::of(action)) {
+    match crate::spec::takeover().publish(&body) {
         Ok(()) => panel.last_takeover = want_takeover,
         Err(err) => {
             assert!(

@@ -3,14 +3,16 @@
 //! This crate holds the payload schemas of the surface application layer: the
 //! [`bindings`] document a surface learns its wiring from, the [`telemetry`]
 //! documents it writes about itself, the reserved `local:brenn/*` control-plane
-//! bodies, and the contract constants both ends share. The layout document is
+//! addresses with the bodies re-exported from `brenn-surface-wire`, which
+//! defines them once for both crate graphs, and the contract constants both
+//! ends share. The layout document is
 //! not here: `brenn-chrome` is its only reader and owns it.
 //! Both ends compile against it: the Rust/Axum backend and the
 //! `brenn-surface-kernel` crate (which builds to `wasm32-unknown-unknown` for
 //! the kernel and to native for tests). It is kept free of I/O, tokio, and
 //! host-only dependencies so the wasm build stays clean — the only dependencies
-//! are `serde`, `serde_json`, `chrono`, `uuid`, and `brenn-envelope` (itself
-//! wasm-clean).
+//! are `serde`, `serde_json`, `chrono`, `uuid`, `brenn-envelope` and
+//! `brenn-surface-wire` (each wasm-clean).
 //!
 //! **Payloads, not frames.** Nothing here rides the socket as a frame. The
 //! attachment protocol — handshake, subscribe/publish/deliver, cursors,
@@ -40,31 +42,14 @@ use serde::{Deserialize, Serialize};
 pub mod bindings;
 pub mod telemetry;
 
-/// Mount state of one component instance, serialized lowercase
-/// (`"mounted"`/`"failed"`/`"pending"`).
-///
-/// Read by both planes the kernel's one instance table feeds: the retained
-/// [`telemetry::StatusDocument`] an operator reads and the page-local
-/// [`SurfaceStateBody`] chrome arranges from. One vocabulary, because the two
-/// are renderings of the same fact and a divergence would be a second source of
-/// truth about what is mounted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstanceState {
-    /// The instance is wired and delivering. For a `dom` instance that means its
-    /// element mounted; for a headless `processor` instance, which has no element,
-    /// it means its activation entry is registered — there is nothing else
-    /// "mounted" could mean for a component with no DOM.
-    Mounted,
-    /// The instance is dead: it never loaded, its registration was refused, or it
-    /// trapped. Delivery to it has stopped and `reason` says why.
-    Failed,
-    /// The instance is declared and not yet wired. Reached by a `processor`
-    /// instance between the bindings table being built and the bootstrap loader's
-    /// registration being admitted; a `dom` instance resolves straight to
-    /// `Mounted` or `Failed` at mount-plan time.
-    Pending,
-}
+/// The control-plane bodies. Defined in `brenn-surface-wire`, which the guest
+/// crate graph compiles too, and named here so the host's users reach them
+/// through the contract crate they already depend on.
+pub use brenn_surface_wire::{
+    CONTROL_PLANE_VERSION, InstanceState, LinkState, LinkStateBody, OverlayStateBody,
+    SurfaceStateBody, SurfaceStateInstance, THEME_DARK, THEME_LIGHT, TakeoverAction, TakeoverBody,
+    TakeoverMode, ThemeBody, ToastBody, ToastSeverity, ToastSource, ViewportBody,
+};
 
 /// Severity level of a surface log report. 1:1 with the backend WASM
 /// WIT `log.level` enum (itself 1:1 with `tracing::Level`); serialized
@@ -440,6 +425,8 @@ pub const LOCAL_TOAST_CHANNEL: &str = "local:brenn/toast";
 /// the kernel routes takeover traffic chrome may drop, so routed traffic and
 /// held overlay are different facts.
 pub const LOCAL_OVERLAY_STATE_CHANNEL: &str = "local:brenn/overlay-state";
+/// The page-local viewport plane: kernel → subscribers; this tab's viewport.
+pub const LOCAL_VIEWPORT_CHANNEL: &str = "local:brenn/viewport";
 
 /// A reserved `local:brenn/*` control channel and the contract-fixed rules that
 /// govern it.
@@ -475,6 +462,15 @@ pub struct ReservedLocalChannel {
     /// gates the wiring rather than a runtime check at the publish. A component's
     /// grants are its own; its surface holds no page capabilities.
     pub requires_takeover_grant: bool,
+    /// Whether the page's shell must subscribe to this plane. A component
+    /// stamped `chrome = true` that does not is refused at boot: these planes
+    /// are the kernel's reports to the page's shell, and the kernel retires its
+    /// own connection indicator once the shell registers, so a shell that
+    /// misses one leaves the page without that report. Only the subscription's
+    /// existence is checked, not its depth. Independent of
+    /// `kernel_publish_only`: who may write a plane and whether a shell may run
+    /// without reading it are two questions.
+    pub shell_must_bind: bool,
 }
 
 /// Every reserved `local:brenn/*` control channel. Exhaustive: a `local:brenn/*`
@@ -485,30 +481,35 @@ pub const RESERVED_LOCAL_CHANNELS: &[ReservedLocalChannel] = &[
         ring_depth: 1,
         kernel_publish_only: false,
         requires_takeover_grant: false,
+        shell_must_bind: false,
     },
     ReservedLocalChannel {
         address: LOCAL_TAKEOVER_CHANNEL,
         ring_depth: 1,
         kernel_publish_only: false,
         requires_takeover_grant: true,
+        shell_must_bind: false,
     },
     ReservedLocalChannel {
         address: LOCAL_LINK_STATE_CHANNEL,
         ring_depth: 1,
         kernel_publish_only: true,
         requires_takeover_grant: false,
+        shell_must_bind: true,
     },
     ReservedLocalChannel {
         address: LOCAL_SURFACE_STATE_CHANNEL,
         ring_depth: 1,
         kernel_publish_only: true,
         requires_takeover_grant: false,
+        shell_must_bind: true,
     },
     ReservedLocalChannel {
         address: LOCAL_TOAST_CHANNEL,
         ring_depth: 0,
         kernel_publish_only: true,
         requires_takeover_grant: false,
+        shell_must_bind: true,
     },
     ReservedLocalChannel {
         address: LOCAL_OVERLAY_STATE_CHANNEL,
@@ -517,182 +518,23 @@ pub const RESERVED_LOCAL_CHANNELS: &[ReservedLocalChannel] = &[
         // The plane exists only where takeover exists: a surface without the
         // grant can never hold an overlay, so it has no overlay state to report.
         requires_takeover_grant: true,
+        shell_must_bind: false,
+    },
+    ReservedLocalChannel {
+        address: LOCAL_VIEWPORT_CHANNEL,
+        ring_depth: 1,
+        kernel_publish_only: true,
+        requires_takeover_grant: false,
+        // A shell whose arrangement does not vary by viewport is a correct shell.
+        shell_must_bind: false,
     },
 ];
-
-/// The payload version every reserved control plane's body carries as `v`.
-///
-/// One constant for every plane: they are one contract, versioned together per
-/// the self-description discipline. A consumer that does not recognize `v` must
-/// not guess at the rest of the body.
-// TODO(plane-version-check): every control-plane body carries `v`, but the
-// consumers (chrome's on_theme/on_takeover, and the link-state/surface-state/
-// toast folds) deserialize it and never check it, so a future v2 body is folded
-// under v1 semantics instead of dropped-and-reported. Decide the cross-plane
-// versioning rule (check `v == CONTROL_PLANE_VERSION` and drop-and-warn on
-// mismatch, or drop the field) and apply it uniformly across the planes.
-pub const CONTROL_PLANE_VERSION: u8 = 1;
 
 /// The one attach protocol version the page speaks and the surface route
 /// serves. A plain number, so this crate takes no dependency on the protocol
 /// crate; the page offers exactly this version and the route serves exactly
 /// this version, so the two move together.
 pub const SURFACE_ATTACH_VERSION: u32 = 7;
-
-/// The link state the kernel reports on [`LOCAL_LINK_STATE_CHANNEL`].
-///
-/// The connection's state as the *page* experiences it, which is why it is a
-/// plane rather than a component-visible transport detail: a consumer renders it
-/// (the banner) and must not reason about sockets to do so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LinkState {
-    Connecting,
-    Connected,
-    Reconnecting,
-    Reloading,
-    /// Terminal. The plane payload is `{v, state}` only, so a server-supplied
-    /// fatal *detail* never reaches this plane or the on-screen banner; the
-    /// kernel keeps that detail in the console/error-report path instead (see
-    /// the kernel's `Event::Fatal` handling).
-    Fatal,
-}
-
-/// The body published on [`LOCAL_LINK_STATE_CHANNEL`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkStateBody {
-    pub v: u8,
-    pub state: LinkState,
-}
-
-/// The body published on [`LOCAL_SURFACE_STATE_CHANNEL`]: the page-local mirror
-/// of the mount/failure facts the kernel reports on the status channel.
-///
-/// The mirror, not a second source: both are rendered from the kernel's one
-/// instance table. It carries no `ports_attached` — that column answers "is the
-/// wall working?" for an operator reading the retained status document, whereas
-/// this plane exists so a consumer can arrange what is mounted, and a pump count
-/// is not an arrangement fact.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceStateBody {
-    pub v: u8,
-    pub instances: Vec<SurfaceStateInstance>,
-}
-
-/// One instance's mount state on [`LOCAL_SURFACE_STATE_CHANNEL`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceStateInstance {
-    pub instance: String,
-    pub kind: String,
-    pub state: InstanceState,
-    /// Short failure reason when `state` is `Failed`; `None` otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// How loud a [`ToastBody`] is. Serialized lowercase, as every wire enum here is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToastSeverity {
-    Info,
-    Warning,
-    Error,
-}
-
-/// Who raised a toast. The kernel's own notices are distinguishable from a
-/// component's, because a consumer renders them differently and an operator
-/// reading one needs to know whose voice it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToastSource {
-    Kernel,
-}
-
-/// The body published on [`LOCAL_TOAST_CHANNEL`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToastBody {
-    pub v: u8,
-    pub severity: ToastSeverity,
-    pub text: String,
-    pub source: ToastSource,
-}
-
-/// The two legal [`ThemeBody`] `theme` values, and the two `data-theme`
-/// attribute values chrome writes. Chrome and any theme-driving component share
-/// these constants so the wire vocabulary has a single home rather than
-/// hand-copied string literals kept in lockstep by comment.
-pub const THEME_DARK: &str = "dark";
-/// See [`THEME_DARK`].
-pub const THEME_LIGHT: &str = "light";
-
-/// The body published on [`LOCAL_THEME_CHANNEL`]: the runtime theme axis a
-/// producer asks chrome to apply.
-///
-/// `theme` stays a string here so the chrome component owns wire-string parsing:
-/// an unrecognized value is dropped-and-reported by the consumer, never rejected
-/// at deserialize time (a bad theme must not brick delivery of a well-formed
-/// envelope).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThemeBody {
-    pub v: u8,
-    pub theme: String,
-}
-
-/// The action a [`TakeoverBody`] asks chrome to take on the takeover overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TakeoverAction {
-    Request,
-    Release,
-}
-
-/// How a [`TakeoverBody`] request asks to be drawn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TakeoverMode {
-    /// Replace the layout with the holder alone.
-    #[default]
-    Takeover,
-    /// Draw the holder full-viewport above the base layout, which stays applied
-    /// and visible underneath. A `Takeover` request from another instance
-    /// preempts it.
-    Overlay,
-}
-
-/// The body published on [`LOCAL_TAKEOVER_CHANNEL`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakeoverBody {
-    pub v: u8,
-    pub action: TakeoverAction,
-    /// The drawing mode a request asks for; chrome ignores it on a release,
-    /// where a holder releases in whichever mode it holds. Absent means
-    /// `takeover`. Serialisation always writes it, so the router's stamp carries an absent
-    /// `mode` onto the plane as `"takeover"`.
-    #[serde(default)]
-    pub mode: TakeoverMode,
-    /// The requesting instance. The kernel's local router injects it from its own
-    /// port wiring, overwriting any value the publisher supplied, so a component
-    /// cannot name another instance as the takeover holder; chrome's `on_takeover`
-    /// then trusts this field as the sole request/deny/release identity.
-    pub instance: String,
-}
-
-/// The body published on [`LOCAL_OVERLAY_STATE_CHANNEL`]: chrome's overlay
-/// holdership after the fold that changed it.
-///
-/// Published on every transition and only on a transition — there is no
-/// heartbeat, and the plane's depth-1 ring is what hands the current value to
-/// anything attaching later.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OverlayStateBody {
-    pub v: u8,
-    /// The instance holding the fullscreen overlay, or `None` when none is held.
-    pub holder: Option<String>,
-    /// The page-monotonic millisecond reading at the transition. Page-local by
-    /// nature (a monotonic clock means nothing off the page), so a consumer that
-    /// needs wall-clock time takes it from the envelope instead.
-    pub since_stamp: u64,
-}
 
 /// The reserved-channel rules for `address`, or `None` when it names no reserved
 /// channel.
@@ -845,6 +687,26 @@ mod tests {
             .collect();
         assert_eq!(
             kernel_planes,
+            vec![
+                LOCAL_LINK_STATE_CHANNEL,
+                LOCAL_SURFACE_STATE_CHANNEL,
+                LOCAL_TOAST_CHANNEL,
+                LOCAL_VIEWPORT_CHANNEL
+            ]
+        );
+    }
+
+    #[test]
+    fn exactly_the_kernel_reports_are_planes_a_shell_must_bind() {
+        // Adding a plane here makes every shell without a port for it refuse
+        // to boot, so the set is edited deliberately.
+        let must_bind: Vec<&str> = RESERVED_LOCAL_CHANNELS
+            .iter()
+            .filter(|c| c.shell_must_bind)
+            .map(|c| c.address)
+            .collect();
+        assert_eq!(
+            must_bind,
             vec![
                 LOCAL_LINK_STATE_CHANNEL,
                 LOCAL_SURFACE_STATE_CHANNEL,

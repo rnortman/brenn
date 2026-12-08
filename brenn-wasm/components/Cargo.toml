@@ -12,7 +12,7 @@
 #
 # `host-crates/` holds symlinks to the first-party crates this workspace shares
 # with the host tree (`brenn-envelope`, `brenn-cal`, `brenn-provider-kit`,
-# `brenn-google-workspace`), and
+# `brenn-google-workspace`, and `wire` and `shell-kit` from `surface/`), and
 # members reach them through it rather than by `../../../`. The reason is not
 # cosmetic: a path dependency that escapes the workspace root cannot be
 # resolved when the workspace is reconstructed elsewhere on disk, which is
@@ -54,11 +54,13 @@ members = [
     "processor-multiport",
     "processor-provider-test",
     "processor-sdk-bytes-test",
+    "processor-shell-test",
     "processor-stale-contract-test",
     "processor-store-rt",
     "processor-tool-test",
     "processor-transplant",
     "provider-kit-guest",
+    "shell-kit-page",
     "replay",
     "replay-fault-test",
     "replay-generic",

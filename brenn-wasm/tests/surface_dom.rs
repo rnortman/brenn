@@ -1,7 +1,8 @@
 // The surface kinds' DOM transcripts, wasmtime half.
 //
 // The artifacts the page loads transpiled — `brenn_echo_stub.wasm`,
-// `brenn_meeting.wasm`, `brenn_chrome.wasm` — driven through scripted
+// `brenn_meeting.wasm`, `brenn_chrome.wasm` — and the second shell built on the
+// shell kit, `brenn_processor_shell_test.wasm`, driven through scripted
 // activation sequences against `brenn-page-harness`, the recording
 // implementation of the page's imports, and reduced to an ordered transcript of
 // what each asked the page to do.
@@ -18,11 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use brenn_chrome::spec::port::{SURFACE_STATE, TAKEOVER, TOAST};
-use brenn_chrome::wire::{
-    CONTROL_PLANE_VERSION, InstanceState, SurfaceStateBody, SurfaceStateInstance, TakeoverAction,
-    TakeoverBody, TakeoverMode, ToastBody, ToastSeverity, ToastSource,
-};
+use brenn_chrome::spec::port::{LAYOUT, LINK_STATE, SURFACE_STATE, TAKEOVER, TOAST};
 use brenn_envelope::grants::ComponentGrant::{Alert, Config, Dom, Log, Ports, Store};
 use brenn_envelope::testutils::NOW_MS;
 use brenn_meeting::logic::{AckTarget, SNOOZE_SECS, dismiss_body, snooze_body};
@@ -30,6 +27,11 @@ use brenn_page_harness::{
     Declared, GestureBody, GestureDetail, GestureModifiers, GesturePointer, Harness, Listener,
     Page, ROOT, bus, delivery_on, gesture, gesture_at, gesture_body, gesture_with, mount, ports,
     sync_call,
+};
+use brenn_surface_wire::{
+    CONTROL_PLANE_VERSION, InstanceState, LinkState, LinkStateBody, OverlayStateBody,
+    SurfaceStateBody, SurfaceStateInstance, TakeoverAction, TakeoverBody, TakeoverMode, ToastBody,
+    ToastSeverity, ToastSource, ViewportBody,
 };
 use chrono::{DateTime, Duration, Utc};
 
@@ -689,6 +691,15 @@ fn retaining_state_on_a_port_that_is_not_io_fails_the_script() {
     let _ = echo_stub().retaining_state(ECHO_OUT_PORT);
 }
 
+/// The harness windows a retained-state port itself, so a script that windows
+/// it too would hand the guest two state windows no kernel would build.
+#[test]
+#[should_panic(expected = "a script must not")]
+fn a_scripted_window_on_the_retained_state_port_fails_the_script() {
+    let mut harness = echo_stub_mounted();
+    let _ = harness.receive(&delivery_on(ECHO_STATE_PORT, &["{}"], &[], 0));
+}
+
 /// A delivery windows a port the class binds. One the specification does not
 /// declare `in` or `io` is a window no kernel would build.
 #[test]
@@ -1049,10 +1060,10 @@ fn roster() -> String {
 
 #[test]
 fn chrome_arranges_its_sibling_and_leaves_its_own_wrapper_alone() {
-    // Chrome learns which row is its own by element identity — the wrapper its
-    // host element hangs under is the one `page-dom` returns for its row and
-    // for no other. If that identification never matches, chrome arranges its
-    // own wrapper into a layout slot and the shell renders inside a panel.
+    // Chrome learns which row is its own from `dom.instance` at mount, which
+    // the shell kit asks. If its own name never reached the kit, chrome would
+    // arrange its own wrapper into a layout slot and the shell would render
+    // inside a panel.
     let mut harness = chrome();
     harness.call(delivery_on(SURFACE_STATE, &[], &[&roster()], 0));
 
@@ -1259,7 +1270,136 @@ fn a_takeover_request_stamps_the_root_and_hides_the_sibling() {
     assert_eq!(
         section_attributes(&mut harness, SIBLING_INSTANCE).get("data-panel"),
         None,
-        "the sibling's section is unassigned, which the base CSS hides"
+        "the sibling's section is unassigned, which chrome's stylesheet hides"
+    );
+}
+
+/// The calls in `transcript` that reach the page: everything but the log
+/// lines, the publishes and the deferred-tick bookkeeping.
+fn page_calls(transcript: Vec<String>) -> Vec<String> {
+    transcript
+        .into_iter()
+        .filter(|line| line.starts_with("dom.") || line.starts_with("page-dom."))
+        .collect()
+}
+
+/// A layout document placing `panels`, slot by slot, in `kind`.
+fn layout_doc(kind: &str, panels: &[&str]) -> String {
+    let panels: serde_json::Map<String, serde_json::Value> = ["a", "b", "c"]
+        .into_iter()
+        .zip(panels)
+        .map(|(slot, instance)| {
+            (
+                slot.to_string(),
+                serde_json::json!({ "instance": instance }),
+            )
+        })
+        .collect();
+    serde_json::json!({ "v": 1, "kind": kind, "panels": panels }).to_string()
+}
+
+#[test]
+fn a_surface_state_window_of_context_alone_touches_nothing_on_the_page() {
+    // Retained context is never folded, so a window that carries a roster only
+    // as context arranges nothing.
+    let mut harness = chrome_unmounted();
+    harness.call(mount());
+    harness.transcript();
+    harness.call(delivery_on(SURFACE_STATE, &[&roster()], &[], 0));
+    assert_eq!(page_calls(harness.transcript()), Vec::<String>::new());
+}
+
+#[test]
+fn a_rejected_layout_document_touches_nothing_and_the_valid_one_stays() {
+    let mut harness = chrome_with_two_siblings();
+    harness.call(delivery_on(
+        LAYOUT,
+        &[],
+        &[&layout_doc(
+            "columns-2",
+            &[SECOND_SIBLING, SIBLING_INSTANCE],
+        )],
+        0,
+    ));
+    harness.transcript();
+
+    harness.call(delivery_on(
+        LAYOUT,
+        &[],
+        &[&layout_doc("single", &["nobody"])],
+        0,
+    ));
+    let transcript = harness.transcript();
+    assert!(
+        transcript.iter().any(|line| line.starts_with("log.warn(")),
+        "the rejection is reported: {transcript:?}"
+    );
+    assert_eq!(page_calls(transcript), Vec::<String>::new());
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-layout"),
+        Some(&"columns-2".to_string())
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SECOND_SIBLING).get("data-panel"),
+        Some(&"a".to_string())
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SIBLING_INSTANCE).get("data-panel"),
+        Some(&"b".to_string())
+    );
+}
+
+#[test]
+fn a_layout_document_under_a_takeover_waits_for_the_release() {
+    let mut harness = chrome_with_two_siblings();
+    harness.call(delivery_on(
+        TAKEOVER,
+        &[],
+        &[&takeover_body(
+            TakeoverAction::Request,
+            TakeoverMode::Takeover,
+            SECOND_SIBLING,
+        )],
+        0,
+    ));
+    harness.transcript();
+
+    harness.call(delivery_on(
+        LAYOUT,
+        &[],
+        &[&layout_doc(
+            "columns-2",
+            &[SECOND_SIBLING, SIBLING_INSTANCE],
+        )],
+        0,
+    ));
+    assert_eq!(page_calls(harness.transcript()), Vec::<String>::new());
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-layout"),
+        Some(&"single".to_string())
+    );
+
+    harness.call(delivery_on(
+        TAKEOVER,
+        &[],
+        &[&takeover_body(
+            TakeoverAction::Release,
+            TakeoverMode::Takeover,
+            SECOND_SIBLING,
+        )],
+        0,
+    ));
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-layout"),
+        Some(&"columns-2".to_string())
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SECOND_SIBLING).get("data-panel"),
+        Some(&"a".to_string())
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SIBLING_INSTANCE).get("data-panel"),
+        Some(&"b".to_string())
     );
 }
 
@@ -1275,6 +1415,476 @@ fn a_state_body_chrome_cannot_read_refuses_the_activation() {
         refusal.contains("retained state on port \\\"state\\\" is unreadable"),
         "{refusal}"
     );
+}
+
+// processor-shell-test: a second shell, whose glue is the shell kit's calls
+// and its own arrangement
+
+/// The instance the second shell runs as.
+const SHELL_TEST_INSTANCE: &str = "shell";
+
+/// Its retained state port, its toast-expiry wake port and the port it reports
+/// the takeover holder on.
+const SHELL_TEST_STATE_PORT: &str = "state";
+const SHELL_TEST_TICK_PORT: &str = "toast-tick";
+const SHELL_TEST_OVERLAY_PORT: &str = "overlay-state";
+
+/// The port the second shell routes to the kit's viewport fold, and the
+/// page-root attribute its arrangement stamps the reading in.
+const SHELL_TEST_VIEWPORT_PORT: &str = "viewport";
+const SHELL_TEST_VIEWPORT_MARKER: &str = "data-shell-test-viewport";
+
+/// The furniture markers, as the kit stamps them.
+const BANNER_MARKER: &str = "data-surface-banner";
+const TOASTS_MARKER: &str = "data-surface-toasts";
+
+/// The second shell, mounted on a page holding its own wrapper and the two
+/// siblings, neither yet arranged.
+fn shell_test() -> Harness {
+    Harness::mount(shell_test_unmounted())
+}
+
+/// [`shell_test`] before its mount activation.
+fn shell_test_unmounted() -> Harness {
+    let mut page = Page::with_page_authority(SHELL_TEST_INSTANCE, SIBLING_INSTANCE);
+    let page_root = page.page_root.expect("the fixture has a page root");
+    let wrapper = page.mint();
+    page.link(page_root, wrapper);
+    page.instance_wrappers
+        .insert(SECOND_SIBLING.to_string(), wrapper);
+    Harness::new(
+        &common::artifact_path("brenn_processor_shell_test"),
+        std::path::Path::new(
+            "brenn-wasm/components/processor-shell-test/spec/processor-shell-test.brenn",
+        ),
+        page,
+    )
+    .retaining_state(SHELL_TEST_STATE_PORT)
+}
+
+/// A roster naming the second shell and both siblings, all mounted.
+fn shell_test_roster() -> String {
+    shell_test_roster_with(InstanceState::Mounted)
+}
+
+/// [`shell_test_roster`] with the second sibling in `second`.
+fn shell_test_roster_with(second: InstanceState) -> String {
+    let row = |instance: &str, state: InstanceState| SurfaceStateInstance {
+        instance: instance.to_string(),
+        kind: "protobar".to_string(),
+        state,
+        reason: None,
+    };
+    serde_json::to_string(&SurfaceStateBody {
+        v: CONTROL_PLANE_VERSION,
+        instances: vec![
+            row(SHELL_TEST_INSTANCE, InstanceState::Mounted),
+            row(SIBLING_INSTANCE, InstanceState::Mounted),
+            row(SECOND_SIBLING, second),
+        ],
+    })
+    .expect("the roster serializes")
+}
+
+/// The second shell with the roster delivered, so both siblings are arranged.
+fn shell_test_arranged() -> Harness {
+    let mut harness = shell_test();
+    harness.call(delivery_on(SURFACE_STATE, &[], &[&shell_test_roster()], 0));
+    harness
+}
+
+/// The banner and the toast container, which the kit hangs under the page root.
+fn shell_test_furniture(harness: &mut Harness) -> (u64, u64) {
+    let page_root = harness
+        .page()
+        .page_root
+        .expect("the fixture has a page root");
+    let banner = harness.page().marked_child(page_root, BANNER_MARKER);
+    let toasts = harness.page().marked_child(page_root, TOASTS_MARKER);
+    (banner, toasts)
+}
+
+#[test]
+fn the_second_shells_mount_builds_a_hidden_banner_and_a_toast_container() {
+    let mut harness = shell_test();
+    let (banner, toasts) = shell_test_furniture(&mut harness);
+    let page_root = harness
+        .page()
+        .page_root
+        .expect("the fixture has a page root");
+    let children = harness.page().children(page_root);
+    assert_eq!(
+        &children[children.len() - 2..],
+        &[banner, toasts],
+        "the furniture is the last two children of the node the shell's mount returned"
+    );
+    assert!(
+        harness
+            .page()
+            .element(banner)
+            .attributes
+            .contains_key("hidden")
+    );
+    assert!(harness.page().children(toasts).is_empty());
+    assert_eq!(
+        harness.page().listeners,
+        vec![Listener {
+            node: toasts,
+            event: "click".to_string(),
+            port: TOAST_DISMISS.to_string(),
+        }]
+    );
+}
+
+#[test]
+fn the_second_shell_adopts_its_siblings_and_leaves_its_own_wrapper_alone() {
+    let mut harness = shell_test_arranged();
+    let page_root = harness
+        .page()
+        .page_root
+        .expect("the fixture has a page root");
+    for instance in [SIBLING_INSTANCE, SECOND_SIBLING] {
+        let wrapper = harness.page().wrapper_of(instance);
+        let section = harness
+            .page()
+            .element(wrapper)
+            .parent
+            .expect("the sibling's wrapper was adopted");
+        assert_eq!(
+            harness
+                .page()
+                .element(section)
+                .attributes
+                .get("data-instance"),
+            Some(&instance.to_string())
+        );
+        assert_eq!(harness.page().element(section).parent, Some(page_root));
+    }
+    let own = harness.page().wrapper_of(SHELL_TEST_INSTANCE);
+    assert_eq!(
+        harness.page().element(own).parent,
+        Some(page_root),
+        "the shell learns its own name from `dom.instance` and leaves its wrapper where \
+         the kernel put it"
+    );
+
+    // A changed roster, so the shell arranges again with every wrapper placed.
+    harness.transcript();
+    harness.call(delivery_on(
+        SURFACE_STATE,
+        &[],
+        &[&shell_test_roster_with(InstanceState::Pending)],
+        0,
+    ));
+    let transcript = harness.transcript();
+    for instance in [SIBLING_INSTANCE, SECOND_SIBLING] {
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.starts_with(&format!("page-dom.instance-wrapper({instance})"))),
+            "the arrangement adopted {instance} again: {transcript:#?}"
+        );
+    }
+    let moves: Vec<&String> = transcript
+        .iter()
+        .filter(|line| line.starts_with("dom.append") || line.starts_with("dom.create-element"))
+        .collect();
+    assert_eq!(
+        moves,
+        Vec::<&String>::new(),
+        "a second arrangement moves no placed wrapper and creates no section"
+    );
+}
+
+#[test]
+fn a_link_state_shows_and_hides_the_second_shells_banner() {
+    let mut harness = shell_test();
+    let (banner, _) = shell_test_furniture(&mut harness);
+    let link = |state: LinkState| {
+        serde_json::to_string(&LinkStateBody {
+            v: CONTROL_PLANE_VERSION,
+            state,
+        })
+        .expect("the link state serializes")
+    };
+
+    harness.call(delivery_on(
+        LINK_STATE,
+        &[],
+        &[&link(LinkState::Reconnecting)],
+        0,
+    ));
+    let attributes = harness.page().element(banner).attributes.clone();
+    assert!(!attributes.contains_key("hidden"), "{attributes:?}");
+    assert_eq!(
+        attributes.get("data-banner-state"),
+        Some(&"reconnecting".to_string())
+    );
+    assert!(!harness.page().text_of(banner).is_empty());
+
+    harness.call(delivery_on(
+        LINK_STATE,
+        &[],
+        &[&link(LinkState::Connected)],
+        0,
+    ));
+    assert!(
+        harness
+            .page()
+            .element(banner)
+            .attributes
+            .contains_key("hidden")
+    );
+    assert_eq!(harness.page().text_of(banner), "");
+}
+
+#[test]
+fn a_toast_on_the_second_shell_shows_parks_its_expiry_and_is_dismissed_by_a_click() {
+    let mut harness = shell_test();
+    let (_, container) = shell_test_furniture(&mut harness);
+    let toast_body = serde_json::to_string(&ToastBody {
+        v: CONTROL_PLANE_VERSION,
+        severity: ToastSeverity::Warning,
+        text: "disk nearly full".to_string(),
+        source: ToastSource::Kernel,
+    })
+    .expect("the toast serializes");
+    harness.call(delivery_on(TOAST, &[], &[&toast_body], 0));
+
+    let toast = harness.page().children(container)[0];
+    assert_eq!(harness.page().text_of(toast), "disk nearly full");
+    assert_eq!(
+        harness
+            .page()
+            .element(toast)
+            .attributes
+            .get("data-toast-severity"),
+        Some(&"warning".to_string())
+    );
+    let wakes: Vec<Option<u64>> = harness
+        .page()
+        .parked
+        .iter()
+        .filter(|parked| parked.port == SHELL_TEST_TICK_PORT)
+        .map(|parked| parked.deliver_after)
+        .collect();
+    assert!(
+        matches!(wakes.as_slice(), [Some(at)] if *at > NOW_MS),
+        "a warning expires, so one wake is parked after now: {wakes:?}"
+    );
+
+    harness.call(gesture_at(TOAST_DISMISS, container, toast));
+    assert!(harness.page().children(container).is_empty());
+}
+
+#[test]
+fn a_takeover_on_the_second_shell_flags_the_root_reports_the_holder_and_hides_the_rest() {
+    let mut harness = shell_test_arranged();
+    harness.transcript();
+    let holders = |harness: &mut Harness| -> Vec<Option<String>> {
+        harness
+            .page()
+            .published_on(SHELL_TEST_OVERLAY_PORT)
+            .into_iter()
+            .map(|body| {
+                serde_json::from_str::<OverlayStateBody>(body)
+                    .expect("the overlay-state body reads")
+                    .holder
+            })
+            .collect()
+    };
+
+    harness.call(delivery_on(
+        TAKEOVER,
+        &[],
+        &[&takeover_body(
+            TakeoverAction::Request,
+            TakeoverMode::Takeover,
+            SECOND_SIBLING,
+        )],
+        0,
+    ));
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-takeover"),
+        Some(&String::new())
+    );
+    assert_eq!(
+        holders(&mut harness),
+        vec![Some(SECOND_SIBLING.to_string())]
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SIBLING_INSTANCE).get("hidden"),
+        Some(&String::new())
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SECOND_SIBLING).get("hidden"),
+        None
+    );
+
+    harness.call(delivery_on(
+        TAKEOVER,
+        &[],
+        &[&takeover_body(
+            TakeoverAction::Release,
+            TakeoverMode::Takeover,
+            SECOND_SIBLING,
+        )],
+        0,
+    ));
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-takeover"),
+        None
+    );
+    assert_eq!(
+        holders(&mut harness),
+        vec![Some(SECOND_SIBLING.to_string()), None]
+    );
+    assert_eq!(
+        section_attributes(&mut harness, SIBLING_INSTANCE).get("hidden"),
+        None
+    );
+    assert!(
+        !harness
+            .transcript()
+            .iter()
+            .any(|line| line.starts_with("dom.append")),
+        "hiding and unhiding sections moves no placed wrapper"
+    );
+}
+
+#[test]
+fn an_overlay_on_the_second_shell_marks_the_holders_section() {
+    let mut harness = shell_test_arranged();
+    harness.call(delivery_on(
+        TAKEOVER,
+        &[],
+        &[&takeover_body(
+            TakeoverAction::Request,
+            TakeoverMode::Overlay,
+            SECOND_SIBLING,
+        )],
+        0,
+    ));
+    let holder = section_attributes(&mut harness, SECOND_SIBLING);
+    assert_eq!(holder.get("data-overlay"), Some(&String::new()));
+    assert_eq!(holder.get("hidden"), None);
+    let sibling = section_attributes(&mut harness, SIBLING_INSTANCE);
+    assert_eq!(sibling.get("data-overlay"), None);
+    assert_eq!(sibling.get("hidden"), None, "an overlay hides nothing");
+    assert_eq!(
+        page_root_attributes(&mut harness).get("data-overlay"),
+        Some(&String::new())
+    );
+}
+
+/// A viewport body as the kernel publishes it.
+fn viewport_body(width: u32, height: u32) -> String {
+    serde_json::to_string(&ViewportBody {
+        v: CONTROL_PLANE_VERSION,
+        width,
+        height,
+    })
+    .expect("the viewport serializes")
+}
+
+/// The second shell's viewport stamp on the page root, if any.
+fn shell_test_viewport(harness: &mut Harness) -> Option<String> {
+    page_root_attributes(harness)
+        .get(SHELL_TEST_VIEWPORT_MARKER)
+        .cloned()
+}
+
+#[test]
+fn a_viewport_reading_re_arranges_the_second_shell_and_stamps_the_root() {
+    let mut harness = shell_test_arranged();
+    assert_eq!(
+        shell_test_viewport(&mut harness),
+        None,
+        "no reading has been delivered, so the root carries none"
+    );
+
+    harness.call(delivery_on(
+        SHELL_TEST_VIEWPORT_PORT,
+        &[],
+        &[&viewport_body(1280, 800)],
+        0,
+    ));
+    assert_eq!(
+        shell_test_viewport(&mut harness),
+        Some("1280x800".to_string())
+    );
+
+    harness.call(delivery_on(
+        SHELL_TEST_VIEWPORT_PORT,
+        &[&viewport_body(1280, 800)],
+        &[&viewport_body(390, 844)],
+        0,
+    ));
+    assert_eq!(
+        shell_test_viewport(&mut harness),
+        Some("390x844".to_string()),
+        "a second reading of another size restamps the root"
+    );
+
+    // A restatement of the held reading arranges nothing.
+    harness.transcript();
+    harness.call(delivery_on(
+        SHELL_TEST_VIEWPORT_PORT,
+        &[&viewport_body(390, 844)],
+        &[&viewport_body(390, 844)],
+        0,
+    ));
+    let stamps: Vec<String> = harness
+        .transcript()
+        .into_iter()
+        .filter(|line| line.contains(SHELL_TEST_VIEWPORT_MARKER))
+        .collect();
+    assert_eq!(stamps, Vec::<String>::new());
+}
+
+#[test]
+fn a_viewport_held_only_as_context_is_not_folded() {
+    // The kit folds new messages only, so a reading the window carries as
+    // context leaves the shell as it was.
+    let mut harness = shell_test_arranged();
+    harness.call(delivery_on(
+        SHELL_TEST_VIEWPORT_PORT,
+        &[&viewport_body(390, 844)],
+        &[],
+        0,
+    ));
+    assert_eq!(shell_test_viewport(&mut harness), None);
+}
+
+#[test]
+fn a_mount_carrying_a_roster_and_a_reading_ends_arranged_with_the_reading() {
+    let mut harness = shell_test_unmounted();
+    let mut activation = mount();
+    activation
+        .ports
+        .extend(delivery_on(SURFACE_STATE, &[], &[&shell_test_roster()], 0).ports);
+    activation.ports.extend(
+        delivery_on(
+            SHELL_TEST_VIEWPORT_PORT,
+            &[],
+            &[&viewport_body(390, 844)],
+            0,
+        )
+        .ports,
+    );
+    harness.call(activation);
+
+    assert_eq!(
+        shell_test_viewport(&mut harness),
+        Some("390x844".to_string())
+    );
+    for instance in [SIBLING_INSTANCE, SECOND_SIBLING] {
+        assert_eq!(
+            section_attributes(&mut harness, instance).get("data-instance"),
+            Some(&instance.to_string()),
+            "the roster folded in the same activation placed {instance}"
+        );
+    }
 }
 
 // protobar: the kind whose view handles, priority slots and last render all

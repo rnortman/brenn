@@ -317,6 +317,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "brenn-processor-shell-test"
+version = "0.1.0"
+dependencies = [
+ "brenn-guest",
+ "brenn-shell-kit",
+ "brenn-shell-kit-page",
+ "brenn-surface-wire",
+ "serde",
+]
+
+[[package]]
 name = "brenn-processor-stale-contract-test"
 version = "0.1.0"
 dependencies = [
@@ -386,6 +397,33 @@ name = "brenn-replay-generic"
 version = "0.1.0"
 dependencies = [
  "wit-bindgen-rt",
+]
+
+[[package]]
+name = "brenn-shell-kit"
+version = "0.1.0"
+dependencies = [
+ "brenn-surface-wire",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "brenn-shell-kit-page"
+version = "0.1.0"
+dependencies = [
+ "brenn-guest",
+ "brenn-shell-kit",
+ "brenn-surface-wire",
+ "serde",
+]
+
+[[package]]
+name = "brenn-surface-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

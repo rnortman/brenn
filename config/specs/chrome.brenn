@@ -25,14 +25,16 @@ component Chrome {
   io state;
 }
 
-/// Every reserved `local:brenn/*` control plane bound at the depth its shape
-/// takes, the takeover pair among them, and the page's layout channel handed
-/// in by the caller.
+/// Every reserved `local:brenn/*` control plane `Chrome` reads, bound at the
+/// depth its shape takes, the takeover pair among them, and the page's layout
+/// channel handed in by the caller. The viewport plane is not among them:
+/// `Chrome`'s arrangement is chosen by its layout document.
 ///
-/// The reserved names are the kernel's, not the author's, and an omitted plane
-/// boots and goes quiet rather than refusing. The layout channel is a parameter
-/// because one channel may drive several pages and belongs where its publishers
-/// are.
+/// The reserved names are the kernel's, not the author's. A shell that omits
+/// link-state, surface-state or toast is refused at plan; one that omits the
+/// theme plane or the takeover pair boots and goes quiet. The layout channel
+/// is a parameter because one channel may drive several pages and belongs
+/// where its publishers are.
 ///
 /// The takeover pair is unconditional: every page that stamps this holds
 /// `takeover` and binds both of its planes. A page that must not reach the

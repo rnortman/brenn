@@ -19,6 +19,7 @@ pub mod description;
 pub mod processor_assets;
 pub mod profile;
 mod publish;
+pub mod skin_assets;
 pub mod telemetry;
 
 #[cfg(any(test, feature = "testutils"))]
@@ -41,7 +42,7 @@ use brenn_messaging::system::SystemParticipantSpec;
 pub use brenn_surface_contract::processor_kind_from_path;
 /// Re-exported so a caller that stages or asserts on a surface tree names the
 /// same constants the scan does.
-pub use brenn_surface_contract::{KERNEL_ARTIFACT, PROCESSOR_DIR};
+pub use brenn_surface_contract::{KERNEL_ARTIFACT, PROCESSOR_DIR, SKIN_DIR};
 
 /// What a message calls the tree a surface kind is served from. Where it comes
 /// from is the mounts document, not a flag: the host reads `<mount>/surface/`,
@@ -81,29 +82,10 @@ const _: () = assert!(MAX_SESSIONS_PER_USER_PER_SURFACE <= MAX_SESSIONS_PER_SURF
 /// that test seam.
 pub const HEARTBEAT_SECS: u32 = 20;
 
-/// Compiled-in skin registry: skin name → static stylesheet path (served under
-/// `/static/`, build-ID-stamped by the page handler).
-///
-/// A surface's configured `skin` is boot-validated against these keys; the page
-/// handler emits a `<link>` to the matched path and stamps `data-skin` on the
-/// surface root. Out-of-tree / file-based skin packs are a later extension of
-/// this registry, not in this cut.
-pub const SKIN_REGISTRY: &[(&str, &str)] = &[
-    ("bench", "skins/bench.css"),
-    ("foundry", "skins/foundry.css"),
-];
-
-/// Skin a surface wears when it omits `skin`.
+/// Skin a surface wears when it omits `skin`. brenn's own surface tree offers
+/// it; whether an installed tree offers a configured skin is the asset pass's
+/// question ([`validate_surface_assets_in`]).
 pub const DEFAULT_SKIN: &str = "bench";
-
-/// Resolve a skin name to its static stylesheet path, or `None` if the name is
-/// not in [`SKIN_REGISTRY`].
-pub fn skin_stylesheet_path(name: &str) -> Option<&'static str> {
-    SKIN_REGISTRY
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, path)| *path)
-}
 
 /// Per-surface runtime bundle, precomputed once at boot so the WS hot path does
 /// no re-derivation.
@@ -361,7 +343,70 @@ pub struct SurfaceRoots {
     /// correct when it was built and correct again when it is rebuilt — so it
     /// is a warning and an alert rather than a refusal to start. A record
     /// mismatch under brenn's own mount is a broken install and still panics.
-    pub withheld: std::collections::BTreeMap<String, WithheldKind>,
+    pub withheld: std::collections::BTreeMap<String, Withheld>,
+    /// Skin name → the one root whose `skin/<name>/` holds it, and the digest
+    /// its record states.
+    pub skins: BTreeMap<String, SkinRoot>,
+    /// Skin name → the tree offering it that this host declines to serve,
+    /// because its record is of a version this binary does not read. In this
+    /// map instead of `skins`, never as well, and for the reason a kind is in
+    /// `withheld`.
+    pub withheld_skins: BTreeMap<String, Withheld>,
+}
+
+/// The title every "this skin is withheld" alert carries, at boot and at the
+/// reload that adopts a scan holding one.
+pub const SKIN_WITHHELD_ALERT_TITLE: &str = "surface skin withheld";
+
+/// One installed skin: which mount offers it, the tree serving it, the entry
+/// sheet a page links and the digest over every file in the package.
+///
+/// As for a kind, the change identity is the mount and the digest, never the
+/// path: `root` is where to read the skin today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkinRoot {
+    /// The mount offering this skin, as its root list names it.
+    pub mount: String,
+    /// The surface tree whose `skin/<name>/` holds it.
+    pub root: std::path::PathBuf,
+    /// The entry sheet's file name inside `skin/<name>/`.
+    pub stylesheet: String,
+    /// The record's `content_sha256`.
+    pub content_sha256: String,
+}
+
+impl SkinRoot {
+    /// A skin under `root` whose digest is `name` repeated to 64 characters,
+    /// for tests that exercise the page head and serving.
+    #[cfg(any(test, feature = "testutils"))]
+    pub fn for_test(root: impl Into<std::path::PathBuf>, name: &str) -> Self {
+        let root = root.into();
+        Self {
+            mount: root.display().to_string(),
+            root,
+            stylesheet: format!("{name}.css"),
+            content_sha256: name.repeat(64).chars().take(64).collect(),
+        }
+    }
+
+    /// `bench` and `foundry` under `root`, as brenn's own tree offers them.
+    #[cfg(any(test, feature = "testutils"))]
+    pub fn brenn_skins_for_test(
+        root: impl Into<std::path::PathBuf>,
+    ) -> std::collections::BTreeMap<String, SkinRoot> {
+        let root = root.into();
+        ["bench", "foundry"]
+            .into_iter()
+            .map(|name| (name.to_string(), Self::for_test(root.clone(), name)))
+            .collect()
+    }
+
+    /// Whether two scans found the same installation of this skin: the same
+    /// mount offering the same bytes. A root that moved under one mount with
+    /// the digest intact is a relocation, not a change.
+    fn same_installation(&self, other: &SkinRoot) -> bool {
+        self.mount == other.mount && self.content_sha256 == other.content_sha256
+    }
 }
 
 /// The title every "this kind is withheld" alert carries, at boot and at the
@@ -372,25 +417,30 @@ pub struct SurfaceRoots {
 /// re-spelling it.
 pub const WITHHELD_ALERT_TITLE: &str = "surface kind withheld";
 
-/// One installed kind this host will not serve: where it is, what its record
-/// declares, and why that record, or a `brenn:processor@0.2.0` artifact that
-/// does not have the contract's shape, is not served here.
+/// One installed kind or skin this host will not serve: where it is, what its
+/// record declares, and why that record, or a `brenn:processor@0.2.0` artifact
+/// that does not have the contract's shape, is not served here.
+///
+/// One type for both because a withheld package is withheld for the same
+/// reasons, compared by the same rules and announced in the same sentence,
+/// whichever map holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WithheldKind {
-    /// The mount offering this kind, as its root list names it.
+pub struct Withheld {
+    /// The mount offering this package, as its root list names it.
     pub mount: String,
-    /// The surface tree whose `processor/<kind>/` holds it.
+    /// The surface tree whose `processor/<kind>/` or `skin/<name>/` holds it.
     pub root: std::path::PathBuf,
     /// The schema version the record declares.
     pub record_v: u32,
     /// One sentence naming the cause (a record version this host does not
-    /// read, or an artifact without the component contract's shape) and the migration. It is what the alert
-    /// carries, what the page manifest hands the kernel, and what the kind's
-    /// description documents state.
+    /// read, or an artifact without the component contract's shape) and the
+    /// migration. It is what the alert carries; for a kind, also what the page
+    /// manifest hands the kernel and what the kind's description documents
+    /// state.
     pub reason: String,
 }
 
-impl WithheldKind {
+impl Withheld {
     /// The alert body: the reason, plus where the tree that carries it is.
     ///
     /// Rendered here because boot and reload both announce this condition and
@@ -403,6 +453,28 @@ impl WithheldKind {
             self.mount,
             self.root.display()
         )
+    }
+
+    /// Whether `before`, withheld under the same name by the scan this one
+    /// replaces, stands exactly as this does: same record version, same tree,
+    /// same reason. The reason is compared because a stale artifact replaced in
+    /// place by a differently stale one keeps both the record version and the
+    /// tree.
+    fn same_standing(&self, before: &Withheld) -> bool {
+        self.record_v == before.record_v && self.root == before.root && self.reason == before.reason
+    }
+
+    /// Whether `before`, withheld under the same name by the scan this one
+    /// replaces, was already alerted for what this entry would alert for.
+    ///
+    /// An alert repeated at every reload is one an operator learns to ignore.
+    /// A re-installed bundle whose record this host still does not read is not
+    /// that case: the operator acted on the first alert and the package is still
+    /// dead, which is the one moment they most need told — so the question is
+    /// asked of the record version and the tree, not of the name, and a reason
+    /// reworded under both is not news.
+    fn already_alerted_by(&self, before: &Withheld) -> bool {
+        self.record_v == before.record_v && self.root == before.root
     }
 }
 
@@ -418,7 +490,7 @@ pub enum KindPlacement<'a> {
     /// Served, from this root where one is known.
     Served(Option<&'a std::path::Path>),
     /// Not served, for the reason the entry carries.
-    Withheld(&'a WithheldKind),
+    Withheld(&'a Withheld),
 }
 
 /// The installed surface kernel: the tree serving the module pair every page
@@ -485,6 +557,19 @@ pub struct KindRoot {
     /// its record. The page manifest carries it so the page builds the
     /// instance's imports and entry in that contract's shape.
     pub contract: brenn_envelope::grants::ProcessorContract,
+    /// The stylesheet a page placing this kind links: `Some` exactly when the
+    /// kind's record is v4 and the mount offering it is not config-carrying.
+    /// The sheet the page links, not the sheet the bundle shipped.
+    pub stylesheet: Option<KindStylesheet>,
+}
+
+/// A kind's stylesheet as its record states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindStylesheet {
+    /// The file's name inside `processor/<kind>/`.
+    pub file: String,
+    /// SHA-256 of the file, hex-encoded.
+    pub sha256: String,
 }
 
 impl KindRoot {
@@ -499,6 +584,7 @@ impl KindRoot {
             spec_sha256: String::new(),
             cores: Vec::new(),
             contract: brenn_envelope::grants::ProcessorContract::V0_1,
+            stylesheet: None,
         }
     }
 
@@ -523,13 +609,16 @@ impl KindRoot {
     }
 
     /// Whether two scans found the same installation of this kind: the same
-    /// mount offering the same bytes. A root path that moved under one mount
-    /// with both fingerprints intact is a relocation — the installer swapped a
-    /// symlink onto a fresh versioned tree — and not a change.
+    /// mount offering the same bytes, the linked stylesheet included, so that a
+    /// release changing only the sheet reaches the pages showing the kind. A
+    /// root path that moved under one mount with every fingerprint intact is a
+    /// relocation — the installer swapped a symlink onto a fresh versioned tree
+    /// — and not a change.
     fn same_installation(&self, other: &KindRoot) -> bool {
         self.mount == other.mount
             && self.source_sha256 == other.source_sha256
             && self.spec_sha256 == other.spec_sha256
+            && self.stylesheet == other.stylesheet
     }
 }
 
@@ -542,7 +631,7 @@ impl SurfaceRoots {
     /// The withheld entry for one kind, or `None` where this host serves it
     /// (or has never heard of it). A caller that has to act on both states
     /// reads [`Self::placement`] instead, which cannot answer twice.
-    pub fn withheld_kind(&self, kind: &str) -> Option<&WithheldKind> {
+    pub fn withheld_kind(&self, kind: &str) -> Option<&Withheld> {
         self.withheld.get(kind)
     }
 
@@ -560,6 +649,15 @@ impl SurfaceRoots {
     /// them so the browser can compile them before the first activation.
     pub fn kind_cores(&self, kind: &str) -> Option<&[String]> {
         self.kinds.get(kind).map(|held| held.cores.as_slice())
+    }
+
+    /// The stylesheet a page placing one kind links, or `None` where the kind
+    /// ships none, its mount may not re-skin a page, or no installed root
+    /// offers it.
+    pub fn kind_stylesheet(&self, kind: &str) -> Option<&KindStylesheet> {
+        self.kinds
+            .get(kind)
+            .and_then(|held| held.stylesheet.as_ref())
     }
 
     /// The component contract one served kind is built against, or `None`
@@ -624,10 +722,7 @@ impl SurfaceRoots {
                 // Withheld here and served there is already `Offered` above.
                 continue;
             };
-            // The reason is compared because a stale artifact
-            // replaced in place by a differently stale one keeps both the
-            // record version and the tree.
-            if now.record_v == held.record_v && now.root == held.root && now.reason == held.reason {
+            if now.same_standing(held) {
                 continue;
             }
             let difference = if now.mount == held.mount {
@@ -642,6 +737,94 @@ impl SurfaceRoots {
                 }
             };
             out.insert(kind.clone(), difference);
+        }
+        out
+    }
+
+    /// Every withheld kind and skin, each with the alert title its package
+    /// type carries: what a boot announces.
+    pub fn withheld_alerts(&self) -> impl Iterator<Item = (&'static str, &Withheld)> {
+        let kinds = self
+            .withheld
+            .values()
+            .map(|held| (WITHHELD_ALERT_TITLE, held));
+        let skins = self
+            .withheld_skins
+            .values()
+            .map(|held| (SKIN_WITHHELD_ALERT_TITLE, held));
+        kinds.chain(skins)
+    }
+
+    /// The withheld kinds and skins of `self`, a scan being adopted, that
+    /// `before`, the scan it replaces, had not already alerted for
+    /// ([`Withheld::already_alerted_by`]), each with its alert title: what a
+    /// reload announces.
+    pub fn newly_withheld_alerts(&self, before: &SurfaceRoots) -> Vec<(&'static str, Withheld)> {
+        let newly = |title: &'static str,
+                     now: &BTreeMap<String, Withheld>,
+                     was: &BTreeMap<String, Withheld>| {
+            now.iter()
+                .filter(|(name, held)| {
+                    was.get(*name)
+                        .is_none_or(|before| !held.already_alerted_by(before))
+                })
+                .map(|(_, held)| (title, held.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut out = newly(WITHHELD_ALERT_TITLE, &self.withheld, &before.withheld);
+        out.extend(newly(
+            SKIN_WITHHELD_ALERT_TITLE,
+            &self.withheld_skins,
+            &before.withheld_skins,
+        ));
+        out
+    }
+
+    /// The served installation of one skin, or `None` where no installed root
+    /// serves it (withheld, or never offered).
+    pub fn skin(&self, name: &str) -> Option<&SkinRoot> {
+        self.skins.get(name)
+    }
+
+    /// The withheld entry for one skin, or `None` where this host serves it or
+    /// has never heard of it.
+    pub fn withheld_skin(&self, name: &str) -> Option<&Withheld> {
+        self.withheld_skins.get(name)
+    }
+
+    /// Every skin name whose standing differs between `self`, the set held,
+    /// and `other`, the set just scanned: served by a different mount or with a
+    /// different digest, served on one side and withheld or absent on the
+    /// other, or withheld on both with a different record version, tree or
+    /// reason. A skin that relocated under one mount with its digest intact is
+    /// not a difference.
+    pub fn skin_differences(&self, other: &SurfaceRoots) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (name, held) in &self.skins {
+            match other.skins.get(name) {
+                Some(now) if now.same_installation(held) => {}
+                _ => {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        for name in other.skins.keys() {
+            if !self.skins.contains_key(name) {
+                out.insert(name.clone());
+            }
+        }
+        for (name, held) in &self.withheld_skins {
+            match other.withheld_skins.get(name) {
+                Some(now) if now.same_standing(held) => {}
+                _ => {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        for name in other.withheld_skins.keys() {
+            if !self.withheld_skins.contains_key(name) {
+                out.insert(name.clone());
+            }
         }
         out
     }
@@ -724,15 +907,19 @@ impl AssetContext {
 ///
 /// # Panics
 ///
-/// On a repeated root, a kind offered by two roots, zero or two kernel roots, a
-/// root offering neither the kernel nor a kind, a configured kind no root
-/// offers, and everything the per-kind and per-instance passes already panic
-/// on.
+/// On a repeated root, a kind or a skin offered by two roots, zero or two
+/// kernel roots, a root offering none of the kernel, a kind and a skin, a
+/// configured kind no root offers, a configured skin no root offers, a skin
+/// record of an unread version under
+/// the kernel's root, a malformed skin record, a worn skin whose bytes disagree
+/// with its record, and everything the per-kind and per-instance passes already
+/// panic on.
 pub fn validate_surface_assets(
     roots: &brenn_dsl::roots::RootList,
+    config_mounts: &BTreeSet<String>,
     surfaces: &[ResolvedSurface],
 ) -> SurfaceRoots {
-    validate_surface_assets_in(AssetContext::BOOT, roots, surfaces)
+    validate_surface_assets_in(AssetContext::BOOT, roots, config_mounts, surfaces)
 }
 
 /// The same validation, framed for whoever asked for it.
@@ -741,12 +928,21 @@ pub fn validate_surface_assets(
 /// offer now, with the process still serving the document it already has, so
 /// the messages must not tell the operator that a process refused to start.
 ///
+/// `config_mounts` names the config-carrying mounts. A kind one of them
+/// installs is served, but its stylesheet is not linked.
+///
+/// TODO(quality-config-mounts-threaded-beside-root-list): `config_mounts` is a
+/// side table every caller must build from the same `Roots` as `roots`, and an
+/// empty set type-checks and links every config-carrying mount's sheet; the
+/// per-mount fact belongs on the value that supplies the roots.
+///
 /// # Panics
 ///
 /// On everything [`validate_surface_assets`] panics on.
 pub fn validate_surface_assets_in(
     cx: AssetContext,
     roots: &brenn_dsl::roots::RootList,
+    config_mounts: &BTreeSet<String>,
     surfaces: &[ResolvedSurface],
 ) -> SurfaceRoots {
     let AssetContext { when, verdict } = cx;
@@ -762,8 +958,9 @@ pub fn validate_surface_assets_in(
         return SurfaceRoots::default();
     }
     let holders = scan_surface_roots(cx, roots);
+    let skin_holders = scan_skin_roots(cx, roots);
     let kernel = sole_kernel_root(cx, roots);
-    assert_every_root_offers_something(cx, roots, &kernel.root, &holders);
+    assert_every_root_offers_something(cx, roots, &kernel.root, &holders, &skin_holders);
     // The kernel pair is not a component — no kind, no class, no specification,
     // nothing recorded about it anywhere — so the scan hashes the two files it
     // found, which is the only witness a later comparison has that the bytes
@@ -786,7 +983,7 @@ pub fn validate_surface_assets_in(
     // changing would read to the next comparison as withdrawn.
     let mut manifests: HashMap<String, processor_assets::ProcessorManifest> = HashMap::new();
     let mut kinds: std::collections::BTreeMap<String, KindRoot> = std::collections::BTreeMap::new();
-    let mut withheld: std::collections::BTreeMap<String, WithheldKind> =
+    let mut withheld: std::collections::BTreeMap<String, Withheld> =
         std::collections::BTreeMap::new();
     for (kind, root) in holders {
         let manifest = match processor_assets::read_processor_record_or_version_in(cx, &root, &kind)
@@ -813,7 +1010,7 @@ pub fn validate_surface_assets_in(
                 );
                 withheld.insert(
                     kind,
-                    WithheldKind {
+                    Withheld {
                         mount,
                         root,
                         record_v,
@@ -833,26 +1030,81 @@ pub fn validate_surface_assets_in(
             contract = %processor_assets::record_contract(&manifest),
             "surface processor kind resolved"
         );
+        let mount = roots.source().name(&root);
+        let stylesheet = match (&manifest.stylesheet, &manifest.stylesheet_sha256) {
+            (Some(file), Some(sha256)) => Some(KindStylesheet {
+                file: file.clone(),
+                sha256: sha256.clone(),
+            }),
+            _ => None,
+        };
+        // A mount declared `under` a principal decides what is on a page it
+        // cannot re-skin, and a document-level sheet is a re-skin, so its
+        // kind's sheet is served and linked by no page. Warned at every scan:
+        // a kind whose layout is in its sheet renders broken without it.
+        let stylesheet = match stylesheet {
+            Some(sheet) if config_mounts.contains(&mount) => {
+                tracing::warn!(
+                    kind = %kind,
+                    mount = %mount,
+                    stylesheet = %sheet.file,
+                    "surface kind stylesheet not linked: its mount carries configuration, and a \
+                     config-carrying mount may not re-skin a page"
+                );
+                None
+            }
+            stylesheet => stylesheet,
+        };
         kinds.insert(
             kind.clone(),
             KindRoot {
-                mount: roots.source().name(&root),
+                mount,
                 root,
                 source_sha256: manifest.source_sha256.clone(),
                 spec_sha256: manifest.spec_sha256.clone(),
                 cores: manifest.cores(&kind),
                 contract: processor_assets::record_contract(&manifest),
+                stylesheet,
             },
         );
         manifests.insert(kind, manifest);
     }
+    let (skins, withheld_skins, skin_manifests) =
+        read_skin_records(cx, roots, &kernel.root, skin_holders);
     let roots = SurfaceRoots {
         kernel: Some(kernel),
         kinds,
         withheld,
+        skins,
+        withheld_skins,
     };
     if surfaces.is_empty() {
         return roots;
+    }
+    // Every surface's skin is one some tree offers. A withheld skin passes: its
+    // surfaces are served without a skin sheet and the alert says why.
+    for surface in surfaces {
+        let skin = surface.skin.as_str();
+        assert!(
+            roots.skins.contains_key(skin) || roots.withheld_skins.contains_key(skin),
+            "{when}: [[surface]] {:?} wears skin {skin:?}, which no installed surface tree \
+             offers. The trees scanned were {}, and between them they offer {}. Install the \
+             release carrying that skin, or declare the mount that holds it.{verdict}",
+            surface.slug,
+            root_list(&roots),
+            offered_skins(&roots),
+        );
+    }
+    // The byte half, once per distinct served skin some surface wears: an
+    // offered skin nothing wears is held to its record alone, as a kind is.
+    let worn: BTreeSet<&str> = surfaces
+        .iter()
+        .map(|surface| surface.skin.as_str())
+        .collect();
+    for name in worn {
+        if let (Some(held), Some(manifest)) = (roots.skins.get(name), skin_manifests.get(name)) {
+            skin_assets::verify_skin_bytes_in(cx, &held.root, name, manifest);
+        }
     }
     // Sibling instances of one kind may hold different grants, and each carries
     // its own class's hash — the kind fold admits comment-divergent class
@@ -926,38 +1178,145 @@ pub fn validate_surface_assets_in(
 fn scan_surface_roots(
     cx: AssetContext,
     roots: &brenn_dsl::roots::RootList,
-) -> std::collections::BTreeMap<String, std::path::PathBuf> {
+) -> BTreeMap<String, std::path::PathBuf> {
+    scan_named_dirs(
+        cx,
+        roots,
+        PROCESSOR_DIR,
+        "surface kind",
+        "A kind is served from exactly one tree, and the page manifest names no root",
+    )
+}
+
+/// The skin → root map, with a skin two roots offer refused as a kind two
+/// roots offer is. A skin is a directory under `skin/`.
+fn scan_skin_roots(
+    cx: AssetContext,
+    roots: &brenn_dsl::roots::RootList,
+) -> BTreeMap<String, std::path::PathBuf> {
+    scan_named_dirs(
+        cx,
+        roots,
+        SKIN_DIR,
+        "surface skin",
+        "A skin is served from exactly one tree, and a surface names a skin by name alone",
+    )
+}
+
+/// The name → root map of the directories under `dir` in every root, with a
+/// name two roots offer, or any other way the root list is not a set of
+/// distinct releases, refused in one pass. `noun` names one entry in the
+/// fault lines; `served_from_one` is the sentence saying why a name may have
+/// only one root, completed by "so which one served it would be an accident of
+/// scan order".
+///
+/// # Panics
+///
+/// On any fault the scan reports.
+fn scan_named_dirs(
+    cx: AssetContext,
+    roots: &brenn_dsl::roots::RootList,
+    dir: &str,
+    noun: &str,
+    served_from_one: &str,
+) -> BTreeMap<String, std::path::PathBuf> {
     let AssetContext { when, verdict } = cx;
-    let is_kind = |entry: &std::fs::DirEntry| {
+    let is_entry = |entry: &std::fs::DirEntry| {
         if !entry.path().is_dir() {
             return None;
         }
         Some(entry.file_name().to_string_lossy().into_owned())
     };
-    let (faults, holders) = brenn_dsl::roots::scan_roots_in(roots, Some(PROCESSOR_DIR), is_kind);
+    let (faults, holders) = brenn_dsl::roots::scan_roots_in(roots, Some(dir), is_entry);
     assert!(
         faults.is_empty(),
-        "{when}: {} are not a set of distinct releases:\n{}\nA kind is served \
-         from exactly one tree, and the page manifest names no root, so which one served it would \
-         be an accident of scan order.{verdict}",
+        "{when}: {} are not a set of distinct releases:\n{}\n{served_from_one}, so which one \
+         served it would be an accident of scan order.{verdict}",
         roots.source().all(),
         faults
             .iter()
-            .map(|fault| fault.describe(roots.source(), "surface kind"))
+            .map(|fault| fault.describe(roots.source(), noun))
             .collect::<Vec<_>>()
             .join("\n"),
     );
     holders
         .into_iter()
-        .map(|(kind, holders)| (kind, holders[0].to_path_buf()))
+        .map(|(name, holders)| (name, holders[0].to_path_buf()))
         .collect()
+}
+
+/// The served and withheld skins, with each served skin's record, from one
+/// record read per offered skin.
+///
+/// A record of a version this host does not read is a broken install under
+/// the tree holding the kernel, which travels with the binary, and a withheld
+/// skin under any other mount, for the reason a kind is withheld there.
+#[allow(clippy::type_complexity)]
+fn read_skin_records(
+    cx: AssetContext,
+    roots: &brenn_dsl::roots::RootList,
+    kernel: &std::path::Path,
+    holders: BTreeMap<String, std::path::PathBuf>,
+) -> (
+    BTreeMap<String, SkinRoot>,
+    BTreeMap<String, Withheld>,
+    HashMap<String, skin_assets::SkinManifest>,
+) {
+    let AssetContext { when, verdict } = cx;
+    let mut skins = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    let mut manifests = HashMap::new();
+    for (name, root) in holders {
+        let mount = roots.source().name(&root);
+        match skin_assets::read_skin_record_or_version_in(cx, &root, &name) {
+            Ok(manifest) => {
+                tracing::info!(
+                    skin = %name,
+                    mount = %mount,
+                    root = %root.display(),
+                    content_sha256 = %manifest.content_sha256,
+                    "surface skin resolved"
+                );
+                skins.insert(
+                    name.clone(),
+                    SkinRoot {
+                        mount,
+                        root,
+                        stylesheet: manifest.stylesheet.clone(),
+                        content_sha256: manifest.content_sha256.clone(),
+                    },
+                );
+                manifests.insert(name, manifest);
+            }
+            Err(processor_assets::UnservedRecord { record_v, reason }) => {
+                assert!(root != kernel, "{when}: {reason}{verdict}");
+                tracing::warn!(
+                    skin = %name,
+                    mount = %mount,
+                    root = %root.display(),
+                    record_v,
+                    "{SKIN_WITHHELD_ALERT_TITLE}"
+                );
+                withheld.insert(
+                    name,
+                    Withheld {
+                        mount,
+                        root,
+                        record_v,
+                        reason,
+                    },
+                );
+            }
+        }
+    }
+    (skins, withheld, manifests)
 }
 
 /// Every declared root must be one release's surface tree, and a release's
 /// surface tree offers something: brenn's holds the kernel pair, a bundle's
-/// holds at least one `processor/<kind>/` (a bundle with no kind stages no
-/// `surface/` at all). A root that offers neither is a mount path one
-/// directory off — at a bundle's install root rather than its `surface/` — and
+/// holds at least one `processor/<kind>/` or `skin/<name>/` (a bundle with
+/// neither stages no `surface/` at all). A root that offers none is a mount
+/// path one directory off — at a bundle's install root rather than its `surface/` — and
 /// nothing else downstream would notice: the scan finds no kinds, the kernel
 /// rule is satisfied by brenn's own root, and boot succeeds until some later
 /// configuration first stamps the kind that was supposed to be there.
@@ -970,18 +1329,23 @@ fn assert_every_root_offers_something(
     roots: &brenn_dsl::roots::RootList,
     kernel: &std::path::Path,
     kinds: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    skins: &BTreeMap<String, std::path::PathBuf>,
 ) {
     let AssetContext { when, verdict } = cx;
     let empty: Vec<&std::path::PathBuf> = roots
         .iter()
-        .filter(|root| root.as_path() != kernel && !kinds.values().any(|held| held == *root))
+        .filter(|root| {
+            root.as_path() != kernel
+                && !kinds.values().any(|held| held == *root)
+                && !skins.values().any(|held| held == *root)
+        })
         .collect();
     assert!(
         empty.is_empty(),
         "{when}: {} {SURFACE_TREE}(s) offer nothing: {}. Every one is one installed \
          release's surface tree — brenn's own carries the kernel module pair, a component \
-         bundle's carries at least one processor/<kind>/ directory — so one with neither \
-         is a mount path one directory off (a bundle's install root rather than its \
+         bundle's carries at least one processor/<kind>/ or skin/<name>/ directory — so one \
+         with none is a mount path one directory off (a bundle's install root rather than its \
          surface/ tree).{verdict}",
         empty.len(),
         empty
@@ -1071,9 +1435,15 @@ fn kernel_wasm_artifact() -> String {
 fn root_list(roots: &SurfaceRoots) -> String {
     let mut seen: Vec<&std::path::PathBuf> =
         roots.kernel.iter().map(|kernel| &kernel.root).collect();
-    for held in roots.kinds.values() {
-        if !seen.contains(&&held.root) {
-            seen.push(&held.root);
+    let offering = roots
+        .kinds
+        .values()
+        .map(|held| &held.root)
+        .chain(roots.skins.values().map(|held| &held.root))
+        .chain(roots.withheld_skins.values().map(|held| &held.root));
+    for root in offering {
+        if !seen.contains(&root) {
+            seen.push(root);
         }
     }
     seen.iter()
@@ -1092,6 +1462,24 @@ fn offered_kinds(roots: &SurfaceRoots) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn offered_skins(roots: &SurfaceRoots) -> String {
+    let names: Vec<String> = roots
+        .skins
+        .keys()
+        .cloned()
+        .chain(
+            roots
+                .withheld_skins
+                .keys()
+                .map(|name| format!("{name} (withheld)")),
+        )
+        .collect();
+    if names.is_empty() {
+        return "no skins at all".to_string();
+    }
+    names.join(", ")
 }
 
 /// Bind one configured instance to the specification its kind's installed
@@ -1846,15 +2234,16 @@ mod tests {
     /// without bundles has. The multi-root arrangement gets its own cases at
     /// the end of this module.
     fn validate_one_root(root: &std::path::Path, surfaces: &[ResolvedSurface]) -> SurfaceRoots {
-        validate_surface_assets(&mount_roots(&[("brenn", root)]), surfaces)
+        validate_surface_assets(&mount_roots(&[("brenn", root)]), &BTreeSet::new(), surfaces)
     }
 
     /// The surface trees of the named mounts, as a host derives them: the
     /// refusals name the mount, so a fixture that named roots any other way
     /// would be testing wording no host produces.
     use crate::test_fixtures::{
-        fixture_spec_hash, spec_bytes_for, write_kernel_pair, write_processor_tree,
-        write_processor_tree_from_bytes, write_valid_kind,
+        fixture_spec_hash, spec_bytes_for, stylesheet_bytes_for, write_kernel_pair,
+        write_processor_tree, write_processor_tree_from_bytes, write_sheeted_processor_tree,
+        write_valid_kind,
     };
 
     fn mount_roots(mounts: &[(&str, &std::path::Path)]) -> brenn_dsl::roots::RootList {
@@ -1878,14 +2267,14 @@ mod tests {
         // No mount offers a surface tree and no surface is configured: a
         // surface-less deployment, which serves nothing under /surface-static
         // and is asked for nothing.
-        let roots = validate_surface_assets(&mount_roots(&[]), &[]);
+        let roots = validate_surface_assets(&mount_roots(&[]), &BTreeSet::new(), &[]);
         assert_eq!(roots, SurfaceRoots::default());
     }
 
     #[test]
     #[should_panic(expected = "no declared mount offers a `surface/` tree")]
     fn validate_surface_assets_panics_on_a_surface_with_no_root() {
-        validate_surface_assets(&mount_roots(&[]), &[resolved("deskbar")]);
+        validate_surface_assets(&mount_roots(&[]), &BTreeSet::new(), &[resolved("deskbar")]);
     }
 
     /// The page manifest's core-module URLs are minted from the scanned root's
@@ -2059,6 +2448,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2091,6 +2481,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[resolved_with_processor("deskbar", "fleet")],
         );
         assert!(roots.withheld.contains_key("fleet"));
@@ -2104,18 +2495,20 @@ mod tests {
         let brenn = tempfile::tempdir().expect("tempdir");
         let bundle = tempfile::tempdir().expect("tempdir");
         write_kernel_pair(brenn.path());
+        let ahead = processor_assets::MANIFEST_VERSION + 1;
         write_processor_tree(bundle.path(), "fleet", &["ports"], |m| {
-            m["v"] = serde_json::json!(4);
+            m["v"] = serde_json::json!(ahead);
             m["a_field_from_the_future"] = serde_json::json!("whatever");
         });
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
         assert_eq!(
             roots.withheld_kind("fleet").map(|held| held.record_v),
-            Some(4)
+            Some(ahead)
         );
     }
 
@@ -2133,6 +2526,7 @@ mod tests {
         });
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -2150,6 +2544,7 @@ mod tests {
         });
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -2192,6 +2587,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("frames-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2213,6 +2609,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2241,13 +2638,14 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[resolved_with_processor("deskbar", "frames")],
         );
 
         assert!(roots.kinds.contains_key("fleet"));
         assert_eq!(roots.kind_root("frames"), None);
         let held = roots.withheld_kind("frames").expect("frames is withheld");
-        assert_eq!(held.record_v, processor_assets::MANIFEST_VERSION);
+        assert_eq!(held.record_v, processor_assets::OLDEST_MANIFEST_VERSION);
         assert_eq!(held.mount, "fleet-bundle");
         assert_eq!(held.root, bundle.path());
         assert!(
@@ -2302,6 +2700,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("maker-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[surface],
         );
 
@@ -2469,6 +2868,7 @@ mod tests {
         });
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[resolved_bound_to_state("fleet", true, true, true)],
         );
         assert!(roots.withheld.contains_key("fleet"));
@@ -2483,7 +2883,7 @@ mod tests {
         let mounts = mount_roots(&[("brenn", dir.path())]);
         let surfaces = [resolved_bound_to_state("fleet", true, false, true)];
         let payload = std::panic::catch_unwind(|| {
-            validate_surface_assets_in(AssetContext::RELOAD, &mounts, &surfaces)
+            validate_surface_assets_in(AssetContext::RELOAD, &mounts, &BTreeSet::new(), &surfaces)
         })
         .expect_err("the reload is refused");
         let message = payload
@@ -2569,6 +2969,7 @@ mod tests {
         });
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[resolved_bound_to_frames("fleet", true, true, true)],
         );
         assert!(roots.withheld.contains_key("fleet"));
@@ -2581,7 +2982,7 @@ mod tests {
         let mounts = mount_roots(&[("brenn", dir.path())]);
         let surfaces = [resolved_bound_to_frames("fleet", false, true, true)];
         let payload = std::panic::catch_unwind(|| {
-            validate_surface_assets_in(AssetContext::RELOAD, &mounts, &surfaces)
+            validate_surface_assets_in(AssetContext::RELOAD, &mounts, &BTreeSet::new(), &surfaces)
         })
         .expect_err("the reload is refused");
         let message = payload
@@ -2622,6 +3023,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2643,6 +3045,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("frames-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2678,6 +3081,7 @@ mod tests {
 
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("frames-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -2689,9 +3093,11 @@ mod tests {
         let withheld = |reason: &str| SurfaceRoots {
             kernel: Some(KernelRoot::for_test("/kernel")),
             kinds: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             withheld: [(
                 "frames".to_string(),
-                WithheldKind {
+                Withheld {
                     mount: "frames-bundle".to_string(),
                     root: std::path::PathBuf::from("/bundle"),
                     record_v: processor_assets::MANIFEST_VERSION,
@@ -2728,6 +3134,7 @@ mod tests {
         });
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[resolved_with_processor("deskbar", "absent")],
         );
     }
@@ -2745,11 +3152,11 @@ mod tests {
             m["v"] = serde_json::json!(2);
         });
         let mounts = mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]);
-        let withholding = validate_surface_assets(&mounts, &[]);
+        let withholding = validate_surface_assets(&mounts, &BTreeSet::new(), &[]);
 
         // The bundle is re-released against this brenn.
         write_processor_tree(bundle.path(), "fleet", &["ports"], |_| {});
-        let serving = validate_surface_assets(&mounts, &[]);
+        let serving = validate_surface_assets(&mounts, &BTreeSet::new(), &[]);
 
         let offered = withholding.kind_differences(&serving);
         assert!(matches!(
@@ -2782,6 +3189,7 @@ mod tests {
         });
         let held = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
 
@@ -2791,6 +3199,7 @@ mod tests {
         });
         let rebuilt = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
         assert!(
@@ -2809,6 +3218,7 @@ mod tests {
         });
         let reinstalled = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("fleet-bundle", moved.path())]),
+            &BTreeSet::new(),
             &[],
         );
         assert!(
@@ -2900,7 +3310,7 @@ mod tests {
     /// A record whose spec hash is not the packaged file's: the tree was
     /// assembled from mismatched parts, or the copy was edited in place.
     #[test]
-    #[should_panic(expected = "has a specification that does not match its record")]
+    #[should_panic(expected = "has a packaged specification that does not match its record")]
     fn validate_surface_assets_panics_on_processor_spec_hash_mismatch() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_kernel_pair(dir.path());
@@ -2917,7 +3327,7 @@ mod tests {
     /// name; a stated name the kind does not derive is emitter drift, and is
     /// diagnosed as such rather than as a missing file.
     #[test]
-    #[should_panic(expected = "names its specification \"elsewhere.spec.brenn\"")]
+    #[should_panic(expected = "names its packaged specification \"elsewhere.spec.brenn\"")]
     fn validate_surface_assets_panics_on_processor_spec_name_mismatch() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_kernel_pair(dir.path());
@@ -3614,6 +4024,7 @@ mod tests {
 
         let roots = validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[surface],
         );
         assert_eq!(
@@ -3622,6 +4033,51 @@ mod tests {
         );
         assert_eq!(roots.kind_root("chrome"), Some(brenn.path()));
         assert_eq!(roots.kind_root("demo-panel"), Some(bundle.path()),);
+    }
+
+    /// A v4 kind's sheet is what a page placing it links; a v3 kind has none.
+    #[test]
+    fn a_sheeted_kind_keeps_its_stylesheet() {
+        let brenn = tempfile::tempdir().expect("tempdir");
+        let bundle = tempfile::tempdir().expect("tempdir");
+        write_kernel_pair(brenn.path());
+        write_valid_kind(brenn.path(), "chrome");
+        write_sheeted_processor_tree(bundle.path(), "demo-panel", &[], |_| {});
+
+        let roots = validate_surface_assets(
+            &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::new(),
+            &[],
+        );
+
+        assert_eq!(
+            roots.kind_stylesheet("demo-panel"),
+            Some(&KindStylesheet {
+                file: "demo-panel.css".to_string(),
+                sha256: brenn_lib::util::sha256_hex(&stylesheet_bytes_for("demo-panel")),
+            }),
+        );
+        assert_eq!(roots.kind_stylesheet("chrome"), None);
+        assert_eq!(roots.kind_stylesheet("absent"), None);
+    }
+
+    /// The same tree under a config-carrying mount is served, and its sheet is
+    /// linked by no page: such a mount may not re-skin a page.
+    #[test]
+    fn a_config_carrying_mounts_kind_is_served_without_its_stylesheet() {
+        let brenn = tempfile::tempdir().expect("tempdir");
+        let bundle = tempfile::tempdir().expect("tempdir");
+        write_kernel_pair(brenn.path());
+        write_sheeted_processor_tree(bundle.path(), "demo-panel", &[], |_| {});
+
+        let roots = validate_surface_assets(
+            &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::from(["bundle".to_string()]),
+            &[],
+        );
+
+        assert_eq!(roots.kind_root("demo-panel"), Some(bundle.path()));
+        assert_eq!(roots.kind_stylesheet("demo-panel"), None);
     }
 
     /// The kind-grain pass is not driven by the configuration either: a kind a
@@ -3639,6 +4095,7 @@ mod tests {
         let scan = || {
             validate_surface_assets(
                 &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+                &BTreeSet::new(),
                 &[],
             )
         };
@@ -3680,6 +4137,8 @@ mod tests {
         SurfaceRoots {
             kernel: Some(KernelRoot::for_test("/kernel")),
             withheld: Default::default(),
+            skins: Default::default(),
+            withheld_skins: Default::default(),
             kinds: kinds
                 .iter()
                 .map(|(kind, mount, root, source, spec)| {
@@ -3692,6 +4151,7 @@ mod tests {
                             spec_sha256: (*spec).to_string(),
                             cores: Vec::new(),
                             contract: brenn_envelope::grants::ProcessorContract::V0_1,
+                            stylesheet: None,
                         },
                     )
                 })
@@ -3756,6 +4216,33 @@ mod tests {
         assert_eq!(held.kind_differences(&spec), expected);
     }
 
+    /// A release that changes only a kind's stylesheet is a reinstall like any
+    /// other, so the pages showing the kind reload onto the new sheet.
+    #[test]
+    fn a_kind_whose_stylesheet_alone_moved_is_reinstalled() {
+        let sheeted = |sha256: &str| {
+            let mut roots = roots_with(&[("chart", "bundle", "/a", "s1", "p1")]);
+            roots.kinds.get_mut("chart").expect("chart").stylesheet = Some(KindStylesheet {
+                file: "chart.css".to_string(),
+                sha256: sha256.to_string(),
+            });
+            roots
+        };
+        let expected = BTreeMap::from([(
+            "chart".to_string(),
+            KindDifference::Reinstalled {
+                mount: "bundle".to_string(),
+                root: std::path::PathBuf::from("/a"),
+            },
+        )]);
+        assert_eq!(sheeted("c1").kind_differences(&sheeted("c2")), expected);
+        assert_eq!(
+            roots_with(&[("chart", "bundle", "/a", "s1", "p1")]).kind_differences(&sheeted("c1")),
+            expected,
+        );
+        assert!(sheeted("c1").kind_differences(&sheeted("c1")).is_empty());
+    }
+
     #[test]
     fn a_kind_no_mount_offers_any_more_is_withdrawn_and_a_new_one_is_offered() {
         let held = roots_with(&[("chart", "brenn", "/a", "s1", "p1")]);
@@ -3814,6 +4301,7 @@ mod tests {
         validate_surface_assets_in(
             AssetContext::RELOAD,
             &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -3829,7 +4317,7 @@ mod tests {
         write_empty_kind_dir(bundle.path(), "demo-panel");
         let roots = mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]);
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            validate_surface_assets_in(AssetContext::RELOAD, &roots, &[]);
+            validate_surface_assets_in(AssetContext::RELOAD, &roots, &BTreeSet::new(), &[]);
         }))
         .expect_err("a kind with no manifest is refused");
         let message = payload
@@ -3853,6 +4341,7 @@ mod tests {
         write_empty_kind_dir(bundle.path(), "demo-panel");
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -3870,7 +4359,11 @@ mod tests {
         write_processor_tree(brenn.path(), "transplant", &["ports"], |m| {
             m["source_sha256"] = serde_json::json!("00".repeat(32));
         });
-        let roots = validate_surface_assets(&mount_roots(&[("brenn", brenn.path())]), &[]);
+        let roots = validate_surface_assets(
+            &mount_roots(&[("brenn", brenn.path())]),
+            &BTreeSet::new(),
+            &[],
+        );
         assert_eq!(
             roots.kinds["transplant"].source_sha256,
             "00".repeat(32),
@@ -3892,6 +4385,7 @@ mod tests {
         write_valid_kind(bundle.path(), "chrome");
         validate_surface_assets(
             &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -3903,8 +4397,11 @@ mod tests {
         let two = tempfile::tempdir().expect("tempdir");
         write_kernel_pair(one.path());
         write_kernel_pair(two.path());
+        // The default skin both trees carry would be refused first.
+        std::fs::remove_dir_all(two.path().join(SKIN_DIR)).expect("drop the second skin");
         validate_surface_assets(
             &mount_roots(&[("brenn", one.path()), ("other", two.path())]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -3916,7 +4413,11 @@ mod tests {
     fn a_root_set_with_no_kernel_is_refused() {
         let bundle = tempfile::tempdir().expect("tempdir");
         write_valid_kind(bundle.path(), "demo-panel");
-        validate_surface_assets(&mount_roots(&[("bundle", bundle.path())]), &[]);
+        validate_surface_assets(
+            &mount_roots(&[("bundle", bundle.path())]),
+            &BTreeSet::new(),
+            &[],
+        );
     }
 
     /// The realistic mis-pointing: a mount whose `surface/` tree is the
@@ -3942,6 +4443,7 @@ mod tests {
                 ("brenn", brenn.path()),
                 ("bundle", one_directory_off.path()),
             ]),
+            &BTreeSet::new(),
             &[],
         );
     }
@@ -3953,7 +4455,346 @@ mod tests {
         write_kernel_pair(dir.path());
         validate_surface_assets(
             &mount_roots(&[("brenn", dir.path()), ("other", &dir.path().join("."))]),
+            &BTreeSet::new(),
             &[],
         );
+    }
+
+    mod skins {
+        use super::*;
+        use crate::test_fixtures::{write_skin, write_skin_with};
+
+        fn brenn_with_kernel() -> tempfile::TempDir {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            write_kernel_pair(brenn.path());
+            brenn
+        }
+
+        fn rewrite_skin_record(root: &std::path::Path, name: &str, v: u32) {
+            let path = crate::skin_assets::skin_dir(root, name).join("manifest.json");
+            let mut record: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            record["v"] = v.into();
+            std::fs::write(&path, record.to_string()).unwrap();
+        }
+
+        #[test]
+        fn a_skin_under_a_second_mount_is_found_with_its_mount() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(brenn.path(), "bench");
+            let digest = write_skin(bundle.path(), "plain");
+            let roots = validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+            let plain = roots.skin("plain").expect("plain is served");
+            assert_eq!(plain.mount, "skins");
+            assert_eq!(plain.root, bundle.path());
+            assert_eq!(plain.stylesheet, "plain.css");
+            assert_eq!(plain.content_sha256, digest);
+            assert_eq!(roots.skin("bench").expect("bench").mount, "brenn");
+            assert!(roots.withheld_skins.is_empty());
+        }
+
+        #[test]
+        #[should_panic(expected = "surface skin `bench` is installed under more than one")]
+        fn a_skin_two_roots_offer_is_refused() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(brenn.path(), "bench");
+            write_skin(bundle.path(), "bench");
+            validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("bundle", bundle.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+        }
+
+        /// A bundle may ship skins and no kind; its root offers something.
+        #[test]
+        fn a_root_holding_only_a_skin_offers_something() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(bundle.path(), "plain");
+            validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+        }
+
+        /// The mis-pointed mount is still refused when what sits one level
+        /// below it is a skin.
+        #[test]
+        #[should_panic(expected = "`surface/` tree(s) offer nothing")]
+        fn a_root_holding_a_skin_one_directory_down_is_refused() {
+            let brenn = brenn_with_kernel();
+            let off = tempfile::tempdir().expect("tempdir");
+            write_skin(&off.path().join("surface"), "plain");
+            validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", off.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "skin \"bench\" record declares v = 2")]
+        fn an_unread_record_under_the_kernels_root_is_a_panic() {
+            let brenn = brenn_with_kernel();
+            write_skin(brenn.path(), "bench");
+            rewrite_skin_record(brenn.path(), "bench", 2);
+            validate_one_root(brenn.path(), &[]);
+        }
+
+        #[test]
+        fn an_unread_record_under_a_bundle_mount_is_withheld() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(bundle.path(), "plain");
+            rewrite_skin_record(bundle.path(), "plain", 2);
+            let roots = validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+            assert_eq!(roots.skin("plain"), None);
+            let held = roots.withheld_skin("plain").expect("plain is withheld");
+            assert_eq!(held.mount, "skins");
+            assert_eq!(held.root, bundle.path());
+            assert_eq!(held.record_v, 2);
+            assert!(held.reason.contains("newer brenn"), "{}", held.reason);
+            assert!(held.alert_body().contains("mount skins"));
+        }
+
+        #[test]
+        #[should_panic(expected = "a record no build writes")]
+        fn a_malformed_record_panics_under_a_bundle_mount() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(bundle.path(), "plain");
+            let path = crate::skin_assets::skin_dir(bundle.path(), "plain").join("manifest.json");
+            let mut record: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            record["skin"] = "other".into();
+            std::fs::write(&path, record.to_string()).unwrap();
+            validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &BTreeSet::new(),
+                &[],
+            );
+        }
+
+        /// A skin reaches a page only where the deployment names it, so a
+        /// config-carrying mount's skin is served like any other.
+        #[test]
+        fn a_skin_under_a_config_carrying_mount_is_served() {
+            let brenn = brenn_with_kernel();
+            let bundle = tempfile::tempdir().expect("tempdir");
+            write_skin(bundle.path(), "plain");
+            let roots = validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &["skins".to_string()].into_iter().collect(),
+                &[],
+            );
+            assert!(roots.skin("plain").is_some());
+        }
+
+        fn deskbar_tree(root: &std::path::Path) -> ResolvedSurface {
+            write_kernel_pair(root);
+            let surface = resolved("deskbar");
+            for comp in &surface.components {
+                write_valid_kind(root, &comp.kind);
+            }
+            surface
+        }
+
+        #[test]
+        #[should_panic(expected = "skin \"bench\" does not match its record")]
+        fn a_worn_skin_whose_bytes_moved_is_refused() {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            let surface = deskbar_tree(brenn.path());
+            write_skin(brenn.path(), "bench");
+            std::fs::write(
+                crate::skin_assets::skin_dir(brenn.path(), "bench").join("fonts/face.woff2"),
+                b"another face",
+            )
+            .unwrap();
+            validate_one_root(brenn.path(), &[surface]);
+        }
+
+        /// The byte half is paid for worn skins alone.
+        #[test]
+        fn an_unworn_skin_is_held_to_its_record_alone() {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            let surface = deskbar_tree(brenn.path());
+            write_skin(brenn.path(), "bench");
+            write_skin(brenn.path(), "foundry");
+            std::fs::write(
+                crate::skin_assets::skin_dir(brenn.path(), "foundry").join("fonts/face.woff2"),
+                b"another face",
+            )
+            .unwrap();
+            let roots = validate_one_root(brenn.path(), &[surface]);
+            assert!(roots.skin("foundry").is_some());
+        }
+
+        /// A surface wearing a withheld skin does not refuse the boot: its
+        /// page renders on the base sheet, and the alert says why.
+        #[test]
+        fn a_surface_wearing_a_withheld_skin_does_not_refuse_the_boot() {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            let bundle = tempfile::tempdir().expect("tempdir");
+            let mut surface = deskbar_tree(brenn.path());
+            surface.skin = "plain".to_string();
+            write_skin(bundle.path(), "plain");
+            rewrite_skin_record(bundle.path(), "plain", 2);
+            let roots = validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]),
+                &BTreeSet::new(),
+                &[surface],
+            );
+            assert!(roots.withheld_skin("plain").is_some());
+        }
+
+        /// A surface wearing a skin no tree offers is refused, naming the skins
+        /// that are offered; withheld ones are named as such.
+        #[test]
+        #[should_panic(expected = "wears skin \"nonesuch\", which no installed surface tree \
+                                   offers")]
+        fn a_surface_wearing_an_unoffered_skin_refuses_the_boot() {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            let mut surface = deskbar_tree(brenn.path());
+            surface.skin = "nonesuch".to_string();
+            validate_surface_assets(
+                &mount_roots(&[("brenn", brenn.path())]),
+                &BTreeSet::new(),
+                &[surface],
+            );
+        }
+
+        /// The same refusal at reload names the offered skins and no restart.
+        #[test]
+        fn the_unoffered_skin_refusal_at_reload_names_no_restart() {
+            let brenn = tempfile::tempdir().expect("tempdir");
+            let bundle = tempfile::tempdir().expect("tempdir");
+            let mut surface = deskbar_tree(brenn.path());
+            surface.skin = "nonesuch".to_string();
+            write_skin(bundle.path(), "plain");
+            rewrite_skin_record(bundle.path(), "plain", 2);
+            let mounts = mount_roots(&[("brenn", brenn.path()), ("skins", bundle.path())]);
+            let payload = std::panic::catch_unwind(|| {
+                validate_surface_assets_in(
+                    AssetContext::RELOAD,
+                    &mounts,
+                    &BTreeSet::new(),
+                    std::slice::from_ref(&surface),
+                )
+            })
+            .expect_err("the reload is refused");
+            let message = payload
+                .downcast_ref::<String>()
+                .expect("a formatted panic message");
+            assert!(
+                message.starts_with("reload: [[surface]] \"deskbar\" wears skin \"nonesuch\"")
+                    && message.contains("they offer bench, foundry, plain (withheld)")
+                    && message.contains(&bundle.path().display().to_string())
+                    && !message.contains("Refusing to start"),
+                "{message}"
+            );
+        }
+
+        fn served(mount: &str, root: &str, digest: &str) -> SkinRoot {
+            SkinRoot {
+                mount: mount.to_string(),
+                root: std::path::PathBuf::from(root),
+                stylesheet: "s.css".to_string(),
+                content_sha256: digest.to_string(),
+            }
+        }
+
+        fn withheld(mount: &str, root: &str, v: u32, reason: &str) -> Withheld {
+            Withheld {
+                mount: mount.to_string(),
+                root: std::path::PathBuf::from(root),
+                record_v: v,
+                reason: reason.to_string(),
+            }
+        }
+
+        fn with(skins: &[(&str, SkinRoot)], held: &[(&str, Withheld)]) -> SurfaceRoots {
+            SurfaceRoots {
+                skins: skins
+                    .iter()
+                    .map(|(name, skin)| ((*name).to_string(), skin.clone()))
+                    .collect(),
+                withheld_skins: held
+                    .iter()
+                    .map(|(name, skin)| ((*name).to_string(), skin.clone()))
+                    .collect(),
+                ..SurfaceRoots::default()
+            }
+        }
+
+        fn differences(held: &SurfaceRoots, now: &SurfaceRoots) -> Vec<String> {
+            held.skin_differences(now).into_iter().collect()
+        }
+
+        #[test]
+        fn skin_differences_over_each_transition() {
+            let a = served("brenn", "/a", "d1");
+            let none = with(&[], &[]);
+            let base = with(&[("s", a.clone())], &[]);
+            // Identical, and relocated under one mount with the digest intact.
+            assert!(differences(&base, &base).is_empty());
+            assert!(
+                differences(&base, &with(&[("s", served("brenn", "/b", "d1"))], &[])).is_empty()
+            );
+            // Digest moved; mount moved.
+            assert_eq!(
+                differences(&base, &with(&[("s", served("brenn", "/a", "d2"))], &[])),
+                ["s"]
+            );
+            assert_eq!(
+                differences(&base, &with(&[("s", served("other", "/a", "d1"))], &[])),
+                ["s"]
+            );
+            // Offered, withdrawn.
+            assert_eq!(differences(&none, &base), ["s"]);
+            assert_eq!(differences(&base, &none), ["s"]);
+            // Served one side, withheld the other, both ways.
+            let w = with(&[], &[("s", withheld("b", "/w", 2, "r"))]);
+            assert_eq!(differences(&base, &w), ["s"]);
+            assert_eq!(differences(&w, &base), ["s"]);
+            // Withheld on both: the same, then each of version, tree and reason.
+            assert!(differences(&w, &w).is_empty());
+            for now in [
+                withheld("b", "/w", 3, "r"),
+                withheld("b", "/x", 2, "r"),
+                withheld("b", "/w", 2, "q"),
+            ] {
+                assert_eq!(differences(&w, &with(&[], &[("s", now)])), ["s"]);
+            }
+            // Withheld appearing or vanishing.
+            assert_eq!(differences(&none, &w), ["s"]);
+            assert_eq!(differences(&w, &none), ["s"]);
+            // Another skin's change does not name this one.
+            let two = with(&[("s", a.clone()), ("t", served("brenn", "/a", "e"))], &[]);
+            let t_moved = with(&[("s", a), ("t", served("brenn", "/a", "f"))], &[]);
+            assert_eq!(differences(&two, &t_moved), ["t"]);
+        }
+
+        /// Two real scans of one mount, the second over a re-released sheet.
+        #[test]
+        fn a_rereleased_skin_is_a_difference_between_scans() {
+            let brenn = brenn_with_kernel();
+            write_skin(brenn.path(), "bench");
+            let before = validate_one_root(brenn.path(), &[]);
+            write_skin_with(brenn.path(), "bench", b"body { --accent: red; }\n");
+            let after = validate_one_root(brenn.path(), &[]);
+            assert_eq!(differences(&before, &after), ["bench"]);
+        }
     }
 }

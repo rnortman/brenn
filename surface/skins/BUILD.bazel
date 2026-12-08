@@ -1,0 +1,102 @@
+"""brenn's skin packages, and the token vocabulary every skin declares."""
+
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("//bazel/platforms:defs.bzl", "HOST_ONLY")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+load("//bazel/surface:dist.bzl", "surface_skin")
+
+policy_srcs()
+
+# Read by `surface_skin`'s stage, which refuses a sheet that does not declare
+# every token listed, and by the tests that drive that stage.
+exports_files(
+    ["core-tokens.txt"],
+    visibility = ["//visibility:public"],
+)
+
+# Each `*-OFL.txt` beside the faces is its family's upstream `OFL.txt`, byte
+# for byte, and is replaced only by a fresh copy from upstream, never edited;
+# `font_licences_test.sh` holds each to its sha256:
+#   bench/fonts/b612-OFL.txt          github.com/polarsys/b612
+#                                     @ 97aa715ffbc2d4d74f4ca3038673b4e09c957a09
+#   foundry/fonts/chivo-OFL.txt       github.com/Omnibus-Type/Chivo
+#                                     @ b5918472a52bf2a1710cc571d84c4a90181ea90d
+#   foundry/fonts/silkscreen-OFL.txt  github.com/googlefonts/silkscreen
+#                                     @ 1fb430131eed967769d560e59dffeb4aaa518b6d
+# The licence files are named rather than globbed, so a stray file in a fonts
+# directory is not shipped.
+
+# `bench`'s faces, B612 and B612 Mono in two weights each, and their licence
+# text, which the licence requires to travel with every copy: the assets
+# `bench` stages, and the faces a skin in another bundle sets its type in. Such
+# a skin stages its own copies as `assets`, because a skin's `url()` reaches
+# only files in its own package, and stages the licence file with them. A file
+# added here reaches every such skin's build.
+filegroup(
+    name = "bench_faces",
+    srcs = glob(["bench/fonts/*.woff2"]) + ["bench/fonts/b612-OFL.txt"],
+    visibility = ["//visibility:public"],
+)
+
+# The two skins brenn's own surface tree offers; `//surface:dist` merges their
+# stages beside the kinds'.
+surface_skin(
+    name = "bench",
+    assets = [":bench_faces"],
+    skin = "bench",
+    stylesheet = "bench/bench.css",
+    visibility = ["//surface:__pkg__"],
+)
+
+surface_skin(
+    name = "foundry",
+    assets = glob(["foundry/fonts/*.woff2"]) + [
+        "foundry/fonts/chivo-OFL.txt",
+        "foundry/fonts/silkscreen-OFL.txt",
+    ],
+    skin = "foundry",
+    stylesheet = "foundry/foundry.css",
+    visibility = ["//surface:__pkg__"],
+)
+
+# `bench_faces`'s file names, one per line. The test reads the names rather
+# than the files: in its runfiles the `bench` stage directory sits at
+# `surface/skins/bench` and would obscure the label's sources under it.
+genrule(
+    name = "bench_faces_names",
+    srcs = [":bench_faces"],
+    outs = ["bench_faces_names.txt"],
+    cmd = "for f in $(SRCS); do basename \"$$f\"; done | LC_ALL=C sort > $@",
+)
+
+# Every face a skin stages, here or through `bench_faces`, has its family's
+# licence file beside it, with upstream's bytes. A face added without one fails
+# here instead of shipping.
+native_test(
+    name = "font_licences",
+    size = "small",
+    src = "font_licences_test.sh",
+    args = [
+        "$(rootpath :bench_faces_names)",
+        "$(rootpath :bench)",
+        "$(rootpath :foundry)",
+    ],
+    data = [
+        ":bench",
+        ":bench_faces_names",
+        ":foundry",
+    ],
+    out = "font_licences.run",
+    target_compatible_with = HOST_ONLY,
+)
+
+# The authored sheets, read as compile data by the component tests that pin a
+# glue-stamped marker attribute to the selectors dressing it.
+filegroup(
+    name = "stylesheets",
+    srcs = [
+        "bench/bench.css",
+        "foundry/foundry.css",
+    ],
+    visibility = ["//visibility:public"],
+)

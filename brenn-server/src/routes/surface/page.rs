@@ -3,8 +3,9 @@
 //! Serves the backend-rendered page a browser tab loads to run a surface: the
 //! three metas the kernel reads (`surface-slug`, `brenn-build-id`,
 //! `surface-config-channel`), the component module manifest the TS bootstrap
-//! consumes, the kernel stylesheet, the kernel
-//! DOM root, and the bootstrap script. Pre-render checks (unknown slug → 404,
+//! consumes, the kernel stylesheet, the stylesheet of every kind on the page
+//! that ships one, the skin's stylesheet, the kernel DOM root, and the
+//! bootstrap script. Pre-render checks (unknown slug → 404,
 //! denied user → 403) mirror the WS handler so the same fail2ban signal flows
 //! from both surface entry points.
 
@@ -115,6 +116,71 @@ fn core_urls(
         .collect()
 }
 
+/// The `<link>` elements for the stylesheets of the kinds on one surface.
+///
+/// One link per distinct served kind that has a linked sheet: the kind of the
+/// chrome instance first, then the others in order of first appearance. A
+/// withheld kind has no root and therefore no sheet. The `?v=` is the sheet's
+/// own hash rather than the build id: a bundle is released on its own schedule,
+/// and `ServeDir` revalidates by `Last-Modified` alone, so an install that
+/// preserves mtimes would otherwise answer a changed sheet with a 304. Kinds
+/// are boot-validated to `^[a-z0-9][a-z0-9-]*$`, so the `href` needs no
+/// escaping. The hash is 64 lowercase hex digits: the asset pass re-hashes the
+/// sheet of every kind a configured surface places and requires the recorded
+/// value to equal that digest exactly, so a kind reaching this function cannot
+/// carry another shape.
+fn kind_stylesheet_links(
+    components: &[brenn_lib::messaging::config::ResolvedComponent],
+    roots: &brenn_surface_server::SurfaceRoots,
+) -> String {
+    let chrome = components.iter().filter(|entry| entry.chrome);
+    let placed = components.iter().filter(|entry| !entry.chrome);
+    let mut linked: Vec<&str> = Vec::new();
+    let mut links = String::new();
+    for entry in chrome.chain(placed) {
+        if linked.contains(&entry.kind.as_str()) {
+            continue;
+        }
+        let Some(sheet) = roots.kind_stylesheet(&entry.kind) else {
+            continue;
+        };
+        linked.push(&entry.kind);
+        let stamp = &sheet.sha256[..16];
+        links.push_str(&format!(
+            "\n    <link rel=\"stylesheet\" href=\"/surface-static/{}?v={stamp}\">",
+            brenn_surface_contract::processor_asset_path(&entry.kind, &sheet.file)
+        ));
+    }
+    links
+}
+
+/// The worn skin's `<link>`, with its leading newline and indent, or nothing for
+/// a withheld skin. The `?v=` is the skin's own digest: the tree installing it
+/// is released on its own schedule.
+///
+/// # Panics
+///
+/// On a skin neither served nor withheld, which the asset pass refuses.
+fn skin_stylesheet_link(
+    slug: &str,
+    skin: &str,
+    roots: &brenn_surface_server::SurfaceRoots,
+) -> String {
+    if let Some(held) = roots.skin(skin) {
+        return format!(
+            "\n    <link rel=\"stylesheet\" href=\"/surface-static/{}?v={}\">",
+            brenn_surface_contract::skin_asset_path(skin, &held.stylesheet),
+            &held.content_sha256[..16],
+        );
+    }
+    assert!(
+        roots.withheld_skin(skin).is_some(),
+        "surface {slug}: configured skin {skin:?} is neither served nor withheld by any \
+         installed surface tree — the asset pass guarantees one or the other"
+    );
+    String::new()
+}
+
 /// GET /surface/{slug} — the surface page a browser tab loads.
 ///
 /// Auth middleware has already validated the session and injected `Session` /
@@ -171,22 +237,25 @@ pub async fn surface_page(
         .expect("surface manifest serializes to JSON")
         .replace('<', "\\u003c");
 
-    // Skin stylesheet: the page emits the base scaffolding stylesheet plus the
-    // skin's CSS pack, both build-ID-stamped. `data-skin` is stamped twice from
+    // Stylesheets, linked base first, then the sheets of the kinds on the page
+    // (shell first), then the skin's entry sheet last. Precedence between the
+    // groups is the cascade layers', not the order: the base sheet declares
+    // `base, shell, skin` and puts its own rules in `base`, a shell's sheet may
+    // put the structure a skin dresses in `shell` (brenn's `Chrome` puts all of
+    // its layout there), the entry sheet imports the skin into `skin`, and every
+    // unlayered rule — a placed kind's sheet, a shell rule left out of `shell` —
+    // outranks all three. `data-skin` is stamped twice from
     // one value: on `<body>` (the token scope — skin custom properties are
     // produced here so they cascade down to `body`'s own `var(--surface-bg, …)`
     // chrome fill and to every component) and on `#surface-root` (the dressing
     // scope — the skin's structural selectors). `<body>` also carries
     // `data-theme="dark"`, the initial value of the runtime theme axis a
-    // theme-driving component may later rewrite. Boot validated the skin against
-    // the registry, so a miss here is a broken boot invariant.
+    // theme-driving component may later rewrite. A withheld skin gets no link:
+    // the page renders on its other sheets' fallbacks, and its alert says why.
+    // The asset pass refused any skin neither served nor withheld, so a miss
+    // here is a broken boot invariant.
     let skin = &runtime.resolved.skin;
-    let skin_path = brenn_surface_server::skin_stylesheet_path(skin).unwrap_or_else(|| {
-        panic!(
-            "surface {slug}: configured skin {skin:?} absent from the skin registry — boot \
-             validation guarantees its presence"
-        )
-    });
+    let skin_link = skin_stylesheet_link(&slug, skin, &roots);
     let skin_escaped = html_escape(skin);
 
     let slug_escaped = html_escape(&slug);
@@ -194,8 +263,8 @@ pub async fn surface_page(
     // Underivable client-side: the address hangs off the operator's channel prefix.
     let config_channel_escaped = html_escape(&runtime.description.config_channel);
 
-    // TODO(kind-stylesheets): the head links brenn's two sheets only; an
-    // out-of-tree kind has no stylesheet and writes its layout inline.
+    let kind_links = kind_stylesheet_links(&runtime.resolved.components, &roots);
+
     let mut response = page_html(format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -207,8 +276,7 @@ pub async fn surface_page(
     <meta name="surface-config-channel" content="{config_channel_escaped}">
     <title>Brenn — {slug_escaped}</title>
     <script type="application/json" id="brenn-surface-manifest">{manifest_json}</script>
-    <link rel="stylesheet" href="/static/surface.css?v={build_id}">
-    <link rel="stylesheet" href="/static/{skin_path}?v={build_id}">
+    <link rel="stylesheet" href="/static/surface.css?v={build_id}">{kind_links}{skin_link}
 </head>
 <body data-skin="{skin_escaped}" data-theme="dark">
     <div id="{SURFACE_ROOT_ID}" data-skin="{skin_escaped}"></div>
@@ -308,9 +376,21 @@ mod tests {
         });
         state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
             withheld: Default::default(),
+            skins: brenn_surface_server::SkinRoot::brenn_skins_for_test("/surface"),
+            withheld_skins: Default::default(),
             kernel: Some(brenn_surface_server::KernelRoot::for_test("/surface")),
             kinds: kinds.collect(),
         }));
+    }
+
+    /// The `href` the page links for one of the skins [`install_kind_roots`]
+    /// installs.
+    fn skin_href(name: &str) -> String {
+        let held = brenn_surface_server::SkinRoot::for_test("/surface", name);
+        format!(
+            "/surface-static/skin/{name}/{name}.css?v={}",
+            &held.content_sha256[..16]
+        )
     }
 
     /// One authenticated GET of a surface page.
@@ -540,9 +620,7 @@ mod tests {
         );
         // Skin stylesheet (default bench) + data-skin on the root.
         assert!(
-            body.contains(&format!(
-                r#"href="/static/skins/bench.css?v={TEST_BUILD_ID}""#
-            )),
+            body.contains(&format!(r#"href="{}""#, skin_href("bench"))),
             "missing bench skin link: {body}"
         );
         assert!(
@@ -569,6 +647,8 @@ mod tests {
         let (router, _db, token, state) = surface_router_with_state(deskbar(vec![])).await;
         state.set_surface_roots(std::sync::Arc::new(brenn_surface_server::SurfaceRoots {
             withheld: Default::default(),
+            skins: brenn_surface_server::SkinRoot::brenn_skins_for_test("/surface"),
+            withheld_skins: Default::default(),
             kernel: Some(brenn_surface_server::KernelRoot::for_test("/surface")),
             kinds: [(
                 "echo-stub".to_string(),
@@ -609,13 +689,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response.into_body()).await;
         assert!(
-            body.contains(&format!(
-                r#"href="/static/skins/foundry.css?v={TEST_BUILD_ID}""#
-            )),
+            body.contains(&format!(r#"href="{}""#, skin_href("foundry"))),
             "missing foundry skin link: {body}"
         );
         assert!(
-            !body.contains("skins/bench.css"),
+            !body.contains("skin/bench/"),
             "foundry page must not link the bench skin: {body}"
         );
         assert!(
@@ -688,7 +766,7 @@ mod tests {
         roots.kinds.remove("fleet");
         roots.withheld.insert(
             "fleet".to_string(),
-            brenn_surface_server::WithheldKind {
+            brenn_surface_server::Withheld {
                 mount: "fleet-bundle".to_string(),
                 root: std::path::PathBuf::from("/mnt/fleet/surface"),
                 record_v: 2,
@@ -718,6 +796,273 @@ mod tests {
                 r#""module":"/surface-static/processor/echo-stub/echo-stub.js?v={TEST_BUILD_ID}""#
             )),
             "its siblings are served as usual: {body}"
+        );
+    }
+
+    /// A sheet hash whose first sixteen digits are `prefix` repeated.
+    fn sheet_hash(prefix: char) -> String {
+        std::iter::repeat_n(prefix, 16)
+            .chain(std::iter::repeat_n('0', 48))
+            .collect()
+    }
+
+    /// Give each named kind's installed root a linked stylesheet `<kind>.css`
+    /// with the given hash.
+    fn link_sheets(state: &crate::state::AppState, sheets: &[(&str, &str)]) {
+        let mut roots = (*state.surface_roots()).clone();
+        for (kind, sha256) in sheets {
+            roots
+                .kinds
+                .get_mut(*kind)
+                .expect("the fixture installed a root for every kind it declares")
+                .stylesheet = Some(brenn_surface_server::KindStylesheet {
+                file: format!("{kind}.css"),
+                sha256: (*sha256).to_string(),
+            });
+        }
+        state.set_surface_roots(std::sync::Arc::new(roots));
+    }
+
+    /// The byte offset of `needle` in `body`, failing the test where it is
+    /// absent.
+    fn offset_of(body: &str, needle: &str) -> usize {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?}: {body}"))
+    }
+
+    /// A kind that ships a sheet is linked once however many instances of it the
+    /// page places, after the base sheet and before the skin, stamped with its
+    /// own hash rather than the build id; a kind without a sheet is not linked.
+    #[tokio::test]
+    async fn a_sheeted_kind_is_linked_once_between_the_base_sheet_and_the_skin() {
+        let resolved = SurfaceFixture::new("deskbar", "echo-stub")
+            .processor("echo-again", "echo-stub", Default::default())
+            .processor("counter-a", "counter", Default::default())
+            .build();
+        let (router, _db, token, state) = surface_router_with_state(resolved).await;
+        link_sheets(&state, &[("echo-stub", &sheet_hash('a'))]);
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+
+        let link = r#"<link rel="stylesheet" href="/surface-static/processor/echo-stub/echo-stub.css?v=aaaaaaaaaaaaaaaa">"#;
+        assert_eq!(
+            body.matches("echo-stub.css").count(),
+            1,
+            "two instances of one kind give one link: {body}"
+        );
+        let base = offset_of(&body, &format!("/static/surface.css?v={TEST_BUILD_ID}"));
+        let kind = offset_of(&body, link);
+        let skin = offset_of(&body, &skin_href("bench"));
+        assert!(
+            base < kind && kind < skin,
+            "the kind's sheet sits between the base sheet and the skin: {body}"
+        );
+        assert_eq!(
+            body.rfind(r#"<link rel="stylesheet""#),
+            body[..skin].rfind(r#"<link rel="stylesheet""#),
+            "the skin's entry sheet is the last stylesheet linked: {body}"
+        );
+        assert!(
+            !body.contains("counter.css"),
+            "a kind without a sheet is not linked: {body}"
+        );
+    }
+
+    /// The chrome instance's kind is linked ahead of every placed kind, wherever
+    /// the chrome instance stands in the component list; the placed kinds follow
+    /// in order of first appearance.
+    #[tokio::test]
+    async fn the_chrome_kinds_sheet_precedes_the_placed_kinds_sheets() {
+        let mut resolved = SurfaceFixture::new("deskbar", "shell")
+            .processor("zeta-1", "zeta", Default::default())
+            .processor("alpha-1", "alpha", Default::default())
+            .build();
+        // Stand the chrome instance last, so the order is the chrome rule's and
+        // not the list's.
+        resolved.components.rotate_left(1);
+        assert!(resolved.components.last().unwrap().chrome);
+        let (router, _db, token, state) = surface_router_with_state(resolved).await;
+        link_sheets(
+            &state,
+            &[
+                ("shell", &sheet_hash('c')),
+                ("zeta", &sheet_hash('d')),
+                ("alpha", &sheet_hash('e')),
+            ],
+        );
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+
+        let shell = offset_of(&body, "processor/shell/shell.css?v=cccccccccccccccc");
+        let zeta = offset_of(&body, "processor/zeta/zeta.css?v=dddddddddddddddd");
+        let alpha = offset_of(&body, "processor/alpha/alpha.css?v=eeeeeeeeeeeeeeee");
+        assert!(
+            shell < zeta && zeta < alpha,
+            "shell first, then placed kinds in order of first appearance: {body}"
+        );
+    }
+
+    /// A page whose shell is not brenn's `Chrome` links none of `Chrome`'s
+    /// layout, even with the `chrome` kind installed and sheeted beside it: a
+    /// kind's sheet follows the kind onto the pages that carry it and nowhere
+    /// else.
+    #[tokio::test]
+    async fn a_page_whose_shell_is_not_chrome_links_no_chrome_sheet() {
+        let resolved = SurfaceFixture::new("deskbar", "shell")
+            .processor("echo-1", "echo-stub", Default::default())
+            .build();
+        assert!(
+            resolved
+                .components
+                .iter()
+                .any(|entry| entry.chrome && entry.kind == "shell"),
+            "the fixture's shell instance is kind `shell`"
+        );
+        let (router, _db, token, state) = surface_router_with_state(resolved).await;
+        let mut roots = (*state.surface_roots()).clone();
+        roots.kinds.insert(
+            "chrome".to_string(),
+            brenn_surface_server::KindRoot::for_test_with_cores(
+                std::path::PathBuf::from("/surface"),
+                &["chrome.core.wasm"],
+            ),
+        );
+        state.set_surface_roots(std::sync::Arc::new(roots));
+        link_sheets(
+            &state,
+            &[("chrome", &sheet_hash('c')), ("shell", &sheet_hash('d'))],
+        );
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+        assert!(
+            body.contains("processor/shell/shell.css?v=dddddddddddddddd"),
+            "the page's own shell's sheet is linked: {body}"
+        );
+        assert!(
+            !body.contains("processor/chrome/"),
+            "a page that does not carry `chrome` links none of its sheet: {body}"
+        );
+    }
+
+    /// The server links no sheet for the shell kit: a page whose shell ships a
+    /// sheet of its own links exactly the base sheet, that sheet and the skin's.
+    /// The kit's furniture reaches a page only inside a shell's kind sheet, so
+    /// whether that sheet carries it is the shell's build, not this route's.
+    #[tokio::test]
+    async fn a_shell_that_does_not_opt_in_links_no_furniture() {
+        let resolved = SurfaceFixture::new("deskbar", "shell")
+            .processor("echo-1", "echo-stub", Default::default())
+            .build();
+        let (router, _db, token, state) = surface_router_with_state(resolved).await;
+        link_sheets(&state, &[("shell", &sheet_hash('d'))]);
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+        let hrefs: Vec<&str> = body
+            .split(r#"<link rel="stylesheet" href=""#)
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            hrefs.len(),
+            3,
+            "base, shell and skin sheets only: {hrefs:?}"
+        );
+        assert!(
+            hrefs[0].starts_with("/static/surface.css?v="),
+            "the base sheet is first: {hrefs:?}"
+        );
+        assert_eq!(
+            hrefs[1], "/surface-static/processor/shell/shell.css?v=dddddddddddddddd",
+            "the shell's own sheet follows: {hrefs:?}"
+        );
+        assert!(
+            hrefs[2].starts_with("/surface-static/skin/"),
+            "the skin's sheet is last: {hrefs:?}"
+        );
+        for href in &hrefs {
+            assert!(
+                !href.contains("shell-kit") && !href.contains("furniture"),
+                "a page links the kit's furniture sheet on its own: {href}"
+            );
+        }
+    }
+
+    /// A surface whose skin is withheld renders on its other sheets' fallbacks:
+    /// no skin link, and both `data-skin` stamps as for a served skin.
+    #[tokio::test]
+    async fn a_withheld_skin_is_not_linked_and_its_name_is_still_stamped() {
+        let (router, _db, token, state) = surface_router_with_state(deskbar(vec![])).await;
+        let mut roots = (*state.surface_roots()).clone();
+        roots.skins.remove("bench");
+        roots.withheld_skins.insert(
+            "bench".to_string(),
+            brenn_surface_server::Withheld {
+                mount: "brenn".to_string(),
+                root: std::path::PathBuf::from("/surface"),
+                record_v: 2,
+                reason: "skin record declares v = 2".to_string(),
+            },
+        );
+        state.set_surface_roots(std::sync::Arc::new(roots));
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+        assert!(
+            !body.contains("/skin/"),
+            "a withheld skin is not linked: {body}"
+        );
+        assert_eq!(
+            body.matches(r#"<link rel="stylesheet""#).count(),
+            1,
+            "the base sheet alone: {body}"
+        );
+        assert!(
+            body.contains(r#"<body data-skin="bench" data-theme="dark">"#),
+            "the body stamp survives: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                r#"<div id="{SURFACE_ROOT_ID}" data-skin="bench"></div>"#
+            )),
+            "the root stamp survives: {body}"
+        );
+    }
+
+    /// A withheld kind is not brought up, so its sheet is not linked; with no
+    /// sheeted kind on the page the head holds brenn's two sheets alone.
+    #[tokio::test]
+    async fn a_withheld_kind_and_an_unsheeted_page_link_no_kind_sheet() {
+        let resolved = SurfaceFixture::new("deskbar", "echo-stub")
+            .processor("fleet-1", "fleet", Default::default())
+            .build();
+        let db = crate::test_support::init_db_memory();
+        let state = test_state(&db);
+        let (router, token) = router_over(&db, state.clone(), resolved).await;
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+        assert_eq!(
+            body.matches(r#"<link rel="stylesheet""#).count(),
+            2,
+            "no kind ships a sheet, so the head links the base sheet and the skin: {body}"
+        );
+
+        link_sheets(&state, &[("fleet", &sheet_hash('f'))]);
+        let mut roots = (*state.surface_roots()).clone();
+        roots.kinds.remove("fleet");
+        roots.withheld.insert(
+            "fleet".to_string(),
+            brenn_surface_server::Withheld {
+                mount: "fleet-bundle".to_string(),
+                root: std::path::PathBuf::from("/mnt/fleet/surface"),
+                record_v: 5,
+                reason: "manifest declares v = 5".to_string(),
+            },
+        );
+        state.set_surface_roots(std::sync::Arc::new(roots));
+
+        let body = body_string(get_surface(&router, "deskbar", &token).await.into_body()).await;
+        assert!(
+            !body.contains("fleet.css"),
+            "a withheld kind's sheet is not linked: {body}"
         );
     }
 

@@ -335,12 +335,12 @@ fn log_mounts(mounts: &LoadedMounts) {
     }
 }
 
-/// Raise one warning per kind this boot withholds.
+/// Raise one warning per kind and per skin this boot withholds.
 ///
-/// A kind a bundle offers under a record this binary cannot read is withheld
-/// rather than fatal, so the process is up and nothing else says so: the alert
-/// is the operator's only unprompted notice that a configured instance is dead
-/// until the bundle is re-released.
+/// A kind or skin a bundle offers under a record this binary cannot read is
+/// withheld rather than fatal, so the process is up and nothing else says so:
+/// the alert is the operator's only unprompted notice that a configured
+/// instance is dead, or a page unskinned, until the bundle is re-released.
 ///
 /// One function rather than a block inside `run_server` because the reload
 /// suite's boot fixture has to raise exactly what boot raises — a fixture that
@@ -350,10 +350,10 @@ pub(crate) fn alert_withheld_kinds(
     alert_dispatcher: &brenn_obs::alerting::AlertDispatcher,
     roots: &brenn_surface_server::SurfaceRoots,
 ) {
-    for held in roots.withheld.values() {
+    for (title, held) in roots.withheld_alerts() {
         alert_dispatcher.alert(
             brenn_obs::alerting::AlertSeverity::Warning,
-            brenn_surface_server::WITHHELD_ALERT_TITLE.to_string(),
+            title.to_string(),
             held.alert_body(),
         );
     }
@@ -827,6 +827,7 @@ pub async fn run_server(
     // serves from.
     let surface_roots = brenn_surface_server::validate_surface_assets(
         &surface_asset_roots,
+        &mounts.roots.config_mount_names(),
         &messaging_result.surfaces,
     );
     alert_withheld_kinds(&guard.alert_dispatcher, &surface_roots);

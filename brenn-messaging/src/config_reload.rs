@@ -200,8 +200,8 @@ pub struct StatusDelta {
     pub mqtt_failed: Vec<String>,
     /// Slugs of the surfaces this reload started, retired, and replaced. A
     /// surface whose resolved value did not move belongs in `surfaces_changed`
-    /// too when a channel it binds or a kind it instantiates did: what it runs
-    /// is re-derived either way. Every slug here had its live pages closed and
+    /// too when a channel it binds, a kind it instantiates or the skin it
+    /// wears did: what it runs is re-derived either way. Every slug here had its live pages closed and
     /// its wiring rebuilt by the reload that reported it.
     pub surfaces_added: Vec<String>,
     pub surfaces_removed: Vec<String>,
@@ -214,6 +214,15 @@ pub struct StatusDelta {
     /// `surfaces_changed`; one that no surface instantiates is reported and
     /// nothing else.
     pub kinds_changed: Vec<String>,
+    /// Skins the declared mounts install differently than the process was
+    /// serving them, by the rule `kinds_changed` follows: a re-released skin,
+    /// one withdrawn with its mount, one a newly declared mount offers, or one
+    /// whose withheld record moved.
+    ///
+    /// A skin named here promoted every surface wearing it into
+    /// `surfaces_changed`; one that no surface wears is reported and nothing
+    /// else.
+    pub skins_changed: Vec<String>,
     /// Slugs of the webhook endpoints this reload installed, retired, and
     /// replaced. An endpoint is here when its resolved form moved — its mount,
     /// its owner, its ceiling, its content type, its replay configuration, or

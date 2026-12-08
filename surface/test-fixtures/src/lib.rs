@@ -11,11 +11,26 @@
 //! crate's help-sidecar test calls, and [`json_blocks`], which lifts the doc's own
 //! fenced examples back out for those tests to parse — same reason: one copy of a
 //! shared test obligation.
+//!
+//! [`read_sheet`], [`SKIN_SHEETS`], [`strip_css_comments`] and [`glue_marker`]
+//! serve the stylesheet parity tests, which hold a marker a component's glue
+//! stamps equal to the selectors that dress it. [`style_rules`] and
+//! [`declarations`] read a sheet's rules for the tests that assert on what a
+//! rule declares. [`core_tokens`] reads the core token vocabulary a skin
+//! declares, [`tokens_read`] names the tokens a sheet reads, and
+//! [`assert_colour_is_a_token`] holds a sheet dressed by a skin to taking its
+//! colours from tokens.
 
 use brenn_envelope::MessageEnvelope;
 
+mod css;
 mod help_sidecar;
 
+pub use css::{
+    SKIN_SHEETS, StyleRule, assert_colour_is_a_token, assert_copies_no_rule_of,
+    assert_sheet_opens_with, core_tokens, declarations, glue_marker, read_sheet, sole_rule,
+    strip_css_comments, style_rules, tokens_read,
+};
 pub use help_sidecar::{enforce_help_sidecar, json_blocks};
 
 /// Re-exported so consumers can name `Uuid` parameter types (page-load epochs,

@@ -20,3 +20,8 @@ pub mod spec;
 
 #[cfg(target_arch = "wasm32")]
 mod component;
+
+/// The styling seam between the glue's marker attributes and the stylesheets
+/// that select on them. Host-only, and tests alone.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod css_parity;

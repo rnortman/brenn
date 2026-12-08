@@ -1,17 +1,37 @@
 load("//bazel/policy:defs.bzl", "policy_srcs")
 load("//bazel/surface:defs.bzl", "surface_processor_component")
+load("//bazel/surface:dist.bzl", "shell_kit_stylesheet")
 
 policy_srcs()
 
-exports_files(["Cargo.toml"])
+exports_files([
+    "Cargo.toml",
+    "chrome.css",
+])
+
+shell_kit_stylesheet(
+    name = "chrome_sheet",
+    stylesheet = "chrome.css",
+)
 
 surface_processor_component(
     deps = [
-        "//brenn-envelope",
         "//surface/contract",
         "//surface/schema",
+        "//surface/shell-kit",
+        "//surface/wire",
     ],
-    test_data = ["//frontend:surface_stylesheets"],
+    test_data = [
+        "chrome.css",
+        ":chrome_sheet",
+        "//surface/shell-kit:furniture.css",
+        "//frontend:surface_stylesheets",
+        "//surface/skins:stylesheets",
+    ],
     test_deps = ["//surface/test-fixtures"],
-    wasm_deps = ["//brenn-envelope:brenn-envelope_wasm"],
+    wasm_deps = [
+        "//brenn-wasm/components/shell-kit-page:brenn-shell-kit-page",
+        "//surface/shell-kit:shell-kit_guest",
+        "//surface/wire:wire_guest",
+    ],
 )

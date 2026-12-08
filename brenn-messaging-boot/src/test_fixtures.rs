@@ -489,10 +489,87 @@ pub(super) fn local_sub_raw(channel: &str, component: &str, port: &str) -> Surfa
     }
 }
 
+/// The subscriptions of `instance`, a surface's shell, to every reserved plane
+/// a shell must bind (`shell_must_bind`), each on the port named after the
+/// plane's last path segment, as `Chrome`'s are, at a page-local depth.
+pub fn shell_planes(instance: &str) -> Vec<brenn_lib::messaging::config::SurfaceSubscriptionRaw> {
+    brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+        .iter()
+        .filter(|plane| plane.shell_must_bind)
+        .map(|plane| {
+            let port = plane
+                .address
+                .rsplit('/')
+                .next()
+                .expect("rsplit yields at least one segment");
+            brenn_lib::messaging::config::SurfaceSubscriptionRaw {
+                channel: Some(plane.address.to_string()),
+                instance: instance.to_string(),
+                port: port.to_string(),
+                push_depth: Some(Depth::Bounded(8)),
+                retain_depth: None,
+                noise: None,
+                wake_min: None,
+                non_text: false,
+                fetch_bytes: None,
+            }
+        })
+        .collect()
+}
+
+/// `raw` with [`shell_planes`] appended for its `chrome = true` component, less
+/// any plane `raw` already binds to that component. Unchanged when no component
+/// is the shell.
+pub fn with_shell_planes(mut raw: SurfaceConfigRaw) -> SurfaceConfigRaw {
+    let Some(shell) = raw.components.iter().find(|c| c.chrome) else {
+        return raw;
+    };
+    let shell = shell.instance.clone().unwrap_or_else(|| shell.kind.clone());
+    let missing: Vec<_> = shell_planes(&shell)
+        .into_iter()
+        .filter(|plane| {
+            !raw.subscriptions
+                .iter()
+                .any(|b| b.instance == shell && b.channel == plane.channel)
+        })
+        .collect();
+    raw.subscriptions.extend(missing);
+    raw
+}
+
+#[cfg(test)]
+/// `surface`'s page-local channels less the reserved planes: the rings the
+/// test's own bindings made, without the ones [`shell_planes`] adds.
+pub(super) fn own_rings(
+    surface: &ResolvedSurface,
+) -> Vec<&brenn_lib::messaging::config::ResolvedLocalChannel> {
+    surface
+        .local_channels
+        .iter()
+        .filter(|ring| !brenn_surface_schema::is_reserved_local_namespace(&ring.address))
+        .collect()
+}
+
+#[cfg(test)]
+/// `surface`'s subscriptions less those to the reserved planes: the bindings
+/// the test made, without the ones [`shell_planes`] adds.
+pub(super) fn own_subscriptions(
+    surface: &ResolvedSurface,
+) -> Vec<&brenn_lib::messaging::config::SurfaceBinding> {
+    surface
+        .subscriptions
+        .iter()
+        .filter(|binding| {
+            !brenn_surface_schema::is_reserved_local_namespace(&binding.channel_address)
+        })
+        .collect()
+}
+
 /// A minimal `SurfaceConfigRaw` (`deskbar` slug, one `protobar` component plus
-/// the required `chrome` singleton, no grants/ACLs/subscriptions/outputs, no
-/// budgets). The single base surface literal; callers add the grants, ACLs, and
-/// bindings under test via struct update.
+/// the required `chrome` singleton, no grants/ACLs/outputs, no budgets). Its
+/// only subscriptions are the shell's to the planes it must bind
+/// ([`shell_planes`]). The single base surface literal; callers add the grants,
+/// ACLs, and bindings under test via struct update.
 pub fn minimal_surface_raw() -> SurfaceConfigRaw {
     SurfaceConfigRaw {
         slug: "deskbar".to_string(),
@@ -517,7 +594,7 @@ pub fn minimal_surface_raw() -> SurfaceConfigRaw {
                 ..SurfaceComponentRaw::minimal("chrome")
             },
         ],
-        subscriptions: vec![],
+        subscriptions: shell_planes("chrome"),
         outputs: vec![],
         io_ports: vec![],
         skin: None,

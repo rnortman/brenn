@@ -898,21 +898,18 @@ pub(crate) fn resolve_surfaces(
             send_rate.refill,
         );
 
-        // Skin (CSS pack + fonts): default `bench`, validated against the
-        // compiled-in registry. An unknown skin is dead config — the page handler
-        // would emit a `<link>` to a nonexistent stylesheet — so panic at boot.
+        // Skin: default `bench`, held to the kind grammar, because the name
+        // becomes a URL path segment and an attribute value. Whether an
+        // installed tree offers it is the surface asset pass's question; this
+        // resolution has no trees to ask.
         let skin = surface
             .skin
             .clone()
             .unwrap_or_else(|| brenn_surface_server::DEFAULT_SKIN.to_string());
         assert!(
-            brenn_surface_server::skin_stylesheet_path(&skin).is_some(),
-            "config: [[surface]] {slug:?}: unknown skin {skin:?} — not in the compiled-in skin \
-             registry (known skins: {:?})",
-            brenn_surface_server::SKIN_REGISTRY
-                .iter()
-                .map(|(n, _)| *n)
-                .collect::<Vec<_>>(),
+            brenn_surface_contract::is_valid_kind(&skin),
+            "config: [[surface]] {slug:?}: skin {skin:?} is not a valid skin name (lowercase \
+             ASCII letters, digits and `-`, not starting with `-`, no `--` run)",
         );
 
         // Build the surface's resolved policy up front — the binding
@@ -1134,7 +1131,12 @@ pub(crate) fn resolve_surfaces(
                     !(is_output && reserved.kernel_publish_only),
                     "config: [[surface]] {slug:?}: [[surface.output]] targets reserved control \
                  channel {channel:?}, which is kernel-publish-only — only the surface kernel \
-                 publishes link-state/surface-state/toast; components may subscribe it",
+                 publishes {:?}; components may subscribe it",
+                    brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+                        .iter()
+                        .filter(|c| c.kernel_publish_only)
+                        .map(|c| c.address)
+                        .collect::<Vec<_>>(),
                 );
             };
 
@@ -1695,11 +1697,6 @@ pub(crate) fn resolve_surfaces(
             // `takeover` ⟸ a takeover-plane binding. The forward direction (a
             // binding without the grant) is refused at the binding itself; this
             // is the reverse, where the capability reaches nothing.
-            //
-            // TODO(chrome-missing-reserved-plane-silent): no rule here holds a
-            // `chrome = true` component to binding every reserved plane. An
-            // unrecognised `local:brenn/*` name is refused above; an omitted one
-            // boots and goes quiet.
             let binds_takeover = subscriptions
                 .iter()
                 .filter(|b| b.instance == instance)
@@ -1726,6 +1723,50 @@ pub(crate) fn resolve_surfaces(
                     .map(|c| c.address)
                     .collect::<Vec<_>>(),
             );
+
+            // The page's shell ⟹ a subscription to every plane the table marks
+            // `shell_must_bind`. Last in the loop, so every refusal above keeps
+            // its message.
+            if comp.chrome {
+                let missing: Vec<&str> = brenn_surface_schema::RESERVED_LOCAL_CHANNELS
+                    .iter()
+                    .filter(|c| c.shell_must_bind)
+                    .map(|c| c.address)
+                    .filter(|address| {
+                        !subscriptions
+                            .iter()
+                            .any(|b| b.instance == instance && b.channel_address == *address)
+                    })
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "config: [[surface]] {slug:?}: component {instance:?} is the surface's shell \
+                     (`chrome = true`) but does not subscribe to {missing:?} — these planes are \
+                     the kernel's reports to the page's shell, and the kernel retires its own \
+                     connection indicator once the shell registers, so a shell that does not \
+                     read them leaves the page without them; bind each to an input port of the \
+                     shell",
+                );
+
+                let reads_takeover = subscriptions.iter().any(|b| {
+                    b.instance == instance
+                        && b.channel_address == brenn_surface_schema::LOCAL_TAKEOVER_CHANNEL
+                });
+                let reports_overlay = outputs.iter().any(|o| {
+                    o.instance == instance
+                        && o.channel_address == brenn_surface_schema::LOCAL_OVERLAY_STATE_CHANNEL
+                });
+                assert!(
+                    !reads_takeover || reports_overlay,
+                    "config: [[surface]] {slug:?}: component {instance:?} is the surface's shell \
+                     (`chrome = true`) and subscribes to {:?} but publishes nothing to {:?} — a \
+                     shell reports every change of holder there, and a publish on an unbound \
+                     port fails its activation; bind both halves of the takeover pair or \
+                     neither",
+                    brenn_surface_schema::LOCAL_TAKEOVER_CHANNEL,
+                    brenn_surface_schema::LOCAL_OVERLAY_STATE_CHANNEL,
+                );
+            }
         }
 
         let local_channels = local_channel_folds

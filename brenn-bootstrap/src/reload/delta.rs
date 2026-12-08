@@ -158,11 +158,14 @@ pub(crate) struct PlanDelta {
     /// Deliberately not part of [`PlanDelta::is_empty`]: a kind nothing
     /// instantiates moving changes no projection, and one that something
     /// instantiates has already put its surfaces in `surfaces`.
-    ///
-    /// Always empty in this build: prepare refuses a candidate whose scan of
-    /// the declared mounts disagrees with the trees the process is serving,
-    /// which is every case this set could name.
     pub kinds_changed: BTreeSet<String>,
+    /// Skins the two sides' scans disagree about: the skin half of the surface
+    /// delta's closure, reported for the reason `kinds_changed` is.
+    ///
+    /// Not part of [`PlanDelta::is_empty`], for the same reason: a skin no
+    /// surface wears moving changes no projection, and one a surface wears
+    /// has already put that surface in `surfaces`.
+    pub skins_changed: BTreeSet<String>,
     /// The agents whose authority, per-call settings, per-process view or
     /// static subscriptions moved.
     pub agents_changed: Vec<AgentChange>,
@@ -304,16 +307,26 @@ fn same_channel(a: &ChannelEntry, b: &ChannelEntry) -> bool {
         && a.mount == b.mount
 }
 
+/// The kinds and skins two scans of the declared mounts disagree about.
+///
+/// Named fields rather than two same-typed sets in a row, so a call cannot
+/// hand the skin set to the kind closure.
+#[derive(Debug, Default)]
+pub(crate) struct AssetChanges {
+    pub kinds: BTreeSet<String>,
+    pub skins: BTreeSet<String>,
+}
+
 /// Classify every difference between two plans.
 ///
-/// `kinds_changed` is the caller's comparison of the two sides' surface asset
-/// scans: it is asked for before the delta is built, so the answer is passed in
+/// `assets` is the caller's comparison of the two sides' surface asset scans:
+/// it is asked for before the delta is built, so the answer is passed in
 /// rather than computed a second time here. `platform` derives the channels a
 /// surface's sessions name besides its bindings.
 pub(crate) fn plan_delta(
     baseline: &PlanFacts<'_>,
     candidate: &PlanFacts<'_>,
-    kinds_changed: BTreeSet<String>,
+    assets: AssetChanges,
     agents: &AgentInputs<'_>,
     live: &LiveFacts<'_>,
     platform: SurfacePlatform<'_>,
@@ -379,10 +392,12 @@ pub(crate) fn plan_delta(
         }
     }
 
-    // Surface half — depends on the channel delta and the kind fingerprints.
+    // Surface half — depends on the channel delta and the kind and skin
+    // fingerprints.
     let moved_channels = moved.clone();
     let moved_addresses = delta.moved_addresses();
-    delta.kinds_changed = kinds_changed;
+    delta.kinds_changed = assets.kinds;
+    delta.skins_changed = assets.skins;
     delta.surfaces = surface_delta(
         baseline.surfaces,
         candidate.surfaces,
@@ -390,6 +405,7 @@ pub(crate) fn plan_delta(
             moved_channels: &moved_channels,
             moved_addresses: &moved_addresses,
             kinds_changed: &delta.kinds_changed,
+            skins_changed: &delta.skins_changed,
             platform,
         },
     );
@@ -1094,9 +1110,9 @@ mod tests {
     }
 
     use brenn_lib::access::raw::ChannelMatcherRaw;
-    /// Every plan in this module is compared with an empty `kinds_changed`:
-    /// these cases are about channels and consumers, and a kind set that never
-    /// moves keeps the surface delta's kind closure out of them.
+    /// Every plan in this module is compared with empty asset changes: these
+    /// cases are about channels and consumers, and kind and skin sets that
+    /// never move keep the surface delta's asset closure out of them.
     use brenn_lib::config::BrennConfig;
     use brenn_lib::messaging::config::{
         ChannelConfigRaw, Depth, NoiseLevel, WasmConsumerConfigRaw,
@@ -1211,7 +1227,7 @@ mod tests {
         plan_delta(
             &facts(&plan_a, &records_a),
             &facts(&plan_b, &records_b),
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -1253,7 +1269,7 @@ mod tests {
         plan_delta(
             &facts_a,
             &facts_b,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -1643,7 +1659,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -1717,7 +1733,7 @@ mod tests {
             let delta = plan_delta(
                 &old,
                 &new,
-                BTreeSet::new(),
+                AssetChanges::default(),
                 &no_agents(),
                 &no_live(),
                 TEST_PLATFORM,
@@ -1803,7 +1819,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -1873,7 +1889,7 @@ mod tests {
             let delta = plan_delta(
                 &old,
                 &new,
-                BTreeSet::new(),
+                AssetChanges::default(),
                 &no_agents(),
                 &no_live(),
                 TEST_PLATFORM,
@@ -1915,7 +1931,7 @@ mod tests {
         let delta = plan_delta(
             &facts(&plan_a, &empty),
             &facts(&plan_b, &empty),
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2010,7 +2026,7 @@ mod tests {
         let mut delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2066,7 +2082,7 @@ mod tests {
         let mut delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2144,7 +2160,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2243,7 +2259,7 @@ mod tests {
         let mut delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2279,7 +2295,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2348,7 +2364,7 @@ mod tests {
         let stationary = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2365,7 +2381,7 @@ mod tests {
         let mut moving = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2414,7 +2430,7 @@ mod tests {
         let mut delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2458,7 +2474,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2578,7 +2594,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2622,7 +2638,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,
@@ -2672,7 +2688,7 @@ mod tests {
         let delta = plan_delta(
             &old,
             &new,
-            BTreeSet::new(),
+            AssetChanges::default(),
             &no_agents(),
             &no_live(),
             TEST_PLATFORM,

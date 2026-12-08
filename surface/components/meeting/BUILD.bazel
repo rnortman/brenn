@@ -3,18 +3,26 @@ load("//bazel/surface:defs.bzl", "surface_processor_component")
 
 policy_srcs()
 
-exports_files(["Cargo.toml"])
+exports_files([
+    "Cargo.toml",
+    "meeting.css",
+])
 
 surface_processor_component(
     deps = [
         "//brenn-envelope",
         "//surface/contract",
         "//surface/schema",
+        "//surface/wire",
     ],
-    test_data = ["//frontend:surface_stylesheets"],
+    test_data = [
+        "meeting.css",
+        "//surface/skins:stylesheets",
+    ],
     test_deps = ["//surface/test-fixtures"],
     wasm_deps = [
         "//brenn-envelope:brenn-envelope_wasm",
+        "//surface/wire:wire_guest",
         "@wasm_crates//:chrono",
     ],
 )

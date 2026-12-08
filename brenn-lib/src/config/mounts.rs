@@ -147,6 +147,16 @@ pub struct Roots {
 }
 
 impl Roots {
+    /// The names of the config-carrying mounts: those declared with an `under`
+    /// clause. A kind such a mount installs may be placed on a page it cannot
+    /// re-skin, so its stylesheet is not linked.
+    pub fn config_mount_names(&self) -> std::collections::BTreeSet<String> {
+        self.config_roots
+            .iter()
+            .map(|root| root.mount.clone())
+            .collect()
+    }
+
     /// The roots a workstation tool derives from its flags: the `--modules`
     /// list, and one config root per `--mounted` flag.
     ///

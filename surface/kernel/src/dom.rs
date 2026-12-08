@@ -451,9 +451,10 @@ fn mount_wrapper(instance: &str, kind: &str) -> HtmlElement {
     wrapper
         .set_attribute(WRAPPER_KIND_ATTR, kind)
         .expect("set data-kind on the wrapper");
-    // Paint containment: the wrapper becomes the containing block for any
-    // `position: fixed` descendant and clips its painting to the wrapper's box.
-    // Declared here so no instance can exist without it.
+    // Paint containment: where the wrapper has a box, it is the containing
+    // block for any `position: fixed` descendant and clips its painting to that
+    // box. A shell that places the wrapper with `display: contents` leaves it
+    // no box, and the declaration then has nothing to act on.
     wrapper
         .style()
         .set_property("contain", "paint")
@@ -915,22 +916,35 @@ fn dispatch_window_event(name: &str, detail: Option<&JsValue>) {
         .expect("dispatch the seam CustomEvent on window");
 }
 
-/// Trailing-edge debounce for viewport reports: a resize drag reports once, on
+/// Trailing-edge debounce for viewport telemetry: a resize drag reports once, on
 /// the last resize of the burst, rather than every intermediate frame.
 const RESIZE_DEBOUNCE_MS: i32 = 500;
 
+/// Trailing-edge debounce for the page-local viewport plane. Shorter than
+/// telemetry's: its reader is a person watching the page re-arrange after a
+/// rotation, where half a second of the wrong arrangement is visible.
+const VIEWPORT_PLANE_DEBOUNCE_MS: i32 = 150;
+
+/// The window's size in CSS pixels (`window.innerWidth`/`innerHeight`), or
+/// `None` when either dimension is unavailable, non-finite or below 1. The cast
+/// saturates and drops any fraction.
+fn read_window_size(window: &Window) -> Option<(u32, u32)> {
+    let width = window.inner_width().ok()?.as_f64()?;
+    let height = window.inner_height().ok()?.as_f64()?;
+    if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some((width as u32, height as u32))
+}
+
 /// Read the current viewport and hand `(width, height, device_pixel_ratio)` to
-/// `callback`. `width`/`height` are CSS pixels (`window.innerWidth`/`innerHeight`
-/// rounded). When either dimension is unavailable or reads as zero/non-finite,
-/// the report is **skipped** rather than sent as zero: telemetry is best-effort,
-/// and the server treats a `< 1` dimension as a protocol violation (kill +
-/// security event), so degrading to zero would turn a browser quirk into false
-/// fail2ban signal. Not reporting is the honest degrade.
+/// `callback`. When the window size is unusable ([`read_window_size`]) the report
+/// is **skipped** rather than sent as zero: telemetry is best-effort, and the
+/// server treats a `< 1` dimension as a protocol violation (kill + security
+/// event), so degrading to zero would turn a browser quirk into false fail2ban
+/// signal. Not reporting is the honest degrade.
 fn read_viewport(window: &Window, callback: &dyn Fn(u32, u32, f64)) {
-    let Some(width) = window.inner_width().ok().and_then(|v| v.as_f64()) else {
-        return;
-    };
-    let Some(height) = window.inner_height().ok().and_then(|v| v.as_f64()) else {
+    let Some((width, height)) = read_window_size(window) else {
         return;
     };
     // The server treats any dimension outside 1..=32768 CSS px or a DPR outside
@@ -940,43 +954,32 @@ fn read_viewport(window: &Window, callback: &dyn Fn(u32, u32, f64)) {
     // high-DPR display at an accessibility zoom can legitimately exceed 16; a
     // legitimate browser state must not manufacture false attacker signal.
     // Skipping is the honest degrade; telemetry is best-effort.
-    if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0 {
-        return;
-    }
-    if width > 32_768.0 || height > 32_768.0 {
+    if width > 32_768 || height > 32_768 {
         return;
     }
     let device_pixel_ratio = window.device_pixel_ratio();
     if !device_pixel_ratio.is_finite() || !(0.1..=16.0).contains(&device_pixel_ratio) {
         return;
     }
-    callback(width as u32, height as u32, device_pixel_ratio);
+    callback(width, height, device_pixel_ratio);
 }
 
-/// Install a debounced `window` `resize` listener that reads the viewport and
-/// hands it to `callback`. Fires once immediately (the startup read), then on the
-/// trailing edge of each resize burst ([`RESIZE_DEBOUNCE_MS`] after the last
-/// resize). Installed once for the page lifetime, so its `Closure` is
-/// `forget`-leaked deliberately.
-pub fn install_resize_listener(callback: impl Fn(u32, u32, f64) + 'static) {
+/// Install a debounced `window` `resize` listener that runs `read`. Runs it once
+/// immediately (the startup read), then on the trailing edge of each resize
+/// burst, `debounce_ms` after the last resize. Installed once per caller for the
+/// page lifetime, so its `Closure`s are `forget`-leaked deliberately.
+fn install_debounced_resize(debounce_ms: i32, read: impl Fn() + 'static) {
     let window = web_sys::window().expect("kernel runs in a browser with a window");
-    let callback = Rc::new(callback);
-    read_viewport(&window, callback.as_ref());
+    read();
     let pending: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
     // The trailing-edge fire closure is allocated once and reused for every
     // re-arm. A fresh `Closure::once_into_js` per resize event would leak each
     // cancelled closure — an uninvoked `once_into_js` box is never reclaimed — so
     // a resize burst (which cancels all but its last timeout) would accrete
     // leaks unboundedly on a long-lived wall page.
-    let fire = Closure::<dyn Fn()>::new({
-        let callback = Rc::clone(&callback);
-        move || {
-            let window = web_sys::window().expect("kernel runs in a browser with a window");
-            read_viewport(&window, callback.as_ref());
-        }
-    });
+    let fire = Closure::<dyn Fn()>::new(read);
     // Each resize cancels the pending fire and re-arms the shared timeout, so only
-    // the last resize of a burst reports. `fire` is moved into this closure and
+    // the last resize of a burst reads. `fire` is moved into this closure and
     // kept alive for the page lifetime by the `forget` below.
     let closure = Closure::<dyn Fn()>::new(move || {
         let window = web_sys::window().expect("kernel runs in a browser with a window");
@@ -986,7 +989,7 @@ pub fn install_resize_listener(callback: impl Fn(u32, u32, f64) + 'static) {
         let id = window
             .set_timeout_with_callback_and_timeout_and_arguments_0(
                 fire.as_ref().unchecked_ref(),
-                RESIZE_DEBOUNCE_MS,
+                debounce_ms,
             )
             .expect("arm resize debounce timeout");
         pending.set(Some(id));
@@ -995,6 +998,31 @@ pub fn install_resize_listener(callback: impl Fn(u32, u32, f64) + 'static) {
         .add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref())
         .expect("add resize listener on window");
     closure.forget();
+}
+
+/// Install the viewport telemetry listener: hands `(width, height,
+/// device_pixel_ratio)` to `callback` at install and then on the trailing edge
+/// of each resize burst ([`RESIZE_DEBOUNCE_MS`]), skipping any reading the
+/// server would refuse ([`read_viewport`]).
+pub fn install_resize_listener(callback: impl Fn(u32, u32, f64) + 'static) {
+    install_debounced_resize(RESIZE_DEBOUNCE_MS, move || {
+        let window = web_sys::window().expect("kernel runs in a browser with a window");
+        read_viewport(&window, &callback);
+    });
+}
+
+/// Install the viewport-plane listener: hands `(width, height)` in CSS pixels to
+/// `callback` at install and then on the trailing edge of each resize burst
+/// ([`VIEWPORT_PLANE_DEBOUNCE_MS`]). A reading is skipped only when it is
+/// unusable ([`read_window_size`]); it never reaches the server, so telemetry's
+/// upper bounds do not apply.
+pub fn install_viewport_listener(callback: impl Fn(u32, u32) + 'static) {
+    install_debounced_resize(VIEWPORT_PLANE_DEBOUNCE_MS, move || {
+        let window = web_sys::window().expect("kernel runs in a browser with a window");
+        if let Some((width, height)) = read_window_size(&window) {
+            callback(width, height);
+        }
+    });
 }
 
 /// Install the periodic status-tick timer: invoke `callback` every
@@ -1358,7 +1386,7 @@ mod tests {
         assert_eq!(
             computed(wrapper.as_ref(), "contain"),
             "paint",
-            "declared at creation, so no instance can exist without it"
+            "declared at creation; it acts wherever the placing shell leaves the wrapper a box"
         );
     }
 
@@ -1367,7 +1395,9 @@ mod tests {
         // The behavioural half: `contain: paint` makes the wrapper the
         // containing block for a `position: fixed` descendant and clips its
         // painting to the wrapper's box, so a component that positions itself
-        // `fixed` covers its own region rather than the surface.
+        // `fixed` covers its own region rather than the surface. No stylesheet
+        // is loaded here and the wrapper is sized inline, so it has a box: this
+        // is the case a shell that keeps the wrapper's box gets.
         let root = fresh_root();
         let wrapper = mount_wrapper("wbt-contain-fixed-i", "wbt-contain-fixed");
         // Out of the hidden staging pen: a `display: none` subtree has no boxes
@@ -1901,5 +1931,30 @@ mod tests {
                 .is_same_node(Some(section.as_ref())),
             "the host element travelled with its wrapper"
         );
+    }
+
+    // ── the viewport plane's reader ───────────────────────────────────────
+
+    /// The window's size as the test browser reports it, rounded down as the
+    /// reader casts it.
+    fn window_size() -> (u32, u32) {
+        let window = web_sys::window().expect("a browser window");
+        let width = window.inner_width().unwrap().as_f64().unwrap();
+        let height = window.inner_height().unwrap().as_f64().unwrap();
+        (width as u32, height as u32)
+    }
+
+    #[wasm_bindgen_test]
+    fn the_size_reader_answers_the_windows_inner_size() {
+        let window = web_sys::window().expect("a browser window");
+        assert_eq!(read_window_size(&window), Some(window_size()));
+    }
+
+    #[wasm_bindgen_test]
+    fn the_viewport_listener_calls_back_once_at_install() {
+        let readings: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = readings.clone();
+        install_viewport_listener(move |width, height| sink.borrow_mut().push((width, height)));
+        assert_eq!(*readings.borrow(), vec![window_size()]);
     }
 }

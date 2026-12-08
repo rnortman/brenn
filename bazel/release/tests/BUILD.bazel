@@ -32,10 +32,15 @@ _EXTRA = {
         "//bazel/wasm:record_lib.sh",
         "//bazel/release:stage_lib.sh",
     ],
-    # The staging library last, because the wrapper below appends it as the
+    # The staging library seventh, because the wrapper below appends it as the
     # gate's `--stage-lib` and this list is what the invocation's tail is built
-    # from.
-    "bundle_check": _RECORD_FIXTURES + ["//bazel/release:stage_lib.sh"],
+    # from; the skin stage and the vocabulary it reads after it, because the
+    # skin fixtures are written by the stage `surface_skin` runs.
+    "bundle_check": _RECORD_FIXTURES + [
+        "//bazel/release:stage_lib.sh",
+        "//bazel/surface:skin_stage.sh",
+        "//surface/skins:core-tokens.txt",
+    ],
     # The delegate last, because `package_check.sh` takes it as an argument and
     # this list is what the invocation's tail is built from.
     "package_check": _RECORD_FIXTURES + [

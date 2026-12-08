@@ -1,2 +1,25 @@
 Brenn
 Copyright 2026 Randall Nortman
+
+This product bundles the fonts below, each distributed under the SIL Open
+Font License, Version 1.1. Each family's copyright notice and licence text
+sit beside its font files, and every skin package that stages the files
+stages the licence text with them.
+
+B612 and B612 Mono
+  Copyright 2012 The B612 Project Authors (https://github.com/polarsys/b612)
+  Files: surface/skins/bench/fonts/b612-*.woff2, b612mono-*.woff2
+  Licence text: surface/skins/bench/fonts/b612-OFL.txt
+  Upstream also offers B612 under the Eclipse Public License 2.0 and the
+  Eclipse Distribution License 1.0; brenn redistributes it under the SIL
+  Open Font License 1.1.
+
+Chivo
+  Copyright 2019 The Chivo Project Authors (https://github.com/Omnibus-Type/Chivo)
+  Files: surface/skins/foundry/fonts/chivo-*.woff2
+  Licence text: surface/skins/foundry/fonts/chivo-OFL.txt
+
+Silkscreen
+  Copyright 2001 The Silkscreen Project Authors (https://github.com/googlefonts/silkscreen)
+  Files: surface/skins/foundry/fonts/silkscreen-*.woff2
+  Licence text: surface/skins/foundry/fonts/silkscreen-OFL.txt

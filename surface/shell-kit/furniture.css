@@ -1,0 +1,98 @@
+/* The shell kit's furniture: where the page furniture the kit builds sits, for
+ * any shell built on the kit that takes it.
+ *
+ *   [data-surface-banner]                — the connection banner
+ *   [data-surface-toasts]                — the toast container
+ *   [data-surface-toast]                 — one toast
+ *   section[data-instance][data-overlay] — an overlay-mode holder's section,
+ *                                          its wrapper and its host
+ *
+ * It reaches a page only through a shell's opt-in: `shell_kit_stylesheet`
+ * prepends it to the shell's own sheet at build, and the result is the shell's
+ * one kind sheet. A shell that does not call the macro links none of it, and the
+ * kernel's sheet, which every page links, names none of these selectors.
+ *
+ * Every rule sits in the `shell` cascade layer. The skin the page wears dresses
+ * the furniture and beats this sheet on any property both set, and the opting
+ * shell's own rules come later in the same sheet, so one of equal specificity
+ * overrides a rule here. The selectors are the kit's markers and the kernel's
+ * `data-kind` alone: no page root, no shell's own marker, no toast severity.
+ *
+ * The banner and the toasts clear a phone's unsafe areas by the
+ * `safe-area-inset-*` values, which are non-zero only on a page whose head sets
+ * `viewport-fit=cover`.
+ */
+
+@layer shell {
+    /* === Connection banner ===
+     * Overlaid across the top, below a phone's top unsafe area, so it never
+     * takes a place in the shell's layout; hidden while the link is up. Above
+     * the toasts and an overlay holder: the page never hides its own status.
+     */
+    [data-surface-banner] {
+        position: fixed;
+        top: env(safe-area-inset-top);
+        left: 0;
+        right: 0;
+        z-index: 100;
+        text-align: center;
+    }
+
+    [data-surface-banner][hidden] {
+        display: none;
+    }
+
+    /* === Toasts ===
+     * Stacked in the bottom-right corner, out of the shell's flow, clear of a
+     * phone's unsafe areas, and above an overlay holder. The container never
+     * takes a tap, whatever box it has; a toast does, and its click still
+     * bubbles to the kit's one listener on the container.
+     */
+    [data-surface-toasts] {
+        position: fixed;
+        right: calc(0.75rem + env(safe-area-inset-right));
+        bottom: calc(0.75rem + env(safe-area-inset-bottom));
+        z-index: 90;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        max-width: min(28rem, calc(100vw - 1.5rem));
+        pointer-events: none;
+    }
+
+    [data-surface-toast] {
+        pointer-events: auto;
+    }
+
+    /* === An overlay-mode holder ===
+     * The section the kit marks for the instance holding the takeover plane in
+     * overlay mode: full-viewport, over the shell's layout and under the toasts
+     * and the banner, transparent, and inert to the pointer unless the holder's
+     * own content opts in — `pointer-events` inherits, so an idle overlay lets
+     * taps through to whatever is beneath. Its wrapper and the instance's host
+     * fill it, so a host sized in percent has a definite height to resolve
+     * against under a shell whose wrapper is otherwise a block box.
+     */
+    section[data-instance][data-overlay] {
+        display: flex;
+        flex-direction: column;
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        padding: 0;
+        background: transparent;
+        pointer-events: none;
+    }
+
+    section[data-instance][data-overlay] > [data-kind] {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+
+    section[data-instance][data-overlay] > [data-kind] > * {
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+}

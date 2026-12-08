@@ -94,7 +94,7 @@ A JSON document naming which instance fills each slot of a layout kind:
 
 Every slot the kind names must be present in `panels`, and no other key may be.
 Each panel's `instance` must be a mounted, arrangeable instance (not chrome itself). `label`, if present, renders as a text header above the panel.
-`ratio` is an optional split fraction, valid in `[0.15, 0.85]` inclusive, exposed to skin CSS as `--surface-ratio`; present on a kind that takes no `ratio`, it rejects the whole doc. `v` must be `1`.
+`ratio` is an optional split fraction, valid in `[0.15, 0.85]` inclusive, set on `#surface-root` as `--surface-ratio`, which chrome's own stylesheet sizes the first region by; present on a kind that takes no `ratio`, it rejects the whole doc. `v` must be `1`.
 
 Chrome keeps the **last valid** layout on screen: a doc that fails to parse or
 names an unknown instance is dropped and reported, never partially applied, and

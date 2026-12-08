@@ -5,7 +5,8 @@
 use super::auto::{lower_auto_wiring, wasm_endpoint_ref};
 use super::test_fixtures::{
     brenn_entry, dir_of, local_sub_raw, minimal_surface_raw, minimal_wasm_consumer, out_raw,
-    resolve_surfaces_with_auto, resolve_with_auto, sub_raw, surface_sub_raw,
+    own_rings, own_subscriptions, resolve_surfaces_with_auto, resolve_with_auto, shell_planes,
+    sub_raw, surface_sub_raw, with_shell_planes,
 };
 use super::*;
 use brenn_lib::messaging::ComponentGrant;
@@ -246,7 +247,7 @@ fn surface_with_io_port(slug: &str) -> SurfaceConfigRaw {
 /// A surface with one free input port and one free output port on its
 /// `protobar` instance.
 fn surface_with_free_ports(slug: &str) -> SurfaceConfigRaw {
-    SurfaceConfigRaw {
+    with_shell_planes(SurfaceConfigRaw {
         slug: slug.to_string(),
         subscriptions: vec![SurfaceSubscriptionRaw {
             channel: None,
@@ -265,7 +266,7 @@ fn surface_with_free_ports(slug: &str) -> SurfaceConfigRaw {
             mqtt: Default::default(),
         }],
         ..minimal_surface_raw()
-    }
+    })
 }
 
 /// Backend-only endpoints never leave the process, so the channel is a `local:`
@@ -1441,12 +1442,16 @@ fn io_ports_spanning_the_wire_share_one_ephemeral_channel() {
     let resolved =
         resolve_surfaces_with_auto(&surfaces, &dir_of(entries.to_vec()), &globals(), &wiring);
     let surface = &resolved[0];
-    assert_eq!(surface.subscriptions[0].channel_address, entries[0].address);
+    assert_eq!(
+        own_subscriptions(surface)[0].channel_address,
+        entries[0].address
+    );
     assert_eq!(surface.outputs[0].channel_address, entries[0].address);
     assert!(surface.policy.allows_ephemeral_delivery(bare));
     assert!(surface.policy.allows_ephemeral_publish(bare));
-    // No page-local ring: the channel is on the server, not in the page.
-    assert!(surface.local_channels.is_empty());
+    // No page-local ring of its own: the channel is on the server, not in the
+    // page.
+    assert!(own_rings(surface).is_empty());
 
     let consumer = &resolve_with_auto(&consumers, &dir_of(entries.to_vec()), &wiring)[0];
     assert!(consumer.policy.allows_ephemeral_publish(bare));
@@ -1469,12 +1474,14 @@ fn surface_io_port_resolves_to_both_bindings_on_a_page_local_channel() {
 
     let resolved = resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
     let surface = &resolved[0];
-    assert_eq!(surface.subscriptions.len(), 1);
+    let subscriptions = own_subscriptions(surface);
+    assert_eq!(subscriptions.len(), 1);
     assert_eq!(surface.outputs.len(), 1);
-    assert_eq!(surface.subscriptions[0].channel_address, address);
+    assert_eq!(subscriptions[0].channel_address, address);
     assert_eq!(surface.outputs[0].channel_address, address);
-    assert_eq!(surface.local_channels[0].address, address);
-    assert_eq!(surface.local_channels[0].ring_depth, 5);
+    let rings = own_rings(surface);
+    assert_eq!(rings[0].address, address);
+    assert_eq!(rings[0].ring_depth, 5);
     // Page-local traffic has no bus gate, so nothing was injected for it.
     assert!(surface.policy.acls.ephemeral_subscribe.is_empty());
     assert!(surface.policy.acls.ephemeral_publish.is_empty());
@@ -1515,24 +1522,29 @@ fn a_page_local_io_port_with_an_unset_push_depth_refuses_to_boot() {
 fn a_named_page_local_auto_channel_shares_its_ring_with_an_operator_binding() {
     let mut surfaces = vec![surface_with_io_port("deskbar")];
     surfaces[0].io_ports[0].channel = Some("local:bar.loop".to_string());
-    surfaces[0].subscriptions = vec![SurfaceSubscriptionRaw {
-        retain_depth: Some(Depth::Bounded(9)),
-        ..local_sub_raw("local:bar.loop", "chrome", "snoop")
-    }];
+    surfaces[0].subscriptions = [
+        vec![SurfaceSubscriptionRaw {
+            retain_depth: Some(Depth::Bounded(9)),
+            ..local_sub_raw("local:bar.loop", "chrome", "snoop")
+        }],
+        shell_planes("chrome"),
+    ]
+    .concat();
     let wiring = lower_auto_wiring(&[], &[], &surfaces, &[], &globals());
     assert!(wiring.durable_entries().is_empty());
     assert!(wiring.nondurable_entries().is_empty());
 
     let resolved = resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
     let surface = &resolved[0];
-    for sub in &surface.subscriptions {
+    for sub in own_subscriptions(surface) {
         assert_eq!(sub.channel_address, "local:bar.loop");
     }
     assert_eq!(surface.outputs[0].channel_address, "local:bar.loop");
     // One ring, sized by the hungriest of the three bindings on it.
-    assert_eq!(surface.local_channels.len(), 1);
-    assert_eq!(surface.local_channels[0].address, "local:bar.loop");
-    assert_eq!(surface.local_channels[0].ring_depth, 9);
+    let rings = own_rings(surface);
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].address, "local:bar.loop");
+    assert_eq!(rings[0].ring_depth, 9);
     assert!(surface.policy.acls.local_subscribe.is_empty());
     assert!(surface.policy.acls.local_publish.is_empty());
 }
@@ -1684,7 +1696,11 @@ fn a_surface_local_binding_may_share_a_name_with_a_backend_local_channel() {
     let mut consumers = vec![timer_consumer("etl")];
     consumers[0].io_ports[0].channel = Some("local:etl.tick".to_string());
     let mut surfaces = vec![minimal_surface_raw()];
-    surfaces[0].subscriptions = vec![local_sub_raw("local:etl.tick", "protobar", "snoop")];
+    surfaces[0].subscriptions = [
+        vec![local_sub_raw("local:etl.tick", "protobar", "snoop")],
+        shell_planes("chrome"),
+    ]
+    .concat();
     let wiring = lower_auto_wiring(&[], &consumers, &surfaces, &[], &globals());
 
     let resolved = resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
@@ -1845,10 +1861,10 @@ fn a_page_local_link_is_non_text_iff_a_surface_endpoint_says_so() {
             Some(address.as_str())
         );
         let resolved = resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
-        let surface = &resolved[0];
-        assert_eq!(surface.local_channels.len(), 1);
-        assert_eq!(surface.local_channels[0].address, address);
-        assert_eq!(surface.local_channels[0].non_text, says);
+        let rings = own_rings(&resolved[0]);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].address, address);
+        assert_eq!(rings[0].non_text, says);
     }
 }
 
@@ -1876,7 +1892,7 @@ fn a_spanning_link_is_non_text_from_either_end_and_the_surface_carries_it() {
     for (surface_says, backend_says) in [(false, false), (true, false), (false, true), (true, true)]
     {
         let mut surfaces = vec![surface_with_free_ports("deskbar")];
-        surfaces[0].subscriptions.clear();
+        surfaces[0].subscriptions.retain(|b| b.instance == "chrome");
         surfaces[0].outputs[0].non_text = surface_says;
         let mut publisher = surface_pub("deskbar", "out");
         publisher.non_text = surface_says;
@@ -1914,9 +1930,9 @@ fn a_free_surface_io_port_is_non_text_iff_it_says_so() {
         surfaces[0].io_ports[0].non_text = says;
         let wiring = lower_auto_wiring(&[], &[], &surfaces, &[], &globals());
         let resolved = resolve_surfaces_with_auto(&surfaces, &dir_of(vec![]), &globals(), &wiring);
-        let surface = &resolved[0];
-        assert_eq!(surface.local_channels.len(), 1);
-        assert_eq!(surface.local_channels[0].non_text, says);
+        let rings = own_rings(&resolved[0]);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].non_text, says);
     }
 }
 
@@ -1949,7 +1965,11 @@ fn a_backend_local_channels_non_text_does_not_reach_a_page_ring() {
     consumers[0].io_ports[0].channel = Some("local:etl.tick".to_string());
     consumers[0].io_ports[0].non_text = true;
     let mut surfaces = vec![minimal_surface_raw()];
-    surfaces[0].subscriptions = vec![local_sub_raw("local:etl.tick", "protobar", "snoop")];
+    surfaces[0].subscriptions = [
+        vec![local_sub_raw("local:etl.tick", "protobar", "snoop")],
+        shell_planes("chrome"),
+    ]
+    .concat();
     let wiring = lower_auto_wiring(&[], &consumers, &surfaces, &[], &globals());
     assert!(
         wiring

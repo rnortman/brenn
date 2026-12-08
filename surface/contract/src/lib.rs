@@ -342,14 +342,36 @@
 //!   element carries no stamp of its own, because it is handed to the component,
 //!   which may write any `data-` name on it. Wrappers are born in a hidden
 //!   kernel-owned staging container under `#surface-root`, and the kernel never
-//!   moves one again. A wrapper declares `contain: paint`, which bounds an
-//!   instance's own style declarations to its own box.
+//!   moves one again: the wrapper is
+//!   `div#brenn-surface-wrapper-<instance>`, and it holds exactly one child,
+//!   the host element or an error card.
+//! - **Staging is hidden twice**: by the `hidden` attribute and by the kernel's
+//!   stylesheet, so no shell or skin puts it on screen by resetting `[hidden]`.
+//! - **The kernel's stylesheet sets nothing on a wrapper or a host element
+//!   outside staging beyond the page-wide reset** — `margin: 0`, `padding: 0`
+//!   and `box-sizing: border-box` on every element, in the `base` layer. A
+//!   wrapper a shell has placed is otherwise a block box by the browser's
+//!   default; its place, its size and whether it has a box at all are the
+//!   shell's, set in the shell's own stylesheet. What is inside the host
+//!   element is the kind's.
+//! - **A wrapper declares `contain: paint` inline.** It takes effect where the
+//!   wrapper has a box: there the wrapper clips its instance's painting and is
+//!   the containing block for the instance's `position: fixed` descendants. A
+//!   shell whose sheet removes the box gives the containment up for its pages;
+//!   brenn's `Chrome` gives every wrapper it places a box.
+//! - **A kind's stylesheet roots at `[data-kind="<kind>"]`**, the wrapper,
+//!   which exists under every shell.
 //! - **Chrome arranges.** Chrome reparents wrappers into its own layout sections
 //!   and stamps layout state (`data-panel`, a panel label header) on wrappers and
 //!   sections — **never inside a wrapper**. An instance no layout places is
 //!   live, warm, and pumping, with no pixels; whether that is expressed by
 //!   leaving it staged or by a section chrome hides is chrome's business, not the
 //!   contract's.
+//! - **A shell's furniture is the shell kit's.** The connection banner, the
+//!   toast container and the theme, takeover and overlay flags are built and
+//!   stamped by `brenn-shell-kit`, under the marker names in
+//!   `brenn_shell_kit::markers`, for every shell built on it, `Chrome`
+//!   included; where the furniture sits is the shell's.
 //!
 //! Reparenting preserves element identity, so an instance's host element and
 //! every DOM handle it holds survive arrangement untouched. A component MUST NOT
@@ -903,6 +925,26 @@ pub fn processor_kind_from_path(path: &str) -> Option<&str> {
     (!kind.is_empty()).then_some(kind)
 }
 
+/// The one directory every skin package is staged under, in the served tree
+/// and in every installed surface root alike: `skin/<name>/`.
+pub const SKIN_DIR: &str = "skin";
+
+/// The path of one file `file` inside skin `name`'s package directory, relative
+/// to the surface asset root: `skin/<name>/<file>`.
+pub fn skin_asset_path(name: &str, file: &str) -> String {
+    format!("{SKIN_DIR}/{name}/{file}")
+}
+
+/// The skin a `skin/<name>/…` path names, or `None` for a path that is not
+/// under [`SKIN_DIR`] at all.
+///
+/// `path` is root-relative and carries no leading slash.
+pub fn skin_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(SKIN_DIR)?.strip_prefix('/')?;
+    let name = rest.split('/').next()?;
+    (!name.is_empty()).then_some(name)
+}
+
 /// The `brenn_<kind with - → _>` stem a kind's documentation sidecars ship
 /// under, flat in the surface asset root.
 ///
@@ -956,6 +998,23 @@ mod tests {
         assert_eq!(processor_kind_from_path("processor"), None);
         assert_eq!(processor_kind_from_path("brenn_surface_kernel.js"), None);
         assert_eq!(processor_kind_from_path("processors/x/y"), None);
+    }
+
+    #[test]
+    fn skin_path_round_trips() {
+        let path = skin_asset_path("bench", "bench.css");
+        assert_eq!(path, "skin/bench/bench.css");
+        assert_eq!(skin_from_path(&path), Some("bench"));
+        assert_eq!(
+            skin_from_path(&skin_asset_path("bench", "fonts/b612-400.woff2")),
+            Some("bench")
+        );
+        assert_eq!(skin_from_path("skin/plain"), Some("plain"));
+        assert_eq!(skin_from_path("skin/plain/"), Some("plain"));
+        assert_eq!(skin_from_path("skin/"), None);
+        assert_eq!(skin_from_path("skin"), None);
+        assert_eq!(skin_from_path("skins/bench/bench.css"), None);
+        assert_eq!(skin_from_path("processor/bench/bench.css"), None);
     }
 
     #[test]

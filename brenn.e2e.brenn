@@ -74,24 +74,35 @@ uuid_pins {
   "brenn:surface.surface.bar-pixel.help" = "d071170c-5804-41d7-9a5f-4c424a471ebe";
   "brenn:surface.surface.bar-pixel.geometry" = "5efc6991-39fe-4d31-af3a-9b550ed6a362";
   "brenn:surface.surface.bar-pixel.status" = "b0fb39cd-c6b0-4cc4-8ee5-8622cb0c3178";
+  "brenn:surface.surface.bar-plain.help" = "ff4d5195-efe0-476d-8260-c69fa83cba10";
+  "brenn:surface.surface.bar-plain.geometry" = "1db4cfcb-5cc2-4fd6-986e-af743b81a487";
+  "brenn:surface.surface.bar-plain.status" = "e448ad1d-d116-4ac0-b560-cb7a0e2343e7";
   "brenn:surface.surface.bar-feeder.help" = "9d6d95c2-5763-4a5e-a203-5b187d830d99";
   "brenn:surface.surface.bar-feeder.geometry" = "befb1315-1bbf-4bbf-b380-196d95161c0a";
   "brenn:surface.surface.bar-feeder.status" = "ad89bcfa-9004-47c7-892f-9b51291a78ae";
   "brenn:surface.surface.loopback.help" = "e887add3-567f-4c78-a689-e4c942b4aca8";
   "brenn:surface.surface.loopback.geometry" = "88785ea0-383c-41b1-a46c-a86c5b7d5ac2";
   "brenn:surface.surface.loopback.status" = "501eaf58-6e8f-4fb9-bf10-f916a0673ecb";
+  "brenn:surface.surface.viewport.help" = "13fff72b-a109-4633-b46a-d1bdb4bd28ea";
+  "brenn:surface.surface.viewport.geometry" = "03f30622-d4a2-46a9-b9fc-87147a6eb5b3";
+  "brenn:surface.surface.viewport.status" = "739dee45-6d53-441f-bd88-0e98e8fb8655";
   "brenn:surface.surface.bytes.help" = "fa040201-db95-4b36-ac67-63505f645d25";
   "brenn:surface.surface.bytes.geometry" = "a4f66fad-35d2-4160-91f1-851c48eea1c7";
   "brenn:surface.surface.bytes.status" = "4a24a7d4-d4fe-4331-bc57-ddefc46f6862";
   "brenn:surface.surface.blobs.help" = "665e3fb6-cbc3-409a-8644-3788dfab4df2";
   "brenn:surface.surface.blobs.geometry" = "1f8e34a3-b460-4b51-8717-c2a875fa8706";
   "brenn:surface.surface.blobs.status" = "bfa60cee-c1ae-439a-a7c3-8553a4f12121";
+  "brenn:surface.surface.meeting.help" = "6266902a-ba75-44f8-875e-9957aee93ad2";
+  "brenn:surface.surface.meeting.geometry" = "ce728676-9264-4da6-9be5-16f1a008d8c8";
+  "brenn:surface.surface.meeting.status" = "05f970c5-8191-488c-b191-52e805e307f1";
   "brenn:surface.kind.protobar.help" = "e01edb29-0c73-475f-bc57-a2ff204d99a1";
   "brenn:surface.kind.protobar.schema" = "d557bf65-99ce-404e-b834-d232548045ba";
   "brenn:surface.kind.echo-stub.help" = "f95e0ce1-363d-4c6b-89bf-63148106fe73";
   "brenn:surface.kind.echo-stub.schema" = "8c0d76ee-abac-422d-a9d4-de3b44bf9857";
   "brenn:surface.kind.chrome.help" = "5e544eb5-4f75-4835-ae17-2cae2801e660";
   "brenn:surface.kind.chrome.schema" = "4490b610-206c-4041-87e1-83d611d3a603";
+  "brenn:surface.kind.meeting.help" = "71e14684-220f-4fb2-b8fd-2d662f4865a3";
+  "brenn:surface.kind.meeting.schema" = "32d3153e-ff93-43a5-9cd9-e4dca20cf209";
   "brenn:surface.kind.processor-page-bytes-test.help" = "163b44ee-b095-489a-9ef9-f19af0bff72b";
   "brenn:surface.kind.processor-page-bytes-test.schema" = "e23d3209-1c2d-413c-8379-9970471f3b8c";
   "brenn:surface.kind.processor-sdk-bytes-test.help" = "e9c65bdb-b48d-4844-a85c-0cd363e1b771";
@@ -111,14 +122,18 @@ new config_reload: ConfigReload();
 new surface_commons: SurfaceCommons;
 new bar_desc: SurfaceDescription(slug = "bar");
 new bar_pixel_desc: SurfaceDescription(slug = "bar-pixel");
+new bar_plain_desc: SurfaceDescription(slug = "bar-plain");
 new bar_feeder_desc: SurfaceDescription(slug = "bar-feeder");
 new loopback_desc: SurfaceDescription(slug = "loopback");
+new viewport_desc: SurfaceDescription(slug = "viewport");
 new bytes_desc: SurfaceDescription(slug = "bytes");
 new blobs_desc: SurfaceDescription(slug = "blobs");
+new meeting_page_desc: SurfaceDescription(slug = "meeting");
 
 new protobar_desc: KindDescription(kind = "protobar");
 new echo_stub_desc: KindDescription(kind = "echo-stub");
 new chrome_desc: KindDescription(kind = "chrome");
+new meeting_desc: KindDescription(kind = "meeting");
 new page_bytes_test_desc: KindDescription(kind = "processor-page-bytes-test");
 new sdk_bytes_test_desc: KindDescription(kind = "processor-sdk-bytes-test");
 new page_blobs_test_desc: KindDescription(kind = "processor-page-blobs-test");
@@ -189,6 +204,9 @@ new demo: DemoLoop(slug = "e2e-demo", source = bar_a) {
 }
 new bar: BarSurface(slug = "bar", skin = "bench");
 new bar_pixel: BarSurface(slug = "bar-pixel", skin = "foundry");
+/// Wears `plain`, a skin brenn's own tree does not hold: the `e2e-skin-fixtures`
+/// mount offers it from a surface tree holding that skin and nothing else.
+new bar_plain: BarSurface(slug = "bar-plain", skin = "plain");
 
 // `e2e/tests/surface-reload.spec.ts` deletes everything between these two
 // markers, markers included, and reloads the server: that is how a surface is
@@ -290,6 +308,81 @@ surface loopback {
 new loopback_chrome: StandardChrome(slug = "loopback", layout = loopback_layout) {
   grants = [dom, log, page-dom, ports, takeover];
   surfaces = ["loopback"];
+}
+
+/// Where the viewport page's echo-stub publishes. Nothing reads it: `out` is
+/// required of an `EchoStub`, and the spec never presses a button.
+channel viewport_out at "ephemeral:viewport.out" {
+  push_depth = 1;
+  retain_depth = 1;
+}
+/// Placeholder layout channel for the viewport page: nothing publishes, so the
+/// chrome renders its default layout. `ephemeral:` rather than `local:` for the
+/// reason `bar_feeder_layout` gives.
+channel viewport_layout at "ephemeral:viewport.in.chrome.layout" {
+  description = "Layout documents for the viewport page (latest-wins)";
+  push_depth = 1;
+  retain_depth = 1;
+}
+/// One echo-stub subscribed to the kernel's viewport plane, so each reading the
+/// page publishes renders as a scrollback entry; `plane-viewport.spec.ts`
+/// reads them. The binding is the one the plane's documentation gives a kind.
+surface viewport {
+  grants = [subscribe, publish];
+  new echo-stub: EchoStub {
+    grants = [ports, log, dom];
+    in messages <- "local:brenn/viewport" { push_depth = 1; }
+    out out -> viewport_out;
+    io state { push_depth = 0; retain_depth = 1; }
+  }
+}
+
+new viewport_chrome: StandardChrome(slug = "viewport", layout = viewport_layout) {
+  grants = [dom, log, page-dom, ports, takeover];
+  surfaces = ["viewport"];
+}
+
+/// Placeholder layout channel for the meeting page: nothing publishes, so the
+/// chrome renders its default layout. `ephemeral:` rather than `local:` for the
+/// reason `bar_feeder_layout` gives.
+channel meeting_layout at "ephemeral:meeting.in.chrome.layout" {
+  description = "Layout documents for the meeting page (latest-wins)";
+  push_depth = 1;
+  retain_depth = 1;
+}
+/// The meeting page's agenda snapshot. Nothing publishes, so the panel renders
+/// its idle state, which carries the structure `bar.spec.ts` reads.
+channel meeting_agenda at "ephemeral:meeting.agenda" {
+  push_depth = 1;
+  retain_depth = 1;
+}
+/// The meeting page's dismiss/snooze acks.
+channel meeting_acks at "ephemeral:meeting.acks" {
+  push_depth = 8;
+  retain_depth = 8;
+}
+/// One meeting panel under `StandardChrome`, bound as the dev bar binds its
+/// meeting but on page-local fixture channels. `bar.spec.ts` checks that the
+/// page links the meeting kind's sheet and that its structure applies. A lone
+/// instance is what the default `single` layout places.
+///
+/// `subscribe` covers the agenda, the acks and the chrome's layout binding;
+/// `publish` the acks.
+surface meeting {
+  grants = [subscribe, publish];
+  new meeting: Meeting {
+    grants = [ports, log, takeover, dom];
+    in agenda <- meeting_agenda { push_depth = 1; }
+    io acks <-> meeting_acks;
+    out takeover -> "local:brenn/takeover";
+    io tick { push_depth = 1; retain_depth = 2; }
+    io state { push_depth = 0; retain_depth = 1; }
+  }
+}
+
+new meeting_chrome: StandardChrome(slug = "meeting", layout = meeting_layout) {
+  grants = [dom, log, page-dom, ports, takeover];
+  surfaces = ["meeting"];
 }
 
 /// The wire channel the `bytes` page's `keeper` publishes non-text bodies on

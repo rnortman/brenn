@@ -1431,7 +1431,8 @@ pub(crate) fn refresh_records(
 }
 
 /// Point the served surface asset tree at the roots this reload scanned, and
-/// alert on every kind this makes withheld that was not withheld before.
+/// alert on every kind and skin this makes withheld that was not withheld
+/// before.
 ///
 /// The alert belongs here and not at the scan: a refused reload changes
 /// nothing — the old roots are still being served and nothing is withheld — so
@@ -1450,32 +1451,17 @@ pub(crate) fn refresh_records(
 /// re-install is exactly the case that produces no delta.
 pub(crate) fn refresh_surface_roots(env: &ReloadEnv, roots: brenn_surface_server::SurfaceRoots) {
     let replaced = env.surface_roots();
-    // Newly withheld only: a kind withheld before this adoption and after it,
-    // over the same record in the same tree, has already been alerted (at boot,
-    // or at the reload that first adopted it), and an alert repeated at every
-    // reload is one an operator learns to ignore. A re-installed bundle whose
-    // record this host still does not read is not that case: the operator acted
-    // on the first alert and the kind is still dead, which is the one moment
-    // they most need told — so the "already said" question is asked of the
-    // record and the tree, not of the kind name.
-    let newly_withheld: Vec<brenn_surface_server::WithheldKind> = roots
-        .withheld
-        .iter()
-        .filter(|(kind, held)| {
-            replaced
-                .withheld
-                .get(*kind)
-                .is_none_or(|before| before.record_v != held.record_v || before.root != held.root)
-        })
-        .map(|(_, held)| held.clone())
-        .collect();
+    // Newly withheld only: a package withheld before this adoption and after
+    // it, over the same record in the same tree, has already been alerted (at
+    // boot, or at the reload that first adopted it).
+    let newly_withheld = roots.newly_withheld_alerts(&replaced);
     *env.surface_roots
         .write()
         .expect("the surface-roots lock is held only for a clone and a swap") = Arc::new(roots);
-    for held in newly_withheld {
+    for (title, held) in newly_withheld {
         env.alert_dispatcher.alert(
             brenn_obs::alerting::AlertSeverity::Warning,
-            brenn_surface_server::WITHHELD_ALERT_TITLE.to_string(),
+            title.to_string(),
             held.alert_body(),
         );
     }

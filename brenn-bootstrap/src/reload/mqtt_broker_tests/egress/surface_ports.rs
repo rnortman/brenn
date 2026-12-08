@@ -36,7 +36,9 @@ use brenn_server::state::SurfaceLookup;
 use brenn_server::test_support::TEST_BUILD_ID;
 use brenn_server::test_support::http::{http_to_ws_url, setup_authenticated_user, surface_ws_open};
 
-use super::super::super::driver::tests::{Booted, Tree, description_channels, document};
+use super::super::super::driver::tests::{
+    Booted, SHELL_PLANE_BINDINGS, SHELL_PLANE_PORTS, Tree, description_channels, document,
+};
 use super::super::{BROKER_WAIT_SECS, CLIENT, trusted_ca};
 use super::surface::{
     Assets, FEED_AND_SINK, SURFACE, attach_page, boot_surface, install_kind, next_live,
@@ -118,7 +120,7 @@ const FIRST: Shape = Shape {
 fn lamps_spec(form: LampForm) -> String {
     format!(
         "component Lamps {{\n    {}\n    in in;\n    out report;\n    out {};\n    \
-         out plain;\n}}\n",
+         out plain;\n{SHELL_PLANE_PORTS}}}\n",
         brenn_dsl::fixture_text::processor_header(LAMPS_WORDS),
         form.declaration(),
     )
@@ -217,7 +219,7 @@ surface {SURFACE} {{
             reply_topic = "{reply}";
         }}
         out plain -> sink;
-    }}
+{SHELL_PLANE_BINDINGS}    }}
     new {SESSIONS}: Sessions {{
         grants = [{SESSIONS_WORDS}];
         in in <- feed {{ push_depth = 1; }}

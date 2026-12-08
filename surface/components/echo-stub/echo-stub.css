@@ -1,0 +1,14 @@
+/* The kind's stylesheet, linked in the head of every page that places it.
+ * Rooted at the kernel's wrapper for this kind, so a browser test can attribute
+ * a computed value to this sheet: the status line's `text-decoration-line` is a
+ * property no brenn sheet sets there, and the host element's `scrollbar-width`
+ * and `min-height` are properties `bench` and `Chrome`'s sheet set on it with
+ * higher specificity, which this sheet still wins because it is unlayered. */
+[data-kind="echo-stub"] [data-echo-status] {
+    text-decoration-line: overline;
+}
+
+[data-kind="echo-stub"] > * {
+    scrollbar-width: auto;
+    min-height: 1px;
+}

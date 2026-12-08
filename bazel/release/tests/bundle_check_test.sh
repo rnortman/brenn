@@ -15,6 +15,8 @@ emit="$4"
 export WIT_LIB="$5"
 emit_processor="$6"
 stage_lib="$7"
+skin_stage="$8"
+core_tokens="$9"
 tmp="${TEST_TMPDIR:?TEST_TMPDIR must be set}"
 
 # The gate takes the staging body by path, as the assembler does — that is where
@@ -77,15 +79,52 @@ build_components() {
     cp "$authored_spec" "$tree/modules/shipped.brenn"
 }
 
+# With a second argument the kind ships a stylesheet, and its record is v4.
 build_surface() {
-    local tree="$1" kind_dir="$1/surface/processor/panel"
+    local tree="$1" sheeted="${2:-}" kind_dir="$1/surface/processor/panel"
+    local sheet_args=()
     mkdir -p "$kind_dir"
     printf '\0asm\1\0\0\0' > "$kind_dir/panel.component.wasm"
     printf 'export function instantiate() {}\n' > "$kind_dir/panel.js"
     cp "$kind_spec" "$kind_dir/panel.spec.brenn"
+    if [ -n "$sheeted" ]; then
+        printf '[data-kind="panel"] { color: red; }\n' > "$kind_dir/panel.css"
+        sheet_args=("$kind_dir/panel.css")
+    fi
     "$emit_processor" panel "$kind_dir/panel.component.wasm" "$kind_dir" \
-        1.4.0 "$kind_dir/panel.spec.brenn"
+        1.4.0 "$kind_dir/panel.spec.brenn" ${sheet_args[@]+"${sheet_args[@]}"}
     cp "$kind_spec" "$tree/modules/panel.brenn"
+}
+
+# A skin package, written by the stage `surface_skin` runs: the entry sheet,
+# the authored sheet declaring the core vocabulary, one font and the record. A
+# skin owes no module.
+build_skin() {
+    local tree="$1" src="$tmp/skin-src/skins/plain" token
+    rm -rf "$tmp/skin-src" "$tmp/skin-out"
+    mkdir -p "$src/fonts"
+    {
+        printf 'body {\n'
+        while read -r token _; do
+            case "$token" in --*) printf '    %s: #123;\n' "$token" ;; esac
+        done < "$core_tokens"
+        printf '}\n@font-face { font-family: "P"; src: url("fonts/p.woff2"); }\n'
+    } > "$src/plain.css"
+    printf 'wOF2 fixture\n' > "$src/fonts/p.woff2"
+    "$skin_stage" plain "$src/plain.css" skins/plain/plain.css "$core_tokens" \
+        "$tmp/skin-out" --stage-lib "$stage_lib" \
+        --asset skins/plain/fonts/p.woff2 "$src/fonts/p.woff2"
+    mkdir -p "$tree/surface/skin"
+    cp -R "$tmp/skin-out/skin/plain" "$tree/surface/skin/plain"
+    chmod -R u+w "$tree/surface/skin"
+}
+
+# Rewrites the skin record's digest to match the directory, so a case can
+# change a file and still reach the rule it means to test.
+reseal_skin() {
+    local dir="$tree/surface/skin/plain" digest
+    digest="$(stage_skin_digest "$dir")"
+    sed -i "s/\"content_sha256\": \"[0-9a-f]*\"/\"content_sha256\": \"$digest\"/" "$dir/manifest.json"
 }
 
 # A replay-world package: artifact and record, no specification, and so no
@@ -109,6 +148,9 @@ build_tree() {
         both) build_components "$tree"; build_surface "$tree" ;;
         components) build_components "$tree" ;;
         surface) build_surface "$tree" ;;
+        sheeted) build_surface "$tree" sheeted ;;
+        skinned) build_components "$tree"; build_surface "$tree"; build_skin "$tree" ;;
+        skins) build_skin "$tree" ;;
         replay) build_replay "$tree" ;;
     esac
 }
@@ -195,6 +237,38 @@ build_tree "$tree" surface
 sed -i 's/"v": 3,/"v": 2,/' "$tree/surface/processor/panel/manifest.json"
 reject "a record version the host does not read" "states record version 2"
 
+# A kind with a stylesheet records v4, which the host reads beside v3: the sheet
+# is bound by name and hash like the specification, and its two fields are
+# present exactly when the record is v4.
+build_tree "$tree" sheeted
+if ! "$check" "$names" "$record_lib" "$tree" > "$tmp/sheeted.log" 2>&1; then
+    fail "a kind with a stylesheet should pass: $(cat "$tmp/sheeted.log")"
+fi
+
+build_tree "$tree" sheeted
+printf '[data-kind="panel"] { color: blue; }\n' > "$tree/surface/processor/panel/panel.css"
+reject "a stylesheet its record does not bind" "panel.css hashes to"
+
+build_tree "$tree" sheeted
+sed -i 's/"v": 4,/"v": 3,/' "$tree/surface/processor/panel/manifest.json"
+reject "a v3 record carrying stylesheet fields" "v3 record carrying a stylesheet field"
+
+build_tree "$tree" sheeted
+sed -i '/"stylesheet_sha256"/d' "$tree/surface/processor/panel/manifest.json"
+reject "a v4 record without the stylesheet hash" "states no stylesheet_sha256"
+
+build_tree "$tree" sheeted
+sed -i '/"stylesheet"/d' "$tree/surface/processor/panel/manifest.json"
+reject "a v4 record without the stylesheet name" "states no stylesheet"
+
+build_tree "$tree" sheeted
+sed -i 's/"stylesheet": "panel.css"/"stylesheet": "other.css"/' "$tree/surface/processor/panel/manifest.json"
+reject "a v4 record naming a stylesheet the host does not derive" "the host derives that name as panel.css"
+
+build_tree "$tree" sheeted
+sed -i 's/"v": 4,/"v": 5,/' "$tree/surface/processor/panel/manifest.json"
+reject "a record version newer than the host reads" "states record version 5"
+
 # The record's file list is what boot validation walks, so a file it does not
 # list is one the host never verifies and the install sync copies anyway.
 build_tree "$tree" surface
@@ -225,6 +299,82 @@ reject "a schema sidecar naming no staged kind" "surface/brenn_other.schema.json
 
 build_tree "$tree" surface; : > "$tree/surface/brenn_panel.help.md"
 reject "an empty sidecar" "surface/brenn_panel.help.md is empty"
+
+# ---------------------------------------------------------------------------
+# Skin packages. Each of these reaches the target host as a skin the service
+# refuses at the bounce, or as one whose rules escape the skin layer.
+# ---------------------------------------------------------------------------
+# shellcheck source=/dev/null
+. "$stage_lib"
+
+build_tree "$tree" skinned
+if ! out=$("$check" "$names" "$record_lib" "$tree" --manifest "$manifest" 2>&1); then
+    fail "a tree with a skin beside its packages and kinds should pass: $out"
+elif ! grep -qF "1 skin(s)" <<< "$out"; then
+    fail "the summary does not count the skin: $out"
+fi
+
+# A bundle may ship skins and nothing else.
+build_tree "$tree" skins
+if ! out=$("$check" "$names" "$record_lib" "$tree" 2>&1); then
+    fail "a skins-only tree should pass: $out"
+fi
+
+# Its empty module root does not survive into a runfiles tree, and it owes no
+# module, so its absence is not refused.
+build_tree "$tree" skins; rm -rf "$tree/modules"
+if ! out=$("$check" "$names" "$record_lib" "$tree" 2>&1); then
+    fail "a skins-only tree with no module root should pass: $out"
+fi
+
+build_tree "$tree" skins
+printf 'wOF2 changed\n' > "$tree/surface/skin/plain/fonts/p.woff2"
+reject "a skin whose bytes its record does not bind" \
+    "surface/skin/plain/ hashes to"
+
+build_tree "$tree" skins
+printf 'stray\n' > "$tree/surface/skin/plain/notes.txt"
+reseal_skin
+reject "a file the skin record does not list" \
+    "surface/skin/plain/ does not hold exactly the files its record lists"
+
+build_tree "$tree" skins
+rm "$tree/surface/skin/plain/fonts/p.woff2"
+reseal_skin
+reject "a listed file the skin directory lacks" \
+    "surface/skin/plain/ does not hold exactly the files its record lists"
+
+build_tree "$tree" skins
+sed -i 's/"skin": "plain"/"skin": "other"/' "$tree/surface/skin/plain/manifest.json"
+reject "a skin record staged under another name" "record for skin other, but it is staged under plain"
+
+build_tree "$tree" skins
+sed -i 's/"v": 1,/"v": 2,/' "$tree/surface/skin/plain/manifest.json"
+reject "a skin record version the host does not read" "states record version 2"
+
+build_tree "$tree" skins
+sed -i 's/, "plain.src.css"//' "$tree/surface/skin/plain/manifest.json"
+reject "a skin record not listing the authored sheet" "does not list plain.src.css"
+
+build_tree "$tree" skins
+sed -i 's/"stylesheet": "plain.css"/"stylesheet": "plain.src.css"/' "$tree/surface/skin/plain/manifest.json"
+reject "a skin record naming another stylesheet" "but the page links plain.css"
+
+# An entry sheet carrying rules of its own: those rules would be unlayered and
+# outrank every kind. Resealed, so the digest is not what catches it.
+build_tree "$tree" skins
+printf 'body { color: red; }\n' >> "$tree/surface/skin/plain/plain.css"
+reseal_skin
+reject "an entry sheet that is more than the import" \
+    "plain.css is not the one import line"
+
+build_tree "$tree" skins
+rm "$tree/surface/skin/plain/manifest.json"
+reject "a skin with no record" "surface/skin/plain/manifest.json is missing or empty"
+
+build_tree "$tree" skins
+printf 'x\n' > "$tree/surface/skin/loose.css"
+reject "a loose file beside the skin directories" "surface/skin/ holds files beside the skin directories: loose.css"
 
 # ---------------------------------------------------------------------------
 # The module root. Each of these reaches the target host as a configuration that

@@ -4,7 +4,7 @@ What the server serves and the deploy tarball carries is one directory: the
 kernel's wasm-bindgen bundle under its frozen `brenn_*` name, each component's
 documentation sidecars renamed to match, and one jco-transpiled tree per
 processor kind beside the boot-validation manifest that binds it to the
-component bytes it came from.
+component bytes it came from, and to the kind's stylesheet when it ships one.
 
 Each crate stages its own contribution, so the dir → artifact naming stays in
 the package that owns the crate, and `surface_dist` merges the stages.
@@ -14,9 +14,11 @@ the package that owns the crate, and `surface_dist` merges the stages.
 This file is loaded across module boundaries: a repository that declares
 `bazel_dep(name = "brenn")` builds and stages its page-hosted components with
 it, so it is an external API with the same standing as `//bazel/wasm:defs.bzl`.
-The contract is exactly one macro:
+The contract is exactly three macros:
 
-  `surface_processor_assets(name, kind, component, spec, help, schema)`.
+  `surface_processor_assets(name, kind, component, spec, help, schema, stylesheet)`,
+  `surface_skin(name, skin, stylesheet, assets)`,
+  `shell_kit_stylesheet(name, stylesheet)`.
 
 Three are not. `surface_crate_stage` and `surface_dist` assemble *this* tree —
 the kernel bundle, brenn's own kinds' flat sidecars, the merge — and a bundle's
@@ -27,9 +29,9 @@ guest half it builds is the `wasm_guest_cdylib` + `wasm_component` pair
 `//bazel/wasm:defs.bzl` already exports, which is what an out-of-tree caller
 uses.
 
-Evolution policy and label anchoring are `//bazel/wasm:defs.bzl`'s: this macro
+Evolution policy and label anchoring are `//bazel/wasm:defs.bzl`'s: each macro
 is a build-time contract, hard-cut at the pin a consumer names, while the
-`processor/<kind>/` tree it emits and the record inside it are a runtime
+`processor/<kind>/` and `skin/<name>/` trees they emit and the records inside them are a runtime
 contract and move only additively (`docs/component-packages.md`, *Contract
 evolution*). Every implicit label here is `Label(...)`-wrapped, because a bare
 label string in a macro body resolves against the caller's package.
@@ -99,6 +101,9 @@ def _processor_stage_impl(ctx):
     if ctx.file.schema:
         args.add("--schema", ctx.file.schema)
         sidecars.append(ctx.file.schema)
+    if ctx.file.stylesheet:
+        args.add("--stylesheet", ctx.file.stylesheet)
+        sidecars.append(ctx.file.stylesheet)
 
     ctx.actions.run(
         outputs = [out],
@@ -128,7 +133,8 @@ def _processor_stage_impl(ctx):
 
 _processor_stage = rule(
     implementation = _processor_stage_impl,
-    doc = """`processor/<kind>/`: the transpiled tree, the component, the manifest.
+    doc = """`processor/<kind>/`: the transpiled tree, the component, the manifest,
+    and the kind's stylesheet when it ships one.
 
     Beside it, at the output's root, the kind's documentation sidecars when they
     are given, named by the kind's sidecar stem.
@@ -166,6 +172,10 @@ _processor_stage = rule(
             mandatory = True,
             doc = "The component's authored specification, copied into the tree.",
         ),
+        "stylesheet": attr.label(
+            allow_single_file = [".css"],
+            doc = "The kind's stylesheet, staged in the tree as `<kind>.css`.",
+        ),
         "transpiled": attr.label(
             allow_single_file = True,
             mandatory = True,
@@ -200,7 +210,7 @@ _processor_stage = rule(
     },
 )
 
-def surface_processor_assets(name, kind, component, spec, help = None, schema = None, visibility = ["//visibility:public"]):
+def surface_processor_assets(name, kind, component, spec, help = None, schema = None, stylesheet = None, visibility = ["//visibility:public"]):
     """Transpile one processor component and stage the result for `surface/dist`.
 
     `--instantiation sync` is load-bearing: it makes the emitted module export
@@ -226,6 +236,12 @@ def surface_processor_assets(name, kind, component, spec, help = None, schema = 
             unset.
         schema: the kind's input schema, or None; staged beside the help page as
             `brenn_<kind_underscored>.schema.json`.
+        stylesheet: one `.css` file, or None. Staged in the kind's tree as
+            `<kind>.css` and recorded by name and hash, which makes the record
+            version 4; a page that places the kind links it in its head, at
+            document level. Unscoped: by convention its selectors root at
+            `[data-kind="<kind>"]`, the wrapper the kernel stamps around each
+            instance. An empty file is refused.
         visibility: visibility of the staging directory.
     """
     transpiled = name + "_transpile"
@@ -278,6 +294,7 @@ def surface_processor_assets(name, kind, component, spec, help = None, schema = 
         kind = kind,
         schema = schema,
         spec = spec,
+        stylesheet = stylesheet,
         target_compatible_with = HOST_ONLY,
         transpiled = ":" + transpiled,
         visibility = visibility,
@@ -292,6 +309,133 @@ def surface_processor_assets(name, kind, component, spec, help = None, schema = 
         name = name + "_grant_parity_test",
         component = component,
         spec = spec,
+    )
+
+def shell_kit_stylesheet(name, stylesheet, visibility = ["//visibility:public"]):
+    """A page shell's kind sheet with the shell kit's furniture sheet opening it.
+
+    The output, `<name>.css`, is the bytes of `//surface/shell-kit:furniture.css`,
+    a newline, then the bytes of `stylesheet`. A shell built on the kit opts into
+    the kit's placement of its banner, its toast container and an overlay holder
+    by passing this target as `surface_processor_assets`' `stylesheet`; a shell
+    that passes its own file, or none, gets none of those rules.
+
+    The kit's rules come first and sit in the `shell` cascade layer, so a rule of
+    the shell's own that sets the same property at equal or higher specificity
+    wins. The furniture is concatenated at build rather than linked, so it is
+    the sheet of the same brenn the shell's kit code was built against.
+
+    Args:
+        name: target name; the output is `<name>.css`.
+        stylesheet: the shell's own sheet, one `.css` file.
+        visibility: visibility of the output.
+    """
+    native.genrule(
+        name = name,
+        srcs = [
+            Label("//surface/shell-kit:furniture.css"),
+            stylesheet,
+        ],
+        outs = [name + ".css"],
+        cmd = "cat $(location {kit}) > $@ && echo >> $@ && cat $(location {own}) >> $@".format(
+            kit = Label("//surface/shell-kit:furniture.css"),
+            own = stylesheet,
+        ),
+        visibility = visibility,
+    )
+
+# ---------------------------------------------------------------------------
+# Skins
+# ---------------------------------------------------------------------------
+
+def _skin_stage_impl(ctx):
+    out = ctx.actions.declare_directory(ctx.label.name)
+    sheet = ctx.file.stylesheet
+    args = ctx.actions.args()
+    args.add(ctx.attr.skin)
+    args.add(sheet)
+    args.add(sheet.short_path)
+    args.add(ctx.file._core_tokens)
+    args.add(out.path)
+    args.add("--stage-lib", ctx.file._stage_lib)
+    for asset in ctx.files.assets:
+        args.add("--asset")
+        args.add(asset.short_path)
+        args.add(asset)
+
+    ctx.actions.run(
+        outputs = [out],
+        inputs = [sheet, ctx.file._core_tokens] + ctx.files.assets,
+        tools = [ctx.file._stage_lib],
+        executable = ctx.file._stage,
+        arguments = [args],
+        mnemonic = "SurfaceSkinStage",
+        progress_message = "Staging surface skin %s" % ctx.attr.skin,
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+_skin_stage = rule(
+    implementation = _skin_stage_impl,
+    doc = """`skin/<name>/`: the entry sheet, the authored sheet, its assets and
+    the record. The checks and the layout are `skin_stage.sh`'s.""",
+    attrs = {
+        "assets": attr.label_list(
+            allow_files = True,
+            doc = "Files the sheet names by relative URL, and any file that travels with them unnamed, such as a font's licence text.",
+        ),
+        "skin": attr.string(mandatory = True),
+        "stylesheet": attr.label(
+            allow_single_file = [".css"],
+            mandatory = True,
+            doc = "The authored sheet.",
+        ),
+        "_core_tokens": attr.label(
+            allow_single_file = True,
+            default = Label("//surface/skins:core-tokens.txt"),
+        ),
+        "_stage": attr.label(
+            allow_single_file = True,
+            default = Label("//bazel/surface:skin_stage.sh"),
+        ),
+        "_stage_lib": attr.label(
+            allow_single_file = True,
+            default = Label("//bazel/release:stage_lib.sh"),
+        ),
+    },
+)
+
+def surface_skin(name, skin, stylesheet, assets = [], visibility = None):
+    """Stage one skin package, `skin/<skin>/`, for a surface tree.
+
+    A skin is one stylesheet plus the files it names by relative URL, under a
+    name a deployment's `surface` block selects with `skin = "<name>"`. The
+    page links the entry sheet the stage writes, which imports the authored
+    sheet into the `skin` cascade layer: a kind's or shell's sheet, unlayered,
+    outranks every rule in it that is not `!important`.
+
+    The output is one directory, handed to `component_bundle(surface_skins =
+    …)` or merged into a surface tree.
+
+    Args:
+        name: target name; also the staging directory's name.
+        skin: the skin's name, in the kind grammar. Skin names are one
+            namespace across every mount.
+        stylesheet: one `.css` file, staged unmodified as `<skin>.src.css`. It
+            declares every token in `//surface/skins:core-tokens.txt`, carries
+            no `@import`, and names by `url()` only files in `assets`.
+        assets: the files the sheet names, and any file that travels with
+            them unnamed, such as a font's licence text, each staged at its
+            path relative to the directory holding `stylesheet`; one outside
+            it is refused.
+        visibility: visibility of the staging directory.
+    """
+    _skin_stage(
+        name = name,
+        assets = assets,
+        skin = skin,
+        stylesheet = stylesheet,
+        target_compatible_with = HOST_ONLY,
+        visibility = visibility,
     )
 
 # ---------------------------------------------------------------------------

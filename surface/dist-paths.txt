@@ -16,6 +16,7 @@ processor/chrome/chrome.component.wasm
 processor/chrome/chrome.core.wasm
 processor/chrome/chrome.core2.wasm
 processor/chrome/chrome.core3.wasm
+processor/chrome/chrome.css
 processor/chrome/chrome.d.ts
 processor/chrome/chrome.js
 processor/chrome/chrome.spec.brenn
@@ -30,6 +31,7 @@ processor/echo-stub/echo-stub.component.wasm
 processor/echo-stub/echo-stub.core.wasm
 processor/echo-stub/echo-stub.core2.wasm
 processor/echo-stub/echo-stub.core3.wasm
+processor/echo-stub/echo-stub.css
 processor/echo-stub/echo-stub.d.ts
 processor/echo-stub/echo-stub.js
 processor/echo-stub/echo-stub.spec.brenn
@@ -49,6 +51,7 @@ processor/meeting/meeting.component.wasm
 processor/meeting/meeting.core.wasm
 processor/meeting/meeting.core2.wasm
 processor/meeting/meeting.core3.wasm
+processor/meeting/meeting.css
 processor/meeting/meeting.d.ts
 processor/meeting/meeting.js
 processor/meeting/meeting.spec.brenn
@@ -86,6 +89,23 @@ processor/protobar/protobar.component.wasm
 processor/protobar/protobar.core.wasm
 processor/protobar/protobar.core2.wasm
 processor/protobar/protobar.core3.wasm
+processor/protobar/protobar.css
 processor/protobar/protobar.d.ts
 processor/protobar/protobar.js
 processor/protobar/protobar.spec.brenn
+skin/bench/bench.css
+skin/bench/bench.src.css
+skin/bench/fonts/b612-400.woff2
+skin/bench/fonts/b612-700.woff2
+skin/bench/fonts/b612-OFL.txt
+skin/bench/fonts/b612mono-400.woff2
+skin/bench/fonts/b612mono-700.woff2
+skin/bench/manifest.json
+skin/foundry/fonts/chivo-400.woff2
+skin/foundry/fonts/chivo-OFL.txt
+skin/foundry/fonts/silkscreen-400.woff2
+skin/foundry/fonts/silkscreen-700.woff2
+skin/foundry/fonts/silkscreen-OFL.txt
+skin/foundry/foundry.css
+skin/foundry/foundry.src.css
+skin/foundry/manifest.json

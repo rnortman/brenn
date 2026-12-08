@@ -3,7 +3,7 @@
 #
 # Usage: processor_stage.sh <kind> <component.wasm> <transpiled-dir> \
 #            <jco-version-file> <spec.brenn> <emitter> <dsl-cli> <out-dir> \
-#            --stage-lib FILE [--help FILE] [--schema FILE]
+#            --stage-lib FILE [--help FILE] [--schema FILE] [--stylesheet FILE]
 #
 # The output holds `processor/<kind>/`: jco's transpiled module tree, the
 # component bytes it came from (copied beside the output so boot validation
@@ -18,6 +18,12 @@
 # must equal `processor/<kind>/`'s contents. `--stage-lib` is
 # `bazel/release/stage_lib.sh`, whose `stage_sidecar_stem` is the stem the
 # bundle assembler and the release checker hold these names to.
+#
+# `--stylesheet` is the kind's sheet. It lands inside the kind's tree as
+# `<kind>.css`, the one name the boot reader derives, and is handed to the
+# emitter, whose record then names and hashes it. An empty file is refused: a
+# zero-byte sheet is a wrong label or a failed generation, and would build green.
+# Nothing else about it is inspected.
 #
 # WASM_TOOLS points the emitter at the pinned binary; without it the emitter
 # falls back to a `wasm-tools` on PATH, which no sandbox carries. WIT_LIB points
@@ -38,11 +44,13 @@ shift 8
 stage_lib=""
 help=""
 schema=""
+stylesheet=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --stage-lib) stage_lib="$2"; shift 2 ;;
         --help) help="$2"; shift 2 ;;
         --schema) schema="$2"; shift 2 ;;
+        --stylesheet) stylesheet="$2"; shift 2 ;;
         *) echo "processor_stage: unrecognized argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,7 +93,18 @@ spec_name="$kind.spec.brenn"
 cp -L "$spec" "$dest/$spec_name"
 chmod u+w "$dest/$spec_name"
 
-"$emitter" "$kind" "$component" "$dest" "$version" "$dest/$spec_name"
+sheet_args=()
+if [ -n "$stylesheet" ]; then
+    if [ ! -s "$stylesheet" ]; then
+        echo "processor_stage: the stylesheet for $kind, $stylesheet, is empty" >&2
+        exit 1
+    fi
+    cp -L "$stylesheet" "$dest/$kind.css"
+    chmod u+w "$dest/$kind.css"
+    sheet_args=("$dest/$kind.css")
+fi
+
+"$emitter" "$kind" "$component" "$dest" "$version" "$dest/$spec_name" ${sheet_args[@]+"${sheet_args[@]}"}
 
 stem="$(stage_sidecar_stem "$kind")"
 if [ -n "$help" ]; then

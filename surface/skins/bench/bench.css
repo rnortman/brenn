@@ -1,11 +1,12 @@
 /* Skin: bench — "Bench Instrument".
  *
  * Tektronix bench-instrument aesthetic: warm charcoal field, modules as milled
- * recesses (never floating cards), B612 / B612 Mono (the open-license Airbus
- * cockpit face), amber for state, phosphor green for countdowns. Color carries
- * meaning, not decoration. Dark is primary; legible at glance distance.
+ * recesses (never floating cards), B612 / B612 Mono (the Airbus cockpit face,
+ * under the SIL Open Font License 1.1, whose text the package carries as
+ * fonts/b612-OFL.txt), amber for state, phosphor green for countdowns. Color
+ * carries meaning, not decoration. Dark is primary; legible at glance distance.
  *
- * Fills the token contract in surface.css and dresses the shell DOM: mount
+ * Declares the core tokens (`core-tokens.txt`) and dresses the shell DOM: mount
  * sections, panel-label headers, the connection banner, error cards, and the
  * protobar markdown subtree.
  */
@@ -83,7 +84,6 @@ body[data-skin="bench"] {
     --alarm-border: #e0553a;
     --alarm-inset: #3a1e18;
     --fatal-bg: #2a1414;
-    --channel-note-color: #b0a060;
 
     /* Meeting escalation ladder. */
     --meeting-critical-line: #ff5a3c;
@@ -141,7 +141,6 @@ body[data-skin="bench"][data-theme="light"] {
     --alarm-border: #c34a2f;
     --alarm-inset: #e6ccc3;
     --fatal-bg: #f2ddd6;
-    --channel-note-color: #7a6320;
 
     --meeting-critical-line: #c0341a;
     --meeting-critical-bg: #f4d7cf;
@@ -263,7 +262,7 @@ body {
 }
 
 /* === Scrollbar: subtle recess ===
- * The panel content region (surface.css) scrolls its own overflow. Dress its
+ * The panel content region (chrome.css) scrolls its own overflow. Dress its
  * scrollbar so it reads as part of the milled recess — a thin dim thumb on a
  * transparent track, never the bright native chrome. Covers Firefox
  * (scrollbar-*) and Chromium (::-webkit-scrollbar; also drops the native arrow
@@ -317,6 +316,25 @@ body {
     border-bottom-color: var(--alarm-border);
 }
 
+/* === Toasts ===
+ * The shell kit's toasts, by its markers; where the container sits is the
+ * shell's.
+ */
+[data-surface-toast] {
+    font-family: var(--text-font);
+    padding: 0.5rem 0.75rem;
+    cursor: pointer;
+    background: var(--panel-bg);
+    color: var(--text-color);
+    border: 1px solid var(--panel-border);
+}
+
+[data-surface-toast][data-toast-severity="error"] {
+    background: var(--alarm-bg);
+    color: var(--alarm-color);
+    border-color: var(--alarm-border);
+}
+
 /* === Error card === */
 #surface-root[data-skin="bench"] [data-surface-error] {
     font-family: var(--mono-font);
@@ -328,18 +346,8 @@ body {
     padding: 0.7rem 0.9rem;
 }
 
-/* === Channel-unavailable note === */
-#surface-root[data-skin="bench"] [data-channel-unavailable] {
-    font-family: var(--mono-font);
-    font-size: 0.8rem;
-    color: var(--channel-note-color);
-    border-left: 3px solid var(--accent);
-    padding: 0.3rem 0.6rem;
-    margin-top: 0.5rem;
-}
-
 /* === Meeting component + escalation ladder ===
- * The `[data-meeting-root]` element is the section's non-header child (surface.css
+ * The `[data-meeting-root]` element is the section's non-header child (chrome.css
  * gives it flex/scroll); dress it as a milled recess with a big phosphor
  * countdown. Escalation is keyed on `data-state` on the host, every transition
  * driven by CSS keyframes — no JS animation: ambient amber accent, takeover
@@ -471,8 +479,8 @@ body {
     }
 }
 
-/* Kiosk action buttons — the actions row layout lives in base (surface.css);
- * these rules only dress the buttons. */
+/* Kiosk action buttons — the actions row layout lives in the kind's own sheet
+ * (meeting.css); these rules only dress the buttons. */
 #surface-root[data-skin="bench"] [data-meeting-root] [data-meeting-dismiss],
 #surface-root[data-skin="bench"] [data-meeting-root] [data-meeting-snooze] {
     flex: 1 1 0;

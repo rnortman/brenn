@@ -183,7 +183,8 @@ fn layout_doc_section(out: &mut String) {
          Each panel's `instance` must be a mounted, arrangeable instance (not chrome \
          itself). `label`, if present, renders as a text header above the panel.\n\
          `ratio` is an optional split fraction, valid in `[{RATIO_MIN}, {RATIO_MAX}]` \
-         inclusive, exposed to skin CSS as `--surface-ratio`; present on a kind that takes \
+         inclusive, set on `#surface-root` as `--surface-ratio`, which chrome's own \
+         stylesheet sizes the first region by; present on a kind that takes \
          no `ratio`, it rejects the whole doc. `v` must be `{LAYOUT_DOC_VERSION}`.\n\n"
     );
     out.push_str(LAST_VALID_WINS_PROSE);

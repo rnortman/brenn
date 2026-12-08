@@ -41,6 +41,9 @@ use crate::{PlanInputs, plan_messaging};
 ///   built surface asset tree — the component trees and the binding records that
 ///   state which specification each kind's artifacts were built against — which
 ///   a config checker does not have.
+/// - Whether an installed surface tree offers the skin a `[[surface]]` wears.
+///   Skins are packages in the installed trees, so a misspelt skin that keeps
+///   to the name grammar passes here and is refused by the asset pass.
 /// - `load_remote_token`, and only it: a `[[remote]]`'s bearer token is read off
 ///   the deployment host's disk, mode bits and all. Every other `[[remote]]`
 ///   gate is a fact about the document and runs here.

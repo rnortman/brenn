@@ -22,6 +22,8 @@ const PREFIX: &str = "surface";
 fn roots(dir: &Path, surfaces: &[ResolvedSurface]) -> crate::SurfaceRoots {
     crate::SurfaceRoots {
         withheld: Default::default(),
+        skins: Default::default(),
+        withheld_skins: Default::default(),
         kernel: Some(crate::KernelRoot::for_test(dir)),
         kinds: surfaces
             .iter()
@@ -554,6 +556,8 @@ fn each_kind_reads_the_sidecars_of_the_root_that_installed_it() {
     let surfaces = multi_surface_config();
     let roots = crate::SurfaceRoots {
         withheld: Default::default(),
+        skins: Default::default(),
+        withheld_skins: Default::default(),
         kernel: Some(crate::KernelRoot::for_test(brenn.path())),
         kinds: [
             (
@@ -652,7 +656,7 @@ fn a_withheld_kinds_documents_say_so_and_a_served_kinds_do_not() {
         r#"{"type":"object","properties":{"text":{"type":"string"}}}"#,
     )
     .unwrap();
-    let withheld = crate::WithheldKind {
+    let withheld = crate::Withheld {
         mount: "fleet-bundle".to_string(),
         root: dir.path().to_path_buf(),
         record_v: 2,

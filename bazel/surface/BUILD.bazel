@@ -9,4 +9,5 @@ policy_srcs()
 exports_files([
     "merge_stages.sh",
     "processor_stage.sh",
+    "skin_stage.sh",
 ])

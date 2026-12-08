@@ -674,6 +674,10 @@ def _component_bundle_impl(ctx):
     args.add_all(stages, before_each = "--surface-stage", expand_directories = False)
     inputs.extend(stages)
 
+    skin_stages = [_sole_stage_directory(t) for t in ctx.attr.surface_skins]
+    args.add_all(skin_stages, before_each = "--skin-stage", expand_directories = False)
+    inputs.extend(skin_stages)
+
     specs = ctx.files.spec_root
     args.add_all(specs, before_each = "--spec")
     inputs.extend(specs)
@@ -702,8 +706,8 @@ _component_bundle = rule(
     Up to three of the subdirectories brenn's own tarball carries, and each
     installs into a root of its own beside brenn's: `components/` with the
     manifest naming its packages, `surface/` with one transpiled tree per
-    page-hosted kind, and `modules/` with the authored module of every one of
-    them. `VERSION` and the install script are deliberately absent, as they are
+    page-hosted kind and one directory per skin package, and `modules/` with
+    the authored module of every component and kind. `VERSION` and the install script are deliberately absent, as they are
     from brenn's: both are the deploying repo's, added beside its `tar`.
     """,
     attrs = {
@@ -726,6 +730,9 @@ _component_bundle = rule(
         ),
         "surface_kinds": attr.label_list(
             doc = "The `surface_processor_assets` targets to stage under `surface/`.",
+        ),
+        "surface_skins": attr.label_list(
+            doc = "The `surface_skin` targets to stage under `surface/skin/`.",
         ),
         "_assemble": attr.label(
             allow_single_file = True,
@@ -809,6 +816,7 @@ def component_bundle(
         spec_root = None,
         packages = [],
         surface_kinds = [],
+        surface_skins = [],
         manifest = None,
         library_modules = [],
         visibility = None):
@@ -832,6 +840,8 @@ def component_bundle(
         surface_kinds: the `surface_processor_assets` targets whose transpiled
             trees stage under `surface/`, with the documentation sidecars each
             was given beside them.
+        surface_skins: the `surface_skin` targets whose packages stage under
+            `surface/skin/<name>/`. A bundle may ship skins and nothing else.
         manifest: the manifest naming the shipped packages; required iff
             `packages` is non-empty, and refused otherwise.
         library_modules: authored `.brenn` modules this bundle ships that no
@@ -844,8 +854,8 @@ def component_bundle(
     """
     if spec_root == None:
         fail("component_bundle(%s) states no spec_root; name the authored module root, even if it is empty" % name)
-    if not packages and not surface_kinds:
-        fail("component_bundle(%s) stages neither packages nor surface kinds, so it ships nothing" % name)
+    if not packages and not surface_kinds and not surface_skins:
+        fail("component_bundle(%s) stages no packages, surface kinds or surface skins, so it ships nothing" % name)
     if packages and not manifest:
         fail("component_bundle(%s) stages packages, so it needs the manifest that names them" % name)
     if manifest and not packages:
@@ -864,6 +874,7 @@ def component_bundle(
         packages = packages,
         spec_root = spec_root,
         surface_kinds = surface_kinds,
+        surface_skins = surface_skins,
         target_compatible_with = HOST_ONLY,
         visibility = visibility,
     )

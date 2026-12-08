@@ -10,6 +10,9 @@ exports_files([
     # The golden activation, read by the kernel's serialization pin through
     # `include_str!` and by the frontend lift test as a staged file.
     "activation.json",
+    # The fixture skin `plain`, staged by `//surface:plain_skin`.
+    "skins/plain/img/grain.svg",
+    "skins/plain/plain.css",
 ])
 
 # Shared by every surface suite on both sides.

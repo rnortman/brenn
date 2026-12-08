@@ -6,11 +6,13 @@
 use brenn_attach_client::Millis;
 use brenn_attach_client::conn::AttachmentFacts;
 use brenn_attach_proto::{MAX_ALERT_BODY_BYTES, MAX_ALERT_TITLE_BYTES};
+use brenn_envelope::grants::ProcessorContract;
 use brenn_surface_schema::bindings::BindingsDocument;
 use brenn_surface_schema::telemetry::{GeometryDocument, Health, StatusDocument};
 use brenn_surface_schema::{
     Binding, CONTROL_PLANE_VERSION, InstanceState, LOCAL_LINK_STATE_CHANNEL,
-    LOCAL_OVERLAY_STATE_CHANNEL, NoiseLevel, OverlayStateBody, Urgency as SchemaUrgency,
+    LOCAL_OVERLAY_STATE_CHANNEL, LOCAL_VIEWPORT_CHANNEL, NoiseLevel, OverlayStateBody,
+    Urgency as SchemaUrgency,
 };
 use uuid::Uuid;
 
@@ -588,6 +590,89 @@ fn a_control_publish_reaches_every_reader_on_the_plane() {
             .expect("the fixture hosts the link-state plane")
             .has_deliverable(&BindingKey::new("p2", "link"))
     );
+}
+
+/// The standard wiring plus `p2` reading the viewport plane at `push_depth = 1`.
+fn viewport_doc() -> BindingsDocument {
+    let mut document = doc(NoiseLevel::Metered);
+    document.subscriptions.push(fixtures::subscription(
+        "p2",
+        "viewport",
+        LOCAL_VIEWPORT_CHANNEL,
+        1,
+        1,
+    ));
+    document
+        .local_channels
+        .push(fixtures::local(LOCAL_VIEWPORT_CHANNEL, 1));
+    document
+}
+
+fn viewport_publish(seed: u128) -> Command {
+    Command::PublishControl {
+        channel: LOCAL_VIEWPORT_CHANNEL.to_string(),
+        body: r#"{"v":1,"width":390,"height":844}"#.to_string(),
+        stamp: stamp(seed),
+    }
+}
+
+#[test]
+fn a_viewport_publish_reaches_a_bound_reader() {
+    let mut page = page_with(pages::facts(), &viewport_doc());
+    let outcome = on_command(&mut page, viewport_publish(0x21));
+    assert_eq!(outcome, CommandOutcome::default());
+    assert_eq!(
+        retained(&page, LOCAL_VIEWPORT_CHANNEL),
+        vec![r#"{"v":1,"width":390,"height":844}"#.to_string()]
+    );
+    assert!(
+        page.stores
+            .get(LOCAL_VIEWPORT_CHANNEL)
+            .expect("the page hosts the viewport plane")
+            .has_deliverable(&BindingKey::new("p2", "viewport"))
+    );
+}
+
+#[test]
+fn a_viewport_reading_retained_before_a_reader_registers_is_new_to_it() {
+    // The kernel publishes at the first `Connected` fold, before the loader has
+    // registered anything; the registration's position is primed behind the
+    // retained tail, so the instance's first window shows the reading as new.
+    let document = viewport_doc();
+    let mut page = pages::configured_page(
+        CONFIG,
+        EPOCH,
+        pages::facts(),
+        &["p1", fixtures::CHROME],
+        &document,
+        NOW,
+    );
+    on_command(&mut page, viewport_publish(0x22));
+    let wiring = page.connect.bindings();
+    page.registrations.register(
+        "p2",
+        ProcessorContract::V0_1,
+        wiring,
+        &mut page.stores,
+        &mut page.subs,
+    );
+    assert!(
+        page.stores
+            .get(LOCAL_VIEWPORT_CHANNEL)
+            .expect("the page hosts the viewport plane")
+            .has_deliverable(&BindingKey::new("p2", "viewport"))
+    );
+}
+
+#[test]
+fn a_viewport_publish_nobody_binds_is_retained_and_wakes_nobody() {
+    // The standard wiring names no viewport binding; the reserved plane's store
+    // exists regardless.
+    let mut page = page();
+    assert!(!page.schedules.has_ready(&page.registrations, &page.stores));
+    on_command(&mut page, viewport_publish(0x23));
+    assert_eq!(retained(&page, LOCAL_VIEWPORT_CHANNEL).len(), 1);
+    assert!(!page.schedules.has_ready(&page.registrations, &page.stores));
 }
 
 #[test]

@@ -1,0 +1,154 @@
+/* The layout of brenn's standard shell, `Chrome`: linked only on pages whose
+ * `chrome = true` instance is this kind, first among the kind sheets.
+ *
+ * The kind sheet `Chrome` ships opens with the shell kit's furniture sheet,
+ * prepended at build, which places the connection banner, the toast container
+ * and an overlay-mode holder. This sheet follows it and styles the DOM `Chrome`
+ * builds under `#surface-root` and the page around it:
+ *   html, body                                — the non-scrolling viewport
+ *   #surface-root[data-layout]                — the layout grid
+ *   section[data-instance]                    — a per-instance layout section
+ *   section[data-panel="a|b|c"]               — an assigned panel (grid slot)
+ *   div[data-instance][data-kind]             — an instance's kernel wrapper,
+ *                                               once placed in a section
+ *   header[data-panel-label]                  — a panel's label header
+ *
+ * Every rule sits in the `shell` cascade layer, declared by the kernel's sheet
+ * between `base` and `skin`: the skin the page wears dresses this structure and
+ * beats it on any property both set, and a placed kind's unlayered sheet beats
+ * it on the kind's own host element.
+ *
+ * The core tokens `--surface-gap` and `--surface-pad` keep the fallbacks a page
+ * lays out with when its skin is withheld or fails to load.
+ */
+
+@layer shell {
+    html,
+    body {
+        height: 100%;
+    }
+
+    /* The kiosk viewport never scrolls; a panel scrolls its own content. */
+    body {
+        overflow: hidden;
+    }
+
+    /* === Root: the layout grid ===
+     * Fills the viewport. Each data-layout value defines one grid via named areas
+     * a / b / c; assigned sections claim a slot by their data-panel value. The
+     * --surface-ratio custom property (set inline by the shell when a layout doc
+     * carries a ratio) sizes the first region for the two ratio-bearing layouts;
+     * the trailing minmax(0, 1fr) absorbs the gap so the grid never overflows.
+     * The toast container is a child of this grid too; the kit's sheet fixes it
+     * in a corner, which takes it out of the grid's flow.
+     *
+     * TODO(chrome-ignores-phone-unsafe-areas): `#surface-root` pads by the
+     * skin's `--surface-pad` and reads no safe-area inset, so on a phone in
+     * landscape only the worn skin's padding keeps the panels off the sensor
+     * housing.
+     */
+
+    #surface-root {
+        height: 100vh;
+        display: grid;
+        gap: var(--surface-gap, 20px);
+        padding: var(--surface-pad, 24px);
+        box-sizing: border-box;
+        overflow: hidden;
+    }
+
+    #surface-root[data-layout="single"] {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr);
+        grid-template-areas: "a";
+    }
+
+    #surface-root[data-layout="columns-2"] {
+        grid-template-columns:
+            minmax(0, calc(var(--surface-ratio, 0.5) * 100%))
+            minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr);
+        grid-template-areas: "a b";
+    }
+
+    #surface-root[data-layout="columns-3"] {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-rows: minmax(0, 1fr);
+        grid-template-areas: "a b c";
+    }
+
+    #surface-root[data-layout="main-side"] {
+        grid-template-columns:
+            minmax(0, calc(var(--surface-ratio, 0.6) * 100%))
+            minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+        grid-template-areas:
+            "a b"
+            "a c";
+    }
+
+    /* === Per-instance layout sections === */
+
+    #surface-root > section[data-instance] {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    section[data-panel="a"] {
+        grid-area: a;
+    }
+
+    section[data-panel="b"] {
+        grid-area: b;
+    }
+
+    section[data-panel="c"] {
+        grid-area: c;
+    }
+
+    /* Unassigned instances stay mounted and warm but out of view. An
+     * overlay-mode holder carries no `data-panel` and is not unassigned: the
+     * kit's sheet places it, and this rule, which outranks that one, excludes
+     * it. */
+    #surface-root > section[data-instance]:not([data-panel]):not([data-overlay]) {
+        display: none;
+    }
+
+    /* === Panel label header (structure only) ===
+     * The shell inserts this as the section's first child when a layout doc names
+     * a label. Skins dress the type; this sheet only reserves it as a block that
+     * does not shrink under the content below it.
+     */
+
+    header[data-panel-label] {
+        flex: 0 0 auto;
+    }
+
+    /* === The kernel's per-instance wrapper, once placed ===
+     * The kernel creates one wrapper per instance and owns everything inside it
+     * (the component's element, or an error card); this shell owns where it
+     * sits. The wrapper is a box so the kernel's inline `contain: paint` takes
+     * effect: an instance's painting is clipped to its panel, and the wrapper is
+     * the containing block for its `position: fixed` descendants.
+     */
+
+    #surface-root > section[data-instance] > [data-kind] {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+
+    /* The content fills the wrapper and scrolls its own overflow — the kiosk
+     * viewport never scrolls. The wrapper's one flex child is the instance's
+     * component element or error card.
+     */
+    #surface-root > section[data-instance] > [data-kind] > * {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: auto;
+    }
+}

@@ -2892,7 +2892,42 @@ subtree. The user's own tap is what focuses it, and there is deliberately no
 had it — an effect outside the subtree. Reaching outside one's own subtree at
 all is a second capability, `page-dom`, which exactly one
 instance per surface — its chrome — holds. This remains containment, not a
-security boundary: the backend is the boundary, and it is unchanged.
+security boundary: the backend is the boundary, and it is unchanged. The
+kernel's `contain: paint` on each instance's wrapper confines that instance's
+painting only where the shell gives the wrapper a box; brenn's `Chrome` gives
+every wrapper it places one.
+
+**A kind's stylesheet is outside that containment.** A kind may ship one
+stylesheet, which every page placing it links in its head as an ordinary
+document-level sheet, same-origin under `style-src 'self'`. Nothing scopes,
+rewrites or validates its rules. Inside the kind's own subtree that is
+authority its wasm already holds through `set-style-property`; outside it the
+reach is new — a mounted bundle's sheet can restyle the shell, another kind, or
+hide the connection banner, which a kind's inline writes cannot reach without
+`page-dom`. Mounting a bundle whose kinds ship sheets is the operator's consent
+to that, on every page any document places those kinds. A kind installed by a
+config-carrying mount (one with an `under` clause) is the exception: its sheet
+is staged, recorded and served but linked by no page, because such a mount may
+not ship a re-skin, and the asset scan logs a warning for each such sheet on
+every scan. The exception follows the mount that installs the kind, not the
+document that places it. A config-carrying mount's fragment that places a kind
+another mount installs — brenn's own or a bundle's — on a page it extends links
+that kind's sheet there, as any placement does. Such a mount therefore cannot
+bring a sheet of its own onto a page, but can bring onto the pages it extends
+any sheet the operator consented to by mounting the bundle that ships it. A
+sheet can fetch nothing from another origin: the page CSP's `default-src
+'self'` and `img-src 'self' blob:` block a cross-origin `@import` or `url()`.
+
+**A skin's sheet is outside it too.** A skin package's sheet is document-level
+and unconfined, like a kind's, and sits in a cascade layer that every kind's
+sheet outranks unless the skin declares `!important`. It reaches a page only
+where the deployment's own `surface` block names it in `skin`, which a fragment
+cannot write, so the deployment's choice of skin is the consent the
+config-carrying exception above finds missing for a kind's sheet. A
+config-carrying mount may therefore ship a skin, and it is offered like any
+other mount's. Staging refuses a skin whose sheet names anything by `url()`
+that is not one of its own staged files, or pulls in another sheet by
+`@import`.
 
 ### 10.1 `'wasm-unsafe-eval'` on surface documents
 

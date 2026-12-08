@@ -1,0 +1,27 @@
+/// A page shell built on the shell kit and nothing else: the kit folds the six
+/// control planes, builds the connection banner and the toast container, and
+/// stamps the theme and the takeover and overlay flags. Its own arrangement is
+/// one section per instance under the page root, in roster order; under a
+/// takeover every section but the holder's is hidden, and an overlay holder's
+/// section is marked. While the kit holds a viewport reading the page root
+/// carries it as `data-shell-test-viewport="<width>x<height>"`.
+///
+/// Test-only: hosted by the recording page host, served on no page.
+///
+/// The kit's core and every element handle ride the retained `state` port
+/// between activations, because linear memory does not.
+component ShellTest {
+  abi = processor;
+  requires = [ports, log, dom, page-dom];
+  optional = [takeover];
+  in theme: "brenn.surface.theme@1";
+  optional in takeover: "brenn.surface.takeover@1";
+  in link-state: "brenn.surface.link-state@1";
+  in surface-state: "brenn.surface.surface-state@1";
+  in toast: "brenn.surface.toast@1";
+  optional in viewport: "brenn.surface.viewport@1";
+  optional out overlay-state: "brenn.surface.overlay-state@1";
+  sync toast-dismiss;
+  io toast-tick;
+  io state;
+}

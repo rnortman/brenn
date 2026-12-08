@@ -1578,7 +1578,9 @@ fn remote_to_surface_config() -> (brenn_lib::config::BrennConfig, tempfile::Temp
         ChannelConfigRaw, Depth, MessagingGlobalConfig, SurfaceConfigRaw, SurfaceSubscriptionRaw,
     };
     use brenn_lib::messaging::remote::RemoteConfigRaw;
-    use brenn_messaging_boot::test_fixtures::{minimal_surface_raw, surface_description_channels};
+    use brenn_messaging_boot::test_fixtures::{
+        minimal_surface_raw, surface_description_channels, with_shell_planes,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     let secrets = tempfile::tempdir().expect("a token directory");
@@ -1607,7 +1609,7 @@ fn remote_to_surface_config() -> (brenn_lib::config::BrennConfig, tempfile::Temp
         max_sessions: None,
         max_subscriptions: None,
     };
-    let deskbar = SurfaceConfigRaw {
+    let deskbar = with_shell_planes(SurfaceConfigRaw {
         grants: vec![AttachGrant::EphemeralSubscribe],
         ephemeral_subscribe_acl: vec![ChannelMatcherRaw::Exact(FRAMES_NAME.to_string())],
         subscriptions: vec![SurfaceSubscriptionRaw {
@@ -1622,7 +1624,7 @@ fn remote_to_surface_config() -> (brenn_lib::config::BrennConfig, tempfile::Temp
             fetch_bytes: None,
         }],
         ..minimal_surface_raw()
-    }
+    })
     .implying_component_vocabularies();
     let config = brenn_lib::config::BrennConfig {
         messaging: MessagingGlobalConfig::default(),

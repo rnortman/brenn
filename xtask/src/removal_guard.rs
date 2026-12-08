@@ -66,8 +66,8 @@ const CONDEMNED: &[Condemned] = &[
         scopes: &["surface/kernel", "surface/schema", "frontend"],
         tests_exempt: true,
         why: "shell-side rendering of application state; survives only as \
-              chrome's own internal ChromeAction, which is a component's \
-              private vocabulary",
+              the shell kit's Effect, which a page shell applies as an \
+              ordinary component",
     },
     Condemned {
         token: "LayoutBinding",
@@ -178,20 +178,28 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// True when `token` occurs in `line` delimited by non-identifier characters.
+/// True when `c` beside `token` continues the name the token ends or starts.
+///
+/// A path-shaped token names a directory, and a directory name may carry `-`,
+/// so `surface/shell-kit` is a different directory from `surface/shell`.
+fn continues_name(c: char, token: &str) -> bool {
+    is_ident_char(c) || (c == '-' && token.contains('/'))
+}
+
+/// True when `token` occurs in `line` delimited by characters that do not
+/// continue its name.
 fn contains_token(line: &str, token: &str) -> bool {
     let mut from = 0;
     while let Some(off) = line[from..].find(token) {
         let start = from + off;
         let end = start + token.len();
-        let before_ok = line[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_ident_char(c) || !token.starts_with(|t: char| is_ident_char(t)));
+        let before_ok = line[..start].chars().next_back().is_none_or(|c| {
+            !continues_name(c, token) || !token.starts_with(|t: char| is_ident_char(t))
+        });
         let after_ok = line[end..]
             .chars()
             .next()
-            .is_none_or(|c| !is_ident_char(c) || !token.ends_with(is_ident_char));
+            .is_none_or(|c| !continues_name(c, token) || !token.ends_with(is_ident_char));
         if before_ok && after_ok {
             return true;
         }
@@ -321,6 +329,13 @@ mod tests {
             scan_text(&p("Makefile"), "\tcargo build -p surface/shell").len(),
             1
         );
+        assert_eq!(
+            scan_text(&p("Cargo.toml"), "members = [\"surface/shell\"]").len(),
+            1
+        );
+        // A directory whose name extends a condemned path past a `-` is
+        // another directory.
+        assert!(scan_text(&p("Cargo.toml"), "members = [\"surface/shell-kit\"]").is_empty());
     }
 
     #[test]

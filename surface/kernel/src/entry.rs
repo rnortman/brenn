@@ -125,6 +125,18 @@ pub fn start() -> KernelHandle {
     // re-enter via a component event).
     let core = Rc::new(RefCell::new(KernelCore::new()));
 
+    // The viewport plane's listener, installed before the first connection
+    // attempt resolves so its startup read is held in the core when the first
+    // `Connected` fold publishes it ahead of any instance's mount.
+    {
+        let core = Rc::clone(&core);
+        let handle = Rc::clone(&handle);
+        dom::install_viewport_listener(move |width, height| {
+            let actions = core.borrow_mut().on_viewport_reading(width, height);
+            dom::apply_actions(&actions, &handle);
+        });
+    }
+
     // Render the pre-chrome connect indicator before any attachment: the one
     // thing the kernel itself draws, removed the moment chrome first mounts (or,
     // on a chrome-less surface, once the page is first configured).

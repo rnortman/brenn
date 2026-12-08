@@ -1,0 +1,20 @@
+load("@wasm_crates//:defs.bzl", "all_crate_deps")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+load("//bazel/wasm:defs.bzl", "wasm_guest_library")
+
+policy_srcs()
+
+# brenn-shell-kit's activation served through the guest SDK. wasm32-only, like
+# brenn-guest; the folds it drives are the kit's and are tested on the host
+# there. A shell names this beside `//surface/shell-kit:shell-kit_guest` and
+# `//surface/wire:wire_guest`.
+wasm_guest_library(
+    name = "brenn-shell-kit-page",
+    visibility = ["//visibility:public"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + [
+        "//brenn-wasm/components/guest:brenn-guest",
+        "//surface/shell-kit:shell-kit_guest",
+        "//surface/wire:wire_guest",
+    ],
+)

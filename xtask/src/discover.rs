@@ -198,9 +198,11 @@ mod tests {
             ("processor-params-test", Family::Guest),
             ("processor-provider-test", Family::Guest),
             ("processor-sdk-bytes-test", Family::Guest),
+            ("processor-shell-test", Family::Guest),
             ("processor-store-rt", Family::Guest),
             ("processor-transplant", Family::Guest),
             ("provider-kit-guest", Family::Library),
+            ("shell-kit-page", Family::Library),
         ]
         .into_iter()
         .map(|(name, family)| (name.to_string(), family))

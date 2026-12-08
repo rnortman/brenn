@@ -8,8 +8,8 @@ use brenn_surface_schema::bindings::{
 };
 use brenn_surface_schema::{
     CONTROL_PLANE_VERSION, ComponentEntry, LOCAL_LINK_STATE_CHANNEL, LOCAL_OVERLAY_STATE_CHANNEL,
-    LOCAL_TAKEOVER_CHANNEL, LOCAL_THEME_CHANNEL, LocalChannel, OverlayStateBody, TakeoverAction,
-    TakeoverBody, TakeoverMode,
+    LOCAL_TAKEOVER_CHANNEL, LOCAL_THEME_CHANNEL, LOCAL_VIEWPORT_CHANNEL, LocalChannel,
+    OverlayStateBody, TakeoverAction, TakeoverBody, TakeoverMode,
 };
 use chrono::{DateTime, TimeZone, Utc};
 
@@ -148,8 +148,11 @@ fn refused(guarded: GuardedBody) -> String {
 #[test]
 fn a_kernel_only_plane_admits_the_kernel_and_no_component() {
     let planes = planes();
-    assert!(planes.admits(LOCAL_LINK_STATE_CHANNEL, Origin::Attacher));
-    assert!(!planes.admits(LOCAL_LINK_STATE_CHANNEL, Origin::Sub("p1")));
+    for channel in [LOCAL_LINK_STATE_CHANNEL, LOCAL_VIEWPORT_CHANNEL] {
+        assert!(planes.admits(channel, Origin::Attacher), "{channel}");
+        assert!(!planes.admits(channel, Origin::Sub("p1")), "{channel}");
+        assert!(!planes.admits(channel, Origin::Sub("chrome")), "{channel}");
+    }
 }
 
 #[test]

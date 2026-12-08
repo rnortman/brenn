@@ -1,0 +1,76 @@
+load("//bazel/platforms:defs.bzl", "HOST_ONLY")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
+
+policy_srcs()
+
+exports_files([
+    "Cargo.toml",
+    # The kit's furniture sheet, which a shell takes with
+    # `shell_kit_stylesheet` (`//bazel/surface:dist.bzl`).
+    "furniture.css",
+])
+
+# The host graph's build.
+rust_library(
+    name = "shell-kit",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "brenn_shell_kit",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + ["//surface/wire"],
+)
+
+rust_test(
+    name = "shell-kit_test",
+    crate = ":shell-kit",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    target_compatible_with = HOST_ONLY,
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_test(
+    name = "furniture_sheet_test",
+    srcs = ["tests/furniture_sheet.rs"],
+    crate_root = "tests/furniture_sheet.rs",
+    data = [
+        "furniture.css",
+        "//frontend:surface_stylesheets",
+    ],
+    edition = "2024",
+    target_compatible_with = HOST_ONLY,
+    deps = [
+        ":shell-kit",
+        "//surface/test-fixtures",
+    ],
+)
+
+rust_doc_test(
+    name = "shell-kit_doc_test",
+    crate = ":shell-kit",
+    target_compatible_with = HOST_ONLY,
+)
+
+# The guest graph's build of the same sources, against the guest hub's serde.
+# It carries no platform constraint: a shell's wasm32 half links it, and so
+# does an out-of-tree shell's host test, whose serde is the guest hub's too.
+#
+# Its third-party dependencies are named by the hub's aliases rather than
+# looked up under `brenn-wasm/components/host-crates/shell-kit`: the guest hub
+# keys a first-party crate's entry only where a guest-workspace member names it
+# by path, and none does.
+rust_library(
+    name = "shell-kit_guest",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "brenn_shell_kit",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//surface/wire:wire_guest",
+        "@wasm_crates//:serde",
+        "@wasm_crates//:serde_json",
+    ],
+)
