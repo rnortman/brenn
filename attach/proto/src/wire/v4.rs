@@ -25,9 +25,9 @@ use uuid::Uuid;
 use super::{DecodeError, WireMessage};
 use crate::{
     AlertSeverity, BATCH_OP_OVERHEAD_BYTES, BatchDeferredOp, BatchEntry, BatchIllegal, ClientFrame,
-    Cursor, DeferredOpKind, DeferredViewEntry, DeliverRow, GapInfo, MAX_BATCH_OPS, MessageEnvelope,
-    PUBLISH_FRAME_OVERHEAD_BYTES, PublishBatchOutcome, PublishOutcome, ServerFrame,
-    SubscribeOutcome, Urgency, VersionRange,
+    Cursor, DeferredOpKind, DeferredViewEntry, DeliverRow, GapInfo, GapReason, MAX_BATCH_OPS,
+    MessageEnvelope, PUBLISH_FRAME_OVERHEAD_BYTES, PublishBatchOutcome, PublishOutcome,
+    ServerFrame, SubscribeOutcome, Urgency, VersionRange,
 };
 
 #[cfg(test)]
@@ -138,7 +138,7 @@ enum Server<'a> {
         outcome: SubscribeOutcome,
         replay_count: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        gap: Option<GapInfo>,
+        gap: Option<Gap>,
     },
     Deliver {
         channel: Cow<'a, str>,
@@ -202,6 +202,19 @@ enum Outcome {
 enum BatchOutcome {
     Ok,
     RateLimited,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gap {
+    reason: GapKind,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum GapKind {
+    EpochChanged,
+    BeyondRetained,
 }
 
 /// v4 writes every body as a JSON string.
@@ -382,6 +395,27 @@ fn outcome_out(outcome: PublishOutcome) -> Outcome {
     }
 }
 
+fn gap_out(gap: GapInfo) -> Gap {
+    Gap {
+        reason: match gap.reason {
+            GapReason::EpochChanged => GapKind::EpochChanged,
+            GapReason::BeyondRetained => GapKind::BeyondRetained,
+            GapReason::CursorUnusable => {
+                panic!("attach v4 cannot carry the CursorUnusable gap reason")
+            }
+        },
+    }
+}
+
+fn gap_in(gap: Gap) -> GapInfo {
+    GapInfo {
+        reason: match gap.reason {
+            GapKind::EpochChanged => GapReason::EpochChanged,
+            GapKind::BeyondRetained => GapReason::BeyondRetained,
+        },
+    }
+}
+
 fn batch_outcome_out(outcome: PublishBatchOutcome) -> BatchOutcome {
     match outcome {
         PublishBatchOutcome::Ok => BatchOutcome::Ok,
@@ -442,7 +476,7 @@ fn server_out(frame: &ServerFrame) -> Server<'_> {
             channel: borrowed(channel),
             outcome: *outcome,
             replay_count: *replay_count,
-            gap: *gap,
+            gap: gap.map(gap_out),
         },
         ServerFrame::Deliver { channel, rows } => Server::Deliver {
             channel: borrowed(channel),
@@ -608,7 +642,7 @@ fn server_in(frame: Server<'_>) -> ServerFrame {
             channel: owned(channel),
             outcome,
             replay_count,
-            gap,
+            gap: gap.map(gap_in),
         },
         Server::Deliver { channel, rows } => ServerFrame::Deliver {
             channel: owned(channel),

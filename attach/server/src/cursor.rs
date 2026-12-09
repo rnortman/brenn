@@ -15,21 +15,40 @@
 //!
 //! The wire encoding is a JSON string wrapped into a [`Cursor`] via serde. The
 //! attacher never sees inside it, so the encoding can change server-side with no
-//! wire change — within the rule below.
+//! wire change.
 //!
-//! An attacher may hold a cursor at rest, across its own restarts, for as long
-//! as it likes, and present it to whatever build of this server is running
-//! then. An unparseable cursor is a protocol violation that reaches fail2ban, so
-//! every encoding any build has ever minted must stay parseable by every later
-//! build: a change to [`Wire`] adds to what parses and never removes, and a
-//! cursor in an encoding no longer honoured is answered as a gap, never as
-//! unparseable. The golden test below pins the current encoding.
+//! An attacher may hold a cursor at rest for as long as it likes and present it
+//! to whatever build is running then. A cursor this build cannot honour is
+//! answered as a gap with the channel's current window. It is never a protocol
+//! violation: a cursor grants nothing, and an honest attacher comes to hold a
+//! bad one through its own store.
+//!
+//! The one thing every later build must be able to read in every cursor is the
+//! version: a JSON object's optional unsigned `v`, absent meaning 1. A change to
+//! the body's shape or meaning takes a new [`CURSOR_VERSION`]. A build stops
+//! honouring an old shape by raising [`MIN_CURSOR_VERSION`] and deleting its
+//! parser; nothing has to stay parseable. The golden tests below pin what
+//! [`mint`] writes and the reading of each honoured version.
 
 use brenn_attach_proto::Cursor;
 use brenn_messaging_store::store::ResumeCursor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+/// The encoding version [`mint`] writes.
+pub const CURSOR_VERSION: u32 = 1;
+
+/// The oldest encoding version [`parse`] honours.
+pub const MIN_CURSOR_VERSION: u32 = 1;
+
+// Every version in `MIN_CURSOR_VERSION..=CURSOR_VERSION` needs its own body
+// type and an arm in `parse_body`. Moving either constant without both stops
+// the build here.
+const _: () = assert!(
+    MIN_CURSOR_VERSION == 1 && CURSOR_VERSION == 1,
+    "the honoured cursor versions changed: give each one a body type and a parse_body arm"
+);
 
 /// A parsed cursor's meaning.
 ///
@@ -53,18 +72,27 @@ pub struct CursorState {
     pub resume: ResumeCursor,
 }
 
-/// The internal serde shape of a cursor's inner JSON string. Private: only this
-/// module builds or reads it, and the attacher never sees it.
+/// The internal serde shape of a version-1 cursor's inner JSON string.
+/// Private: only this module builds or reads it, and the attacher never sees it.
+/// Its shape and meaning are version 1's for as long as version 1 is honoured;
+/// a different body is a new type under a new version.
 ///
-/// Field names are terse (`i`, `c`, `e`, `s`) to match the rest of the wire —
-/// this cursor rides every `Deliver`, and it is opaque, so there is no
+/// Field names are terse (`v`, `i`, `c`, `e`, `s`) to match the rest of the
+/// wire — this cursor rides every `Deliver`, and it is opaque, so there is no
 /// readability cost to pay for the bytes.
+///
+/// `v` is written first and is optional on read: a cursor with no `v` is
+/// version 1, the body every build before the version field minted. The body is
+/// read only after the envelope has established the version, so `v` is not
+/// read back here.
 ///
 /// `c` is the channel address verbatim rather than a hash of it: a client holds
 /// a cursor across restarts and upgrades, and a hash whose function changed
 /// between builds would turn every held cursor into a mismatch.
 #[derive(Debug, Serialize, Deserialize)]
-struct Wire {
+struct WireV1 {
+    #[serde(rename = "v", default, skip_deserializing)]
+    version: u32,
     #[serde(rename = "i")]
     incarnation: i64,
     #[serde(rename = "c")]
@@ -75,12 +103,40 @@ struct Wire {
     seq: u64,
 }
 
-/// Wrap an internal [`Wire`] into an opaque [`Cursor`] via the sanctioned serde
+/// Why [`parse`] does not honour a cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unhonoured {
+    /// Not a JSON object, a `v` that is not an unsigned integer, or a body
+    /// that is not its version's shape. The text is the cause, for the log.
+    Malformed(String),
+    /// A version below [`MIN_CURSOR_VERSION`].
+    Older { version: u32 },
+    /// A version above [`CURSOR_VERSION`]: minted by a newer build than this.
+    Newer { version: u32 },
+}
+
+impl std::fmt::Display for Unhonoured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(cause) => write!(f, "malformed: {cause}"),
+            Self::Older { version } => write!(
+                f,
+                "encoding version {version}, older than this build reads ({MIN_CURSOR_VERSION})"
+            ),
+            Self::Newer { version } => write!(
+                f,
+                "encoding version {version}, newer than this build reads ({CURSOR_VERSION})"
+            ),
+        }
+    }
+}
+
+/// Wrap an internal [`WireV1`] into an opaque [`Cursor`] via the sanctioned serde
 /// round-trip: serialize to a JSON string, then build the newtype from a
 /// `Value::String`. The `Cursor` newtype has no constructor, so this round-trip
 /// is the only way to mint one.
-fn wrap(wire: &Wire) -> Cursor {
-    let inner = serde_json::to_string(wire).expect("cursor Wire serialization is infallible");
+fn wrap(wire: &WireV1) -> Cursor {
+    let inner = serde_json::to_string(wire).expect("cursor body serialization is infallible");
     serde_json::from_value(Value::String(inner))
         .expect("a JSON string always deserializes into a transparent Cursor newtype")
 }
@@ -88,7 +144,8 @@ fn wrap(wire: &Wire) -> Cursor {
 /// Mint a cursor from the store's boot incarnation, the channel the position
 /// belongs to, and the subscription's store position.
 pub fn mint(incarnation: i64, channel: &str, resume: ResumeCursor) -> Cursor {
-    wrap(&Wire {
+    wrap(&WireV1 {
+        version: 1,
         incarnation,
         channel: channel.to_string(),
         epoch: resume.epoch,
@@ -96,33 +153,67 @@ pub fn mint(incarnation: i64, channel: &str, resume: ResumeCursor) -> Cursor {
     })
 }
 
-/// Parse an echoed [`Cursor`] back to its [`CursorState`]. `Err(reason)` when the
-/// cursor is unparseable — a conforming attacher cannot produce one, so the
-/// caller treats it as a protocol violation. The `reason` names *why* (malformed
-/// JSON, missing fields, wrong field types) so the violation log line that feeds
-/// fail2ban carries a cause, not just a category.
-pub fn parse(cursor: &Cursor) -> Result<CursorState, String> {
+/// The envelope every build reads first: a JSON object whose optional `v` is an
+/// unsigned integer, absent meaning 1. Every other key is ignored here.
+fn envelope_version(inner: &str) -> Result<u32, Unhonoured> {
+    let object = match serde_json::from_str::<Value>(inner) {
+        Ok(Value::Object(object)) => object,
+        Ok(_) => return Err(Unhonoured::Malformed("not a JSON object".to_string())),
+        Err(e) => return Err(Unhonoured::Malformed(format!("not JSON: {e}"))),
+    };
+    match object.get("v") {
+        None => Ok(1),
+        Some(v) => v
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| Unhonoured::Malformed(format!("version {v} is not a u32"))),
+    }
+}
+
+/// Parse an echoed [`Cursor`] back to its [`CursorState`], or say why this
+/// build does not honour it. The version is read first, from an envelope that
+/// ignores every other key; the body is parsed only once its version is known
+/// to be one this build reads. The cause in [`Unhonoured::Malformed`] names
+/// what failed, for the warning the caller logs.
+pub fn parse(cursor: &Cursor) -> Result<CursorState, Unhonoured> {
     // The sanctioned read: a `Cursor` serializes transparently to a JSON string.
     let inner = match serde_json::to_value(cursor) {
         Ok(Value::String(s)) => s,
         other => {
-            return Err(format!(
+            return Err(Unhonoured::Malformed(format!(
                 "cursor did not serialize to a JSON string: {other:?}"
-            ));
+            )));
         }
     };
-    match serde_json::from_str::<Wire>(&inner) {
-        Ok(Wire {
-            incarnation,
-            channel,
-            epoch,
-            seq,
-        }) => Ok(CursorState {
-            incarnation,
-            channel,
-            resume: ResumeCursor { epoch, seq },
-        }),
-        Err(e) => Err(format!("malformed cursor encoding: {e}")),
+    let version = envelope_version(&inner)?;
+    if version < MIN_CURSOR_VERSION {
+        return Err(Unhonoured::Older { version });
+    }
+    if version > CURSOR_VERSION {
+        return Err(Unhonoured::Newer { version });
+    }
+    parse_body(version, &inner)
+}
+
+/// Read a body in the shape of `version`, which the caller has checked lies in
+/// `MIN_CURSOR_VERSION..=CURSOR_VERSION`.
+fn parse_body(version: u32, inner: &str) -> Result<CursorState, Unhonoured> {
+    match version {
+        1 => match serde_json::from_str::<WireV1>(inner) {
+            Ok(WireV1 {
+                version: _,
+                incarnation,
+                channel,
+                epoch,
+                seq,
+            }) => Ok(CursorState {
+                incarnation,
+                channel,
+                resume: ResumeCursor { epoch, seq },
+            }),
+            Err(e) => Err(Unhonoured::Malformed(format!("version 1 cursor body: {e}"))),
+        },
+        other => unreachable!("cursor version {other} passed the range check with no body parser"),
     }
 }
 
@@ -161,8 +252,9 @@ mod tests {
         assert_eq!(parse(&second).unwrap().channel, "ephemeral:two");
     }
 
-    /// One shape for both classes, named concretely: the encoding is the store
-    /// position (`e`, `s`) plus the session envelope (`i`, `c`). Asserting the key set
+    /// One shape for both classes, named concretely: the encoding is the version
+    /// (`v`), the store position (`e`, `s`) plus the session envelope (`i`, `c`).
+    /// Asserting the key set
     /// rather than comparing two mints against each other is what makes this fail
     /// on a re-split enum, a re-introduced class tag, or a renamed field — all of
     /// which two mints from one `mint` would carry identically.
@@ -192,7 +284,7 @@ mod tests {
                 seq: 9,
             },
         );
-        assert_eq!(shape(&ring), vec!["c", "e", "i", "s"]);
+        assert_eq!(shape(&ring), vec!["c", "e", "i", "s", "v"]);
         let durable = mint(
             3,
             "brenn:room",
@@ -201,39 +293,103 @@ mod tests {
                 seq: 9,
             },
         );
-        assert_eq!(shape(&durable), vec!["c", "e", "i", "s"]);
+        assert_eq!(shape(&durable), vec!["c", "e", "i", "s", "v"]);
     }
 
-    #[test]
-    fn garbage_cursor_parses_to_err() {
-        let bogus: Cursor = serde_json::from_value(Value::String("not-a-cursor".into())).unwrap();
-        assert!(parse(&bogus).is_err());
-        let wrong: Cursor = serde_json::from_value(Value::String(r#"{"c":"Z"}"#.into())).unwrap();
-        assert!(parse(&wrong).is_err());
+    fn cursor_of(text: &str) -> Cursor {
+        serde_json::from_value(Value::String(text.to_string())).expect("string cursor")
     }
 
-    /// The encoding as minted today, held at rest by attachers. A failure here
-    /// means a cursor some attacher has stored would no longer parse, and its
-    /// next subscribe would be killed as a violation.
-    #[test]
-    fn the_current_encoding_is_pinned() {
-        const GOLDEN: &str =
-            r#"{"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#;
-        let state = CursorState {
+    fn golden_state() -> CursorState {
+        CursorState {
             incarnation: 3,
             channel: "brenn:room".to_string(),
             resume: ResumeCursor {
                 epoch: Uuid::from_u128(0x1234),
                 seq: 7,
             },
-        };
-        let golden: Cursor =
-            serde_json::from_value(Value::String(GOLDEN.to_string())).expect("string cursor");
-        assert_eq!(parse(&golden), Ok(state.clone()));
+        }
+    }
+
+    #[test]
+    fn garbage_is_malformed() {
+        for text in [
+            "not-a-cursor",
+            "[1,2]",
+            "7",
+            r#"{"c":"Z"}"#,
+            // A version-1 body with a field missing.
+            r#"{"v":1,"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234"}"#,
+            // A version that is not an unsigned integer.
+            r#"{"v":"1","i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#,
+            r#"{"v":-1}"#,
+            r#"{"v":1.5}"#,
+            r#"{"v":null}"#,
+            r#"{"v":4294967296}"#,
+        ] {
+            assert!(
+                matches!(parse(&cursor_of(text)), Err(Unhonoured::Malformed(_))),
+                "{text}"
+            );
+        }
+    }
+
+    /// The version is judged before the body: a version this build does not
+    /// read is named as such whatever the body holds.
+    #[test]
+    fn a_version_outside_the_honoured_range_is_older_or_newer() {
+        assert_eq!(
+            parse(&cursor_of(r#"{"v":0}"#)),
+            Err(Unhonoured::Older { version: 0 })
+        );
+        assert_eq!(
+            parse(&cursor_of(
+                r#"{"v":0,"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#
+            )),
+            Err(Unhonoured::Older { version: 0 })
+        );
+        assert_eq!(
+            parse(&cursor_of(r#"{"v":2,"anything":["at",{"all":1}]}"#)),
+            Err(Unhonoured::Newer { version: 2 })
+        );
+        assert_eq!(
+            parse(&cursor_of(
+                r#"{"v":2,"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#
+            )),
+            Err(Unhonoured::Newer { version: 2 })
+        );
+    }
+
+    /// A version-1 cursor as minted with its `v`, held at rest by attachers.
+    /// A failure here means such a stored cursor is no longer read as the
+    /// position it names. This test lives as long as version 1 is honoured.
+    const V1_GOLDEN: &str =
+        r#"{"v":1,"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#;
+
+    #[test]
+    fn a_version_1_cursor_reads_as_its_position() {
+        assert_eq!(parse(&cursor_of(V1_GOLDEN)), Ok(golden_state()));
+    }
+
+    /// What `mint` writes today, `v` first, and that it reads back.
+    #[test]
+    fn the_current_encoding_is_pinned() {
+        const GOLDEN: &str = V1_GOLDEN;
+        let state = golden_state();
         assert_eq!(
             mint(state.incarnation, &state.channel, state.resume),
-            golden
+            cursor_of(GOLDEN)
         );
+        assert_eq!(parse(&cursor_of(GOLDEN)), Ok(state));
+    }
+
+    /// The four-field encoding every build before the version field minted is
+    /// version 1, and reads as the same position.
+    #[test]
+    fn a_cursor_with_no_version_is_version_1() {
+        const BEFORE_VERSIONING: &str =
+            r#"{"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#;
+        assert_eq!(parse(&cursor_of(BEFORE_VERSIONING)), Ok(golden_state()));
     }
 
     #[test]

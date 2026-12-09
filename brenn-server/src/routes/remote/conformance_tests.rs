@@ -25,7 +25,7 @@ use std::time::Duration;
 use brenn_attach_conformance::relay::SeverableRelay;
 use brenn_attach_conformance::{
     AttachClient, BatchEntry, ClientConfig, Credential, DeferredOpKind, Delivery, FlushBatch,
-    MessageBody, Observation, PublishBatchOutcome, PublishRequest, ResumePolicy,
+    GapReason, MessageBody, Observation, PublishBatchOutcome, PublishRequest, ResumePolicy,
     SubscribeSettlement, SubscriptionDepths,
 };
 use brenn_attach_proto::{
@@ -1258,14 +1258,76 @@ async fn a_v5_sessions_parked_non_text_entry_is_in_its_own_view_and_not_in_a_v4_
     old.close().await;
 }
 
+/// **A cursor minted for another channel is answered, never punished.** A daemon
+/// whose store handed it the wrong channel's cursor subscribes and is given the
+/// whole window behind a gap: `CursorUnusable` from v8, `EpochChanged` to a
+/// daemon built before it. The attachment stays up and no security event is
+/// raised.
+async fn a_cursor_from_another_channel_is_answered_with_a_gap_and_the_window(
+    versions: VersionRange,
+    reason: GapReason,
+) {
+    let db = crate::test_support::init_db_memory();
+    let mut rig = build_rig(&db, loopback, fleet_channels(), versions).await;
+    rig.client.attach().await;
+
+    for body in ["one", "two"] {
+        assert_eq!(
+            rig.client.publish(publish(OUT_7, body)).await,
+            PublishOutcome::Ok
+        );
+    }
+    let foreign = brenn_attach_server::cursor::mint(
+        0,
+        STREAM_7,
+        brenn_messaging_store::store::ResumeCursor {
+            epoch: uuid::Uuid::nil(),
+            seq: 1,
+        },
+    );
+
+    let out = rig.client.subscribe_from(OUT_7, DEPTHS, foreign).await;
+
+    assert_eq!(out.replay_count, 2, "the whole window");
+    assert_eq!(out.gap.map(|gap| gap.reason), Some(reason));
+    assert_eq!(rig.client.next_delivery(OUT_7).await.text(), "one");
+    assert_eq!(rig.client.next_delivery(OUT_7).await.text(), "two");
+    assert!(rig.client.is_attached(), "no close answered the cursor");
+    assert!(
+        rig.harness.captured().await.is_empty(),
+        "a cursor is no violation"
+    );
+
+    rig.client.close().await;
+}
+
+#[tokio::test]
+async fn a_foreign_cursor_offering_v7_is_answered_epoch_changed() {
+    a_cursor_from_another_channel_is_answered_with_a_gap_and_the_window(
+        VersionRange::exactly(7),
+        GapReason::EpochChanged,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_foreign_cursor_offering_v8_is_answered_cursor_unusable() {
+    a_cursor_from_another_channel_is_answered_with_a_gap_and_the_window(
+        VersionRange::exactly(8),
+        GapReason::CursorUnusable,
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Every case above that a v4 daemon can run, run at each offer
 // ---------------------------------------------------------------------------
 
-/// Each case four times: from a daemon offering exactly v4 — a daemon built
+/// Each case at each offer: from a daemon offering exactly v4 — a daemon built
 /// before v5, which must see what it always saw — from one offering exactly v5,
-/// built before v6, from one offering exactly v6, built before v7,
-/// and from one offering every supported version.
+/// built before v6, from one offering exactly v6, built before v7, from one
+/// offering exactly v7, built before v8, and from one offering every supported
+/// version.
 macro_rules! at_each_offer {
     ($($case:ident),* $(,)?) => {
         $(
@@ -1285,6 +1347,11 @@ macro_rules! at_each_offer {
                 #[tokio::test]
                 async fn offering_v6() {
                     super::$case(VersionRange::exactly(6)).await;
+                }
+
+                #[tokio::test]
+                async fn offering_v7() {
+                    super::$case(VersionRange::exactly(7)).await;
                 }
 
                 #[tokio::test]

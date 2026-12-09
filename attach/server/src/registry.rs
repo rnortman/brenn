@@ -77,9 +77,11 @@ pub struct LiveDelivery {
 /// A host-initiated close of one live session: the WS close code the peer sees
 /// and the short text carried beside it.
 ///
-/// Opaque to the registry and to the session, which only relay it: what a code
-/// means is the route's contract with its own client, and the attach transport
-/// has no application layer to name one. Both fields are peer-visible, so the
+/// Opaque to the registry, which only relays it: what a code means is the
+/// route's contract with its own client. The attach transport names exactly
+/// one code of its own, [`brenn_attach_proto::VIOLATION_CLOSE_CODE`], which the
+/// session writes when it ends an attachment for a protocol violation; a
+/// route's own codes must differ from it. Both fields are peer-visible, so the
 /// text is a fixed host string, never anything an attacher supplied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseReason {

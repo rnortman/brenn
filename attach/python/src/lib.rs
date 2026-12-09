@@ -7,7 +7,7 @@
 //! exception is raised, and a request the wait abandoned is cancelled exactly
 //! as a timeout cancels it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use brenn_attach_blocking::{
-    AttachParams, AttachmentName, Blob, BlockingClient, CallError, Cursor, PublishRequest,
-    ResumePolicy, Status, SubscriptionDepths, Uuid, cursor_from_text, cursor_to_text,
+    AckMode, AttachParams, AttachmentName, Blob, BlockingClient, CallError, Cursor, PublishRequest,
+    ResumePolicy, Status, SubscriptionDepths, Uuid, VIOLATION_CLOSE_CODE, cursor_from_text,
+    cursor_to_text,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -131,10 +132,13 @@ fn read_token_file(path: &Path) -> PyResult<String> {
 
 /// Attach to a brenn server's remote route at `url` and block until the
 /// first attachment. `cursors` maps a channel address to the cursor saved for
-/// it; a `subscribe` of that channel resumes after it.
+/// it; a `subscribe` of that channel resumes after it. With `auto_ack` a
+/// delivery is acknowledged at the next `recv` and at `close()`; without it,
+/// only by `ack`.
 #[pyfunction]
 #[pyo3(signature = (
-    url, *, ident, timeout, token = None, token_file = None, ca_file = None, cursors = None
+    url, *, ident, timeout, token = None, token_file = None, ca_file = None, cursors = None,
+    auto_ack = true
 ))]
 // Each Python keyword argument is one parameter.
 #[allow(clippy::too_many_arguments)]
@@ -147,6 +151,7 @@ fn attach(
     token_file: Option<PathBuf>,
     ca_file: Option<PathBuf>,
     cursors: Option<&Bound<'_, PyMapping>>,
+    auto_ack: bool,
 ) -> PyResult<PyClient> {
     let timeout = seconds(timeout)?;
     let cursors = match cursors {
@@ -172,6 +177,11 @@ fn attach(
         ident,
         ca_pem,
         timeout,
+        ack: if auto_ack {
+            AckMode::Auto
+        } else {
+            AckMode::Explicit
+        },
     };
     match blocking(py, |interrupted| {
         BlockingClient::attach_from(params, cursors, interrupted)
@@ -419,7 +429,8 @@ impl PyClient {
     }
 
     /// The next event, or None once `timeout` seconds have passed; a timeout
-    /// of None waits indefinitely.
+    /// of None waits indefinitely. With `auto_ack`, and until the client is
+    /// closed, every call first acknowledges each delivery returned before it.
     #[pyo3(signature = (*, timeout))]
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
         let timeout = timeout.map(seconds).transpose()?;
@@ -430,10 +441,10 @@ impl PyClient {
         }
     }
 
-    /// Every channel's handled position, channel address to cursor: the
-    /// value to pass as `attach(cursors=)` next time. A delivery counts as
-    /// handled once `recv` is called again after it. Never blocks; answers
-    /// after `close` and after the attachment has ended.
+    /// Every channel's position, channel address to cursor: the value to pass
+    /// as `attach(cursors=)` next time. A channel's position is the cursor of
+    /// the last delivery before the oldest one not yet acknowledged. Never
+    /// blocks; answers after `close` and after the attachment has ended.
     fn cursors(&self) -> BTreeMap<String, String> {
         self.inner
             .cursors()
@@ -442,37 +453,39 @@ impl PyClient {
             .collect()
     }
 
-    /// The channels whose cursor passed to `attach` was discarded as possibly
-    /// refused and of which `recv` has returned no delivery. A channel leaves
-    /// the set when `recv` returns a delivery of it, and for no other reason.
-    /// Never blocks; answers after `close` and after the attachment has ended.
-    ///
-    /// A program that saves each delivery's cursor deletes its stored cursor
-    /// for every channel named; a channel is named on every call until it
-    /// leaves, so a delete of a channel the store no longer holds does
-    /// nothing and writes nothing. The deletes are right only if each reaches
-    /// the store before the cursor of any delivery a later `recv` returns:
-    /// call this on the thread that calls `recv`, before each `recv` and once
-    /// after the last, and finish the deletes before that thread calls `recv`
-    /// again. A program that calls `recv` on several threads makes the call
-    /// and the deletes under the lock that guards its store's cursor writes.
-    /// The binding page's "A place the server refuses" gives the full rule.
-    fn lost_places(&self) -> BTreeSet<String> {
-        self.inner.lost_places()
+    /// Acknowledge the delivery of `channel` that carried `cursor`, in any
+    /// order and from any thread. Whether anything was acknowledged. Never
+    /// blocks; works after `close` and after the attachment has ended.
+    fn ack(&self, channel: &str, cursor: &str) -> bool {
+        self.inner.ack(channel, &cursor_from_text(cursor))
     }
 
-    /// End the attachment and wait for its thread. Idempotent.
-    fn close(&self, py: Python<'_>) {
-        py.detach(|| self.inner.close());
+    /// End the attachment and wait for its thread. With `handled` and
+    /// `auto_ack`, every delivery `recv` returned is acknowledged first;
+    /// otherwise nothing is. Idempotent: the first close decides.
+    #[pyo3(signature = (*, handled = true))]
+    fn close(&self, py: Python<'_>, handled: bool) {
+        if handled {
+            py.detach(|| self.inner.close());
+        } else {
+            py.detach(|| self.inner.close_unhandled());
+        }
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
         slf
     }
 
-    #[pyo3(signature = (*_args))]
-    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, PyTuple>) -> bool {
-        self.close(py);
+    /// Close; a block left by an exception closes with `handled=False`.
+    #[pyo3(signature = (exc_type, _exc_value, _traceback))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        exc_type: &Bound<'_, PyAny>,
+        _exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.close(py, exc_type.is_none());
         false
     }
 }
@@ -566,6 +579,7 @@ impl Drop for PyClient {
 
 #[pymodule]
 fn brenn_bus(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("VIOLATION_CLOSE_CODE", VIOLATION_CLOSE_CODE)?;
     m.add_function(wrap_pyfunction!(attach, m)?)?;
     m.add_class::<PyClient>()?;
     m.add_class::<PyBlob>()?;

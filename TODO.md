@@ -470,6 +470,36 @@ refuses each without trapping, or a recorded decision beside
 the figures in `docs/component-packages.md`. The comment is at
 `parse_request` in `brenn-wasm/components/guest/src/lib.rs`.
 
+## `efficiency-explicit-ack-queue-unbounded-and-scanned-under-shared-lock`
+
+Under `AckMode::Explicit`, `brenn-attach-blocking` keeps one cursor for every
+delivery of a tracked channel from the oldest unacknowledged one on
+(`SharedState::outstanding`, `attach/blocking/src/supervisor.rs`). A delivery
+the application never acknowledges — a worker that died, an exception path
+that skipped `ack`, a re-sent copy whose cursor differs from the original's —
+pins the queue's front, and from then on the queue grows by one cursor per
+delivery until the channel is unsubscribed. Nothing reports it: the crate does
+not log, no accessor shows a channel's outstanding depth, and `cursors()`
+simply stops advancing, so the next run re-delivers everything since the
+missed acknowledgement. Each `SharedState::acknowledge` also scans the whole
+queue under the shared lock the supervisor takes to buffer deliveries, so a
+pinned front makes acknowledgement O(n) per call.
+
+The crate's documented contract is that every delivery is acknowledged; what
+is missing is any signal, or bound, when an application breaks it. Deciding
+needs a ruling on which: an outstanding-depth accessor in both languages, a
+depth past which the client ends with a distinct `EndCause` (and a Python
+`AttachmentEnded` subclass), or both — and what that depth is. A bound also
+bounds the scan; with no bound, `acknowledge` needs an index by cursor that
+supports marking every equal entry.
+
+Done when an application that misses an acknowledgement under `Explicit` can
+learn it from the client, by whichever means is ruled, and `acknowledge` no
+longer costs a walk of an unbounded queue under the shared lock.
+
+Code site (`TODO(efficiency-explicit-ack-queue-unbounded-and-scanned-under-shared-lock)`):
+`SharedState::outstanding` in `attach/blocking/src/supervisor.rs`.
+
 ## `efficiency-head-read-rereads-every-source-each-pass`
 
 The MQTT egress reader's head read (`brenn-server/src/mqtt_egress.rs`,
@@ -1389,19 +1419,19 @@ that names the bound. The comment sits at `credential_path` in
 
 ## `attach-blocking-second-loop-and-dial`
 
-`brenn-attach-blocking` holds a second copy of two things every embedder of
-`brenn-attach-client` needs. Its supervisor and brenn-pod's `brenn-bridge`
-are two implementations of one loop over the client: start the driver, run
-its connects, resubscribe on attach, fail publishes on detach, end on a run
-of unanswered attachments. Its `BlockingConnector` is a second dial beside
-the client crate's `NativeConnector`: the stock dial takes TLS from a
+`brenn-attach-blocking` holds two things every native embedder of
+`brenn-attach-client` needs, where no other embedder can reach them. Its
+supervisor is the loop over the client: start the driver, run its connects,
+resubscribe on attach, fail publishes on detach, end on a run of unanswered
+attachments; an embedder that does not want the blocking face writes that
+loop again. Its `BlockingConnector` is a second dial beside the client
+crate's `NativeConnector`: the stock dial takes TLS from a
 `tokio-tungstenite` feature, which in this workspace would change every
 member's build, and reports every failure as text, so a rejected credential
 cannot be told from a network fault. A fix to one loop or one dial does not
 reach the other. Done when one crate in this repository owns the supervised
-attachment, the blocking crate is a face over it, brenn-pod's bridge can be
-built on it, and one dial path serves every embedder, TLS and the typed dial
-failure included.
+attachment, the blocking crate is a face over it, and one dial path serves
+every embedder, TLS and the typed dial failure included.
 
 ## `errhandling-blocked-write-stalls-supervisor-and-close`
 
@@ -1418,8 +1448,8 @@ detach and serves no command. In `brenn-attach-blocking` `publish`,
 `status()` says `Attached`, `unsubscribe` and `close_blob` do not return,
 and `BlockingClient::close`, which joins the supervisor thread, does not
 return; in the Python binding `close()` and a
-`with` block's exit hang and Ctrl-C cannot interrupt them. brenn-pod's
-bridge awaits the same `send`. The fix bounds every write and the close
+`with` block's exit hang and Ctrl-C cannot interrupt them. Any other embedder
+that awaits `send` inline stalls the same way. The fix bounds every write and the close
 flush by a deadline (the liveness window is the natural one), failing the
 write as a transport failure so the driver detaches and the embedder's
 close completes. It changes the client crate's behaviour, so it is
@@ -1743,10 +1773,10 @@ a dual period for the WIT component contract only; the dual service of two
 wire versions was chosen by the project's owner-proxy, against the
 repository's no-backward-compat default, because the remote route has no
 build-id gate and a daemon deploys on its own schedule
-(`brenn-server/src/routes/remote.rs`), and an out-of-tree daemon (the pod
-bridge) takes `brenn-attach-client` by pin. Questions: (1) Is v4 served at all
+(`brenn-server/src/routes/remote.rs`), and out-of-tree daemons take
+the attach client crates by pin. Questions: (1) Is v4 served at all
 past that release? Options: (a) until the known out-of-tree daemons have
-moved, then removed — needs someone to say what the pod pins; (b) to the same
+moved, then removed — needs someone to say what each pins; (b) to the same
 end as the string component contract's period (`string-contract-removal`);
 (c) a fixed number of releases or a date; (d) a hard cut — remove v4 at the
 next release; a v4 daemon then fails negotiation until rebuilt at a new pin,
@@ -4370,92 +4400,29 @@ convention is documented), and `brenn-messaging-store/src/store/targets.rs`, on
 
 ## `bridge-upgrade-rejection-terminal`
 
-Cross-repo. The same slug is filed in `brenn-pod2`'s `TODO.md`, where the
-consuming half lives; this entry is brenn's half. The slug is the join key —
-move both together.
-
 `NativeConnector::connect` (`attach/client/src/transport/native.rs`) collapses a
 rejected websocket upgrade into a stringly `TransportError`, and
 `AttachDriver::connect` reduces that to a unit `ConnInput::ConnectFailed` — the
 same answer a refused TCP connect, a bad hostname, or a restarting server
-produces. An embedder therefore cannot distinguish a hopeless credential from a
-transient outage, and guessing from a run of indistinguishable failures would
-kill a daemon for an ordinary server restart.
+produces. An embedder of the stock dial therefore cannot distinguish a hopeless
+credential from a transient outage, and guessing from a run of
+indistinguishable failures would kill a daemon for an ordinary server restart.
 
-Stakes, traced through the pod: the pod's futile-attachment heuristic never
-engages on a rejected upgrade, because `futile` counts only attachments that
-were established and then detached, and a failed dial establishes nothing. So a
-persistent `401` — a token typo, a revoked remote — re-dials **unbounded**:
-backoff caps at 30 s, roughly 160 dials an hour, forever, each minting one
-server-side `AuthFailure`. That is precisely the fail2ban signal, so the
-operator's own pod ends up banning the operator's own IP.
-
-Deferred rather than fixed with the round it was found in: the status plumbing
-touches `TransportError`, `ConnInput::ConnectFailed`, and every matcher and test
-fixture on that path in both repos, then needs a pod pin bump and a pod-side
-*policy* call — which statuses are terminal, and what a headless appliance does
-on terminal exit — that belongs with the pod deployment story on the table.
-Nothing here loses data or crashes: the blast radius is wasted dials, log spam,
-and a self-inflicted ban that heals once the credential is fixed.
+Stakes: a failed dial is retried on the backoff schedule with no limit, so a
+persistent `401` — a token typo, a revoked remote — re-dials unbounded:
+backoff caps at 30 s, roughly 160 dials an hour, each minting one server-side
+`AuthFailure`. That is the fail2ban signal, so an attacher with a bad token
+gets its own address banned until the credential is fixed. Nothing loses data
+or crashes. `brenn-attach-blocking` is not exposed: its own dial reports the
+status and it ends on `401` and `403`.
 
 Done = the handshake's HTTP status (a status, never the response body) reaches
-the embedder as structured data on a failed connect, so a consumer can go
+the embedder as structured data on a failed connect, so an embedder can go
 terminal on `401`/`403` instead of re-dialling into a ban.
 
 Code site (`TODO(bridge-upgrade-rejection-terminal)`):
 `attach/client/src/transport/native.rs`, the `connect_async` error mapping in
 `NativeConnector::connect`.
-
-
-## `bridge-violation-close-code`
-
-Cross-repo. The same slug is filed in `brenn-pod2`'s `TODO.md`, where the
-consuming half lives; this entry is brenn's half. The slug is the join key —
-move both together.
-
-When the attach route judges a frame a protocol violation it tears the
-attachment down by dropping the context (`attach/server/src/session.rs`,
-after the `AttachProtocolViolation` event). No `Message::Close` is ever written
-on this route, so the attacher sees only `TransportClosed { code: None }` — the
-same thing a network blip produces. The two want opposite responses: a blip
-wants a reconnect, a refusal wants the process to stop, and an attacher that
-reconnects and re-sends the refused statement earns the same close forever,
-minting a security event each round.
-
-Stakes: bounded, which is why this is deferred. The pod's
-`max_futile_attachments = 3` heuristic does genuinely terminate the loop — three
-consecutive attachments that spoke and were answered nothing end the run. An
-explicit close code is strictly better signal (immediate, unambiguous,
-distinguishes violation from network flap) rather than a missing backstop, and
-its client half is already built, which is why this is a TODO and not a
-won't-do. Cost is a server protocol addition plus the pin-bump-and-policy tail
-in the pod.
-
-Done = the remote route closes a violated attachment with a dedicated close code
-— a code only, never the violation detail, which is a security record and not
-something to hand the offender — mirroring the surface route's stale-build use
-of the already-built client mechanism (`ConnConfig::terminal_close_code` /
-`ConnEvent::PeerClosedTerminal`; the pod already wires the receiving half and
-passes `terminal_close_code: None` today).
-
-Code site (`TODO(bridge-violation-close-code)`):
-`attach/server/src/session.rs`, the violation-teardown path in
-`run_attach_session`.
-
-A second consumer in brenn: the blocking attach client
-(`brenn-attach-blocking`). It reads every drop that leaves a first subscribe
-unanswered as a possible refusal, and does two things on it. The subscribe is
-not repeated at the next attachment; its caller is answered `ConnectionLost`
-and subscribes again. And a saved position that subscribe presented is
-discarded, so an ordinary drop inside that round trip costs the channel its
-place. Done there = only a drop the server marked as a violation discards a
-presented position. The comment at the unrepeated subscribe waits on the same
-code: whether an ordinary drop then repeats the subscribe is decided by
-whoever builds the code, and that comment is removed when it is decided, not
-before.
-Code sites (`TODO(bridge-violation-close-code)`):
-`attach/blocking/src/supervisor.rs`, `on_detached`, at the unanswered-subscribe
-loop and at the discard of presented positions.
 
 
 ## `tool-schema-derive`

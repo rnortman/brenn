@@ -167,14 +167,24 @@ async fn the_hello_negotiates_against_the_served_range() {
 async fn each_offer_against_each_served_range() {
     let both = SUPPORTED_VERSIONS;
     let v4 = VersionRange::exactly(4);
+    // A peer ahead of this build, with and without a version in common.
+    let ahead_reaching_back = VersionRange {
+        min: 4,
+        max: both.max + 1,
+    };
+    let ahead = VersionRange {
+        min: both.max + 1,
+        max: both.max + 2,
+    };
     let cases = [
         (both, VersionRange::exactly(4), Some(4)),
         (both, VersionRange::exactly(5), Some(5)),
         (both, VersionRange::exactly(6), Some(6)),
         (both, VersionRange::exactly(7), Some(7)),
+        (both, VersionRange::exactly(8), Some(8)),
         (both, VersionRange { min: 4, max: 5 }, Some(5)),
-        (both, VersionRange { min: 4, max: 9 }, Some(7)),
-        (both, VersionRange { min: 8, max: 9 }, None),
+        (both, ahead_reaching_back, Some(both.max)),
+        (both, ahead, None),
         (v4, VersionRange::exactly(5), None),
         (v4, VersionRange { min: 4, max: 5 }, Some(4)),
     ];

@@ -44,6 +44,9 @@ pub use brenn_surface_schema::{SURFACE_RECONFIGURED_CLOSE_CODE, SURFACE_RETIRED_
 
 const _: () = assert!(SURFACE_RECONFIGURED_CLOSE_CODE != STALE_CLIENT_CLOSE_CODE);
 const _: () = assert!(SURFACE_RETIRED_CLOSE_CODE != SURFACE_RECONFIGURED_CLOSE_CODE);
+const _: () = assert!(brenn_attach_proto::VIOLATION_CLOSE_CODE != STALE_CLIENT_CLOSE_CODE);
+const _: () = assert!(brenn_attach_proto::VIOLATION_CLOSE_CODE != SURFACE_RECONFIGURED_CLOSE_CODE);
+const _: () = assert!(brenn_attach_proto::VIOLATION_CLOSE_CODE != SURFACE_RETIRED_CLOSE_CODE);
 
 /// Query parameters for the WS endpoint.
 #[derive(serde::Deserialize)]

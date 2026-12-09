@@ -48,9 +48,9 @@ use uuid::Uuid;
 use super::{DecodeError, TypeTag, WireMessage};
 use crate::{
     AlertSeverity, BATCH_OP_OVERHEAD_BYTES, BatchDeferredOp, BatchEntry, BatchIllegal, ClientFrame,
-    Cursor, DeferredOpKind, DeferredViewEntry, DeliverRow, GapInfo, MAX_BATCH_OPS, MessageEnvelope,
-    PUBLISH_FRAME_OVERHEAD_BYTES, PublishBatchOutcome, PublishOutcome, ServerFrame,
-    SubscribeOutcome, Urgency, VersionRange,
+    Cursor, DeferredOpKind, DeferredViewEntry, DeliverRow, GapInfo, GapReason, MAX_BATCH_OPS,
+    MessageEnvelope, PUBLISH_FRAME_OVERHEAD_BYTES, PublishBatchOutcome, PublishOutcome,
+    ServerFrame, SubscribeOutcome, Urgency, VersionRange,
 };
 
 #[cfg(test)]
@@ -191,7 +191,7 @@ enum ServerText<'a> {
         outcome: SubscribeOutcome,
         replay_count: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        gap: Option<GapInfo>,
+        gap: Option<Gap>,
     },
     PublishResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +292,19 @@ enum BatchOutcome {
     Ok,
     RateLimited,
     TextOnlyChannel,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gap {
+    reason: GapKind,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum GapKind {
+    EpochChanged,
+    BeyondRetained,
 }
 
 /// v5 writes every body as its bytes.
@@ -529,6 +542,27 @@ fn outcome_out(outcome: PublishOutcome) -> Outcome {
     }
 }
 
+fn gap_out(gap: GapInfo) -> Gap {
+    Gap {
+        reason: match gap.reason {
+            GapReason::EpochChanged => GapKind::EpochChanged,
+            GapReason::BeyondRetained => GapKind::BeyondRetained,
+            GapReason::CursorUnusable => {
+                panic!("attach v5 cannot carry the CursorUnusable gap reason")
+            }
+        },
+    }
+}
+
+fn gap_in(gap: Gap) -> GapInfo {
+    GapInfo {
+        reason: match gap.reason {
+            GapKind::EpochChanged => GapReason::EpochChanged,
+            GapKind::BeyondRetained => GapReason::BeyondRetained,
+        },
+    }
+}
+
 fn batch_outcome_out(outcome: PublishBatchOutcome) -> BatchOutcome {
     match outcome {
         PublishBatchOutcome::Ok => BatchOutcome::Ok,
@@ -581,7 +615,7 @@ pub(super) fn encode_server(frame: &ServerFrame) -> WireMessage {
                 channel: borrowed(channel),
                 outcome: *outcome,
                 replay_count: *replay_count,
-                gap: *gap,
+                gap: gap.map(gap_out),
             });
         }
         ServerFrame::PublishResult {
@@ -901,7 +935,7 @@ fn server_text_in(frame: ServerText<'_>) -> ServerFrame {
             channel: owned(channel),
             outcome,
             replay_count,
-            gap,
+            gap: gap.map(gap_in),
         },
         ServerText::PublishResult {
             correlation,

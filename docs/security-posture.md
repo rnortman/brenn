@@ -2087,6 +2087,13 @@ client-controlled path segment; resource exhaustion through concurrent sessions.
   clear, so a stored one discloses that address to whoever reads the store, and
   nothing more than the remote's own grants already name. The §6.1 risk is
   unaffected: a stored durable cursor carries the same position a live one does.
+  A cursor the server cannot honour — unreadable, minted for another channel, of
+  an encoding version the running build does not read — is answered with a gap
+  and the channel's current window and logged as a warning. It raises no
+  security event and does not feed fail2ban: a cursor is unauthenticated and
+  grants nothing, its encoding is public, and an honest attacher's own store is
+  where a bad one comes from. The cost to the server is the replay a cursorless
+  subscribe already gets, bounded by the same per-connection subscribe bucket.
 - **Transfer frames are unmetered, and an unmetered `BlobOpen` on a durable
   channel contends for the host's one database lock.** `BlobWrite` and
   `BlobRead` are bounded in space (blob size, the pool, the session's handle

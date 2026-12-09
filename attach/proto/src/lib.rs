@@ -32,7 +32,7 @@
 //!
 //! # The versions this build speaks
 //!
-//! [`SUPPORTED_VERSIONS`] holds four, and one server serves them at once:
+//! [`SUPPORTED_VERSIONS`] holds five, and one server serves them at once:
 //! each route states the range it serves, and each client the range it
 //! offers.
 //!
@@ -79,10 +79,16 @@
 //!   is never on the wire. Every v6 frame keeps its v6 bytes when it carries
 //!   none of the new fields. The batch law charges each parameter. The layout
 //!   in full is the private `wire::v7` module's documentation.
+//! - **v8.** v7 plus one gap reason, [`GapReason::CursorUnusable`], in
+//!   `SubscribeResult`: the cursor presented is not one the server reads for
+//!   the channel. No earlier version can write or read it; a server answers
+//!   their sessions [`GapReason::EpochChanged`] in its place
+//!   ([`carries_cursor_unusable_gap`]). Every other frame keeps its v7 bytes.
+//!   The layout is the private `wire::v8` module's documentation.
 //!
-//! **v6 and v7 are settled.** Any change to either schema is a new version,
-//! served beside them under the rule below; neither is removed without the
-//! same kind of announcement v4's removal awaits.
+//! **v6, v7 and v8 are settled.** Any change to any of their schemas is a new
+//! version, served beside them under the rule below; none is removed without
+//! the same kind of announcement v4's removal awaits.
 //!
 //! The batch law and the frame cap belong to a version: [`Codec`] states both,
 //! and [`max_transport_frame_bytes`] is what a route sets as its websocket read
@@ -168,8 +174,9 @@ impl VersionRange {
 
 /// The transport versions this build speaks: 4, where every frame is JSON text
 /// and every body a string; 5, where the body-carrying frames are binary and a
-/// body is bytes with its content type; 6, which adds blob transfer; and 7,
-/// which adds a batch entry's parameters, stated MQTT options and id seed.
+/// body is bytes with its content type; 6, which adds blob transfer; 7, which
+/// adds a batch entry's parameters, stated MQTT options and id seed; and 8,
+/// which adds the gap reason [`GapReason::CursorUnusable`].
 ///
 /// A consumer exists that deploys out of lockstep with the backend — a remote
 /// daemon binding the client crate by pin — so the server holds more than one
@@ -182,7 +189,7 @@ impl VersionRange {
 /// one thing that cannot be added later without breaking the frozen
 /// [`ClientFrame::Hello`] shell.
 // TODO(attach-v4-beside-v5): how long v4 is served beside v5 and v6, and when it goes.
-pub const SUPPORTED_VERSIONS: VersionRange = VersionRange { min: 4, max: 7 };
+pub const SUPPORTED_VERSIONS: VersionRange = VersionRange { min: 4, max: 8 };
 
 /// The version two ends agree on, or `None` when their ranges do not overlap.
 ///
@@ -236,6 +243,28 @@ pub fn carries_blob_transfer(version: u32) -> bool {
 pub fn carries_publish_members(version: u32) -> bool {
     Codec::negotiated(version).carries_publish_members()
 }
+
+/// Whether `version` can write the gap reason [`GapReason::CursorUnusable`].
+/// True from v8.
+///
+/// A server answers an unhonoured cursor with that reason on a version this is
+/// true for, and [`GapReason::EpochChanged`] on any other.
+///
+/// # Panics
+///
+/// On a version outside [`SUPPORTED_VERSIONS`], as [`Codec::negotiated`].
+pub fn carries_cursor_unusable_gap(version: u32) -> bool {
+    Codec::negotiated(version).carries_cursor_unusable_gap()
+}
+
+/// The websocket close code an attach server writes when it ends an
+/// attachment for a protocol violation.
+///
+/// In RFC 6455's private range (3000-3999), where a route's own close codes
+/// also live; a route's codes must differ from it. Its last digits echo 1008,
+/// "policy violation". A client that does not declare it terminal sees it as
+/// the code of an ordinary detach and reconnects.
+pub const VIOLATION_CLOSE_CODE: u16 = 3008;
 
 /// The namespace of every id [`publisher_message_id`] derives.
 pub const ATTACH_PUBLISH_ID_NAMESPACE: Uuid =
@@ -307,7 +336,9 @@ pub enum ClientFrame {
         /// The server holds no per-attacher position, so resuming is entirely
         /// the client's claim; the server answers it with a
         /// [`SubscribeResult`](ServerFrame::SubscribeResult) that carries a
-        /// [`GapInfo`] when the claim could not be covered.
+        /// [`GapInfo`] when the claim could not be covered. A cursor the
+        /// server cannot honour is answered with a gap and the channel's
+        /// window, never refused.
         resume: Option<Cursor>,
     },
     /// Close the subscription on `channel`. Naming a channel with no live
@@ -967,7 +998,9 @@ pub struct DeferredViewEntry {
 /// The same round-trip is how a client persists one. A client may hold a cursor
 /// across its own restarts and present it on a later attachment, to the same
 /// channel it was delivered on; it stores the text verbatim and still never
-/// reads it.
+/// reads it. A cursor the server cannot honour — malformed, minted for another
+/// channel, of an encoding the running build does not read — is answered with a
+/// gap and the channel's window, never a refusal.
 ///
 /// Interpretation code lives in the server, never here: this crate links into
 /// wasm attachers, so any code in it — even never-called interpretation code —
@@ -1089,6 +1122,15 @@ pub enum GapReason {
     /// retain clamp truncated the re-send set. Class-neutral, and conservative —
     /// a false "may have missed" is honest; a false negative is not.
     BeyondRetained,
+    /// The cursor presented is not one this server reads for this channel:
+    /// malformed, minted for another channel, or of an encoding version this
+    /// build does not read. The whole retained window follows. Points at the
+    /// attacher's own cursor store, where [`EpochChanged`](GapReason::EpochChanged)
+    /// points at the server's numbering.
+    ///
+    /// Written only from v8 ([`carries_cursor_unusable_gap`]); a server
+    /// answers an earlier version's session `EpochChanged` instead.
+    CursorUnusable,
 }
 
 /// Generous allowance for everything in a [`ClientFrame::Publish`] besides the
@@ -1260,7 +1302,7 @@ mod tests {
     /// literal below is the acknowledgement that both ends moved together.
     #[test]
     fn the_wire_version_is_pinned_to_this_frame_shape() {
-        assert_eq!(SUPPORTED_VERSIONS, VersionRange { min: 4, max: 7 });
+        assert_eq!(SUPPORTED_VERSIONS, VersionRange { min: 4, max: 8 });
     }
 
     #[test]
@@ -1269,6 +1311,7 @@ mod tests {
         assert!(carries_non_text_bodies(5));
         assert!(carries_non_text_bodies(6));
         assert!(carries_non_text_bodies(7));
+        assert!(carries_non_text_bodies(8));
     }
 
     #[test]
@@ -1277,14 +1320,25 @@ mod tests {
         assert!(!carries_blob_transfer(5));
         assert!(carries_blob_transfer(6));
         assert!(carries_blob_transfer(7));
+        assert!(carries_blob_transfer(8));
     }
 
     #[test]
-    fn only_v7_carries_publish_members() {
+    fn v7_onward_carry_publish_members() {
         assert!(!carries_publish_members(4));
         assert!(!carries_publish_members(5));
         assert!(!carries_publish_members(6));
         assert!(carries_publish_members(7));
+        assert!(carries_publish_members(8));
+    }
+
+    #[test]
+    fn only_v8_carries_the_cursor_unusable_gap() {
+        assert!(!carries_cursor_unusable_gap(4));
+        assert!(!carries_cursor_unusable_gap(5));
+        assert!(!carries_cursor_unusable_gap(6));
+        assert!(!carries_cursor_unusable_gap(7));
+        assert!(carries_cursor_unusable_gap(8));
     }
 
     const SEED: Uuid = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);

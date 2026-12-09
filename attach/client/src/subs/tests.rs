@@ -834,7 +834,6 @@ fn a_seed_brought_while_the_subscribe_is_in_flight_is_enacted_at_its_result() {
             .is_empty(),
         "nothing is sent while the old subscribe is unanswered"
     );
-    assert!(subs.is_pending(CHANNEL));
     let ack = opened(
         subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 3, None)
             .expect("the result answers a pending channel"),
@@ -847,47 +846,12 @@ fn a_seed_brought_while_the_subscribe_is_in_flight_is_enacted_at_its_result() {
         ]
     );
     assert!(!ack.live);
-    assert!(
-        subs.is_pending(CHANNEL),
-        "the restated subscribe is unanswered in its turn"
-    );
     let ack = opened(
         subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
             .expect("the seeded subscribe is pending"),
     );
     assert!(ack.live);
     assert!(ack.frames.is_empty());
-    assert!(!subs.is_pending(CHANNEL));
-}
-
-/// After a settlement nothing is pending unless it restated: an adopted
-/// answer, a deferred close and an `Unavailable` all leave the channel
-/// answered.
-#[test]
-fn only_a_restating_settlement_leaves_the_channel_pending() {
-    let mut subs = Subscriptions::new();
-    subs.on_attached();
-    assert!(!subs.is_pending(CHANNEL), "no entry");
-
-    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"));
-    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
-        .expect("pending");
-    assert!(!subs.is_pending(CHANNEL), "adopted");
-    subs.release(CHANNEL);
-
-    subs.acquire(OTHER, depths(5, 10), ResumePolicy::Resume);
-    subs.release(OTHER);
-    let ack = opened(
-        subs.on_subscribe_result(OTHER, SubscribeOutcome::Ok, 0, None)
-            .expect("pending"),
-    );
-    assert_eq!(ack.frames, vec![unsubscribe_frame(OTHER)]);
-    assert!(!subs.is_pending(OTHER), "closed for want of a holder");
-
-    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s2"));
-    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Unavailable, 0, None)
-        .expect("pending");
-    assert!(!subs.is_pending(CHANNEL), "unavailable");
 }
 
 /// The same race, with the seed equal to the claim the unanswered `Subscribe`

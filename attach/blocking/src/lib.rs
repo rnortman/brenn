@@ -9,8 +9,9 @@
 //! - [`supervisor`]: the loop over the attach client's driver and planes.
 //! - [`handle`]: the blocking face, [`BlockingClient`].
 //!
-//! The client offers attach protocol version 6 exactly, so every body and
-//! blob is carried and a server that does not speak 6 ends the attachment with
+//! The client offers attach protocol version 8 exactly, so every body and
+//! blob is carried, a cursor the server cannot use is answered with a gap of
+//! its own reason, and a server that does not speak 8 ends the attachment with
 //! [`EndCause::Incompatible`].
 //!
 //! **A client that holds a subscription must read.** Subscription events wait
@@ -22,22 +23,44 @@
 //! **A client keeps its place across a restart only if the application saves
 //! it.** The client persists nothing. It keeps one position per channel: the
 //! cursor passed to [`BlockingClient::attach_from`] until a delivery of the
-//! channel has been handled, and the last handled delivery's cursor from then
-//! on. A delivery counts as handled when `recv` is called again after it. A
-//! `Resume` subscribe presents the position, and
-//! [`BlockingClient::cursors`] reports every position, on request, in the
-//! shape `attach_from` takes. Two ways to save, which may be mixed:
+//! channel is *acknowledged*, and from then on the cursor of the last delivery
+//! before the oldest one not yet acknowledged. A `Resume` subscribe presents
+//! the position, and [`BlockingClient::cursors`] reports every position, on
+//! request, in the shape `attach_from` takes.
 //!
-//! - *A snapshot*: store `cursors()` on a timer, on shutdown, or both,
-//!   replacing what was stored. A crash re-delivers the message in hand and
-//!   everything handled since the snapshot; it skips nothing. The rule
-//!   assumes one delivery in hand at a time: an application that calls `recv`
-//!   on several threads, or hands deliveries to workers, must save the other
-//!   way.
+//! Who acknowledges is [`AttachParams::ack`], fixed for the client's life:
+//!
+//! - [`AckMode::Auto`]: the client acknowledges every delivery `recv` has
+//!   returned when `recv` is next called, and at [`BlockingClient::close`].
+//!   Right for an application that reads, handles and reads again on one
+//!   thread.
+//! - [`AckMode::Explicit`]: the application alone, by
+//!   [`BlockingClient::ack`] with the delivery's channel and cursor, in any
+//!   order and from any thread. `cursors()` is then safe at any moment: it
+//!   never runs past a delivery not acknowledged. Every delivery of a
+//!   channel subscribed `Resume` must be acknowledged, a discarded one and a
+//!   copy the server sent again included, each by its own cursor; one never
+//!   acknowledged holds the channel's position before it, and the client
+//!   keeps a cursor for every later delivery of the channel until it is
+//!   unsubscribed. A channel whose place is not kept is subscribed
+//!   `Cursorless`.
+//!
+//! [`BlockingClient::ack`] works in either mode, after a close and after the
+//! end. The first close decides: `close` acknowledges everything outstanding
+//! under `Auto` and nothing under `Explicit`;
+//! [`BlockingClient::close_unhandled`] acknowledges nothing; and no `recv`
+//! after either acknowledges anything.
+//!
+//! Two ways to save, which may be mixed:
+//!
+//! - *A snapshot*: store `cursors()` on a timer, after the close, or both,
+//!   replacing what was stored. A crash re-delivers every delivery not
+//!   acknowledged and everything acknowledged since the snapshot; it skips
+//!   nothing.
 //! - *As it goes*: after handling a delivery, store [`Delivery::cursor`]
-//!   under [`Delivery::channel`]. An application with deliveries in flight
-//!   on several workers stores a cursor only once every earlier message of
-//!   its channel is done.
+//!   under [`Delivery::channel`] in the transaction of the work it caused.
+//!   This is for an application that handles one message at a time; one with
+//!   work in flight on several workers uses `Explicit` and snapshots.
 //!
 //! Either way delivery is at least once. The server resumes only within the
 //! subscription's window, at most `max(push_depth, retain_depth)` newest
@@ -46,31 +69,15 @@
 //! window. `unsubscribe` and a `Cursorless` subscribe give up the channel's
 //! position; to stop without giving up positions, snapshot and `close`.
 //!
-//! A cursor presented on the wrong channel, or one the server never issued,
-//! is a protocol violation: the server drops the connection unanswered and
-//! logs a security event against the client's address. The client cannot
-//! tell that from an ordinary drop, so a position presented and unanswered at
-//! any drop is discarded, and never presented again: a waiting `subscribe`
-//! returns [`CallError::ConnectionLost`], and `cursors()` stops reporting the
-//! channel until a delivery of it is handled.
-//! [`BlockingClient::lost_places`] names a channel whose passed-in cursor was
-//! discarded this way, from the drop until `recv` returns a delivery of it.
-//! An application that
-//! saves snapshots takes one on every way out, an error from `subscribe` or
-//! `recv` included, so the lost place leaves its store before the process
-//! ends; one that returns on the error without saving presents the refused
-//! cursor again at its next start. An application that saves as it goes
-//! deletes its stored cursor for every channel `lost_places` names. A
-//! channel is named on every call until it leaves, so a delete of a channel
-//! the store no longer holds does nothing and writes nothing. The
-//! thread that calls `recv` makes the call before each `recv` and once after
-//! its last, and finishes the deletes before it calls `recv` again, or puts
-//! them, before that `recv`, on a single ordered path that every later cursor
-//! write to the store also goes through, which a delete handed to one of
-//! several workers that each write cursors is not. An application that calls
-//! `recv` on several threads makes the call and the deletes under the lock
-//! that guards its store's cursor writes. Write the store atomically and key
-//! it by `Delivery::channel`.
+//! A cursor the server cannot use — unreadable, stored under the wrong
+//! channel, of an encoding the server's build does not read — is answered
+//! with a gap of reason
+//! [`CursorUnusable`](brenn_attach_proto::GapReason::CursorUnusable) and the
+//! channel's whole window, never a refusal: the application's own store is at
+//! fault. A position is given up by `unsubscribe` and by a
+//! `Cursorless` subscribe, and by nothing else; a subscribe cut by a drop
+//! keeps it for the next. Write the store atomically and key it by
+//! `Delivery::channel`.
 //!
 //! **A blob lasts until it is closed or its attachment drops.** A [`Blob`]
 //! names a handle on the live attachment's blob table; nothing held survives
@@ -106,9 +113,10 @@ pub use brenn_attach_client::publish::PublishRequest;
 pub use brenn_attach_client::subs::{ResumePolicy, SubscriptionDepths};
 pub use brenn_attach_proto::{
     AlertSeverity, AttachmentName, BlobFacts, BlobHandle, BodyError, Cursor, PublishAttachment,
+    VIOLATION_CLOSE_CODE,
 };
 pub use connector::BlockingConnector;
-pub use handle::{AttachParams, BlockingClient};
+pub use handle::{AckMode, AttachParams, BlockingClient};
 pub use uuid::Uuid;
 
 /// The subscription events the buffer holds before the supervisor stops
@@ -116,7 +124,7 @@ pub use uuid::Uuid;
 pub const EVENT_CAPACITY: usize = 256;
 
 /// The one protocol version this client offers.
-pub const PROTOCOL: VersionRange = VersionRange::exactly(6);
+pub const PROTOCOL: VersionRange = VersionRange::exactly(8);
 
 /// A blob this client holds on its live attachment: an upload it sealed or an
 /// attachment it opened. A name, not an owner: cloning it copies the name, and
@@ -386,10 +394,13 @@ pub enum CallError {
     /// No live attachment carried the call.
     NotAttached,
     /// The attachment dropped before the server answered. A publish may or may
-    /// not have landed. A subscribe or publish the server does not allow looks
-    /// like this: the server closes the socket with no code. From a subscribe,
-    /// it also means the channel's position, if it had one, is gone: the next
-    /// subscribe of it is a fresh attach.
+    /// not have landed. A `reason` whose close code is
+    /// [`VIOLATION_CLOSE_CODE`] means the server ended the attachment for a
+    /// protocol violation by a statement this client sent — one outside the
+    /// remote's grant, typically — and stating it again earns the same close
+    /// and another security event; any other reason is an ordinary drop. A
+    /// subscribe that returns this holds nothing and has cost the channel
+    /// nothing: its position is kept for the next subscribe.
     ConnectionLost {
         reason: DetachReason,
     },
@@ -524,9 +535,13 @@ pub fn cursor_to_text(cursor: &Cursor) -> String {
 
 /// The cursor whose text [`cursor_to_text`] gave.
 ///
-/// Any text makes a cursor, and nothing here checks it: a text this client was
-/// never given is answered by the server as a protocol violation when it is
-/// presented.
+/// Any text makes a cursor, and nothing here checks it. Presented at a
+/// subscribe, a text the server cannot use for that channel is answered with a
+/// gap of reason
+/// [`CursorUnusable`](brenn_attach_proto::GapReason::CursorUnusable) and the
+/// channel's whole window;
+/// passed to [`BlockingClient::ack`], a text this client never returned
+/// acknowledges nothing.
 pub fn cursor_from_text(text: &str) -> Cursor {
     serde_json::from_value(serde_json::Value::String(text.to_string()))
         .expect("a JSON string always deserializes into a transparent Cursor")

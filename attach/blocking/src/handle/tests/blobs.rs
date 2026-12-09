@@ -573,7 +573,7 @@ fn a_socket_closed_before_the_first_welcome_leaves_uploads_working() {
     let first = controls.succeed();
     let second = controls.succeed();
     let client = controls.start(timings());
-    first.hello(VersionRange::exactly(6));
+    first.hello(VersionRange::exactly(8));
     first.drop_connection();
     second.handshake("sess-2");
     client.await_attachment(PATIENCE, &mut never()).unwrap();

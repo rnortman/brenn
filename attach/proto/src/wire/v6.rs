@@ -637,6 +637,9 @@ fn gap_out(gap: GapInfo) -> Gap {
         reason: match gap.reason {
             GapReason::EpochChanged => GapKind::EpochChanged {},
             GapReason::BeyondRetained => GapKind::BeyondRetained {},
+            GapReason::CursorUnusable => {
+                panic!("attach v6: this version cannot carry the CursorUnusable gap reason")
+            }
         },
     }
 }

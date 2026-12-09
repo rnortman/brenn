@@ -4,6 +4,7 @@ documentation page with the module."""
 
 import ast
 import importlib.util
+import inspect
 import math
 import os
 import pathlib
@@ -41,6 +42,10 @@ class ModuleLoadTest(unittest.TestCase):
             f"brenn_bus resolved to {spec.origin}",
         )
         self.assertEqual(brenn_bus.__name__, "brenn_bus")
+
+    def test_the_violation_close_code_is_the_servers(self) -> None:
+        # The stub's literal and the module's value are one number.
+        self.assertEqual(brenn_bus.VIOLATION_CLOSE_CODE, 3008)
 
 
 class BodyTest(unittest.TestCase):
@@ -355,6 +360,48 @@ class StubParityTest(unittest.TestCase):
                 self.assertEqual(_stub_members(node), _tracked(set(vars(runtime))))
 
 
+def _stub_function(path: tuple[str, ...]) -> ast.FunctionDef:
+    """The stub's definition at `path`: a module function, or a class then a
+    method."""
+    body = _stub_tree().body
+    for name in path[:-1]:
+        body = next(
+            item.body for item in body if isinstance(item, ast.ClassDef) and item.name == name
+        )
+    return next(
+        item for item in body if isinstance(item, ast.FunctionDef) and item.name == path[-1]
+    )
+
+
+class SignatureParityTest(unittest.TestCase):
+    """The stub's keyword-only arguments, with their defaults, are the module's,
+    for the calls that state acknowledgement."""
+
+    def test_keyword_only_arguments_match(self) -> None:
+        for path, runtime in (
+            (("attach",), brenn_bus.attach),
+            (("Client", "close"), brenn_bus.Client.close),
+        ):
+            with self.subTest(call=".".join(path)):
+                stub = _stub_function(path).args
+                stub_kw = {
+                    arg.arg: ast.literal_eval(default) if default is not None else None
+                    for arg, default in zip(stub.kwonlyargs, stub.kw_defaults)
+                }
+                runtime_kw = {
+                    name: (None if param.default is inspect.Parameter.empty else param.default)
+                    for name, param in inspect.signature(runtime).parameters.items()
+                    if param.kind is inspect.Parameter.KEYWORD_ONLY
+                }
+                self.assertEqual(stub_kw, runtime_kw)
+
+    def test_ack_takes_a_channel_and_a_cursor(self) -> None:
+        stub = [arg.arg for arg in _stub_function(("Client", "ack")).args.args]
+        runtime = list(inspect.signature(brenn_bus.Client.ack).parameters)
+        self.assertEqual(stub, runtime)
+        self.assertEqual(runtime, ["self", "channel", "cursor"])
+
+
 class DocumentationPageTest(unittest.TestCase):
     """`docs/python-binding.md` lists every value a caller matches on."""
 
@@ -389,6 +436,18 @@ class DocumentationPageTest(unittest.TestCase):
             if isinstance(value, enum)
         }
         self.assertEqual(rows, module)
+
+    def test_the_page_names_acknowledgement_and_not_lost_places(self) -> None:
+        for phrase in (
+            "auto_ack",
+            "ack(channel, cursor)",
+            "close(handled=False)",
+            "VIOLATION_CLOSE_CODE",
+            "CURSOR_UNUSABLE",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.page)
+        self.assertNotIn("lost_places", self.page)
 
     def test_every_enumeration_member_is_named(self) -> None:
         for enum in (

@@ -50,8 +50,8 @@ pub use brenn_attach_client::subs::{
     ResumePolicy, SubscribeAck, SubscribeSettlement, SubscriptionDepths,
 };
 pub use brenn_attach_proto::{
-    AttachmentName, BatchDeferredOp, BatchEntry, BlobFacts, BlobHandle, DeferredOpKind,
-    DeferredViewEntry, MessageBody, PublishAttachment, PublishBatchOutcome,
+    AttachmentName, BatchDeferredOp, BatchEntry, BlobFacts, BlobHandle, Cursor, DeferredOpKind,
+    DeferredViewEntry, GapReason, MessageBody, PublishAttachment, PublishBatchOutcome,
 };
 pub use brenn_envelope::Attachments;
 pub use uuid::Uuid;
@@ -377,6 +377,25 @@ impl AttachClient {
         let frames = self.subs.acquire(channel, depths, resume_policy);
         self.write(frames).await;
         self.next_subscribe_settlement(channel).await
+    }
+
+    /// Subscribe `channel` presenting `seed` as its resume claim, as an
+    /// attacher does with a cursor it kept across its own restart, and return
+    /// the peer's acknowledgement.
+    pub async fn subscribe_from(
+        &mut self,
+        channel: &str,
+        depths: SubscriptionDepths,
+        seed: Cursor,
+    ) -> SubscribeAck {
+        let frames = self.subs.acquire_from(channel, depths, seed);
+        self.write(frames).await;
+        match self.next_subscribe_settlement(channel).await {
+            SubscribeSettlement::Opened(ack) => ack,
+            SubscribeSettlement::Unavailable => {
+                panic!("the peer answered Unavailable on {channel}")
+            }
+        }
     }
 
     /// Send a `Subscribe` for `channel` and return without waiting for an

@@ -267,12 +267,15 @@ pub enum PyGap {
     EpochChanged,
     #[pyo3(name = "BEYOND_RETAINED")]
     BeyondRetained,
+    #[pyo3(name = "CURSOR_UNUSABLE")]
+    CursorUnusable,
 }
 
 fn gap(gap: &Option<GapInfo>) -> Option<PyGap> {
     gap.as_ref().map(|info| match info.reason {
         GapReason::EpochChanged => PyGap::EpochChanged,
         GapReason::BeyondRetained => PyGap::BeyondRetained,
+        GapReason::CursorUnusable => PyGap::CursorUnusable,
     })
 }
 
@@ -555,6 +558,7 @@ fn gap_repr(gap: Option<PyGap>) -> &'static str {
         None => "None",
         Some(PyGap::EpochChanged) => "Gap.EPOCH_CHANGED",
         Some(PyGap::BeyondRetained) => "Gap.BEYOND_RETAINED",
+        Some(PyGap::CursorUnusable) => "Gap.CURSOR_UNUSABLE",
     }
 }
 

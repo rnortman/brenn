@@ -49,7 +49,7 @@ fn never() -> impl FnMut() -> bool {
 }
 
 fn codec() -> Codec {
-    Codec::negotiated(6)
+    Codec::negotiated(8)
 }
 
 /// A blob door of small bounds: a chunk of four bytes and a read window of
@@ -214,18 +214,18 @@ impl Socket {
         self.send_raw(encode_server_hello(versions, "scripted-server"));
     }
 
-    /// Complete the handshake on v6 with [`door`] and no alert grant, minting
+    /// Complete the handshake on v8 with [`door`] and no alert grant, minting
     /// `session`.
     fn handshake(&self, session: &str) {
         self.handshake_with(session, Some(door()), false);
     }
 
-    /// Complete the handshake on v6 with the blob door `blobs`, stating
+    /// Complete the handshake on v8 with the blob door `blobs`, stating
     /// `alert_granted`.
     fn handshake_with(&self, session: &str, blobs: Option<BlobFacts>, alert_granted: bool) {
-        self.hello(VersionRange::exactly(6));
+        self.hello(VersionRange::exactly(8));
         self.send(ServerFrame::Welcome {
-            version: 6,
+            version: 8,
             participant_id: "attacher:bob".to_string(),
             session_id: session.to_string(),
             heartbeat_secs: 60,
@@ -242,7 +242,7 @@ impl Socket {
             .written
             .recv_timeout(PATIENCE)
             .expect("a frame from the client");
-        codec().decode_client(message).expect("a v6 client frame")
+        codec().decode_client(message).expect("a v8 client frame")
     }
 
     /// Assert the client writes nothing for [`QUIET`].
@@ -260,6 +260,14 @@ impl Socket {
         let _ = self.feed.send(TransportEvent::Closed {
             code: None,
             reason: "gone".to_string(),
+        });
+    }
+
+    /// The peer closes with `code` and `reason`.
+    fn close_with(&self, code: u16, reason: &str) {
+        let _ = self.feed.send(TransportEvent::Closed {
+            code: Some(code),
+            reason: reason.to_string(),
         });
     }
 }
@@ -310,8 +318,18 @@ impl Controls {
         self.start_from(timings, BTreeMap::new())
     }
 
-    /// A client whose channels start at `cursors`.
+    /// A client whose channels start at `cursors`, acknowledging `Auto`.
     fn start_from(&self, timings: Timings, cursors: BTreeMap<String, Cursor>) -> BlockingClient {
+        self.start_with(timings, cursors, AckMode::Auto)
+    }
+
+    /// A client whose channels start at `cursors`, acknowledging by `ack`.
+    fn start_with(
+        &self,
+        timings: Timings,
+        cursors: BTreeMap<String, Cursor>,
+        ack: AckMode,
+    ) -> BlockingClient {
         BlockingClient::spawn(
             URL.to_string(),
             "test-build".to_string(),
@@ -323,6 +341,7 @@ impl Controls {
             self.dial.clone(),
             timings,
             cursors,
+            ack,
         )
     }
 
@@ -333,8 +352,17 @@ impl Controls {
 
     /// [`Controls::attached`], its channels starting at `cursors`.
     fn attached_from(&self, cursors: BTreeMap<String, Cursor>) -> (BlockingClient, Socket) {
+        self.attached_with(cursors, AckMode::Auto)
+    }
+
+    /// [`Controls::attached_from`], acknowledging by `ack`.
+    fn attached_with(
+        &self,
+        cursors: BTreeMap<String, Cursor>,
+        ack: AckMode,
+    ) -> (BlockingClient, Socket) {
         let socket = self.succeed();
-        let client = self.start_from(timings(), cursors);
+        let client = self.start_with(timings(), cursors, ack);
         socket.handshake("sess-1");
         client
             .await_attachment(PATIENCE, &mut never())
@@ -479,7 +507,7 @@ fn delivery(event: Option<Event>) -> Delivery {
 fn deliveries_arrive_in_wire_order_with_seq_and_dropped() {
     let controls = Controls::new();
     let (client, socket) = controls.attached();
-    assert_eq!(client.facts().version, 6);
+    assert_eq!(client.facts().version, 8);
     assert_eq!(client.facts().participant_id, "attacher:bob");
     hold(&client, &socket, CHANNEL);
 
@@ -977,7 +1005,7 @@ fn a_drop_before_the_first_welcome_is_a_failed_attempt() {
     let first = controls.succeed();
     let second = controls.succeed();
     let client = controls.start(timings());
-    first.hello(VersionRange::exactly(6));
+    first.hello(VersionRange::exactly(8));
     first.drop_connection();
     wait_until("the second connect", || controls.connects() == 2);
     assert!(matches!(
@@ -1002,7 +1030,7 @@ fn an_attempt_that_opens_clears_the_earlier_dial_failure() {
     let opened = controls.succeed();
     let (_release, _stalled) = controls.stall();
     let client = controls.start(timings());
-    opened.hello(VersionRange::exactly(6));
+    opened.hello(VersionRange::exactly(8));
     opened.drop_connection();
     wait_until("the third connect", || controls.connects() == 3);
     assert_eq!(
@@ -1206,7 +1234,7 @@ fn no_version_in_common_ends_with_incompatible() {
     assert_eq!(
         client.await_attachment(PATIENCE, &mut never()),
         Err(AttachError::Ended(EndCause::Incompatible {
-            ours: VersionRange::exactly(6),
+            ours: VersionRange::exactly(8),
             theirs: VersionRange::exactly(5),
         }))
     );

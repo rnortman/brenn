@@ -826,6 +826,18 @@ impl Attachment {
         (outcome, closes)
     }
 
+    /// Wait for a session that ends on its own, and collect every message it
+    /// wrote, in order, liveness and close messages included.
+    async fn join_written(mut self) -> (AttachSessionOutcome, Vec<Message>) {
+        let outcome = self.join.await.expect("session task");
+        self.dispatcher.flush().await;
+        let mut written = Vec::new();
+        while let Ok(message) = self.outbound.try_recv() {
+            written.push(message);
+        }
+        (outcome, written)
+    }
+
     /// Wait for a session that ends on its own, and collect what it wrote and
     /// alerted. Sending a close first would race the teardown.
     async fn join_session(mut self) -> (AttachSessionOutcome, Vec<ServerFrame>) {
@@ -951,18 +963,72 @@ async fn a_first_frame_that_is_not_hello_raises_a_security_event() {
     );
 }
 
+/// The application frames a session wrote, and its last message, which must be
+/// the one close frame it wrote, as `(code, reason)`.
+fn frames_then_close(written: Vec<Message>) -> (Vec<ServerFrame>, (u16, String)) {
+    let mut written = written
+        .into_iter()
+        .filter(|message| !matches!(message, Message::Ping(_) | Message::Pong(_)))
+        .collect::<Vec<_>>();
+    let close = match written.pop() {
+        Some(Message::Close(Some(frame))) => (frame.code, frame.reason.to_string()),
+        other => panic!("the last message written is not a close frame: {other:?}"),
+    };
+    let frames = written
+        .into_iter()
+        .map(|message| decode_written(message).expect("one close frame, written last"))
+        .collect();
+    (frames, close)
+}
+
+/// A violation in the opening is closed with the violation code too: the
+/// writer is running before the handshake is read.
+#[tokio::test]
+async fn a_violation_in_the_opening_is_closed_with_the_violation_code() {
+    let attachment = Attachment::start();
+    attachment.send_frame(&ClientFrame::Unsubscribe {
+        channel: "brenn:nonesuch".to_string(),
+    });
+    let (outcome, written) = attachment.join_written().await;
+
+    assert!(outcome.violation);
+    let (frames, close) = frames_then_close(written);
+    assert!(
+        matches!(frames.as_slice(), [ServerFrame::Hello { .. }]),
+        "{frames:?}"
+    );
+    assert_eq!(
+        close,
+        (VIOLATION_CLOSE_CODE, VIOLATION_CLOSE_REASON.to_string())
+    );
+}
+
 /// A violation ends the attachment and raises exactly one security event, whose
 /// detail names the attacher, the account, and the rule — and none of the
-/// client's bytes.
+/// client's bytes. The socket is sent one close frame carrying the violation
+/// code and a fixed reason, after every frame queued before it.
 #[tokio::test]
 async fn a_violation_ends_the_attachment_and_raises_one_security_event() {
     let attachment = Attachment::start();
     let captured = attachment.captured.clone();
     attachment.send_hello(SUPPORTED_VERSIONS);
     attachment.send(Message::Text("{\"type\":\"Nonesuch\"}".into()));
-    let (outcome, _frames) = attachment.finish().await;
+    let (outcome, written) = attachment.join_written().await;
 
     assert!(outcome.violation);
+    let (frames, close) = frames_then_close(written);
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [ServerFrame::Hello { .. }, ServerFrame::Welcome { .. }]
+        ),
+        "the opening frames precede the close: {frames:?}"
+    );
+    assert_eq!(
+        close,
+        (VIOLATION_CLOSE_CODE, VIOLATION_CLOSE_REASON.to_string())
+    );
+    assert_eq!(VIOLATION_CLOSE_REASON, "protocol violation");
     let alerts = captured.lock().expect("captured");
     assert_eq!(alerts.len(), 1);
     let (_severity, title, body) = &alerts[0];

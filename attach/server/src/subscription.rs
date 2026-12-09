@@ -486,41 +486,42 @@ pub fn handle_unsubscribe(
     ))
 }
 
-/// Parse an echoed resume [`Cursor`] and confirm it belongs to `channel`,
-/// mapping either failure to the protocol violation it is. A conforming client
-/// cannot produce one — cursors are minted by this server, per channel, and
-/// echoed verbatim — so both kill the connection and log for fail2ban.
+/// What a `Subscribe`'s echoed resume cursor claims.
+enum ResumeClaim {
+    /// No cursor: start from the channel's retained tail.
+    Fresh,
+    /// A cursor this build reads, minted for this channel.
+    Honoured(CursorState),
+    /// A cursor this build cannot honour for this channel. The text is the
+    /// cause, client-influenced, for the warning only.
+    Void(String),
+}
+
+/// Classify an echoed resume [`Cursor`] against `channel`: honoured when it
+/// parses, is of a version this build reads, and was minted for `channel`;
+/// void otherwise. A void claim is never a protocol violation — a cursor grants
+/// nothing, and an honest attacher comes to hold a bad one through its own
+/// store — and never reaches the store: the subscribe is answered with a gap
+/// and the channel's window.
 ///
 /// The channel check is not redundant with the store's epoch check: every ring
 /// store in the process numbers under one shared epoch, so a position minted on
 /// one ephemeral channel would otherwise resolve as a position in another's
 /// numbering — silently repositioning a subscription and reporting no gap.
-///
-/// The parse cause names the offending token, so it is client-influenced content
-/// and takes the same sanitizer every other violation detail does: the security
-/// log line and the operator alert it feeds are bounded by the connection, not by
-/// how much a hostile client chose to put in a field.
-fn parse_resume_cursor(
-    ctx: &AttachSessionCtx,
-    cursor: &Cursor,
-    channel: &str,
-) -> Result<CursorState, FrameOutcome> {
-    let state = cursor::parse(cursor).map_err(|detail| {
-        ctx.violation(format!(
-            "unparseable resume cursor on {}: {}",
-            sanitize_client_detail(channel),
-            sanitize_client_detail(&detail),
-        ))
-    })?;
-    if state.channel != channel {
-        // The cursor's own channel is not echoed: it is a channel this attacher
-        // may hold a cursor for, and naming it back would confirm which.
-        return Err(ctx.violation(format!(
-            "resume cursor minted for another channel, echoed on {}",
-            sanitize_client_detail(channel),
-        )));
+fn classify_resume(resume: Option<&Cursor>, channel: &str) -> ResumeClaim {
+    let Some(cursor) = resume else {
+        return ResumeClaim::Fresh;
+    };
+    match cursor::parse(cursor) {
+        Err(unhonoured) => ResumeClaim::Void(unhonoured.to_string()),
+        // The cursor's own channel is not named in the cause: it is a channel
+        // this attacher may hold a cursor for, and logging it beside the
+        // subscribed one would record which.
+        Ok(state) if state.channel != channel => {
+            ResumeClaim::Void("minted for another channel".to_string())
+        }
+        Ok(state) => ResumeClaim::Honoured(state),
     }
-    Ok(state)
 }
 
 /// The one mapping from a store's replay decision to the wire's answer: the
@@ -535,10 +536,11 @@ fn parse_resume_cursor(
 /// answered as a fresh attach, never a kill. An honest client reaches it: a
 /// store restored from backup re-climbs its positions under a cursor the
 /// attacher is still holding. The answer costs nothing a bare re-subscribe would
-/// not also give (the retained window), the parse gate still kills a malformed
-/// token, and the `warn!` is the observability signal — worded as a candidate
-/// cause, because the position inside the cursor is client-echoed and the
-/// encoding is opaque, not authenticated.
+/// not also give (the retained window), and the `warn!` is the observability
+/// signal — worded as a candidate cause, because the position inside the cursor
+/// is client-echoed and the encoding is opaque, not authenticated. A malformed
+/// or foreign cursor never reaches the store: it is answered with a gap before
+/// this function is asked.
 ///
 /// `echoed_seq` is the position the client echoed, absent on a first subscribe.
 /// `epoch` is the numbering domain the store answered in.
@@ -673,13 +675,7 @@ pub async fn handle_subscribe(
         ));
     }
 
-    let echoed = match resume {
-        None => None,
-        Some(cursor) => match parse_resume_cursor(ctx, &cursor, channel) {
-            Ok(state) => Some(state),
-            Err(outcome) => return outcome,
-        },
-    };
+    let claim = classify_resume(resume.as_ref(), channel);
 
     // The channel has to exist before anything below can hold a position in it.
     // Every violation the frame could earn has already been answered above, so a
@@ -740,26 +736,39 @@ pub async fn handle_subscribe(
     ensure_runtime_entry(ctx, &entry, channel);
 
     // The connection's boot incarnation (see `WireCursors::incarnation` for the
-    // staleness check it feeds). A stale cursor is conforming, so it is answered
-    // as a fresh attach, never a violation.
+    // staleness check it feeds). A stale cursor and a void one are conforming,
+    // so each is answered as a fresh attach with a forced gap, never a
+    // violation: the store is asked with no cursor.
     let incarnation = cursors.incarnation();
-    let stale = echoed
-        .as_ref()
-        .is_some_and(|state| state.incarnation > incarnation);
-    if let Some(state) = &echoed
-        && stale
-    {
-        warn!(
-            channel,
-            cursor_incarnation = state.incarnation,
-            store_incarnation = incarnation,
-            "attach resume: cursor minted under a boot this store never counted; answering as \
-             fresh attach"
-        );
-    }
-    let store_cursor = match (&echoed, stale) {
-        (Some(state), false) => Some(state.resume),
-        _ => None,
+    let (store_cursor, forced_gap) = match &claim {
+        ResumeClaim::Fresh => (None, None),
+        ResumeClaim::Honoured(state) if state.incarnation > incarnation => {
+            warn!(
+                channel,
+                cursor_incarnation = state.incarnation,
+                store_incarnation = incarnation,
+                "attach resume: cursor minted under a boot this store never counted; answering as \
+                 fresh attach"
+            );
+            (None, Some(ProtoGapReason::EpochChanged))
+        }
+        ResumeClaim::Honoured(state) => (Some(state.resume), None),
+        ResumeClaim::Void(cause) => {
+            // Only a version that can write the reason is handed it; an older
+            // session reads the same answer as the server's numbering changing.
+            let reason = if brenn_attach_proto::carries_cursor_unusable_gap(ctx.version()) {
+                ProtoGapReason::CursorUnusable
+            } else {
+                ProtoGapReason::EpochChanged
+            };
+            warn!(
+                channel = %sanitize_client_detail(channel),
+                cause = %sanitize_client_detail(cause),
+                "attach resume: echoed cursor is not one this build reads for this channel; \
+                 answering as fresh attach with a gap"
+            );
+            (None, Some(reason))
+        }
     };
 
     // The subscription's whole delivery state: the client's own cursor, answered
@@ -779,17 +788,15 @@ pub async fn handle_subscribe(
         channel,
         replay.epoch,
     );
-    if stale {
-        // A stale-store cursor forces the `EpochChanged` gap over whatever the
+    if let Some(reason) = forced_gap {
+        // A claim that never reached the store forces its gap over whatever the
         // (fresh-attach) store answer concluded.
-        gap = Some(GapInfo {
-            reason: ProtoGapReason::EpochChanged,
-        });
+        gap = Some(GapInfo { reason });
     }
 
     // Anchor the position and reset the span before the SubscribeResult, so the
-    // replay rows mint seqs 1..N and the position starts at the (non-stale)
-    // resume cursor, or 0 on a fresh or stale-store attach.
+    // replay rows mint seqs 1..N and the position starts at the honoured
+    // resume cursor, or 0 on a fresh attach and on a stale or void cursor.
     cursors.start_span(channel, replay.epoch, anchor);
 
     // Floor parity: this gates every session-side replay send. Policies are

@@ -9,19 +9,46 @@ All notable changes to Brenn are documented here.
   Python `brenn_bus` module or the blocking Rust client,
   `brenn-attach-blocking`) can now save where it is on each channel and hand
   that back the next time it starts. It then resumes after the last message it
-  handled instead of being sent the channel's whole window again. The client
-  stores nothing on disk; the program decides where and when to save. In
-  Python, `attach(..., cursors=saved)` takes the saved map, `client.cursors()`
-  returns the current one (for a periodic or shutdown snapshot), and each
-  `Delivery` carries its own `cursor` for saving as you go.
-  `client.lost_places()` names channels whose saved place had to be dropped,
-  so the program can delete them from its store. In Rust these are
-  `BlockingClient::attach_from`, `cursors()`, `lost_places()` and
-  `Delivery::cursor`. Saving is optional: existing programs need no changes
-  and behave as before. Delivery is at least once, so expect a repeat after a
-  crash. A saved place is only honoured while it falls inside the
-  subscription's window. See "Keeping your place across a restart" in
-  `docs/python-binding.md`.
+  acknowledged instead of being sent the channel's whole window again. The
+  client stores nothing on disk; the program decides where and when to save.
+  In Python, `attach(..., cursors=saved)` takes the saved map,
+  `client.cursors()` returns the current one (for a periodic or shutdown
+  snapshot), and each `Delivery` carries its own `cursor` for saving as you
+  go. By default a delivery is acknowledged when `recv` is next called and at
+  `close()`; `close(handled=False)` (and a `with` block left by an exception)
+  acknowledges nothing, so the message being handled is delivered again. A
+  program that hands deliveries to workers attaches with `auto_ack=False` and
+  calls `client.ack(channel, cursor)` as each is done, in any order; the saved
+  place never runs past a message not yet acknowledged. In Rust these are
+  `BlockingClient::attach_from`, `cursors()`, `Delivery::cursor`,
+  `AttachParams::ack` (`AckMode::Auto` or `AckMode::Explicit`),
+  `BlockingClient::ack` and `close_unhandled()`. Saving is optional: existing
+  Python programs need no changes; Rust callers add `ack: AckMode::Auto` to
+  their `AttachParams`, which keeps today's behaviour. Delivery is at least
+  once, so expect a repeat after a crash. A saved place is only honoured while
+  it falls inside the subscription's window. See "Keeping your place across a
+  restart" in `docs/python-binding.md`.
+- **Changed: a saved place the server cannot use is answered, not refused;
+  attach protocol v8.** A resume cursor the server cannot read, or one
+  presented on a channel other than its own, used to make the server drop the
+  connection and record a security event against the client. It is now
+  answered like any other place the server cannot resume from: the subscribe
+  succeeds with a `gap` and the channel's whole current window, the
+  connection stays up, and the server logs a warning only. Attach protocol
+  version 8 adds one thing to v7, the gap reason `CursorUnusable`
+  (`Gap.CURSOR_UNUSABLE` in Python), which tells the program its own cursor
+  store is at fault; a session on v4 to v7 is answered `EpochChanged`
+  instead. The server serves v4 to v8. `brenn-attach-blocking` and
+  `brenn_bus` now offer v8 exactly, so they need a server of this build or
+  later: deploy the server first. The surface page stays on v7.
+- **Changed: the attach routes close a violated connection with code 3008.**
+  When the server ends an attachment for a protocol violation it now sends a
+  websocket close frame with code 3008 (`VIOLATION_CLOSE_CODE`, also
+  `brenn_bus.VIOLATION_CLOSE_CODE`) and the reason `protocol violation`,
+  where it used to drop the connection with no code. A client sees the code
+  as the `code` of its loss and reconnects as before. The blocking client no
+  longer gives up a channel's saved place when a connection drops during a
+  subscribe that presented it.
 
 ## [0.42.0] — 2026-12-08
 

@@ -4,6 +4,7 @@
 //! the crate's purity proof restated as a test property.
 
 use super::*;
+use brenn_attach_proto::VIOLATION_CLOSE_CODE;
 
 const IDENT: &str = "attacher-test-build";
 const HEARTBEAT_SECS: u32 = 20;
@@ -140,7 +141,10 @@ fn an_overlapping_peer_range_agrees_on_the_highest_both_speak() {
 fn a_disjoint_peer_range_closes_terminally_without_a_refusal_frame() {
     let (mut conn, _) = Connection::start(config(), Millis(0));
     conn.on_input(ConnInput::Opened, Millis(0));
-    let theirs = VersionRange { min: 8, max: 9 };
+    let theirs = VersionRange {
+        min: SUPPORTED_VERSIONS.max + 1,
+        max: SUPPORTED_VERSIONS.max + 2,
+    };
     let step = conn.on_input(peer_hello(theirs), Millis(0));
     assert_eq!(conn.state(), ConnState::Terminal);
     assert_eq!(
@@ -666,6 +670,45 @@ fn an_undeclared_close_code_backs_off_instead() {
         "expected an ordinary detach, got {:?}",
         step.effects
     );
+}
+
+/// The server's violation close may land while this end is still opening: in
+/// `Negotiating` and in `AwaitingWelcome` it is a detach carrying the code, and
+/// the schedule backs off, so a client that declares no terminal code sees the
+/// code and reconnects.
+#[test]
+fn a_violation_close_while_opening_detaches_with_its_code() {
+    for awaiting_welcome in [false, true] {
+        let (mut conn, _) = Connection::start(config(), Millis(0));
+        conn.on_input(ConnInput::Opened, Millis(0));
+        if awaiting_welcome {
+            conn.on_input(peer_hello(SUPPORTED_VERSIONS), Millis(0));
+            assert_eq!(conn.state(), ConnState::AwaitingWelcome);
+        } else {
+            assert_eq!(conn.state(), ConnState::Negotiating);
+        }
+        let step = conn.on_input(
+            ConnInput::Disconnected {
+                code: Some(VIOLATION_CLOSE_CODE),
+                reason: "protocol violation".to_string(),
+            },
+            Millis(1_000),
+        );
+        assert_eq!(conn.state(), ConnState::Backoff, "{awaiting_welcome}");
+        assert!(
+            step.effects.iter().any(|e| matches!(
+                e,
+                ConnEffect::Emit(ConnEvent::Detached {
+                    reason: DetachReason::TransportClosed {
+                        code: Some(VIOLATION_CLOSE_CODE),
+                        ..
+                    }
+                })
+            )),
+            "{awaiting_welcome}: expected a detach carrying the code, got {:?}",
+            step.effects
+        );
+    }
 }
 
 /// A close while the socket is still being opened cannot be from the attempt in

@@ -38,7 +38,7 @@ create_exception!(
     BusError,
     "The attachment dropped before the server answered; `loss` says why. A publish may or may not \
      have landed. A subscribe or publish the server does not allow looks like this, with \
-     `loss.code` None."
+     `loss.code` equal to `VIOLATION_CLOSE_CODE`."
 );
 create_exception!(
     brenn_bus,

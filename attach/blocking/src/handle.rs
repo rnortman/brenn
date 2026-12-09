@@ -15,12 +15,14 @@
 //! Blob bytes are read from and written to files on the caller's thread, one
 //! chunk or one window at a time, never on the supervisor's.
 //!
-//! A delivery `recv` returns is in hand until the next `recv` call, which
-//! counts it as handled; [`BlockingClient::cursors`] reports handled positions
-//! only.
+//! A delivery `recv` returns is outstanding until it is acknowledged, by the
+//! application's [`BlockingClient::ack`] or, under [`AckMode::Auto`], by the
+//! next `recv` or the first close. [`BlockingClient::cursors`] reports each
+//! channel's position as of the last delivery before its oldest outstanding
+//! one.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -71,6 +73,16 @@ fn file_error(path: &Path) -> impl Fn(io::Error) -> CallError + '_ {
     }
 }
 
+/// Who acknowledges a delivery `recv` returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckMode {
+    /// The client: every delivery `recv` has returned is acknowledged when
+    /// `recv` is next called, and at [`BlockingClient::close`].
+    Auto,
+    /// The application alone, by [`BlockingClient::ack`].
+    Explicit,
+}
+
 /// What [`BlockingClient::attach`] needs.
 pub struct AttachParams {
     /// The full `ws://` or `wss://` URL of the server's remote route.
@@ -84,6 +96,8 @@ pub struct AttachParams {
     pub ca_pem: Option<Vec<u8>>,
     /// How long to wait for the first attachment.
     pub timeout: Duration,
+    /// Who acknowledges a delivery `recv` returned.
+    pub ack: AckMode,
 }
 
 /// Why [`BlockingClient::attach`] returned no client.
@@ -178,14 +192,15 @@ impl BlockingClient {
             dial,
             Timings::DEFAULT,
             cursors,
+            params.ack,
         );
         client.await_attachment(params.timeout, interrupted)?;
         Ok(client)
     }
 
     /// Start a supervisor over any connector; `dial` is where the connector
-    /// leaves each failed attempt's [`DialFailure`], and `cursors` the
-    /// starting positions.
+    /// leaves each failed attempt's [`DialFailure`], `cursors` the starting
+    /// positions, and `ack` who acknowledges a delivery.
     pub(crate) fn spawn<C: TransportConnector + Send + 'static>(
         url: String,
         ident: String,
@@ -193,8 +208,9 @@ impl BlockingClient {
         dial: DialCell,
         timings: Timings,
         cursors: BTreeMap<String, Cursor>,
+        ack: AckMode,
     ) -> BlockingClient {
-        let shared = Arc::new(Shared::new(cursors));
+        let shared = Arc::new(Shared::new(cursors, ack));
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let seed = RandomState::new().build_hasher().finish();
         let config = conn_config(url, ident, timings, seed);
@@ -249,7 +265,7 @@ impl BlockingClient {
                     Standing::Status(Status::Ended(cause)) => {
                         let cause = cause.clone();
                         drop(state);
-                        self.close();
+                        self.shutdown();
                         return Err(AttachError::Ended(cause));
                     }
                     Standing::Attaching { last_dial_failure } => {
@@ -257,7 +273,7 @@ impl BlockingClient {
                         if now >= deadline {
                             let last_failure = last_dial_failure.clone();
                             drop(state);
-                            self.close();
+                            self.shutdown();
                             return Err(AttachError::Timeout { last_failure });
                         }
                         let wait = WAIT_SLICE.min(deadline - now);
@@ -266,7 +282,7 @@ impl BlockingClient {
                 }
             }
             if interrupted() {
-                self.close();
+                self.shutdown();
                 return Err(AttachError::Interrupted);
             }
         }
@@ -362,14 +378,11 @@ impl BlockingClient {
     /// [`ResumePolicy::Cursorless`], the server sends its retained window.
     /// `Cursorless` also gives up the channel's position.
     ///
-    /// [`CallError::ConnectionLost`] means the channel's position, if it had
-    /// one, is gone: a position presented and unanswered at a drop is
-    /// discarded, because the drop may be the server refusing it. The next
-    /// subscribe of the channel is a fresh attach. A subscribe that returned
-    /// [`CallError::Timeout`] or [`CallError::Interrupted`] loses the position
-    /// the same way if the connection drops before the server answers it.
-    /// A starting cursor lost this way is named by
-    /// [`lost_places`](BlockingClient::lost_places).
+    /// A subscribe that returns [`CallError::ConnectionLost`],
+    /// [`CallError::Timeout`] or [`CallError::Interrupted`] holds nothing and
+    /// has cost the channel nothing: its position is kept, and the next
+    /// subscribe of the channel presents it again. A cursor the server cannot
+    /// use is answered with a gap and the channel's window, never a refusal.
     pub fn subscribe(
         &self,
         channel: &str,
@@ -692,16 +705,24 @@ impl BlockingClient {
     /// latest connection state not yet seen. `Ok(None)` when `timeout` passed;
     /// `None` waits indefinitely.
     ///
-    /// Every call, whatever it returns, first counts the delivery the previous
-    /// call returned as handled. A delivery this call returns is in hand until
-    /// the next.
+    /// A delivery on a tracked channel that this call returns is outstanding
+    /// until it is acknowledged. Under [`AckMode::Auto`], every call made
+    /// before the client is closed, whatever it returns, first acknowledges
+    /// every outstanding delivery. Under [`AckMode::Explicit`], and in either
+    /// mode once the client is closed, it acknowledges nothing; a delivery
+    /// returned after a close is acknowledged only by [`ack`](Self::ack).
     pub fn recv(
         &self,
         timeout: Option<Duration>,
         interrupted: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Event>, RecvError> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        self.shared.lock().count_handled();
+        {
+            let mut state = self.shared.lock();
+            if self.shared.ack == AckMode::Auto && !state.closed {
+                state.acknowledge_all();
+            }
+        }
         loop {
             {
                 let mut state = self.shared.lock();
@@ -709,7 +730,7 @@ impl BlockingClient {
                     if state.buffer.len() < EVENT_CAPACITY {
                         self.shared.room.notify_one();
                     }
-                    state.take_in_hand(&event);
+                    state.returned(&event);
                     return Ok(Some(event));
                 }
                 if let Some(signal) = state.signal.take() {
@@ -736,57 +757,73 @@ impl BlockingClient {
         }
     }
 
-    /// Every channel's handled position, keyed by channel address: the map to
-    /// pass to [`attach_from`](BlockingClient::attach_from) next time.
+    /// Every channel's position, keyed by channel address: the map to pass to
+    /// [`attach_from`](BlockingClient::attach_from) next time.
     ///
-    /// A channel's position is its starting cursor until a delivery of it has
-    /// been handled, and the last handled delivery's cursor from then on. A
-    /// delivery counts as handled when `recv` is called again after it, so a
-    /// snapshot never runs past the message the application holds. A channel
-    /// leaves the map when it is unsubscribed, subscribed
-    /// [`Cursorless`](ResumePolicy::Cursorless), or loses its position to a
-    /// drop (see [`subscribe`](BlockingClient::subscribe)).
+    /// A channel's position is its starting cursor until a delivery of it is
+    /// acknowledged, and from then on the cursor of the last delivery before
+    /// the oldest one not yet acknowledged, so a snapshot never runs past a
+    /// delivery the application has not acknowledged, whatever its threading.
+    /// A channel leaves the map when it is unsubscribed or subscribed
+    /// [`Cursorless`](ResumePolicy::Cursorless), and for no other reason.
     ///
     /// Takes one lock and never waits on the supervisor; it answers after
     /// [`close`](BlockingClient::close) and after the attachment has ended.
-    /// `close` does not count the delivery in hand.
     pub fn cursors(&self) -> BTreeMap<String, Cursor> {
         self.shared.lock().snapshot()
     }
 
-    /// The channels whose starting cursor was discarded as possibly refused
-    /// and of which `recv` has returned no delivery.
+    /// Acknowledge the delivery of `channel` that carried `cursor`:
+    /// [`Delivery::channel`](crate::Delivery::channel) and
+    /// [`Delivery::cursor`](crate::Delivery::cursor) of a delivery `recv`
+    /// returned.
     ///
-    /// A channel is named when a connection drop finds a subscribe that
-    /// presented its starting cursor unanswered (see
-    /// [`subscribe`](BlockingClient::subscribe)), provided `recv` has never
-    /// returned a delivery of it. It leaves the set when `recv` returns a
-    /// delivery of it, and for no other reason: not when it is subscribed
-    /// again, unsubscribed or subscribed cursorless, not at `close`, and not
-    /// when this is called.
+    /// It acknowledges that delivery only, and every outstanding delivery of
+    /// the channel with an equal cursor; deliveries may be acknowledged in any
+    /// order, and the channel's position moves only past the oldest
+    /// unacknowledged one. Every delivery is acknowledged by its own cursor,
+    /// a copy the server sent again included: a copy re-sent after a server
+    /// restart or upgrade carries a cursor of its own.
     ///
-    /// An application that saves each delivery's cursor deletes its stored
-    /// cursor for every channel named. A channel is named on every call until
-    /// it leaves, so a delete of a channel the store no longer holds does
-    /// nothing and writes nothing. That is right only if each delete
-    /// reaches the store before the cursor of any delivery that a `recv` after
-    /// this call returns: the thread that calls `recv` calls this before each
-    /// `recv` and once after its last, and finishes the deletes before it
-    /// calls `recv` again, or puts them, before that `recv`, on a single
-    /// ordered path that every later cursor write to the store also goes
-    /// through, which a delete handed to one of several workers that each
-    /// write cursors is not. An application that calls `recv` on several
-    /// threads makes the call and the deletes under the lock that guards its
-    /// store's cursor writes.
-    ///
-    /// Takes one lock and never waits on the supervisor; it answers after
-    /// [`close`](BlockingClient::close) and after the attachment has ended.
-    pub fn lost_places(&self) -> BTreeSet<String> {
-        self.shared.lock().lost.clone()
+    /// Whether anything was acknowledged. `false` is no error: the delivery
+    /// was acknowledged already, its channel has been unsubscribed or
+    /// subscribed [`Cursorless`](ResumePolicy::Cursorless), or `recv` never
+    /// returned that cursor on it. Valid in either [`AckMode`]; takes one
+    /// lock, never waits on the supervisor, and works after a close and after
+    /// the attachment has ended.
+    pub fn ack(&self, channel: &str, cursor: &Cursor) -> bool {
+        self.shared.lock().acknowledge(channel, cursor)
     }
 
-    /// End the attachment and join the supervisor thread. Idempotent.
+    /// End the attachment and join the supervisor thread. Under
+    /// [`AckMode::Auto`] the first close acknowledges every outstanding
+    /// delivery; under [`AckMode::Explicit`] it acknowledges nothing.
+    /// Idempotent: the first call of this or
+    /// [`close_unhandled`](Self::close_unhandled) decides, and no later call
+    /// moves a position.
     pub fn close(&self) {
+        {
+            let mut state = self.shared.lock();
+            if !state.closed {
+                if self.shared.ack == AckMode::Auto {
+                    state.acknowledge_all();
+                }
+                state.closed = true;
+            }
+        }
+        self.shutdown();
+    }
+
+    /// [`close`](Self::close), acknowledging nothing in either mode: for an
+    /// application that closes because handling a delivery failed and wants
+    /// it delivered again. If a close came first, it decided.
+    pub fn close_unhandled(&self) {
+        self.shared.lock().closed = true;
+        self.shutdown();
+    }
+
+    /// End the attachment and join the supervisor thread, moving no position.
+    fn shutdown(&self) {
         let _ = self.commands.send(Command::Shutdown);
         let thread = self
             .thread

@@ -26,7 +26,7 @@ with brenn_bus.attach(
     ca_file="/etc/lab/lab-ca.pem",
     timeout=30,
 ) as client:
-    print(client.facts().protocol_version)        # 6
+    print(client.facts().protocol_version)        # 8
 
     answer = client.subscribe("ephemeral:lab.status", push_depth=8,
                               retain_depth=8, timeout=10)
@@ -62,7 +62,7 @@ their fields as attributes (`except CredentialRejected as e: e.status`).
 
 ```python
 brenn_bus.attach(url, *, ident, timeout, token=None, token_file=None, ca_file=None,
-                 cursors=None) -> Client
+                 cursors=None, auto_ack=True) -> Client
 ```
 
 - `url` is the remote route in full, `ws://` or `wss://`:
@@ -81,6 +81,10 @@ brenn_bus.attach(url, *, ident, timeout, token=None, token_file=None, ca_file=No
   channel in the map resumes after its cursor. The map is not checked against
   anything; a channel never subscribed keeps its entry. See "Keeping your place
   across a restart".
+- `auto_ack`: who acknowledges a delivery `recv` returned, fixed for the
+  client's life. `True`, the default: the client, at the next `recv` and at
+  `close()`. `False`: the program alone, by `client.ack`. See "Keeping your
+  place across a restart".
 
 `attach` validates its arguments before anything is dialled and raises
 `ValueError` for a bad one: a scheme other than `ws://` or `wss://`, `ws://` to
@@ -111,10 +115,14 @@ door, a `BlobFacts`, or `None` when the server keeps no blob store; see
 A `Client` owns one background thread, which holds the connection: it checks
 liveness, reconnects with backoff after a drop (0.5 s doubling to 30 s, each
 dial bounded at 15 s), and re-subscribes every held channel at each new
-attachment. Every method may be called from any thread. `close()` ends the
-attachment and joins the thread; it is idempotent, a `with` block's exit
-calls it, and so does the client's collection, which therefore waits for the
-thread as `close()` does.
+attachment. Every method may be called from any thread.
+`close(*, handled=True)` ends the attachment and joins the thread. With
+`handled=True` and `auto_ack=True` it first counts every delivery `recv`
+returned as handled; `close(handled=False)` counts nothing. It is idempotent:
+the first close decides, and a later one changes nothing. A `with` block's
+exit calls it, with `handled=False` when the block is left by an exception and
+`handled=True` otherwise; the client's collection calls `close()`, and
+therefore waits for the thread as `close()` does.
 
 `client.status()` never blocks. It returns `Attached(facts)` or
 `Detached(loss, last_dial_failure)`, and raises the `AttachmentEnded` subclass
@@ -217,9 +225,9 @@ client.recv(*, timeout) -> Event | None
 The server's ACL for the remote caps each. The answer:
 
 - `Subscribed(replay_count, gap)`: held. `replay_count` messages from the
-  window follow as deliveries. `gap` is `None`, `Gap.EPOCH_CHANGED` or
-  `Gap.BEYOND_RETAINED` when the server could not cover the subscription's
-  cursor.
+  window follow as deliveries. `gap` is `None`, or `Gap.EPOCH_CHANGED`,
+  `Gap.BEYOND_RETAINED` or `Gap.CURSOR_UNUSABLE` when the server could not
+  cover the subscription's cursor.
 - `Unavailable()`: the channel is inside the remote's grant but the server has
   no such channel. Nothing is held.
 
@@ -256,7 +264,9 @@ on it.
 
 `Loss(kind, code, reason)` says why an attachment dropped: `kind` is
 `LossKind.LIVENESS_TIMEOUT` or `LossKind.TRANSPORT_CLOSED`; `code` is the
-peer's close code or `None`; `reason` is text to show, never to parse.
+peer's close code or `None`, and is `brenn_bus.VIOLATION_CLOSE_CODE` when the
+server closed the attachment for a protocol violation (see "A statement the
+server does not allow"); `reason` is text to show, never to parse.
 
 ### A subscriber must read
 
@@ -282,71 +292,121 @@ publishes fills nothing.
 
 ```python
 client.cursors() -> dict[str, str]
-client.lost_places() -> set[str]
+client.ack(channel, cursor) -> bool
 ```
 
 A client keeps its place on each channel across a reconnect by itself. Across
 a restart of the process it keeps nothing: the binding persists nothing, and a
 new client starts every channel fresh, re-sent the channel's window with no
 way to say what was already handled. To resume instead, the program saves its
-places and passes them to the next `attach`:
+places and passes them to the next `attach`.
+
+The client keeps one place per channel: the cursor passed to `attach` until a
+delivery of the channel is *acknowledged*, then the cursor of the last
+delivery before the oldest one not yet acknowledged. `cursors()` returns every
+channel's place, in the shape `attach` takes. It never blocks, and it answers
+after `close()` and after the attachment has ended.
+
+**Who acknowledges.** By default the client does: a delivery is acknowledged
+when `recv` is next called, and at `close()`. That is right for a program that
+reads a message, handles it, and reads the next, on one thread:
 
 ```python
 saved = load()                                   # {} on the first run
 bus = brenn_bus.attach(url, ident="app", timeout=10, token_file=path,
                        cursors=saved)
 try:
-    for ch in CHANNELS:
-        answer = bus.subscribe(ch, push_depth=8, retain_depth=8, timeout=10)
-        # answer.gap is not None: the saved place could not be covered
-    while running():
-        event = bus.recv(timeout=1.0)
-        if isinstance(event, brenn_bus.Delivery):
-            handle(event)
-        if snapshot_due():
-            save(bus.cursors())
+    with bus:
+        for ch in CHANNELS:
+            answer = bus.subscribe(ch, push_depth=8, retain_depth=8, timeout=10)
+            # answer.gap is not None: the saved place could not be covered
+        while running():
+            event = bus.recv(timeout=1.0)
+            if isinstance(event, brenn_bus.Delivery):
+                handle(event)
+            if snapshot_due():
+                save(bus.cursors())
 finally:
-    save(bus.cursors())
-    bus.close()
+    save(bus.cursors())        # after the close: a clean exit has counted the
+                               # last delivery, an exception has not
 ```
+
+A program that hands deliveries to workers, reads on several threads, or wants
+a message counted only when its work is committed attaches with
+`auto_ack=False` and calls `client.ack(delivery.channel, delivery.cursor)`
+when a message is done — in any order, from any thread. The place moves only
+past the oldest delivery not yet acknowledged, so `cursors()` is safe to save
+at any moment:
+
+```python
+bus = brenn_bus.attach(url, ident="app", timeout=10, token_file=path,
+                       cursors=load(), auto_ack=False)
+try:
+    with bus:
+        for ch in CHANNELS:
+            bus.subscribe(ch, push_depth=8, retain_depth=8, timeout=10)
+        while running():
+            event = bus.recv(timeout=1.0)
+            if isinstance(event, brenn_bus.Delivery):
+                pool.submit(work, event)   # work() ends with
+                                           # bus.ack(event.channel, event.cursor)
+            if snapshot_due():
+                save(bus.cursors())
+finally:
+    pool.shutdown(wait=True)
+    save(bus.cursors())
+```
+
+A clean shutdown waits for its workers before taking the last snapshot: a
+delivery still in a worker holds the place before it, and its message is
+handled again on the next run. `ack` works after the `with` block has closed
+the client, so the workers can finish after it.
+
+`ack` returns whether it acknowledged anything; `False` is not an error (the
+delivery was acknowledged already, its channel was unsubscribed or subscribed
+`cursorless=True`, or the cursor is not one `recv` returned on it). It works
+in either mode: under `auto_ack=True` it counts a delivery before the next
+`recv` does.
+
+- `close()` counts everything `recv` returned as handled; `close(handled=False)`
+  does not; under `auto_ack=False` neither acknowledges anything. A `with`
+  block left by an exception closes with `handled=False`, so the message being
+  handled when it failed is delivered again on the next run.
+- After the first close, `recv` still returns what was buffered and counts
+  nothing as handled, in either mode; `ack` still works.
+- Under `auto_ack=False` acknowledge every delivery of a channel subscribed
+  for resuming, one you discard included, or subscribe the channel
+  `cursorless=True`. A delivery never acknowledged holds the channel's place
+  before it, and the client keeps one cursor for it and for every later
+  delivery of the channel until the channel is unsubscribed. A message can
+  arrive twice — after a `SubscriptionDropped`, after a gap — and the second
+  arrival is a delivery too: acknowledge it with its own cursor. Do not rely
+  on it equalling the first's; after a server restart or upgrade it does not.
+- Under `auto_ack=True` with `recv` on several threads, one thread's call
+  counts a delivery another thread still holds. Such a program uses
+  `auto_ack=False`.
 
 A cursor is opaque: store the `str` verbatim and pass it back verbatim, under
 the channel it came from.
 
-The final save sits in `finally` for a reason: a `subscribe` that raises
-`ConnectionLost` has discarded the channel's place (see "A place the server
-refuses"), and a program that dies on the exception without saving leaves that
-place in its store; if it was a cursor the server refuses, the next run
-presents it again. The save is safe on any exit, a failed `handle` included:
-`cursors()` never counts the delivery in hand. A program that would rather
-carry on subscribes the channel again once `recv` returns `Attached`; it starts
-fresh.
-
-The client keeps one place per channel: the cursor passed to `attach` until a
-delivery of the channel has been handled, and the cursor of the last handled
-delivery from then on. **A delivery counts as handled when `recv` is called
-again after it**; until then it is in hand. `cursors()` returns every
-channel's place, in the shape `attach` takes. It never blocks, and it answers
-after `close()` and after the attachment has ended. `close()` does not count
-the delivery in hand: a program that closes because handling failed has that
-message delivered again on the next run.
+A `subscribe` that raises `ConnectionLost`, times out or is interrupted has
+cost the channel nothing: its place is kept, and the next `subscribe` of it
+presents it. A program that would rather carry on than exit subscribes again
+once `recv` returns `Attached`.
 
 Two ways to save, which may be mixed; both write the same channel-to-cursor
 map.
 
-- *Save a snapshot.* Call `client.cursors()` on a timer, on shutdown, or both,
-  and store the dict, replacing the previous one. A crash delivers the message
-  that was being handled, and everything handled since the last snapshot,
-  again; it skips nothing. The delivery handled last before shutdown is counted
-  only if `recv` was called after it; otherwise it is delivered once more on
-  the next run.
+- *Save a snapshot.* Call `client.cursors()` on a timer, after the close, or
+  both, and store the dict, replacing the previous one. A crash delivers every
+  message not yet acknowledged, and everything acknowledged since the last
+  snapshot, again; it skips nothing.
 - *Save as you go.* After handling a delivery, store `delivery.cursor` under
   `delivery.channel`, ideally in the same transaction as the work it caused. A
-  crash re-delivers at most the message being handled. This is the only correct
-  way for a program that calls `recv` on more than one thread or hands
-  deliveries to workers: the snapshot's rule assumes one message in hand, and
-  such a program saves a channel's cursor only when every earlier message of
-  that channel is done.
+  crash re-delivers at most the message being handled. This is for a program
+  that handles one message at a time; a program with work in flight on
+  several workers uses `auto_ack=False` and snapshots, and does not order
+  cursors itself.
 
 What a saved cursor buys, and its limits:
 
@@ -362,84 +422,21 @@ What a saved cursor buys, and its limits:
   answer is `Gap.EPOCH_CHANGED` and the new window. On a `brenn:` channel a
   cursor survives a server restart.
 - `unsubscribe`, and a `subscribe` with `cursorless=True`, give up the
-  channel's place: it leaves `cursors()`, and a later `subscribe` starts
-  fresh. To stop without giving up places, take the snapshot and `close()`;
-  do not unsubscribe first.
+  channel's place, and nothing else does: it leaves `cursors()`, and a later
+  `subscribe` starts fresh. To stop without giving up places, `close()` and
+  take the snapshot; do not unsubscribe first.
+- A cursor the server cannot use — stored under the wrong channel, truncated,
+  from a build too old or too new — is answered with `gap` equal to
+  `Gap.CURSOR_UNUSABLE` and the whole current window. Nothing is refused, the
+  connection stays up, and nothing is recorded against the client. It means
+  the server is fine and the program's own cursor store is not: check how it
+  is keyed and written. `Gap.EPOCH_CHANGED`, by contrast, means the server's
+  numbering changed and the store is not at fault.
 - A channel that is in the map and never subscribed stays in every snapshot
   until the program removes it from its store.
 - A cursor is not a credential: it grants nothing, and the ACL is checked on
   every subscribe. It contains the channel address in clear.
 
-**A place the server refuses.** A cursor presented on another channel than its
-own, or text the server never issued, is a protocol violation (see "A
-statement the server does not allow"): the server drops the connection with no
-answer and records a security event against the client's address. The client
-cannot tell that from an ordinary drop, so a cursor that a `subscribe`
-presented and that is still unanswered at any drop is discarded and never
-presented again. A `subscribe` still waiting raises `ConnectionLost`, and the
-channel's place is gone: the next `subscribe` of it starts fresh. The same
-happens, with no error to carry it, when a `subscribe` timed out or was
-interrupted and the connection then dropped before the server answered it. In
-every case `cursors()` stops reporting the channel until a delivery of it has
-been handled, and `lost_places()` names it.
-
-A program that saves snapshots needs nothing more, provided it takes a
-snapshot on every way out, as the example's `finally` does: its next snapshot
-replaces the store and the channel is gone from it.
-
-A program that saves as it goes deletes its stored cursor for every channel
-`lost_places()` names. It keeps no record of what it passed in or has stored,
-and compares nothing.
-
-`lost_places()` names a channel whose cursor passed to `attach` the client
-discarded this way and of which `recv` has returned no delivery. A channel
-stops being named when `recv` returns a delivery of it, and for no other
-reason, so at the instant of the call it names no channel the program can
-have stored a newer cursor for. Until then it names the channel on every call,
-so the same channel comes back after it has been deleted: a delete of a
-channel the store does not hold does nothing and writes nothing. It never
-blocks, and it answers after `close()` and after the attachment has ended.
-
-Call it on the thread that calls `recv`, before each `recv`, and once more on
-the way out after the last. Finish the deletes before that thread calls `recv`
-again, or put them, before that `recv`, on a single ordered path that every
-later cursor write to the store also goes through (one queue to the one thread
-that writes the store, say). Nothing is called around `subscribe`, on any
-thread. A program whose reader hands deliveries to workers follows the same
-rule: no worker holds a delivery of a channel the call names. If its workers
-each write cursors to the store, a delete handed to one of them is not on such
-a path, and the reader finishes the deletes itself.
-
-```python
-def drop_lost_places():
-    for ch in bus.lost_places():
-        if ch in stored():                # named again until its first delivery
-            delete(ch)
-
-try:
-    ...                                  # subscribe, as above
-    while running():
-        drop_lost_places()
-        event = bus.recv(timeout=1.0)
-        if isinstance(event, brenn_bus.Delivery):
-            handle(event)
-            store(event.channel, event.cursor)
-finally:
-    drop_lost_places()
-    bus.close()
-```
-
-A program that calls `recv` on more than one thread has a second rule: it
-makes the call and its deletes while holding the lock under which it writes
-every delivery's cursor to its store. No thread of such a program can know
-that another is not being handed a delivery of the channel between the call
-and the delete; the lock puts that delivery's cursor after the delete.
-
-No call covers a process that dies between the drop and its next call: its
-store still holds the cursor, and the next run presents it once more. Nor does
-it cover a channel subscribed again whose first delivery is returned by the
-`recv` that followed the call: the channel is no longer named, and the
-passed-in cursor stays in the store until that delivery's cursor replaces it.
 Write the store atomically and key it by `delivery.channel`, as `cursors()`
 does.
 
@@ -589,7 +586,7 @@ integer out of range (a negative depth) is an `OverflowError`.
 |---|---|---|
 | `AttachTimeout(last_failure)` | `attach` | No attachment within `timeout`. `last_failure` is the most recent `DialFailure`, or `None`. |
 | `NotAttached` | `publish`, `subscribe`, `alert`, `upload`, `upload_file`, `open_attachment` | No live attachment at the moment of the call (between two attempts, or during one). |
-| `ConnectionLost(loss)` | `publish`, `subscribe`, the blob calls | The attachment dropped before the server answered. A publish may or may not have landed; a subscribe, upload or open holds nothing, and a subscribe gives up the channel's place: the next subscribe of it starts fresh. |
+| `ConnectionLost(loss)` | `publish`, `subscribe`, the blob calls | The attachment dropped before the server answered. A publish may or may not have landed; a subscribe, upload or open holds nothing. |
 | `AnswerTimeout` | `publish`, `subscribe`, `alert`, the blob calls | No answer within `timeout`. The request is cancelled: a subscribe, upload or open that timed out holds nothing, even if the server's answer arrives later. An alert is not cancelled, and may still page. |
 | `AlertNotGranted` | `alert` | The remote's block has no `alert` grant. Nothing was sent. |
 | `BlobsUnavailable` | `publish` naming attachments, `upload`, `upload_file`, `open_attachment` | The attachment has no blob door: the server keeps no blob store. Nothing was sent. |
@@ -629,22 +626,16 @@ the binding produces contains the token.
 ### A statement the server does not allow
 
 A subscribe or publish outside the remote's ACL is a protocol violation. The
-server answers it by closing the connection with no close code, so the client
-sees what a network drop looks like:
+server answers it by closing the connection with the close code
+`brenn_bus.VIOLATION_CLOSE_CODE`:
 
-- the call raises `ConnectionLost` with `loss.code` `None`, and every other
-  publish in flight on that attachment does the same;
+- the call raises `ConnectionLost` with `loss.code` equal to
+  `brenn_bus.VIOLATION_CLOSE_CODE`, and every other call outstanding on that
+  attachment does the same;
 - the client reattaches and re-subscribes its held channels; the refused
-  statement is not repeated;
-- a cursor a `subscribe` presented, from `attach(cursors=)` or from an earlier
-  delivery, is discarded if that subscribe is unanswered at the drop, so a
-  cursor the server refused is never presented again (see "Keeping your place
-  across a restart");
+  statement is not repeated, and a channel's place is kept;
 - the server records a security event for each such statement, so a program
   that retries one in a loop will be banned by the operator's defences.
-
-A distinct "refused" answer needs a close code from the server, which it does
-not send today.
 
 ### A server that stops reading
 
@@ -702,7 +693,7 @@ remote alice {
   `non_text = true`; a byte body to any other channel is `TextOnlyChannel`.
 - `alert` in `grants` lets the remote raise alerts (see "Alerts"); the
   server delivers them only if its config has an `alerting` section.
-- The binding always attaches at attach protocol v6, which carries every body,
+- The binding always attaches at attach protocol v8, which carries every body,
   text or not, is served a `non_text` channel, and carries blobs. What a
   remote must be granted to move them is under "Blobs".
 - The route is `/remote/<name>/ws` on the server's listener.
@@ -725,9 +716,9 @@ raises `AttachTimeout` with that `last_failure`.
 
 ## Protocol version
 
-The binding offers attach protocol v6 exactly: every body, and blob
-transfer. A server that does not speak v6 ends the attachment with
-`IncompatibleVersions`, whose `ours` is `(6, 6)`.
+The binding offers attach protocol v8 exactly: every body, blob transfer,
+and `Gap.CURSOR_UNUSABLE`. A server that does not speak v8 ends the
+attachment with `IncompatibleVersions`, whose `ours` is `(8, 8)`.
 
 ## Building from another Bazel workspace
 
@@ -834,6 +825,5 @@ linux aarch64.
 - **Publish batches and deferred publishes.**
 - **`local:` channels.** The binding has no local router.
 - **An asyncio surface.** The API is blocking and thread-safe.
-- **A distinct answer for a refused statement**, and **a bounded wait when
-  the server stops reading**: see "Failures".
+- **A bounded wait when the server stops reading**: see "Failures".
 - **IPv6 loopback over `ws://`**: see "Attaching".

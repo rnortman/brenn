@@ -298,7 +298,7 @@ impl Subscriptions {
     /// restart of its own process, typically. The seed replaces whatever cursor
     /// the entry kept, including one kept across an `Unavailable`. It is neither
     /// interpreted nor checked against `channel`: the peer answers a cursor
-    /// presented on a channel other than its own as a protocol violation, and
+    /// presented on a channel other than its own with a gap and its window, and
     /// keying seeds by channel is the embedder's responsibility.
     ///
     /// Panics on a channel somebody already holds — a seed for an open
@@ -641,17 +641,6 @@ impl Subscriptions {
         self.channels
             .get(channel)
             .is_some_and(|entry| entry.wire == WireState::Active)
-    }
-
-    /// Whether a `Subscribe` of `channel` is on the wire unanswered right now.
-    ///
-    /// Read straight after [`Self::on_subscribe_result`], it is `true` exactly
-    /// when that settlement restated the channel: the new `Subscribe` it handed
-    /// out is unanswered in its turn.
-    pub fn is_pending(&self, channel: &str) -> bool {
-        self.channels
-            .get(channel)
-            .is_some_and(|entry| entry.wire == WireState::Pending)
     }
 
     /// How many local subscribers hold `channel` open.

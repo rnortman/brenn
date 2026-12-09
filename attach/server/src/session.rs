@@ -20,7 +20,8 @@ use std::time::Duration;
 use axum::extract::ws::Message;
 use brenn_attach_proto::{
     AlertSeverity as ProtoAlertSeverity, ClientFrame, Codec, MAX_ALERT_BODY_BYTES,
-    MAX_ALERT_TITLE_BYTES, SUPPORTED_VERSIONS, ServerFrame, VersionRange, WireMessage,
+    MAX_ALERT_TITLE_BYTES, SUPPORTED_VERSIONS, ServerFrame, VIOLATION_CLOSE_CODE, VersionRange,
+    WireMessage,
 };
 use brenn_common::sanitize_untrusted_str;
 use brenn_lib::access::AppPolicy;
@@ -57,6 +58,10 @@ use super::subscription::{
 /// Outbound frame queue depth. A slow reader fills this, then the delivery path
 /// blocks (backpressure at the socket) rather than dropping control frames.
 pub const OUTBOUND_QUEUE_FRAMES: usize = 256;
+
+/// The reason text beside [`VIOLATION_CLOSE_CODE`]: fixed, because what the
+/// violation was is a security record and never goes to the offender.
+pub const VIOLATION_CLOSE_REASON: &str = "protocol violation";
 
 /// One item of the writer queue: a frame, and for a read answer carrying
 /// bytes the guard that counts it in flight until the writer has written it.
@@ -618,7 +623,7 @@ where
     // as the teardown below.
     let mut state = SessionState::new(ctx.profile.as_ref(), active_channels, store_incarnation);
 
-    let violation_detail = match open_attachment(
+    let (violation_detail, host_close) = match open_attachment(
         &ctx,
         &mut ws_stream,
         versions,
@@ -640,27 +645,31 @@ where
             )
             .await
             {
-                ReadExit::Peer => None,
-                ReadExit::Violation(detail) => Some(detail),
-                ReadExit::HostClose(reason) => {
-                    // Hand the reason over before the context drops: once the
-                    // context drops, the writer channel closes, so the close
-                    // frame must precede that.
-                    let _ = writer_close_tx.send(reason);
-                    None
-                }
+                ReadExit::Peer => (None, None),
+                ReadExit::Violation(detail) => (Some(detail), None),
+                ReadExit::HostClose(reason) => (None, Some(reason)),
             }
         }
-        Opening::Closed(detail) => detail,
+        Opening::Closed(detail) => (detail, None),
     };
+
+    // Hand the close over before the context drops: once the context drops,
+    // the writer channel closes, so the close frame must precede that. The
+    // writer sends it after every frame queued ahead of it.
+    let close = host_close.or_else(|| {
+        violation_detail
+            .as_ref()
+            .map(|_| CloseReason::new(VIOLATION_CLOSE_CODE, VIOLATION_CLOSE_REASON))
+    });
+    if let Some(close) = close {
+        // The writer is gone only if the socket already failed under it;
+        // there is then nobody to send the frame to.
+        let _ = writer_close_tx.send(close);
+    }
 
     // One security event per attachment, whatever detected the violation: the
     // handshake, the dispatch, or a socket-level frame class the dispatch never
     // sees. A violation is terminal, so there is never a second.
-    //
-    // TODO(bridge-violation-close-code): teardown below is by drop, so a
-    // violated attachment gets no close frame and the attacher cannot tell a
-    // refusal from a network blip.
     if let Some(detail) = &violation_detail {
         log_and_alert_security_event(
             &ctx.alert_dispatcher,

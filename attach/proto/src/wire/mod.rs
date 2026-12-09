@@ -10,6 +10,7 @@ mod v4;
 mod v5;
 mod v6;
 mod v7;
+mod v8;
 
 use std::fmt;
 
@@ -106,6 +107,7 @@ enum Version {
     V5,
     V6,
     V7,
+    V8,
 }
 
 impl Codec {
@@ -127,6 +129,7 @@ impl Codec {
             5 => Version::V5,
             6 => Version::V6,
             7 => Version::V7,
+            8 => Version::V8,
             // A supported version with no codec: caught by any test that
             // builds the codec of every supported version.
             other => panic!("attach codec: no codec for supported version {other}"),
@@ -140,6 +143,7 @@ impl Codec {
             Version::V5 => 5,
             Version::V6 => 6,
             Version::V7 => 7,
+            Version::V8 => 8,
         }
     }
 
@@ -150,6 +154,7 @@ impl Codec {
             Version::V5 => v5::CARRIES_NON_TEXT_BODIES,
             Version::V6 => v6::CARRIES_NON_TEXT_BODIES,
             Version::V7 => v7::CARRIES_NON_TEXT_BODIES,
+            Version::V8 => v8::CARRIES_NON_TEXT_BODIES,
         }
     }
 
@@ -157,7 +162,7 @@ impl Codec {
     pub(crate) fn carries_blob_transfer(self) -> bool {
         match self.version {
             Version::V4 | Version::V5 => false,
-            Version::V6 | Version::V7 => true,
+            Version::V6 | Version::V7 | Version::V8 => true,
         }
     }
 
@@ -166,7 +171,16 @@ impl Codec {
     pub fn carries_publish_members(self) -> bool {
         match self.version {
             Version::V4 | Version::V5 | Version::V6 => false,
-            Version::V7 => true,
+            Version::V7 | Version::V8 => true,
+        }
+    }
+
+    /// Whether this version can write the gap reason
+    /// [`GapReason::CursorUnusable`](crate::GapReason::CursorUnusable).
+    pub fn carries_cursor_unusable_gap(self) -> bool {
+        match self.version {
+            Version::V4 | Version::V5 | Version::V6 | Version::V7 => false,
+            Version::V8 => true,
         }
     }
 
@@ -176,6 +190,7 @@ impl Codec {
             Version::V5 => v5::encode_client(frame),
             Version::V6 => v6::encode_client(frame),
             Version::V7 => v7::encode_client(frame),
+            Version::V8 => v8::encode_client(frame),
         }
     }
 
@@ -185,6 +200,7 @@ impl Codec {
             Version::V5 => v5::encode_server(frame),
             Version::V6 => v6::encode_server(frame),
             Version::V7 => v7::encode_server(frame),
+            Version::V8 => v8::encode_server(frame),
         }
     }
 
@@ -194,6 +210,7 @@ impl Codec {
             Version::V5 => v5::decode_client(msg),
             Version::V6 => v6::decode_client(msg),
             Version::V7 => v7::decode_client(msg),
+            Version::V8 => v8::decode_client(msg),
         }
     }
 
@@ -203,6 +220,7 @@ impl Codec {
             Version::V5 => v5::decode_server(msg),
             Version::V6 => v6::decode_server(msg),
             Version::V7 => v7::decode_server(msg),
+            Version::V8 => v8::decode_server(msg),
         }
     }
 
@@ -219,6 +237,7 @@ impl Codec {
             Version::V5 => v5::carries(body),
             Version::V6 => v6::carries(body),
             Version::V7 => v7::carries(body),
+            Version::V8 => v8::carries(body),
         }
     }
 
@@ -234,6 +253,7 @@ impl Codec {
             Version::V5 => v5::op_charge(channel, body),
             Version::V6 => v6::op_charge(channel, body),
             Version::V7 => v7::op_charge(channel, body),
+            Version::V8 => v8::op_charge(channel, body),
         }
     }
 
@@ -249,7 +269,7 @@ impl Codec {
     pub fn attachments_charged_bytes(self, attachments: &[PublishAttachment]) -> usize {
         match self.version {
             Version::V4 | Version::V5 => no_attachments(attachments),
-            Version::V6 | Version::V7 => v6::attachments_charge(attachments),
+            Version::V6 | Version::V7 | Version::V8 => v6::attachments_charge(attachments),
         }
     }
 
@@ -265,7 +285,7 @@ impl Codec {
     pub fn parameters_charged_bytes(self, parameters: &PublishParameters) -> usize {
         match self.version {
             Version::V4 | Version::V5 | Version::V6 => no_parameters(parameters),
-            Version::V7 => v7::parameters_charge(parameters),
+            Version::V7 | Version::V8 => v7::parameters_charge(parameters),
         }
     }
 
@@ -291,6 +311,7 @@ impl Codec {
             Version::V5 => v5::batch_charged_bytes(publishes, deferred_ops),
             Version::V6 => v6::batch_charged_bytes(publishes, deferred_ops),
             Version::V7 => v7::batch_charged_bytes(publishes, deferred_ops),
+            Version::V8 => v8::batch_charged_bytes(publishes, deferred_ops),
         }
     }
 
@@ -316,6 +337,7 @@ impl Codec {
             Version::V5 => v5::check_batch_legality(publishes, deferred_ops, max_body_bytes),
             Version::V6 => v6::check_batch_legality(publishes, deferred_ops, max_body_bytes),
             Version::V7 => v7::check_batch_legality(publishes, deferred_ops, max_body_bytes),
+            Version::V8 => v8::check_batch_legality(publishes, deferred_ops, max_body_bytes),
         }
     }
 
@@ -339,6 +361,7 @@ impl Codec {
             Version::V5 => v5::max_client_frame_bytes(max_body_bytes),
             Version::V6 => v6::max_client_frame_bytes(max_body_bytes),
             Version::V7 => v7::max_client_frame_bytes(max_body_bytes),
+            Version::V8 => v8::max_client_frame_bytes(max_body_bytes),
         }
     }
 
@@ -357,6 +380,7 @@ impl Codec {
             Version::V5 => v5::batch_frame_bytes(attribution, publishes, deferred_ops),
             Version::V6 => v6::batch_frame_bytes(attribution, publishes, deferred_ops),
             Version::V7 => v7::batch_frame_bytes(attribution, publishes, deferred_ops),
+            Version::V8 => v8::batch_frame_bytes(attribution, publishes, deferred_ops),
         }
     }
 }

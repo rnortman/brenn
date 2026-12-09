@@ -355,18 +355,18 @@ def _wait_for(condition: Callable[[], bool], bound: float) -> bool:
 
 
 class SessionTest(ServerTestCase):
-    def test_two_attachers_negotiate_v6_as_distinct_participants(self) -> None:
+    def test_two_attachers_negotiate_v8_as_distinct_participants(self) -> None:
         alice = self.attach("alice")
         bob = self.attach("bob")
         facts = [alice.facts(), bob.facts()]
         for each in facts:
-            self.assertEqual(each.protocol_version, 6)
+            self.assertEqual(each.protocol_version, 8)
             self.assertTrue(each.participant_id)
             self.assertEqual(each.max_body_bytes, MAX_BODY)
         self.assertNotEqual(facts[0].participant_id, facts[1].participant_id)
         self.assertNotEqual(facts[0].session_id, facts[1].session_id)
         match alice.status():
-            case brenn_bus.Attached(brenn_bus.AttachmentFacts(6, participant, _, _)):
+            case brenn_bus.Attached(brenn_bus.AttachmentFacts(8, participant, _, _)):
                 self.assertEqual(participant, facts[0].participant_id)
             case status:
                 self.fail(f"status is {status!r}")
@@ -376,7 +376,7 @@ class SessionTest(ServerTestCase):
         path.write_text(TOKENS["alice"] + "\n")
         os.chmod(path, 0o600)
         client = self.attach("alice", token=None, token_file=path)
-        self.assertEqual(client.facts().protocol_version, 6)
+        self.assertEqual(client.facts().protocol_version, 8)
 
     def test_a_text_round_trip(self) -> None:
         alice = self.attach("alice")
@@ -542,7 +542,7 @@ class OutsideGrantTest(ServerTestCase):
         alice = self.attach("alice")
         with self.assertRaises(brenn_bus.ConnectionLost) as raised:
             alice.subscribe(OUTSIDE_GRANT, push_depth=8, retain_depth=8, timeout=10.0)
-        self.assertIsNone(raised.exception.loss.code)
+        self.assertEqual(raised.exception.loss.code, brenn_bus.VIOLATION_CLOSE_CODE)
         self.assertTrue(
             _wait_for(lambda: isinstance(alice.status(), brenn_bus.Attached), 15.0),
             f"status is {alice.status()!r}",
@@ -555,7 +555,7 @@ class OutsideGrantTest(ServerTestCase):
         alice = self.attach("alice")
         with self.assertRaises(brenn_bus.ConnectionLost) as raised:
             alice.open_attachment(OUTSIDE_GRANT, str(uuid.uuid4()), "photo", timeout=10.0)
-        self.assertIsNone(raised.exception.loss.code)
+        self.assertEqual(raised.exception.loss.code, brenn_bus.VIOLATION_CLOSE_CODE)
         self.assertTrue(
             _wait_for(lambda: isinstance(alice.status(), brenn_bus.Attached), 15.0),
             f"status is {alice.status()!r}",
@@ -635,7 +635,7 @@ class BlobTest(ServerTestCase):
         for slug in TOKENS:
             with self.subTest(remote=slug):
                 facts = self.attach(slug).facts()
-                self.assertEqual(facts.protocol_version, 6)
+                self.assertEqual(facts.protocol_version, 8)
                 match facts.blobs:
                     case brenn_bus.BlobFacts(maximum, chunk, handles, held, reads, upload):
                         self.assertEqual(maximum, MAX_BLOB)
@@ -826,16 +826,22 @@ class CursorTest(CursorTestCase):
         first, second, third = self.published(alice, TEXT, 3)
         self.assertEqual(self.text_of_next(bob), first)
         self.assertEqual(self.text_of_next(bob), second)
-        # This call counts the second as handled; the third is in hand.
-        self.assertEqual(self.text_of_next(bob), third)
+        # This call acknowledges the second; the third is in hand.
+        in_hand = self.next_delivery(bob)
+        self.assertEqual(in_hand.body.as_text(), third)
         saved = bob.cursors()
         self.assertEqual(set(saved), {TEXT})
         bob.close()
-        self.assertEqual(bob.cursors(), saved)
+        closed = bob.cursors()
+        self.assertNotEqual(closed, saved)
+        self.assertEqual(closed, {TEXT: in_hand.cursor}, "close() counts the delivery in hand")
         later = self.published(alice, TEXT, 2)
         gap, texts = self.resumed("bob", TEXT, saved)
         self.assertIsNone(gap)
         self.assertEqual(texts, [third, *later])
+        gap, texts = self.resumed("bob", TEXT, closed)
+        self.assertIsNone(gap)
+        self.assertEqual(texts, later)
 
     def test_a_snapshot_with_a_delivery_in_hand_delivers_it_again(self) -> None:
         alice = self.attach("alice")
@@ -878,41 +884,117 @@ class CursorTest(CursorTestCase):
         self.assertEqual(gap, brenn_bus.Gap.BEYOND_RETAINED)
         self.assertEqual(texts, later[1:])
 
-    def test_a_cursor_under_another_channel_is_refused_and_given_up(self) -> None:
+    def test_a_cursor_the_server_cannot_use_is_answered_with_the_window(self) -> None:
         alice = self.attach("alice")
         bob = self.attach("bob")
         self.drained(bob, TEXT)
         self.published(alice, TEXT, 1)
-        misplaced = {OTHER_TEXT: self.next_delivery(bob).cursor}
-        client = self.attach("bob", cursors=misplaced)
-        self.assertEqual(client.cursors(), misplaced)
-        self.assertEqual(client.lost_places(), set())
-        with self.assertRaises(brenn_bus.ConnectionLost):
-            client.subscribe(OTHER_TEXT, push_depth=8, retain_depth=8, timeout=10.0)
-        self.assertEqual(client.cursors(), {})
-        self.assertEqual(client.lost_places(), {OTHER_TEXT})
-        self.assertTrue(
-            _wait_for(lambda: isinstance(client.status(), brenn_bus.Attached), 15.0),
-            f"status is {client.status()!r}",
-        )
-        answer = client.subscribe(OTHER_TEXT, push_depth=8, retain_depth=8, timeout=5.0)
-        match answer:
-            case brenn_bus.Subscribed(_, None):
-                pass
-            case _:
-                self.fail(f"answer is {answer!r}")
-        self.assertEqual(client.cursors(), {})
-        self.assertEqual(client.lost_places(), {OTHER_TEXT})
-
         self.published(alice, OTHER_TEXT, 1)
-        while True:
-            event = client.recv(timeout=5.0)
-            self.assertIsNotNone(event, "no delivery of the channel arrived")
-            if isinstance(event, brenn_bus.Delivery):
-                self.assertEqual(event.channel, OTHER_TEXT)
-                break
-            self.assertEqual(client.lost_places(), {OTHER_TEXT})
-        self.assertEqual(client.lost_places(), set())
+        misplaced = self.next_delivery(bob).cursor
+        for cursor in [misplaced, "not-a-cursor"]:
+            with self.subTest(cursor=cursor):
+                client = self.attach("bob", cursors={OTHER_TEXT: cursor})
+                session = client.facts().session_id
+                answer = client.subscribe(OTHER_TEXT, push_depth=8, retain_depth=8, timeout=10.0)
+                match answer:
+                    case brenn_bus.Subscribed(count, brenn_bus.Gap.CURSOR_UNUSABLE) if count > 0:
+                        pass
+                    case _:
+                        self.fail(f"answer is {answer!r}")
+                for _ in range(answer.replay_count):
+                    self.assertEqual(self.next_delivery(client).channel, OTHER_TEXT)
+                [later] = self.published(alice, OTHER_TEXT, 1)
+                self.assertEqual(self.text_of_next(client), later)
+                self.assertEqual(client.facts().session_id, session, "no reconnect happened")
+                client.close()
+
+
+class _Failed(Exception):
+    """Raised inside a `with` block to leave it by an exception."""
+
+
+class AcknowledgementTest(CursorTestCase):
+    """Who acknowledges a delivery, and what each close counts."""
+
+    def caught_up(self, channel: str) -> dict[str, str]:
+        """A saved map whose `channel` position is after everything published
+        on it so far."""
+        alice = self.attach("alice")
+        self.published(alice, channel, 1)
+        reader = self.attach("bob")
+        self.drained(reader, channel)
+        self.assertIsNone(reader.recv(timeout=0.2))
+        saved = reader.cursors()
+        self.assertEqual(set(saved), {channel})
+        reader.close()
+        return saved
+
+    def reading(self, start: dict[str, str], count: int, **kwargs: object) -> tuple[
+        brenn_bus.Client, list[brenn_bus.Delivery]
+    ]:
+        """A client attached at `start` and subscribed to `TEXT`, which has read
+        `count` messages published after it."""
+        client = self.attach("bob", cursors=start, **kwargs)
+        answer = client.subscribe(TEXT, push_depth=8, retain_depth=8, timeout=5.0)
+        assert isinstance(answer, brenn_bus.Subscribed), f"answer is {answer!r}"
+        self.assertEqual((answer.replay_count, answer.gap), (0, None))
+        texts = self.published(self.attach("alice"), TEXT, count)
+        deliveries = [self.next_delivery(client) for _ in texts]
+        self.assertEqual([d.body.as_text() for d in deliveries], texts)
+        return client, deliveries
+
+    def texts_after(self, client: brenn_bus.Client) -> list[str]:
+        """What a client resumed from `client`'s snapshot is delivered."""
+        gap, texts = self.resumed("bob", TEXT, client.cursors())
+        self.assertIsNone(gap)
+        return texts
+
+    def test_without_auto_ack_nothing_read_is_counted(self) -> None:
+        start = self.caught_up(TEXT)
+        bob, deliveries = self.reading(start, 3, auto_ack=False)
+        self.assertIsNone(bob.recv(timeout=0.2))
+        bob.close()
+        self.assertEqual(bob.cursors(), start)
+        self.assertEqual(self.texts_after(bob), [d.body.as_text() for d in deliveries])
+
+    def test_without_auto_ack_what_is_acknowledged_is_counted(self) -> None:
+        start = self.caught_up(TEXT)
+        bob, deliveries = self.reading(start, 3, auto_ack=False)
+        *done, last = deliveries
+        for delivery in reversed(done):
+            self.assertTrue(bob.ack(delivery.channel, delivery.cursor))
+        self.assertFalse(bob.ack(done[0].channel, done[0].cursor), "already acknowledged")
+        bob.close()
+        self.assertEqual(self.texts_after(bob), [last.body.as_text()])
+
+    def test_close_unhandled_delivers_the_delivery_in_hand_again(self) -> None:
+        start = self.caught_up(TEXT)
+        bob, [_, second] = self.reading(start, 2)
+        bob.close(handled=False)
+        self.assertEqual(self.texts_after(bob), [second.body.as_text()])
+
+    def test_close_counts_the_delivery_in_hand(self) -> None:
+        start = self.caught_up(TEXT)
+        bob, _ = self.reading(start, 2)
+        bob.close()
+        self.assertEqual(self.texts_after(bob), [])
+
+    def test_a_with_block_left_by_an_exception_does_not_count_the_delivery_in_hand(
+        self,
+    ) -> None:
+        start = self.caught_up(TEXT)
+        bob, [_, second] = self.reading(start, 2)
+        with self.assertRaises(_Failed):
+            with bob:
+                raise _Failed()
+        self.assertEqual(self.texts_after(bob), [second.body.as_text()])
+
+    def test_a_with_block_left_normally_counts_the_delivery_in_hand(self) -> None:
+        start = self.caught_up(TEXT)
+        bob, _ = self.reading(start, 2)
+        with bob:
+            pass
+        self.assertEqual(self.texts_after(bob), [])
 
 
 class CursorServerRestartTest(CursorTestCase):

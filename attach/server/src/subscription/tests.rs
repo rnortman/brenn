@@ -39,23 +39,29 @@ async fn attach_at(
     push_depth: u64,
     retain_depth: u64,
 ) -> (AttachSessionCtx, FrameRx, Uuid) {
-    attach_with_floor(db, push_depth, retain_depth, true).await
+    attach_with_floor(db, push_depth, retain_depth, true, 4).await
+}
+
+/// [`attach`] on a session that negotiated `version`.
+async fn attach_on(db: &Db, version: u32) -> (AttachSessionCtx, FrameRx, Uuid) {
+    attach_with_floor(db, 8, 8, true, version).await
 }
 
 /// The same attachment with the delivery floor denying [`ADDR`] — the policy
 /// holds the transport grant but no matcher covering the channel, so the profile
 /// still admits the subscription and every send path must refuse it.
 async fn attach_denied(db: &Db) -> (AttachSessionCtx, FrameRx, Uuid) {
-    attach_with_floor(db, 8, 8, false).await
+    attach_with_floor(db, 8, 8, false, 4).await
 }
 
-/// [`attach_at`], with the resolved policy's coverage of [`ADDR`] as a
-/// parameter.
+/// [`attach_at`], with the resolved policy's coverage of [`ADDR`] and the
+/// negotiated version as parameters.
 async fn attach_with_floor(
     db: &Db,
     push_depth: u64,
     retain_depth: u64,
     granted: bool,
+    version: u32,
 ) -> (AttachSessionCtx, FrameRx, Uuid) {
     let (messenger, channel_uuid) = one_channel_messenger(db, BARE).await;
 
@@ -80,6 +86,7 @@ async fn attach_with_floor(
     let (ctx, rx) = AttachCtxBuilder::new(profile)
         .messenger(messenger)
         .policy(policy)
+        .version(version)
         .build();
     (ctx, rx, channel_uuid)
 }
@@ -540,64 +547,188 @@ async fn a_cursor_from_an_uncounted_boot_is_a_fresh_attach() {
     );
 }
 
-/// An unparseable cursor cannot come from a conforming attacher — this server
-/// minted every cursor it will ever be shown — so it kills the connection, with a
-/// sanitized cause on the security line.
-#[tokio::test]
-async fn an_unparseable_resume_cursor_is_a_violation() {
-    let db = brenn_messaging_store::db::init_db_memory();
-    let (ctx, mut rx, _uuid) = attach(&db).await;
-    let bogus: Cursor =
-        serde_json::from_value(serde_json::Value::String("not-a-cursor".into())).unwrap();
-    let mut wire = Wire::new(&ctx);
-
-    let outcome = wire.subscribe(&ctx, ADDR, 8, 8, Some(bogus)).await;
-
-    let FrameOutcome::Violation(detail) = outcome else {
-        panic!("an unparseable cursor must violate");
-    };
-    assert!(detail.contains("unparseable resume cursor"), "{detail}");
-    assert!(
-        !wire.active.is_active(ADDR),
-        "the parse gate runs before activation"
-    );
-    assert!(frames(&mut rx).is_empty());
+fn cursor_text(text: &str) -> Cursor {
+    serde_json::from_value(serde_json::Value::String(text.to_string()))
+        .expect("a cursor is a transparent string")
 }
 
-/// A cursor this server minted, echoed on a different channel, is a violation
-/// rather than a position. The store cannot catch it — every ring store in the
-/// process numbers under one shared epoch — so the cursor names its own channel
-/// and the check happens here.
-#[tokio::test]
-async fn a_resume_cursor_from_another_channel_is_a_violation() {
-    let db = brenn_messaging_store::db::init_db_memory();
-    let (ctx, mut rx, uuid) = attach(&db).await;
-    seed_all(&db, uuid, &["one", "two"]).await;
+/// The cursors this build cannot honour on [`ADDR`], each with what makes it
+/// so: unparseable, minted for another channel, and of an encoding version
+/// below and above the honoured range.
+async fn unhonoured_cursors(ctx: &AttachSessionCtx) -> Vec<(&'static str, Cursor)> {
+    let epoch = epoch_of(ctx).await;
     let foreign = cursor::mint(
         ctx.messenger.store_incarnation(),
         UNBOUND_ADDR,
-        ResumeCursor {
-            epoch: epoch_of(&ctx).await,
-            seq: 1,
-        },
+        ResumeCursor { epoch, seq: 1 },
     );
-    let mut wire = Wire::new(&ctx);
+    let body = format!(
+        r#""i":{},"c":"{ADDR}","e":"{epoch}","s":1"#,
+        ctx.messenger.store_incarnation()
+    );
+    vec![
+        ("unparseable", cursor_text("not-a-cursor")),
+        ("another channel", foreign),
+        (
+            "older version",
+            cursor_text(&format!(r#"{{"v":0,{body}}}"#)),
+        ),
+        (
+            "newer version",
+            cursor_text(&format!(r#"{{"v":{},{body}}}"#, cursor::CURSOR_VERSION + 1)),
+        ),
+    ]
+}
 
-    let outcome = wire.subscribe(&ctx, ADDR, 8, 8, Some(foreign)).await;
+/// **A cursor this build cannot honour is answered, never punished.** Each
+/// kind is answered as a fresh attach — the whole window behind a gap, the
+/// subscription active — on the session's version's reason: `CursorUnusable`
+/// from v8, `EpochChanged` before it. A row published afterwards is delivered
+/// live. A cursor grants nothing, so none of this is a violation.
+#[tokio::test]
+async fn an_unhonoured_cursor_is_answered_with_a_gap_and_the_window() {
+    for (version, reason) in [
+        (8, ProtoGapReason::CursorUnusable),
+        (7, ProtoGapReason::EpochChanged),
+        (4, ProtoGapReason::EpochChanged),
+    ] {
+        for case in 0..4 {
+            let db = brenn_messaging_store::db::init_db_memory();
+            let (ctx, mut rx, uuid) = attach_on(&db, version).await;
+            seed_all(&db, uuid, &["one", "two"]).await;
+            let (what, cursor) = unhonoured_cursors(&ctx).await.swap_remove(case);
+            let mut wire = Wire::new(&ctx);
 
-    let FrameOutcome::Violation(detail) = outcome else {
-        panic!("a cursor minted for another channel must violate");
-    };
-    assert!(detail.contains("minted for another channel"), "{detail}");
-    assert!(
-        !detail.contains(UNBOUND_ADDR),
-        "the cursor's own channel is not echoed back: {detail}"
-    );
-    assert!(
-        !wire.active.is_active(ADDR),
-        "the cursor gate runs before activation"
-    );
-    assert!(frames(&mut rx).is_empty());
+            let outcome = wire.subscribe(&ctx, ADDR, 8, 8, Some(cursor)).await;
+
+            assert!(
+                matches!(outcome, FrameOutcome::Continue),
+                "v{version}, {what}: the subscribe continues"
+            );
+            assert!(wire.active.is_active(ADDR), "v{version}, {what}");
+            let out = frames(&mut rx);
+            assert_eq!(
+                subscribe_result(&out[0]),
+                (2, Some(reason)),
+                "v{version}, {what}"
+            );
+            // Anchored at 0: the whole window, from position 1.
+            assert_eq!(
+                rows_of(&out[1]),
+                vec![(ADDR.to_string(), 1, 1, 0), (ADDR.to_string(), 2, 2, 0)],
+                "v{version}, {what}"
+            );
+            assert_eq!(out.len(), 2, "v{version}, {what}");
+
+            seed_from(&db, uuid, 2, &["three"]).await;
+            let window = retained(&ctx).await;
+            assert!(matches!(
+                wire.push(&ctx, vec![live(&window, 3)]).await,
+                FrameOutcome::Continue
+            ));
+            assert_eq!(
+                deliver(&frames(&mut rx)[0]),
+                (ADDR.to_string(), 3, 3, 0),
+                "v{version}, {what}: the live row follows"
+            );
+        }
+    }
+}
+
+/// The store's own two "not in my numbering" answers keep `EpochChanged` on a
+/// v8 session: their likely cause is the server's store, not the attacher's.
+#[tokio::test]
+async fn the_stores_own_numbering_gaps_stay_epoch_changed_on_v8() {
+    let db = brenn_messaging_store::db::init_db_memory();
+    let (ctx, mut rx, uuid) = attach_on(&db, 8).await;
+    seed_all(&db, uuid, &["one", "two"]).await;
+    let epoch = epoch_of(&ctx).await;
+    let incarnation = ctx.messenger.store_incarnation();
+    for (what, cursor) in [
+        (
+            "an uncounted boot",
+            cursor::mint(incarnation + 1, ADDR, ResumeCursor { epoch, seq: 1 }),
+        ),
+        (
+            "above the high-water",
+            cursor::mint(incarnation, ADDR, ResumeCursor { epoch, seq: 99 }),
+        ),
+    ] {
+        let mut wire = Wire::new(&ctx);
+        assert!(matches!(
+            wire.subscribe(&ctx, ADDR, 8, 8, Some(cursor)).await,
+            FrameOutcome::Continue
+        ));
+        assert_eq!(
+            subscribe_result(&frames(&mut rx)[0]),
+            (2, Some(ProtoGapReason::EpochChanged)),
+            "{what}"
+        );
+    }
+}
+
+/// Every ring store in the process numbers under one epoch, so a position from
+/// another ephemeral channel would resolve as a position here. The cursor's
+/// own channel voids it first: the whole window is answered from position 1
+/// behind the session's version's unusable-cursor reason, not the suffix above
+/// the foreign position.
+#[tokio::test]
+async fn an_ephemeral_cursor_from_another_channel_is_answered_with_the_whole_window() {
+    for (version, reason) in [
+        (8, ProtoGapReason::CursorUnusable),
+        (7, ProtoGapReason::EpochChanged),
+        (4, ProtoGapReason::EpochChanged),
+    ] {
+        let db = brenn_messaging_store::db::init_db_memory();
+        let mut rig = parity_rig_on(&db, Class::Ephemeral, version).await;
+        for body in ["one", "two", "three"] {
+            parity_commit(&mut rig, body).await;
+        }
+        let shared_epoch = rig
+            .ctx
+            .messenger
+            .store_for_address(EPH_ADDR)
+            .replay_from(None, Depth::Bounded(1))
+            .await
+            .epoch;
+        let foreign = cursor::mint(
+            rig.ctx.messenger.store_incarnation(),
+            "ephemeral:other-ring",
+            ResumeCursor {
+                epoch: shared_epoch,
+                seq: 1,
+            },
+        );
+        let mut wire = Wire::new(&rig.ctx);
+
+        let outcome = wire
+            .subscribe(&rig.ctx, EPH_ADDR, 8, 8, Some(foreign))
+            .await;
+
+        assert!(matches!(outcome, FrameOutcome::Continue), "v{version}");
+        let out = frames(&mut rig.rx);
+        let ServerFrame::SubscribeResult {
+            replay_count, gap, ..
+        } = &out[0]
+        else {
+            panic!("v{version}: expected a SubscribeResult, got {:?}", out[0]);
+        };
+        assert_eq!(
+            *replay_count, 3,
+            "v{version}: the whole window, not the suffix above 1"
+        );
+        assert_eq!(gap.map(|g| g.reason), Some(reason), "v{version}");
+        assert_eq!(
+            rows_of(&out[1]),
+            vec![
+                (EPH_ADDR.to_string(), 1, 1, 0),
+                (EPH_ADDR.to_string(), 2, 2, 0),
+                (EPH_ADDR.to_string(), 3, 3, 0),
+            ],
+            "v{version}: the window from position 1"
+        );
+        assert_eq!(out.len(), 2, "v{version}");
+    }
 }
 
 /// A subscription that neither wakes nor sees is meaningless and would wedge
@@ -1129,6 +1260,11 @@ struct ParityRig {
 }
 
 async fn parity_rig(db: &Db, class: Class) -> ParityRig {
+    parity_rig_on(db, class, 4).await
+}
+
+/// [`parity_rig`] on a session that negotiated `version`.
+async fn parity_rig_on(db: &Db, class: Class, version: u32) -> ParityRig {
     let (messenger, channel_uuid, policy) = match class {
         Class::Durable => {
             let (messenger, uuid) = one_channel_messenger(db, BARE).await;
@@ -1161,6 +1297,7 @@ async fn parity_rig(db: &Db, class: Class) -> ParityRig {
     let (ctx, rx) = AttachCtxBuilder::new(profile)
         .messenger(messenger)
         .policy(policy)
+        .version(version)
         .build();
     ParityRig {
         ctx,
@@ -1583,8 +1720,7 @@ async fn a_non_text_channel_answers_unavailable_to_a_text_only_version() {
     );
 }
 
-/// **A malformed cursor still kills, absent channel or not.** The existence
-/// answer is the last thing a Subscribe can earn: every violation the frame
+/// **A violation outranks the existence answer.** Every violation the frame
 /// carries is decided first, so a hostile client cannot launder one behind a
 /// channel it knows is gone.
 #[tokio::test]
@@ -1593,18 +1729,39 @@ async fn a_violation_outranks_the_unavailable_answer() {
     let (ctx, mut rx, _uuid) = attach_runtime(&db, usize::MAX, None, Depth::Unbounded).await;
     let mut wire = Wire::new(&ctx);
 
-    let junk: Cursor = serde_json::from_value(serde_json::Value::String("not-a-cursor".into()))
-        .expect("a cursor is a transparent string");
-    let outcome = wire.subscribe(&ctx, ABSENT_ADDR, 4, 4, Some(junk)).await;
+    let outcome = wire.subscribe(&ctx, ABSENT_ADDR, 0, 0, None).await;
 
     let FrameOutcome::Violation(detail) = outcome else {
-        panic!("an unparseable cursor must violate whatever the channel's state");
+        panic!("a windowless Subscribe must violate whatever the channel's state");
     };
     assert!(
-        detail.contains("unparseable resume cursor"),
+        detail.contains("neither a push nor a retain window"),
         "detail: {detail}"
     );
     assert!(frames(&mut rx).is_empty(), "no frame is written");
+}
+
+/// **An unparseable cursor on an absent channel is answered `Unavailable`.**
+/// The cursor is no violation, and nothing was opened, so nothing was gapped.
+#[tokio::test]
+async fn an_unhonoured_cursor_on_an_absent_channel_answers_unavailable_with_no_gap() {
+    let db = brenn_messaging_store::db::init_db_memory();
+    let (ctx, mut rx, _uuid) = attach_runtime(&db, usize::MAX, None, Depth::Unbounded).await;
+    let mut wire = Wire::new(&ctx);
+
+    let outcome = wire
+        .subscribe(&ctx, ABSENT_ADDR, 4, 4, Some(cursor_text("not-a-cursor")))
+        .await;
+
+    assert!(matches!(outcome, FrameOutcome::Continue));
+    let written = frames(&mut rx);
+    assert_eq!(written.len(), 1);
+    let ServerFrame::SubscribeResult { outcome, gap, .. } = &written[0] else {
+        panic!("expected a SubscribeResult, got {:?}", written[0]);
+    };
+    assert!(matches!(outcome, SubscribeOutcome::Unavailable));
+    assert!(gap.is_none());
+    assert!(!wire.active.is_active(ABSENT_ADDR));
 }
 
 /// **The subscription cap is a violation, and it names no channel.** A

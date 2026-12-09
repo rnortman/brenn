@@ -15,11 +15,11 @@
 //! - A held subscription survives a detach and is re-sent at the next
 //!   attachment with its cursor; its settlement reaches the reader as an event.
 //! - Each tracked channel's position is the one a `Resume` subscribe presents.
-//!   A position a subscribe presented and the server had not answered at a
-//!   detach is discarded: the drop may be the server's refusal of it. A
-//!   startup cursor so discarded, on a channel of which `recv` has returned
-//!   no delivery, is recorded as lost until `recv` returns one. Both are
-//!   recorded before that detach answers any caller.
+//!   It is given up by an unsubscribe and by a `Cursorless` subscribe of the
+//!   channel, and by nothing else: a detach leaves it.
+//! - No close code is terminal. A close carrying
+//!   [`VIOLATION_CLOSE_CODE`](crate::VIOLATION_CLOSE_CODE) is a detach like
+//!   any other, its code in the reason.
 //! - An unsubscribe is honoured in every state and never needs an attachment.
 //! - Three consecutive attachments that sent something and were answered
 //!   nothing end the attachment. An alert, which the server answers with no
@@ -34,11 +34,11 @@
 //!
 //! No blocking and no Python concern lives here; the blocking face is
 //! [`crate::handle`].
-// TODO(attach-blocking-second-loop-and-dial): a second loop over the attach
-// client beside brenn-pod's `brenn-bridge`; a fix to one does not reach the
-// other.
+// TODO(attach-blocking-second-loop-and-dial): the supervised loop every native
+// embedder of the attach client needs lives here, behind the blocking face; an
+// embedder without that face writes a second.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -64,8 +64,8 @@ use uuid::Uuid;
 
 use crate::connector::{DialCell, take_failure};
 use crate::{
-    Blob, CallError, Delivery, DialFailure, EVENT_CAPACITY, EndCause, Event, OpenRefusal, PROTOCOL,
-    PublishOutcome, ReadRefusal, Settled, Status, SubscribeAnswer, UploadRefusal,
+    AckMode, Blob, CallError, Delivery, DialFailure, EVENT_CAPACITY, EndCause, Event, OpenRefusal,
+    PROTOCOL, PublishOutcome, ReadRefusal, Settled, Status, SubscribeAnswer, UploadRefusal,
 };
 
 /// Consecutive attachments that spoke and were answered nothing before the
@@ -239,6 +239,9 @@ pub(crate) struct Shared {
     pub(crate) changed: Condvar,
     /// Notified when a reader frees room in the event buffer.
     pub(crate) room: Notify,
+    /// Who acknowledges a delivery `recv` returned; fixed for the client's
+    /// life.
+    pub(crate) ack: AckMode,
 }
 
 pub(crate) struct SharedState {
@@ -249,19 +252,25 @@ pub(crate) struct SharedState {
     pub(crate) standing: Standing,
     /// The most recent attachment's facts.
     pub(crate) facts: Option<AttachmentFacts>,
-    /// Each tracked channel's handled position: an entry means the channel is
+    /// Each tracked channel's position: an entry means the channel is
     /// tracked, `Some` is the cursor a `Resume` subscribe of it presents and
     /// the snapshot reports.
     pub(crate) positions: BTreeMap<String, Option<Cursor>>,
-    /// The delivery `recv` last returned on a tracked channel, counted as
-    /// handled at the next `recv`.
-    pub(crate) in_hand: Option<(String, Cursor)>,
-    /// The channels of the startup map of which `recv` has returned no
-    /// delivery.
-    pub(crate) unread: BTreeSet<String>,
-    /// The channels of `unread` whose startup cursor was discarded as
-    /// possibly refused: what `lost_places` reports.
-    pub(crate) lost: BTreeSet<String>,
+    /// Per tracked channel, the deliveries `recv` returned from the oldest
+    /// unacknowledged one on, oldest first. A queue's front is never
+    /// acknowledged, and an empty queue is removed.
+    // TODO(efficiency-explicit-ack-queue-unbounded-and-scanned-under-shared-lock):
+    // a front never acknowledged grows its queue without bound and unreported,
+    // and every `acknowledge` walks the whole queue under this lock.
+    pub(crate) outstanding: BTreeMap<String, VecDeque<Outstanding>>,
+    /// Set by the first close: from then on no `recv` acknowledges anything.
+    pub(crate) closed: bool,
+}
+
+/// A delivery `recv` returned on a tracked channel.
+pub(crate) struct Outstanding {
+    pub(crate) cursor: Cursor,
+    pub(crate) acknowledged: bool,
 }
 
 /// Where the attachment stands, the time before the first attachment
@@ -284,38 +293,70 @@ impl SharedState {
         }
     }
 
-    /// Stop tracking `channel`: its position goes, and so does a delivery of it
-    /// in hand.
+    /// Stop tracking `channel`: its position goes, and so do its outstanding
+    /// deliveries.
     fn forget(&mut self, channel: &str) {
         self.positions.remove(channel);
-        if self
-            .in_hand
-            .as_ref()
-            .is_some_and(|(held, _)| held == channel)
-        {
-            self.in_hand = None;
+        self.outstanding.remove(channel);
+    }
+
+    /// Acknowledge every outstanding delivery on every channel: each queue's
+    /// last cursor becomes its channel's position.
+    pub(crate) fn acknowledge_all(&mut self) {
+        for (channel, queue) in std::mem::take(&mut self.outstanding) {
+            let last = queue.into_iter().last().expect("an empty queue is removed");
+            let position = self
+                .positions
+                .get_mut(&channel)
+                .expect("a channel with a queue is tracked");
+            *position = Some(last.cursor);
         }
     }
 
-    /// Count the delivery in hand as handled: its cursor becomes its channel's
-    /// position, if the channel is still tracked.
-    pub(crate) fn count_handled(&mut self) {
-        if let Some((channel, cursor)) = self.in_hand.take()
-            && let Some(position) = self.positions.get_mut(&channel)
-        {
+    /// Acknowledge every outstanding delivery of `channel` that carried
+    /// `cursor`, then move the position past every acknowledged delivery at
+    /// the front of the queue. Whether any delivery was newly acknowledged.
+    pub(crate) fn acknowledge(&mut self, channel: &str, cursor: &Cursor) -> bool {
+        let Some(queue) = self.outstanding.get_mut(channel) else {
+            return false;
+        };
+        let mut marked = false;
+        for entry in queue.iter_mut() {
+            if !entry.acknowledged && entry.cursor == *cursor {
+                entry.acknowledged = true;
+                marked = true;
+            }
+        }
+        let mut passed = None;
+        while queue.front().is_some_and(|entry| entry.acknowledged) {
+            passed = queue.pop_front().map(|entry| entry.cursor);
+        }
+        if queue.is_empty() {
+            self.outstanding.remove(channel);
+        }
+        if let Some(cursor) = passed {
+            let position = self
+                .positions
+                .get_mut(channel)
+                .expect("a channel with a queue is tracked");
             *position = Some(cursor);
         }
+        marked
     }
 
-    /// Take `event`, just returned by `recv`, as the delivery in hand when it
-    /// is a delivery on a tracked channel.
-    pub(crate) fn take_in_hand(&mut self, event: &Event) {
-        if let Event::Delivery(delivery) = event {
-            self.unread.remove(&delivery.channel);
-            self.lost.remove(&delivery.channel);
-            if self.positions.contains_key(&delivery.channel) {
-                self.in_hand = Some((delivery.channel.clone(), delivery.cursor.clone()));
-            }
+    /// Queue `event`, just returned by `recv`, as an unacknowledged delivery
+    /// when it is a delivery on a tracked channel.
+    pub(crate) fn returned(&mut self, event: &Event) {
+        if let Event::Delivery(delivery) = event
+            && self.positions.contains_key(&delivery.channel)
+        {
+            self.outstanding
+                .entry(delivery.channel.clone())
+                .or_default()
+                .push_back(Outstanding {
+                    cursor: delivery.cursor.clone(),
+                    acknowledged: false,
+                });
         }
     }
 
@@ -338,8 +379,9 @@ impl SharedState {
 }
 
 impl Shared {
-    /// Shared state whose tracked positions start as `cursors`.
-    pub(crate) fn new(cursors: BTreeMap<String, Cursor>) -> Self {
+    /// Shared state whose tracked positions start as `cursors`, acknowledged
+    /// by `ack`.
+    pub(crate) fn new(cursors: BTreeMap<String, Cursor>, ack: AckMode) -> Self {
         Self {
             state: Mutex::new(SharedState {
                 buffer: VecDeque::new(),
@@ -348,16 +390,16 @@ impl Shared {
                     last_dial_failure: None,
                 },
                 facts: None,
-                unread: cursors.keys().cloned().collect(),
                 positions: cursors
                     .into_iter()
                     .map(|(channel, cursor)| (channel, Some(cursor)))
                     .collect(),
-                in_hand: None,
-                lost: BTreeSet::new(),
+                outstanding: BTreeMap::new(),
+                closed: false,
             }),
             changed: Condvar::new(),
             room: Notify::new(),
+            ack,
         }
     }
 
@@ -404,10 +446,6 @@ pub(crate) struct Core {
     publish_waiters: HashMap<u64, Sender<Result<PublishOutcome, CallError>>>,
     holds: BTreeMap<String, Hold>,
     subscribe_waiters: HashMap<u64, Sender<Result<SubscribeAnswer, CallError>>>,
-    /// Channels whose position a subscribe command presented and whose
-    /// `SubscribeResult` has not arrived, whether or not the caller still
-    /// waits. A reattach's re-send of a held channel is not recorded.
-    presented: BTreeSet<String>,
     /// The client whose blobs this plane holds.
     client: u64,
     /// Tags are request ids.
@@ -441,7 +479,6 @@ impl Core {
             publish_waiters: HashMap::new(),
             holds: BTreeMap::new(),
             subscribe_waiters: HashMap::new(),
-            presented: BTreeSet::new(),
             client,
             plane: BlobPlane::new(),
             door: None,
@@ -678,7 +715,6 @@ impl Core {
                 // layer kept for a channel with no position is not presented.
                 match (resume, position) {
                     (ResumePolicy::Resume, Some(seed)) => {
-                        self.presented.insert(channel.clone());
                         self.subs.acquire_from(&channel, depths, seed)
                     }
                     (ResumePolicy::Resume, None) => self.subs.acquire_fresh(&channel, depths),
@@ -867,10 +903,10 @@ impl Core {
         if !self.attached_once {
             return;
         }
-        // A first subscribe unanswered at the drop is not repeated at the next
-        // attachment: the drop may be the server's answer to it.
-        // TODO(bridge-violation-close-code): the server closes with no code on
-        // a statement outside the grant, so this cannot be told from a drop.
+        // A first subscribe unanswered at the drop is a call outstanding at
+        // the drop: it fails to its caller, as a publish does, and is not
+        // repeated at the next attachment. The channel's position stays for
+        // the caller's next subscribe.
         let requested: Vec<(String, u64)> = self
             .holds
             .iter()
@@ -879,37 +915,14 @@ impl Core {
                 Hold::Held(_) => None,
             })
             .collect();
-        let mut waiters = Vec::new();
         for (channel, id) in requested {
             self.holds.remove(&channel);
             self.subs.release(&channel);
             if let Some(reply) = self.subscribe_waiters.remove(&id) {
-                waiters.push(reply);
+                let _ = reply.send(Err(CallError::ConnectionLost {
+                    reason: reason.clone(),
+                }));
             }
-        }
-        // For the same reason a position presented and unanswered is
-        // discarded, whether or not its caller still waits: a refused cursor
-        // is never presented again.
-        // TODO(bridge-violation-close-code): with a close code on a
-        // violation, only a drop the server marked as one discards a
-        // presented position.
-        let presented = std::mem::take(&mut self.presented);
-        if !presented.is_empty() {
-            // Written before any waiter is answered, so a caller woken by
-            // `ConnectionLost` sees both the discard and the loss.
-            self.shared.update(|state| {
-                for channel in &presented {
-                    state.forget(channel);
-                    if state.unread.contains(channel) {
-                        state.lost.insert(channel.clone());
-                    }
-                }
-            });
-        }
-        for reply in waiters {
-            let _ = reply.send(Err(CallError::ConnectionLost {
-                reason: reason.clone(),
-            }));
         }
         self.subs.on_detached();
         let events = self.plane.on_detached();
@@ -964,11 +977,6 @@ impl Core {
                 let settlement =
                     self.subs
                         .on_subscribe_result(&channel, outcome, replay_count, gap)?;
-                // A restate leaves a new `Subscribe` on the wire, unanswered in
-                // its turn; otherwise the server has answered the position.
-                if !self.subs.is_pending(&channel) {
-                    self.presented.remove(&channel);
-                }
                 let hold = self.holds.get(&channel).copied();
                 match settlement {
                     SubscribeSettlement::Opened(ack) => {

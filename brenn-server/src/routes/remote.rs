@@ -105,8 +105,9 @@ pub async fn remote_ws_handler(
         }
     };
 
-    // Every supported version is served here, so a deployed v4 daemon and a v5
-    // one attach alike. The read cap is set before a version is agreed: the
+    // Every supported version is served here, so a daemon built against an
+    // older client attaches beside one built against the newest. The read cap
+    // is set before a version is agreed: the
     // largest of the served versions' caps; the session checks each message
     // against the negotiated one's own.
     let cap = max_transport_frame_bytes(SUPPORTED_VERSIONS, runtime.max_body_bytes);
