@@ -696,3 +696,267 @@ fn a_detach_ends_straggler_tolerance() {
         .expect_err("stragglers cannot cross a connection");
     assert!(err.contains("never active"), "{err}");
 }
+
+#[test]
+fn a_seeded_acquisition_presents_its_seed() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    assert_eq!(
+        subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1")),
+        vec![subscribe(CHANNEL, 5, 10, Some("s1"))]
+    );
+    assert_eq!(subs.refcount(CHANNEL), 1);
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+            .expect("the seeded subscribe is pending"),
+    );
+    assert!(ack.live, "a seed answered as sent is adopted");
+    assert!(ack.frames.is_empty());
+    assert!(
+        subs.acquire(CHANNEL, depths(5, 10), ResumePolicy::Resume)
+            .is_empty()
+    );
+    assert_eq!(subs.refcount(CHANNEL), 2);
+}
+
+#[test]
+fn a_seeded_acquisition_before_the_attachment_is_presented_at_attach() {
+    let mut subs = Subscriptions::new();
+    assert!(
+        subs.acquire_from(CHANNEL, depths(1, 1), cursor("s1"))
+            .is_empty()
+    );
+    assert_eq!(
+        subs.on_attached(),
+        vec![subscribe(CHANNEL, 1, 1, Some("s1"))]
+    );
+}
+
+/// A seed rides a detach that cuts its `Subscribe`: the holder is still
+/// attached, so the next attachment presents it, as it would a cursor the plane
+/// accepted itself.
+#[test]
+fn a_seed_survives_a_detach_before_its_result() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"));
+    subs.on_detached();
+    assert_eq!(
+        subs.on_attached(),
+        vec![subscribe(CHANNEL, 5, 10, Some("s1"))]
+    );
+}
+
+#[test]
+fn a_seed_replaces_the_cursor_kept_across_unavailable() {
+    let mut subs = attached_with(CHANNEL);
+    subs.on_deliver(CHANNEL, &pass(&[(1, "c1", 0)]))
+        .expect("live subscription accepts a delivery");
+    subs.on_detached();
+    subs.on_attached();
+    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Unavailable, 0, None)
+        .expect("pending");
+    assert_eq!(
+        subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1")),
+        vec![subscribe(CHANNEL, 5, 10, Some("s1"))],
+        "the seed, not the kept cursor"
+    );
+}
+
+#[test]
+fn a_fresh_acquisition_discards_the_cursor_kept_across_unavailable() {
+    let mut subs = attached_with(CHANNEL);
+    subs.on_deliver(CHANNEL, &pass(&[(1, "c1", 0)]))
+        .expect("live subscription accepts a delivery");
+    subs.on_detached();
+    subs.on_attached();
+    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Unavailable, 0, None)
+        .expect("pending");
+    assert_eq!(
+        subs.acquire_fresh(CHANNEL, depths(5, 10)),
+        vec![subscribe(CHANNEL, 5, 10, None)],
+        "no claim, although plain acquire would present c1"
+    );
+    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+        .expect("pending");
+    subs.on_deliver(CHANNEL, &pass(&[(1, "c2", 0)]))
+        .expect("live subscription accepts a delivery");
+    subs.on_detached();
+    assert_eq!(
+        subs.on_attached(),
+        vec![subscribe(CHANNEL, 5, 10, Some("c2"))],
+        "a fresh acquisition is a resume subscription: it keeps its own cursor"
+    );
+}
+
+#[test]
+fn a_fresh_acquisition_of_an_unknown_channel_is_a_plain_resume_acquisition() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    assert_eq!(
+        subs.acquire_fresh(CHANNEL, depths(5, 10)),
+        vec![subscribe(CHANNEL, 5, 10, None)]
+    );
+}
+
+#[test]
+#[should_panic(expected = "started fresh while already held")]
+fn a_fresh_acquisition_of_a_held_channel_panics() {
+    let mut subs = attached_with(CHANNEL);
+    subs.acquire_fresh(CHANNEL, depths(5, 10));
+}
+
+#[test]
+#[should_panic(expected = "seeded while already held")]
+fn seeding_a_held_channel_panics() {
+    let mut subs = attached_with(CHANNEL);
+    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"));
+}
+
+#[test]
+#[should_panic(expected = "confined and never crosses the wire")]
+fn seeding_a_confined_channel_panics() {
+    let mut subs = Subscriptions::new();
+    subs.acquire_from("local:brenn/theme", depths(1, 1), cursor("s1"));
+}
+
+/// A seed brought while a released holder's `Subscribe` is unanswered states a
+/// different claim, so the acknowledgement of the old one is closed and the
+/// seeded subscription opened in its place.
+#[test]
+fn a_seed_brought_while_the_subscribe_is_in_flight_is_enacted_at_its_result() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    subs.acquire(CHANNEL, depths(5, 10), ResumePolicy::Resume);
+    subs.release(CHANNEL);
+    assert!(
+        subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"))
+            .is_empty(),
+        "nothing is sent while the old subscribe is unanswered"
+    );
+    assert!(subs.is_pending(CHANNEL));
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 3, None)
+            .expect("the result answers a pending channel"),
+    );
+    assert_eq!(
+        ack.frames,
+        vec![
+            unsubscribe_frame(CHANNEL),
+            subscribe(CHANNEL, 5, 10, Some("s1"))
+        ]
+    );
+    assert!(!ack.live);
+    assert!(
+        subs.is_pending(CHANNEL),
+        "the restated subscribe is unanswered in its turn"
+    );
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+            .expect("the seeded subscribe is pending"),
+    );
+    assert!(ack.live);
+    assert!(ack.frames.is_empty());
+    assert!(!subs.is_pending(CHANNEL));
+}
+
+/// After a settlement nothing is pending unless it restated: an adopted
+/// answer, a deferred close and an `Unavailable` all leave the channel
+/// answered.
+#[test]
+fn only_a_restating_settlement_leaves_the_channel_pending() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    assert!(!subs.is_pending(CHANNEL), "no entry");
+
+    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"));
+    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+        .expect("pending");
+    assert!(!subs.is_pending(CHANNEL), "adopted");
+    subs.release(CHANNEL);
+
+    subs.acquire(OTHER, depths(5, 10), ResumePolicy::Resume);
+    subs.release(OTHER);
+    let ack = opened(
+        subs.on_subscribe_result(OTHER, SubscribeOutcome::Ok, 0, None)
+            .expect("pending"),
+    );
+    assert_eq!(ack.frames, vec![unsubscribe_frame(OTHER)]);
+    assert!(!subs.is_pending(OTHER), "closed for want of a holder");
+
+    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s2"));
+    subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Unavailable, 0, None)
+        .expect("pending");
+    assert!(!subs.is_pending(CHANNEL), "unavailable");
+}
+
+/// The same race, with the seed equal to the claim the unanswered `Subscribe`
+/// carried: the peer's answer is an answer to the new holder too.
+#[test]
+fn a_seed_equal_to_the_in_flight_claim_adopts_its_answer() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"));
+    subs.release(CHANNEL);
+    assert!(
+        subs.acquire_from(CHANNEL, depths(5, 10), cursor("s1"))
+            .is_empty()
+    );
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+            .expect("the result answers a pending channel"),
+    );
+    assert!(ack.live, "adopted without a restate");
+    assert!(ack.frames.is_empty());
+    assert!(subs.is_active(CHANNEL));
+}
+
+/// A plain re-acquisition after the release of a holder whose `Subscribe`
+/// carried a cursor owes the new holder the retained window: the release took
+/// the cursor, so the answer resuming from it is closed and the channel
+/// subscribed again with no claim.
+#[test]
+fn a_plain_acquisition_after_releasing_an_in_flight_resume_restates_without_a_claim() {
+    let mut subs = attached_with(CHANNEL);
+    subs.on_deliver(CHANNEL, &pass(&[(1, "c1", 0)]))
+        .expect("live subscription accepts a delivery");
+    subs.on_detached();
+    assert_eq!(
+        subs.on_attached(),
+        vec![subscribe(CHANNEL, 5, 10, Some("c1"))]
+    );
+    subs.release(CHANNEL);
+    assert!(
+        subs.acquire(CHANNEL, depths(5, 10), ResumePolicy::Resume)
+            .is_empty()
+    );
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+            .expect("the result answers a pending channel"),
+    );
+    assert_eq!(
+        ack.frames,
+        vec![unsubscribe_frame(CHANNEL), subscribe(CHANNEL, 5, 10, None)]
+    );
+    assert!(!ack.live);
+}
+
+/// The same sequence on a `Subscribe` that carried no claim states nothing
+/// different, and its answer is adopted.
+#[test]
+fn a_plain_acquisition_after_releasing_an_in_flight_fresh_attach_adopts_its_answer() {
+    let mut subs = Subscriptions::new();
+    subs.on_attached();
+    subs.acquire(CHANNEL, depths(5, 10), ResumePolicy::Resume);
+    subs.release(CHANNEL);
+    assert!(
+        subs.acquire(CHANNEL, depths(5, 10), ResumePolicy::Resume)
+            .is_empty()
+    );
+    let ack = opened(
+        subs.on_subscribe_result(CHANNEL, SubscribeOutcome::Ok, 0, None)
+            .expect("the result answers a pending channel"),
+    );
+    assert!(ack.live);
+    assert!(ack.frames.is_empty());
+}

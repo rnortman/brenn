@@ -1,5 +1,5 @@
 {
-  "checksum": "568038084d48b0487e0637a18f5bdbfe3b6d440ec978e837c3b5cea8151619a6",
+  "checksum": "3966f05d0c74f01a6764adc9ad4a61af2e31eeb72d57b0d442e91f77da5a3eb9",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -2494,6 +2494,10 @@
               "target": "rustls_pki_types"
             },
             {
+              "id": "serde_json 1.0.157",
+              "target": "serde_json"
+            },
+            {
               "id": "tokio 1.54.1",
               "target": "tokio"
             },
@@ -2517,10 +2521,6 @@
             {
               "id": "chrono 0.4.45",
               "target": "chrono"
-            },
-            {
-              "id": "serde_json 1.0.157",
-              "target": "serde_json"
             }
           ],
           "selects": {}

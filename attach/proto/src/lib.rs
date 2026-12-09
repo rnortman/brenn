@@ -964,6 +964,11 @@ pub struct DeferredViewEntry {
 /// only (build via `serde_json::from_value::<Cursor>(Value::String(s))`, read
 /// via matching `serde_json::to_value(&cursor)` for a `Value::String`).
 ///
+/// The same round-trip is how a client persists one. A client may hold a cursor
+/// across its own restarts and present it on a later attachment, to the same
+/// channel it was delivered on; it stores the text verbatim and still never
+/// reads it.
+///
 /// Interpretation code lives in the server, never here: this crate links into
 /// wasm attachers, so any code in it — even never-called interpretation code —
 /// executes on an untrusted client. Moving a class branch into another crate
@@ -1070,9 +1075,11 @@ pub struct GapInfo {
 
 /// Why replay was gapped.
 ///
-/// Deliberately has no `ResumeAhead`: a matching epoch with a position the server
-/// never assigned is impossible for an honest client, so the transport treats it
-/// as a protocol violation rather than a wire gap.
+/// Deliberately has no `ResumeAhead`. A matching epoch with a position the
+/// server never assigned is reachable by an honest client — a store restored
+/// from backup re-climbs its positions under a cursor the client still holds —
+/// so the server answers it as [`EpochChanged`](GapReason::EpochChanged) with
+/// the whole retained window, as it would a cursor from a past epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum GapReason {

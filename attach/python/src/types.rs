@@ -7,7 +7,8 @@
 use brenn_attach_blocking::{
     AlertSeverity, AttachmentFacts as Facts, BlobFacts, Delivery as BlockingDelivery,
     DialFailure as BlockingDialFailure, Event as BlockingEvent, OpenRefusal,
-    PublishOutcome as Outcome, ReadRefusal, SubscribeAnswer, UploadRefusal, describe_detach,
+    PublishOutcome as Outcome, ReadRefusal, SubscribeAnswer, UploadRefusal, cursor_to_text,
+    describe_detach,
 };
 use brenn_attach_client::conn::DetachReason;
 use brenn_attach_proto::{GapInfo, GapReason};
@@ -581,7 +582,9 @@ pub struct PyEvent;
 
 /// One message delivered on a held channel. `seq` restarts at 1 with each
 /// subscription span; `dropped` is how many messages the channel lost before
-/// this one.
+/// this one; `cursor` is this message's position on its channel: saved under
+/// `channel` and passed to a later `attach(cursors=)`, it resumes after this
+/// message.
 #[pyclass(module = "brenn_bus", name = "Delivery", frozen, get_all, extends = PyEvent)]
 pub struct PyDelivery {
     channel: String,
@@ -594,6 +597,7 @@ pub struct PyDelivery {
     seq: u64,
     dropped: u64,
     attachments: Py<PyTuple>,
+    cursor: String,
 }
 
 #[pymethods]
@@ -613,6 +617,7 @@ impl PyDelivery {
                 "seq",
                 "dropped",
                 "attachments",
+                "cursor",
             ],
         )
     }
@@ -914,6 +919,7 @@ fn delivery(py: Python<'_>, delivery: BlockingDelivery) -> PyResult<Py<PyAny>> {
         envelope,
         seq,
         dropped,
+        cursor,
     } = delivery;
     let attachments = PyTuple::new(
         py,
@@ -949,6 +955,7 @@ fn delivery(py: Python<'_>, delivery: BlockingDelivery) -> PyResult<Py<PyAny>> {
         seq,
         dropped,
         attachments,
+        cursor: cursor_to_text(&cursor),
     });
     Ok(Bound::new(py, made)?.into_any().unbind())
 }

@@ -30,6 +30,7 @@ _STARTUP = 30.0
 TEXT = "ephemeral:bus.text"
 BYTES = "ephemeral:bus.bytes"
 OTHER_TEXT = "ephemeral:bus.other"
+DURABLE = "brenn:bus.durable"
 MISSING = "ephemeral:empty.nothing"
 OUTSIDE_GRANT = "ephemeral:secret.x"
 MAX_BODY = 4096
@@ -69,6 +70,7 @@ alerting {{
 
 uuid_pins {{
   "brenn:surface.index" = "4f8c915e-c61f-497e-940d-554a9aa8a266";
+  "{durable}" = "cb0bbfdc-654f-4a84-acca-b7cf6e394cea";
 }}
 
 channel surface_index at "brenn:surface.index" {{
@@ -82,6 +84,11 @@ new floor: Floor;
 
 channel text at "{text}" {{ push_depth = 8; retain_depth = 8; }}
 channel other_text at "{other_text}" {{ push_depth = 8; retain_depth = 8; }}
+channel durable at "{durable}" {{
+  push_depth = 8;
+  retain_depth = 8;
+  standing_retain_depth = 8;
+}}
 channel bytes at "{bytes}" {{ push_depth = 8; retain_depth = 8; non_text = true; }}
 {remotes}"""
 
@@ -91,9 +98,10 @@ remote {slug} {{
   grants = [{grants}];
   acl subscribe [
     prefix "ephemeral:bus." {{ push_depth = 8, retain_depth = 8 }},
-    prefix "ephemeral:empty." {{ push_depth = 8, retain_depth = 8 }}
+    prefix "ephemeral:empty." {{ push_depth = 8, retain_depth = 8 }},
+    prefix "brenn:bus." {{ push_depth = 8, retain_depth = 8 }}
   ];
-  acl publish [prefix "ephemeral:bus."];
+  acl publish [prefix "ephemeral:bus.", prefix "brenn:bus."];
 }}
 """
 
@@ -213,6 +221,7 @@ class Server:
                 max_blob=MAX_BLOB,
                 text=TEXT,
                 other_text=OTHER_TEXT,
+                durable=DURABLE,
                 bytes=BYTES,
                 alert_port=self.alerts.port,
                 remotes="".join(
@@ -229,14 +238,21 @@ class Server:
                 ),
             )
         )
+        try:
+            self._start()
+        except BaseException:
+            self.alerts.stop()
+            raise
+
+    def _start(self) -> None:
         self.process = subprocess.Popen(
-            [_BRENN, "--config", str(config), "serve"],
+            [_BRENN, "--config", str(self.root / "brenn.brenn"), "serve"],
             env={
-                "XDG_RUNTIME_DIR": str(root / "run"),
+                "XDG_RUNTIME_DIR": str(self.root / "run"),
                 "PATH": os.path.dirname(_BRENN_TOOL),
-                "HOME": str(root),
+                "HOME": str(self.root),
             },
-            cwd=root,
+            cwd=self.root,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -247,8 +263,13 @@ class Server:
             self.port = self.output.port("brenn")
         except BaseException:
             _stop(self.process)
-            self.alerts.stop()
             raise
+
+    def restart(self) -> None:
+        """Stop the server and start it again over the same directory, so the
+        same database; it listens on a new port."""
+        _stop(self.process)
+        self._start()
 
     def url(self, slug: str) -> str:
         return f"ws://127.0.0.1:{self.port}/remote/{slug}/ws"
@@ -758,6 +779,172 @@ class BlobTest(ServerTestCase):
         with self.assertRaises(FileNotFoundError) as raised:
             alice.upload_file(missing, content_type="text/plain", timeout=10.0)
         self.assertEqual(raised.exception.filename, str(missing))
+
+
+class CursorTestCase(ServerTestCase):
+    """Cursors kept across a restart: the process that resumes is a second
+    `Client`, attached with what the first one saved."""
+
+    def drained(self, client: brenn_bus.Client, channel: str) -> None:
+        """Subscribe `client` to `channel` and read the replay of what earlier
+        tests left there."""
+        answer = client.subscribe(channel, push_depth=8, retain_depth=8, timeout=5.0)
+        assert isinstance(answer, brenn_bus.Subscribed), f"answer is {answer!r}"
+        for _ in range(answer.replay_count):
+            self.next_delivery(client)
+
+    def published(self, sender: brenn_bus.Client, channel: str, count: int) -> list[str]:
+        """`count` messages with distinct texts, published in order."""
+        texts = [f"message {n} {uuid.uuid4()}" for n in range(count)]
+        for text in texts:
+            self.publish_ok(sender, channel, brenn_bus.Body.text(text))
+        return texts
+
+    def text_of_next(self, client: brenn_bus.Client) -> str:
+        text = self.next_delivery(client).body.as_text()
+        assert text is not None
+        return text
+
+    def resumed(
+        self, slug: str, channel: str, cursors: dict[str, str]
+    ) -> tuple[brenn_bus.Gap | None, list[str]]:
+        """A new client attached with `cursors` and subscribed to `channel`:
+        the subscribe's gap, and the text of everything it was delivered."""
+        client = self.attach(slug, cursors=cursors)
+        answer = client.subscribe(channel, push_depth=8, retain_depth=8, timeout=5.0)
+        assert isinstance(answer, brenn_bus.Subscribed), f"answer is {answer!r}"
+        texts = [self.text_of_next(client) for _ in range(answer.replay_count)]
+        self.assertIsNone(client.recv(timeout=0.2))
+        return answer.gap, texts
+
+
+class CursorTest(CursorTestCase):
+    def test_a_snapshot_resumes_after_the_last_handled_delivery(self) -> None:
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, TEXT)
+        first, second, third = self.published(alice, TEXT, 3)
+        self.assertEqual(self.text_of_next(bob), first)
+        self.assertEqual(self.text_of_next(bob), second)
+        # This call counts the second as handled; the third is in hand.
+        self.assertEqual(self.text_of_next(bob), third)
+        saved = bob.cursors()
+        self.assertEqual(set(saved), {TEXT})
+        bob.close()
+        self.assertEqual(bob.cursors(), saved)
+        later = self.published(alice, TEXT, 2)
+        gap, texts = self.resumed("bob", TEXT, saved)
+        self.assertIsNone(gap)
+        self.assertEqual(texts, [third, *later])
+
+    def test_a_snapshot_with_a_delivery_in_hand_delivers_it_again(self) -> None:
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, TEXT)
+        first, second, third = self.published(alice, TEXT, 3)
+        self.assertEqual(self.text_of_next(bob), first)
+        self.assertEqual(self.text_of_next(bob), second)
+        saved = bob.cursors()
+        bob.close()
+        gap, texts = self.resumed("bob", TEXT, saved)
+        self.assertIsNone(gap)
+        self.assertEqual(texts, [second, third])
+
+    def test_a_delivery_cursor_saved_as_it_goes_resumes_after_it(self) -> None:
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, TEXT)
+        first, second, third = self.published(alice, TEXT, 3)
+        self.assertEqual(self.text_of_next(bob), first)
+        delivery = self.next_delivery(bob)
+        self.assertEqual(delivery.body.as_text(), second)
+        self.assertIsInstance(delivery.cursor, str)
+        bob.close()
+        gap, texts = self.resumed("bob", TEXT, {delivery.channel: delivery.cursor})
+        self.assertIsNone(gap)
+        self.assertEqual(texts, [third])
+
+    def test_more_than_the_window_published_while_away_is_a_gap(self) -> None:
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, TEXT)
+        [first] = self.published(alice, TEXT, 1)
+        self.assertEqual(self.text_of_next(bob), first)
+        self.assertIsNone(bob.recv(timeout=0.2))
+        saved = bob.cursors()
+        bob.close()
+        later = self.published(alice, TEXT, 9)
+        gap, texts = self.resumed("bob", TEXT, saved)
+        self.assertEqual(gap, brenn_bus.Gap.BEYOND_RETAINED)
+        self.assertEqual(texts, later[1:])
+
+    def test_a_cursor_under_another_channel_is_refused_and_given_up(self) -> None:
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, TEXT)
+        self.published(alice, TEXT, 1)
+        misplaced = {OTHER_TEXT: self.next_delivery(bob).cursor}
+        client = self.attach("bob", cursors=misplaced)
+        self.assertEqual(client.cursors(), misplaced)
+        self.assertEqual(client.lost_places(), set())
+        with self.assertRaises(brenn_bus.ConnectionLost):
+            client.subscribe(OTHER_TEXT, push_depth=8, retain_depth=8, timeout=10.0)
+        self.assertEqual(client.cursors(), {})
+        self.assertEqual(client.lost_places(), {OTHER_TEXT})
+        self.assertTrue(
+            _wait_for(lambda: isinstance(client.status(), brenn_bus.Attached), 15.0),
+            f"status is {client.status()!r}",
+        )
+        answer = client.subscribe(OTHER_TEXT, push_depth=8, retain_depth=8, timeout=5.0)
+        match answer:
+            case brenn_bus.Subscribed(_, None):
+                pass
+            case _:
+                self.fail(f"answer is {answer!r}")
+        self.assertEqual(client.cursors(), {})
+        self.assertEqual(client.lost_places(), {OTHER_TEXT})
+
+        self.published(alice, OTHER_TEXT, 1)
+        while True:
+            event = client.recv(timeout=5.0)
+            self.assertIsNotNone(event, "no delivery of the channel arrived")
+            if isinstance(event, brenn_bus.Delivery):
+                self.assertEqual(event.channel, OTHER_TEXT)
+                break
+            self.assertEqual(client.lost_places(), {OTHER_TEXT})
+        self.assertEqual(client.lost_places(), set())
+
+
+class CursorServerRestartTest(CursorTestCase):
+    def saved_across_a_restart(self, channel: str) -> dict[str, str]:
+        """The snapshot of a client that handled one message of `channel`,
+        taken before the server restarts."""
+        alice = self.attach("alice")
+        bob = self.attach("bob")
+        self.drained(bob, channel)
+        [text] = self.published(alice, channel, 1)
+        self.assertEqual(self.text_of_next(bob), text)
+        self.assertIsNone(bob.recv(timeout=0.2))
+        saved = bob.cursors()
+        self.assertEqual(set(saved), {channel})
+        alice.close()
+        bob.close()
+        self.server.restart()
+        return saved
+
+    def test_a_cursor_on_a_durable_channel_survives_a_server_restart(self) -> None:
+        saved = self.saved_across_a_restart(DURABLE)
+        later = self.published(self.attach("alice"), DURABLE, 2)
+        gap, texts = self.resumed("bob", DURABLE, saved)
+        self.assertIsNone(gap)
+        self.assertEqual(texts, later)
+
+    def test_a_cursor_on_an_ephemeral_channel_is_answered_epoch_changed(self) -> None:
+        saved = self.saved_across_a_restart(TEXT)
+        later = self.published(self.attach("alice"), TEXT, 2)
+        gap, texts = self.resumed("bob", TEXT, saved)
+        self.assertEqual(gap, brenn_bus.Gap.EPOCH_CHANGED)
+        self.assertEqual(texts, later)
 
 
 class CredentialTest(ServerTestCase):

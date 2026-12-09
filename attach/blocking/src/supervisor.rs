@@ -14,6 +14,12 @@
 //!   every outstanding publish.
 //! - A held subscription survives a detach and is re-sent at the next
 //!   attachment with its cursor; its settlement reaches the reader as an event.
+//! - Each tracked channel's position is the one a `Resume` subscribe presents.
+//!   A position a subscribe presented and the server had not answered at a
+//!   detach is discarded: the drop may be the server's refusal of it. A
+//!   startup cursor so discarded, on a channel of which `recv` has returned
+//!   no delivery, is recorded as lost until `recv` returns one. Both are
+//!   recorded before that detach answers any caller.
 //! - An unsubscribe is honoured in every state and never needs an attachment.
 //! - Three consecutive attachments that sent something and were answered
 //!   nothing end the attachment. An alert, which the server answers with no
@@ -32,7 +38,7 @@
 // client beside brenn-pod's `brenn-bridge`; a fix to one does not reach the
 // other.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -49,7 +55,7 @@ use brenn_attach_client::subs::{
     DeliverDisposition, ResumePolicy, SubscribeSettlement, SubscriptionDepths, Subscriptions,
 };
 use brenn_attach_proto::{
-    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, ClientFrame,
+    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, ClientFrame, Cursor,
     PublishOutcome as WireOutcome, ServerFrame,
 };
 use tokio::sync::Notify;
@@ -243,6 +249,19 @@ pub(crate) struct SharedState {
     pub(crate) standing: Standing,
     /// The most recent attachment's facts.
     pub(crate) facts: Option<AttachmentFacts>,
+    /// Each tracked channel's handled position: an entry means the channel is
+    /// tracked, `Some` is the cursor a `Resume` subscribe of it presents and
+    /// the snapshot reports.
+    pub(crate) positions: BTreeMap<String, Option<Cursor>>,
+    /// The delivery `recv` last returned on a tracked channel, counted as
+    /// handled at the next `recv`.
+    pub(crate) in_hand: Option<(String, Cursor)>,
+    /// The channels of the startup map of which `recv` has returned no
+    /// delivery.
+    pub(crate) unread: BTreeSet<String>,
+    /// The channels of `unread` whose startup cursor was discarded as
+    /// possibly refused: what `lost_places` reports.
+    pub(crate) lost: BTreeSet<String>,
 }
 
 /// Where the attachment stands, the time before the first attachment
@@ -265,6 +284,51 @@ impl SharedState {
         }
     }
 
+    /// Stop tracking `channel`: its position goes, and so does a delivery of it
+    /// in hand.
+    fn forget(&mut self, channel: &str) {
+        self.positions.remove(channel);
+        if self
+            .in_hand
+            .as_ref()
+            .is_some_and(|(held, _)| held == channel)
+        {
+            self.in_hand = None;
+        }
+    }
+
+    /// Count the delivery in hand as handled: its cursor becomes its channel's
+    /// position, if the channel is still tracked.
+    pub(crate) fn count_handled(&mut self) {
+        if let Some((channel, cursor)) = self.in_hand.take()
+            && let Some(position) = self.positions.get_mut(&channel)
+        {
+            *position = Some(cursor);
+        }
+    }
+
+    /// Take `event`, just returned by `recv`, as the delivery in hand when it
+    /// is a delivery on a tracked channel.
+    pub(crate) fn take_in_hand(&mut self, event: &Event) {
+        if let Event::Delivery(delivery) = event {
+            self.unread.remove(&delivery.channel);
+            self.lost.remove(&delivery.channel);
+            if self.positions.contains_key(&delivery.channel) {
+                self.in_hand = Some((delivery.channel.clone(), delivery.cursor.clone()));
+            }
+        }
+    }
+
+    /// Every tracked channel that has a position.
+    pub(crate) fn snapshot(&self) -> BTreeMap<String, Cursor> {
+        self.positions
+            .iter()
+            .filter_map(|(channel, position)| {
+                position.clone().map(|cursor| (channel.clone(), cursor))
+            })
+            .collect()
+    }
+
     /// Show `status`, unless the attachment has ended: the end is sticky.
     fn show(&mut self, status: Status) {
         if self.end().is_none() {
@@ -274,7 +338,8 @@ impl SharedState {
 }
 
 impl Shared {
-    pub(crate) fn new() -> Self {
+    /// Shared state whose tracked positions start as `cursors`.
+    pub(crate) fn new(cursors: BTreeMap<String, Cursor>) -> Self {
         Self {
             state: Mutex::new(SharedState {
                 buffer: VecDeque::new(),
@@ -283,6 +348,13 @@ impl Shared {
                     last_dial_failure: None,
                 },
                 facts: None,
+                unread: cursors.keys().cloned().collect(),
+                positions: cursors
+                    .into_iter()
+                    .map(|(channel, cursor)| (channel, Some(cursor)))
+                    .collect(),
+                in_hand: None,
+                lost: BTreeSet::new(),
             }),
             changed: Condvar::new(),
             room: Notify::new(),
@@ -332,6 +404,10 @@ pub(crate) struct Core {
     publish_waiters: HashMap<u64, Sender<Result<PublishOutcome, CallError>>>,
     holds: BTreeMap<String, Hold>,
     subscribe_waiters: HashMap<u64, Sender<Result<SubscribeAnswer, CallError>>>,
+    /// Channels whose position a subscribe command presented and whose
+    /// `SubscribeResult` has not arrived, whether or not the caller still
+    /// waits. A reattach's re-send of a held channel is not recorded.
+    presented: BTreeSet<String>,
     /// The client whose blobs this plane holds.
     client: u64,
     /// Tags are request ids.
@@ -365,6 +441,7 @@ impl Core {
             publish_waiters: HashMap::new(),
             holds: BTreeMap::new(),
             subscribe_waiters: HashMap::new(),
+            presented: BTreeSet::new(),
             client,
             plane: BlobPlane::new(),
             door: None,
@@ -590,14 +667,33 @@ impl Core {
                 }
                 self.holds.insert(channel.clone(), Hold::Requested(id));
                 self.subscribe_waiters.insert(id, reply);
-                self.subs.acquire(&channel, depths, resume)
+                let mut position = None;
+                self.shared.update(|state| match resume {
+                    ResumePolicy::Resume => {
+                        position = state.positions.entry(channel.clone()).or_default().clone();
+                    }
+                    ResumePolicy::Cursorless => state.forget(&channel),
+                });
+                // The position table alone decides the claim: a cursor the wire
+                // layer kept for a channel with no position is not presented.
+                match (resume, position) {
+                    (ResumePolicy::Resume, Some(seed)) => {
+                        self.presented.insert(channel.clone());
+                        self.subs.acquire_from(&channel, depths, seed)
+                    }
+                    (ResumePolicy::Resume, None) => self.subs.acquire_fresh(&channel, depths),
+                    (ResumePolicy::Cursorless, _) => {
+                        self.subs
+                            .acquire(&channel, depths, ResumePolicy::Cursorless)
+                    }
+                }
             }
             Command::Unsubscribe { channel, reply } => {
                 if !matches!(self.holds.get(&channel), Some(Hold::Held(_))) {
                     let _ = reply.send(Err(CallError::NotSubscribed));
                     return Vec::new();
                 }
-                let frames = self.release(&channel);
+                let frames = self.release(&channel, true);
                 let _ = reply.send(Ok(()));
                 frames
             }
@@ -610,7 +706,7 @@ impl Core {
                         .then(|| channel.clone())
                 });
                 match channel {
-                    Some(channel) => self.release(&channel),
+                    Some(channel) => self.release(&channel, false),
                     None => Vec::new(),
                 }
             }
@@ -635,13 +731,17 @@ impl Core {
         }
     }
 
-    /// Drop the hold on `channel` and every buffered event of it.
-    fn release(&mut self, channel: &str) -> Vec<ClientFrame> {
+    /// Drop the hold on `channel` and every buffered event of it, and with
+    /// `forget` its position too.
+    fn release(&mut self, channel: &str, forget: bool) -> Vec<ClientFrame> {
         self.holds.remove(channel);
         self.shared.update(|state| {
             state
                 .buffer
-                .retain(|event| event.channel() != Some(channel))
+                .retain(|event| event.channel() != Some(channel));
+            if forget {
+                state.forget(channel);
+            }
         });
         self.subs.release(channel)
     }
@@ -779,14 +879,37 @@ impl Core {
                 Hold::Held(_) => None,
             })
             .collect();
+        let mut waiters = Vec::new();
         for (channel, id) in requested {
             self.holds.remove(&channel);
             self.subs.release(&channel);
             if let Some(reply) = self.subscribe_waiters.remove(&id) {
-                let _ = reply.send(Err(CallError::ConnectionLost {
-                    reason: reason.clone(),
-                }));
+                waiters.push(reply);
             }
+        }
+        // For the same reason a position presented and unanswered is
+        // discarded, whether or not its caller still waits: a refused cursor
+        // is never presented again.
+        // TODO(bridge-violation-close-code): with a close code on a
+        // violation, only a drop the server marked as one discards a
+        // presented position.
+        let presented = std::mem::take(&mut self.presented);
+        if !presented.is_empty() {
+            // Written before any waiter is answered, so a caller woken by
+            // `ConnectionLost` sees both the discard and the loss.
+            self.shared.update(|state| {
+                for channel in &presented {
+                    state.forget(channel);
+                    if state.unread.contains(channel) {
+                        state.lost.insert(channel.clone());
+                    }
+                }
+            });
+        }
+        for reply in waiters {
+            let _ = reply.send(Err(CallError::ConnectionLost {
+                reason: reason.clone(),
+            }));
         }
         self.subs.on_detached();
         let events = self.plane.on_detached();
@@ -841,6 +964,11 @@ impl Core {
                 let settlement =
                     self.subs
                         .on_subscribe_result(&channel, outcome, replay_count, gap)?;
+                // A restate leaves a new `Subscribe` on the wire, unanswered in
+                // its turn; otherwise the server has answered the position.
+                if !self.subs.is_pending(&channel) {
+                    self.presented.remove(&channel);
+                }
                 let hold = self.holds.get(&channel).copied();
                 match settlement {
                     SubscribeSettlement::Opened(ack) => {
@@ -891,6 +1019,7 @@ impl Core {
                                     envelope: row.envelope,
                                     seq: row.seq,
                                     dropped: row.dropped,
+                                    cursor: row.cursor,
                                 }))
                             }))
                         });

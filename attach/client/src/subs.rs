@@ -15,8 +15,12 @@
 //!
 //! Cursors are server-minted, opaque, and client-held: this layer stores the
 //! latest one a channel accepted and echoes it verbatim on the next subscribe.
-//! It never interprets one, and it never persists anything — a cursor's lifetime
-//! is exactly "at least one local subscriber attached".
+//! It never interprets one and persists nothing. Within one attachment plane a
+//! cursor lives while at least one local subscriber holds its channel. An
+//! embedder that kept a cursor beyond that — across its own restart, or past a
+//! release — hands it back as the seed of an acquisition
+//! ([`acquire_from`](Subscriptions::acquire_from)), and the plane presents it
+//! exactly as it would one it had accepted itself.
 
 use std::collections::BTreeMap;
 
@@ -172,25 +176,45 @@ struct ChannelSubscription {
     /// window. Caps the diagnostic at one per span: stragglers are peer-paced, so
     /// nothing may ride an unbounded diagnostic channel on them.
     straggler_reported: bool,
-    /// The subscription the outstanding `Subscribe` states, while one is in
-    /// flight. Compared against the entry's current statement when the result
-    /// lands: an entry restated while nobody held it describes a subscription the
-    /// peer has not been told about, and that is where it is told.
-    stated: Option<(SubscriptionDepths, ResumePolicy)>,
+    /// The subscription the outstanding `Subscribe` states, resume claim
+    /// included, while one is in flight. Compared against the entry's current
+    /// statement when the result lands: an entry restated while nobody held it
+    /// describes a subscription the peer has not been told about, and that is
+    /// where it is told. The claim is part of the statement because the peer
+    /// answers a `Subscribe` from the position it names: an acknowledgement of
+    /// a released holder's cursor is not an answer to a new holder that starts
+    /// elsewhere.
+    stated: Option<Statement>,
 }
 
+/// What one `Subscribe` states: its depths, its policy, and the resume claim it
+/// carried.
+type Statement = (SubscriptionDepths, ResumePolicy, Option<Cursor>);
+
 impl ChannelSubscription {
+    /// The resume claim a `Subscribe` sent now would carry.
+    fn claim(&self) -> Option<Cursor> {
+        match self.resume_policy {
+            ResumePolicy::Resume => self.token.clone(),
+            ResumePolicy::Cursorless => None,
+        }
+    }
+
+    /// The statement a `Subscribe` sent now would make.
+    fn statement(&self) -> Statement {
+        (self.depths, self.resume_policy, self.claim())
+    }
+
     /// Move to `Pending` for a fresh `Subscribe`, reset the span, and answer with
     /// the resume claim to put on it. Class-blind: the peer decides what a cursor
     /// means, including a stale one.
     fn prepare_subscribe(&mut self) -> Option<Cursor> {
         self.wire = WireState::Pending;
         self.span_hw = None;
-        self.stated = Some((self.depths, self.resume_policy));
-        match self.resume_policy {
-            ResumePolicy::Resume => self.token.clone(),
-            ResumePolicy::Cursorless => None,
-        }
+        let statement = self.statement();
+        let claim = statement.2.clone();
+        self.stated = Some(statement);
+        claim
     }
 
     fn subscribe_frame(&mut self, channel: &str) -> ClientFrame {
@@ -263,6 +287,68 @@ impl Subscriptions {
         depths: SubscriptionDepths,
         resume_policy: ResumePolicy,
     ) -> Vec<ClientFrame> {
+        self.acquire_seeded(channel, depths, resume_policy, None)
+    }
+
+    /// Take the first reference on `channel` under [`ResumePolicy::Resume`],
+    /// starting it at `seed`: the `Subscribe` this acquisition sends presents
+    /// `seed` as its resume claim.
+    ///
+    /// For an embedder that kept a cursor this plane no longer holds — across a
+    /// restart of its own process, typically. The seed replaces whatever cursor
+    /// the entry kept, including one kept across an `Unavailable`. It is neither
+    /// interpreted nor checked against `channel`: the peer answers a cursor
+    /// presented on a channel other than its own as a protocol violation, and
+    /// keying seeds by channel is the embedder's responsibility.
+    ///
+    /// Panics on a channel somebody already holds — a seed for an open
+    /// subscription is a second idea about it, which is not representable — and
+    /// on everything [`acquire`](Subscriptions::acquire) panics on. A channel
+    /// nobody holds whose `Subscribe` is still in flight may be seeded: as with a
+    /// restated depth, the acknowledgement of the old claim is closed and the
+    /// seeded subscription opened when it lands.
+    pub fn acquire_from(
+        &mut self,
+        channel: &str,
+        depths: SubscriptionDepths,
+        seed: Cursor,
+    ) -> Vec<ClientFrame> {
+        assert!(
+            self.refcount(channel) == 0,
+            "attach client: {channel:?} seeded while already held"
+        );
+        self.acquire_seeded(channel, depths, ResumePolicy::Resume, Some(seed))
+    }
+
+    /// Take the first reference on `channel` under [`ResumePolicy::Resume`]
+    /// with no starting position: the `Subscribe` this acquisition sends
+    /// presents no resume claim, and the peer answers with its retained window.
+    ///
+    /// For an embedder that keeps its own record of where each channel stands
+    /// and has none for this one: whatever cursor the entry kept — across an
+    /// `Unavailable`, typically — is discarded, so the wire does not resume
+    /// from a position the embedder has given up. Panics as
+    /// [`acquire_from`](Subscriptions::acquire_from) does.
+    pub fn acquire_fresh(&mut self, channel: &str, depths: SubscriptionDepths) -> Vec<ClientFrame> {
+        assert!(
+            self.refcount(channel) == 0,
+            "attach client: {channel:?} started fresh while already held"
+        );
+        if let Some(entry) = self.channels.get_mut(channel) {
+            entry.token = None;
+        }
+        self.acquire_seeded(channel, depths, ResumePolicy::Resume, None)
+    }
+
+    /// [`acquire`](Subscriptions::acquire), and with a seed, the entry's cursor
+    /// replaced by it before anything is sent.
+    fn acquire_seeded(
+        &mut self,
+        channel: &str,
+        depths: SubscriptionDepths,
+        resume_policy: ResumePolicy,
+        seed: Option<Cursor>,
+    ) -> Vec<ClientFrame> {
         assert!(
             !is_local_channel(channel),
             "attach client: {channel:?} is confined and never crosses the wire"
@@ -301,6 +387,9 @@ impl Subscriptions {
             entry.depths,
             entry.resume_policy
         );
+        if seed.is_some() {
+            entry.token = seed;
+        }
         entry.refcount = entry.refcount.saturating_add(1);
         match entry.wire {
             WireState::Unsubscribed if live => vec![entry.subscribe_frame(channel)],
@@ -448,13 +537,15 @@ impl Subscriptions {
         // crossing the `Unsubscribe` a straggler rather than an inexplicable one.
         entry.has_been_active = true;
         entry.straggler_reported = false;
-        let restated = entry.stated != Some((entry.depths, entry.resume_policy));
+        let restated = entry.stated.as_ref() != Some(&entry.statement());
         let (frames, live) = if entry.refcount == 0 {
             entry.wire = WireState::Unsubscribed;
             (vec![unsubscribe_frame(channel)], false)
         } else if restated {
             // Every holder released and a new one acquired while this `Subscribe`
-            // was unanswered, stating the channel differently. What the peer has
+            // was unanswered, stating the channel differently — other depths, or
+            // another resume claim (the released holder's cursor went with it, or
+            // the new holder brought a seed). What the peer has
             // just acknowledged is the old statement — one open subscription has
             // one statement, so it is closed and the restated one sent in its
             // place. Deliveries from the acknowledged span cross as stragglers and
@@ -550,6 +641,17 @@ impl Subscriptions {
         self.channels
             .get(channel)
             .is_some_and(|entry| entry.wire == WireState::Active)
+    }
+
+    /// Whether a `Subscribe` of `channel` is on the wire unanswered right now.
+    ///
+    /// Read straight after [`Self::on_subscribe_result`], it is `true` exactly
+    /// when that settlement restated the channel: the new `Subscribe` it handed
+    /// out is unanswered in its turn.
+    pub fn is_pending(&self, channel: &str) -> bool {
+        self.channels
+            .get(channel)
+            .is_some_and(|entry| entry.wire == WireState::Pending)
     }
 
     /// How many local subscribers hold `channel` open.

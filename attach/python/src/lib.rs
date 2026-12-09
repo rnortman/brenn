@@ -7,6 +7,7 @@
 //! exception is raised, and a request the wait abandoned is cancelled exactly
 //! as a timeout cancels it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -14,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use brenn_attach_blocking::{
-    AttachParams, AttachmentName, Blob, BlockingClient, CallError, PublishRequest, ResumePolicy,
-    Status, SubscriptionDepths, Uuid,
+    AttachParams, AttachmentName, Blob, BlockingClient, CallError, Cursor, PublishRequest,
+    ResumePolicy, Status, SubscriptionDepths, Uuid, cursor_from_text, cursor_to_text,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMapping, PyTuple};
 
@@ -129,9 +130,14 @@ fn read_token_file(path: &Path) -> PyResult<String> {
 }
 
 /// Attach to a brenn server's remote route at `url` and block until the
-/// first attachment.
+/// first attachment. `cursors` maps a channel address to the cursor saved for
+/// it; a `subscribe` of that channel resumes after it.
 #[pyfunction]
-#[pyo3(signature = (url, *, ident, timeout, token = None, token_file = None, ca_file = None))]
+#[pyo3(signature = (
+    url, *, ident, timeout, token = None, token_file = None, ca_file = None, cursors = None
+))]
+// Each Python keyword argument is one parameter.
+#[allow(clippy::too_many_arguments)]
 fn attach(
     py: Python<'_>,
     url: String,
@@ -140,8 +146,13 @@ fn attach(
     token: Option<String>,
     token_file: Option<PathBuf>,
     ca_file: Option<PathBuf>,
+    cursors: Option<&Bound<'_, PyMapping>>,
 ) -> PyResult<PyClient> {
     let timeout = seconds(timeout)?;
+    let cursors = match cursors {
+        Some(cursors) => startup_cursors(cursors)?,
+        None => BTreeMap::new(),
+    };
     let token = match (token, token_file) {
         (Some(token), None) => token,
         (None, Some(path)) => read_token_file(&path)?,
@@ -163,11 +174,25 @@ fn attach(
         timeout,
     };
     match blocking(py, |interrupted| {
-        BlockingClient::attach(params, interrupted)
+        BlockingClient::attach_from(params, cursors, interrupted)
     })? {
         Ok(inner) => Ok(PyClient { inner }),
         Err(err) => Err(errors::attach(py, err)),
     }
+}
+
+/// The startup map `attach` was given: every key and value a `str`.
+fn startup_cursors(cursors: &Bound<'_, PyMapping>) -> PyResult<BTreeMap<String, Cursor>> {
+    let mut map = BTreeMap::new();
+    for item in cursors.items()?.iter() {
+        let (channel, cursor): (String, String) = item.extract().map_err(|err| {
+            PyTypeError::new_err(format!(
+                "cursors must map channel addresses (str) to cursors (str): {err}"
+            ))
+        })?;
+        map.insert(channel, cursor_from_text(&cursor));
+    }
+    Ok(map)
 }
 
 /// One attachment to a brenn server, supervised by a background thread that
@@ -403,6 +428,37 @@ impl PyClient {
             Ok(None) => Ok(None),
             Err(err) => Err(errors::recv(py, err)),
         }
+    }
+
+    /// Every channel's handled position, channel address to cursor: the
+    /// value to pass as `attach(cursors=)` next time. A delivery counts as
+    /// handled once `recv` is called again after it. Never blocks; answers
+    /// after `close` and after the attachment has ended.
+    fn cursors(&self) -> BTreeMap<String, String> {
+        self.inner
+            .cursors()
+            .iter()
+            .map(|(channel, cursor)| (channel.clone(), cursor_to_text(cursor)))
+            .collect()
+    }
+
+    /// The channels whose cursor passed to `attach` was discarded as possibly
+    /// refused and of which `recv` has returned no delivery. A channel leaves
+    /// the set when `recv` returns a delivery of it, and for no other reason.
+    /// Never blocks; answers after `close` and after the attachment has ended.
+    ///
+    /// A program that saves each delivery's cursor deletes its stored cursor
+    /// for every channel named; a channel is named on every call until it
+    /// leaves, so a delete of a channel the store no longer holds does
+    /// nothing and writes nothing. The deletes are right only if each reaches
+    /// the store before the cursor of any delivery a later `recv` returns:
+    /// call this on the thread that calls `recv`, before each `recv` and once
+    /// after the last, and finish the deletes before that thread calls `recv`
+    /// again. A program that calls `recv` on several threads makes the call
+    /// and the deletes under the lock that guards its store's cursor writes.
+    /// The binding page's "A place the server refuses" gives the full rule.
+    fn lost_places(&self) -> BTreeSet<String> {
+        self.inner.lost_places()
     }
 
     /// End the attachment and wait for its thread. Idempotent.

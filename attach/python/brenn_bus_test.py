@@ -80,7 +80,8 @@ class BodyTest(unittest.TestCase):
 
 
 class AttachArgumentTest(unittest.TestCase):
-    """Every refusal is a ValueError raised before anything is dialled."""
+    """Every refusal is raised before anything is dialled: a ValueError, or a
+    TypeError for `cursors` that are not a mapping of str to str."""
 
     def setUp(self) -> None:
         self.dir = tempfile.TemporaryDirectory()
@@ -166,6 +167,20 @@ class AttachArgumentTest(unittest.TestCase):
     def test_a_ca_file_with_no_certificate(self) -> None:
         path = self.file("ca.pem", b"not a certificate\n", 0o644)
         self.assert_refused("no certificate", url="wss://127.0.0.1:1/remote", ca_file=path)
+
+    def test_cursors_that_are_not_str_to_str(self) -> None:
+        for cursors in ({"ephemeral:bus.text": 1}, {2: "cursor"}, ["ephemeral:bus.text"]):
+            with self.subTest(cursors=cursors):
+                started = time.monotonic()
+                with self.assertRaises(TypeError):
+                    brenn_bus.attach(
+                        self.url,
+                        ident="brenn_bus_test",
+                        timeout=30.0,
+                        token="secret",
+                        cursors=cursors,  # type: ignore[arg-type]
+                    )
+                self.assertLess(time.monotonic() - started, 1.0)
 
 
 class AttachFailureTest(unittest.TestCase):

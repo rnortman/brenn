@@ -4,6 +4,25 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New: remote-attach clients can keep their place on a channel across a
+  restart.** A program attached to the bus from outside Brenn (through the
+  Python `brenn_bus` module or the blocking Rust client,
+  `brenn-attach-blocking`) can now save where it is on each channel and hand
+  that back the next time it starts. It then resumes after the last message it
+  handled instead of being sent the channel's whole window again. The client
+  stores nothing on disk; the program decides where and when to save. In
+  Python, `attach(..., cursors=saved)` takes the saved map, `client.cursors()`
+  returns the current one (for a periodic or shutdown snapshot), and each
+  `Delivery` carries its own `cursor` for saving as you go.
+  `client.lost_places()` names channels whose saved place had to be dropped,
+  so the program can delete them from its store. In Rust these are
+  `BlockingClient::attach_from`, `cursors()`, `lost_places()` and
+  `Delivery::cursor`. Saving is optional: existing programs need no changes
+  and behave as before. Delivery is at least once, so expect a repeat after a
+  crash. A saved place is only honoured while it falls inside the
+  subscription's window. See "Keeping your place across a restart" in
+  `docs/python-binding.md`.
+
 ## [0.42.0] — 2026-12-08
 
 - **Breaking: a page's shell must subscribe to the three status planes.** A

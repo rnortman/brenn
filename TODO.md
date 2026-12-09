@@ -4442,6 +4442,21 @@ Code site (`TODO(bridge-violation-close-code)`):
 `attach/server/src/session.rs`, the violation-teardown path in
 `run_attach_session`.
 
+A second consumer in brenn: the blocking attach client
+(`brenn-attach-blocking`). It reads every drop that leaves a first subscribe
+unanswered as a possible refusal, and does two things on it. The subscribe is
+not repeated at the next attachment; its caller is answered `ConnectionLost`
+and subscribes again. And a saved position that subscribe presented is
+discarded, so an ordinary drop inside that round trip costs the channel its
+place. Done there = only a drop the server marked as a violation discards a
+presented position. The comment at the unrepeated subscribe waits on the same
+code: whether an ordinary drop then repeats the subscribe is decided by
+whoever builds the code, and that comment is removed when it is decided, not
+before.
+Code sites (`TODO(bridge-violation-close-code)`):
+`attach/blocking/src/supervisor.rs`, `on_detached`, at the unanswered-subscribe
+loop and at the discard of presented positions.
+
 
 ## `tool-schema-derive`
 

@@ -26,6 +26,7 @@ use crate::{BlobFacts, BlobHandle, Delivery};
 
 mod alerts;
 mod blobs;
+mod cursors;
 
 const URL: &str = "ws://127.0.0.1:1/attach";
 const CHANNEL: &str = "ephemeral:lab.events";
@@ -306,6 +307,11 @@ impl Controls {
     }
 
     fn start(&self, timings: Timings) -> BlockingClient {
+        self.start_from(timings, BTreeMap::new())
+    }
+
+    /// A client whose channels start at `cursors`.
+    fn start_from(&self, timings: Timings, cursors: BTreeMap<String, Cursor>) -> BlockingClient {
         BlockingClient::spawn(
             URL.to_string(),
             "test-build".to_string(),
@@ -316,13 +322,19 @@ impl Controls {
             },
             self.dial.clone(),
             timings,
+            cursors,
         )
     }
 
     /// A client whose first connect opened and whose handshake completed.
     fn attached(&self) -> (BlockingClient, Socket) {
+        self.attached_from(BTreeMap::new())
+    }
+
+    /// [`Controls::attached`], its channels starting at `cursors`.
+    fn attached_from(&self, cursors: BTreeMap<String, Cursor>) -> (BlockingClient, Socket) {
         let socket = self.succeed();
-        let client = self.start(timings());
+        let client = self.start_from(timings(), cursors);
         socket.handshake("sess-1");
         client
             .await_attachment(PATIENCE, &mut never())
@@ -477,23 +489,33 @@ fn deliveries_arrive_in_wire_order_with_seq_and_dropped() {
     ));
     socket.send(deliver(CHANNEL, vec![row(CHANNEL, 3, 4)]));
 
-    let seen: Vec<(u64, u64, String)> = (0..3)
+    let seen: Vec<(u64, u64, String, Cursor)> = (0..3)
         .map(|_| {
             let delivery = delivery(client.recv(Some(PATIENCE), &mut never()).unwrap());
             assert_eq!(delivery.channel, CHANNEL);
             let text = delivery.envelope.body.as_text().unwrap().to_string();
-            (delivery.seq, delivery.dropped, text)
+            (delivery.seq, delivery.dropped, text, delivery.cursor)
         })
         .collect();
     assert_eq!(
         seen,
         vec![
-            (1, 0, "message 1".to_string()),
-            (2, 0, "message 2".to_string()),
-            (3, 4, "message 3".to_string()),
-        ]
+            (1, 0, "message 1".to_string(), cursor("c1")),
+            (2, 0, "message 2".to_string(), cursor("c2")),
+            (3, 4, "message 3".to_string(), cursor("c3")),
+        ],
+        "each delivery carries its own row's cursor, not the pass's last"
     );
     assert_eq!(recv_now(&client), None);
+}
+
+#[test]
+fn a_cursor_round_trips_through_its_text() {
+    for token in ["c1", "", r#"{"i":3,"c":"brenn:room","s":7}"#, "\"quoted\""] {
+        let text = crate::cursor_to_text(&cursor(token));
+        assert_eq!(text, token, "the text is the cursor's own string, unquoted");
+        assert_eq!(crate::cursor_from_text(&text), cursor(token));
+    }
 }
 
 #[test]

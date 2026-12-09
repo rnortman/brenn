@@ -2079,6 +2079,14 @@ client-controlled path segment; resource exhaustion through concurrent sessions.
   same transport: the durable resume seq is the global message rowid (§6.1), the
   subscribe-op bucket is per-connection (§6.2), and durable publish writes are
   gated only by that per-connection bucket (§6.3).
+- **An attacher holds resume cursors at rest.** The client libraries let an
+  application save each channel's cursor and present it on a later attachment,
+  after its own restart. The server's trust in a cursor is unchanged by where it
+  was kept: it is unauthenticated, grants nothing, and the ACL is re-checked on
+  every subscribe that presents one. A cursor names its channel's address in
+  clear, so a stored one discloses that address to whoever reads the store, and
+  nothing more than the remote's own grants already name. The §6.1 risk is
+  unaffected: a stored durable cursor carries the same position a live one does.
 - **Transfer frames are unmetered, and an unmetered `BlobOpen` on a durable
   channel contends for the host's one database lock.** `BlobWrite` and
   `BlobRead` are bounded in space (blob size, the pool, the session's handle

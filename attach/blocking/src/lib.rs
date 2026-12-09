@@ -19,6 +19,59 @@
 //! reaches the reader as `dropped` or `gap` once it reads again. A publish
 //! made while the buffer is full is not answered until the reader drains it.
 //!
+//! **A client keeps its place across a restart only if the application saves
+//! it.** The client persists nothing. It keeps one position per channel: the
+//! cursor passed to [`BlockingClient::attach_from`] until a delivery of the
+//! channel has been handled, and the last handled delivery's cursor from then
+//! on. A delivery counts as handled when `recv` is called again after it. A
+//! `Resume` subscribe presents the position, and
+//! [`BlockingClient::cursors`] reports every position, on request, in the
+//! shape `attach_from` takes. Two ways to save, which may be mixed:
+//!
+//! - *A snapshot*: store `cursors()` on a timer, on shutdown, or both,
+//!   replacing what was stored. A crash re-delivers the message in hand and
+//!   everything handled since the snapshot; it skips nothing. The rule
+//!   assumes one delivery in hand at a time: an application that calls `recv`
+//!   on several threads, or hands deliveries to workers, must save the other
+//!   way.
+//! - *As it goes*: after handling a delivery, store [`Delivery::cursor`]
+//!   under [`Delivery::channel`]. An application with deliveries in flight
+//!   on several workers stores a cursor only once every earlier message of
+//!   its channel is done.
+//!
+//! Either way delivery is at least once. The server resumes only within the
+//! subscription's window, at most `max(push_depth, retain_depth)` newest
+//! messages after its ACL clamp; past that, or across a restart of the server
+//! on an `ephemeral:` channel, the subscribe answers a `gap` and the whole
+//! window. `unsubscribe` and a `Cursorless` subscribe give up the channel's
+//! position; to stop without giving up positions, snapshot and `close`.
+//!
+//! A cursor presented on the wrong channel, or one the server never issued,
+//! is a protocol violation: the server drops the connection unanswered and
+//! logs a security event against the client's address. The client cannot
+//! tell that from an ordinary drop, so a position presented and unanswered at
+//! any drop is discarded, and never presented again: a waiting `subscribe`
+//! returns [`CallError::ConnectionLost`], and `cursors()` stops reporting the
+//! channel until a delivery of it is handled.
+//! [`BlockingClient::lost_places`] names a channel whose passed-in cursor was
+//! discarded this way, from the drop until `recv` returns a delivery of it.
+//! An application that
+//! saves snapshots takes one on every way out, an error from `subscribe` or
+//! `recv` included, so the lost place leaves its store before the process
+//! ends; one that returns on the error without saving presents the refused
+//! cursor again at its next start. An application that saves as it goes
+//! deletes its stored cursor for every channel `lost_places` names. A
+//! channel is named on every call until it leaves, so a delete of a channel
+//! the store no longer holds does nothing and writes nothing. The
+//! thread that calls `recv` makes the call before each `recv` and once after
+//! its last, and finishes the deletes before it calls `recv` again, or puts
+//! them, before that `recv`, on a single ordered path that every later cursor
+//! write to the store also goes through, which a delete handed to one of
+//! several workers that each write cursors is not. An application that calls
+//! `recv` on several threads makes the call and the deletes under the lock
+//! that guards its store's cursor writes. Write the store atomically and key
+//! it by `Delivery::channel`.
+//!
 //! **A blob lasts until it is closed or its attachment drops.** A [`Blob`]
 //! names a handle on the live attachment's blob table; nothing held survives
 //! a reconnect. Blob bytes go to the caller that asked and never enter the
@@ -52,7 +105,7 @@ pub use brenn_attach_client::conn::AttachmentFacts;
 pub use brenn_attach_client::publish::PublishRequest;
 pub use brenn_attach_client::subs::{ResumePolicy, SubscriptionDepths};
 pub use brenn_attach_proto::{
-    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, BodyError, PublishAttachment,
+    AlertSeverity, AttachmentName, BlobFacts, BlobHandle, BodyError, Cursor, PublishAttachment,
 };
 pub use connector::BlockingConnector;
 pub use handle::{AttachParams, BlockingClient};
@@ -334,7 +387,9 @@ pub enum CallError {
     NotAttached,
     /// The attachment dropped before the server answered. A publish may or may
     /// not have landed. A subscribe or publish the server does not allow looks
-    /// like this: the server closes the socket with no code.
+    /// like this: the server closes the socket with no code. From a subscribe,
+    /// it also means the channel's position, if it had one, is gone: the next
+    /// subscribe of it is a fresh attach.
     ConnectionLost {
         reason: DetachReason,
     },
@@ -448,6 +503,33 @@ pub struct Delivery {
     pub seq: u64,
     /// Messages lost on the channel before this one.
     pub dropped: u64,
+    /// The position of this message on its channel. Present on every delivery,
+    /// whatever the subscription's [`ResumePolicy`]: it is a fact of the
+    /// message. Saved under [`channel`](Delivery::channel) and presented by a
+    /// later client, it asks the server for what follows this message. Opaque:
+    /// store it verbatim, as a serde value or through [`cursor_to_text`].
+    pub cursor: Cursor,
+}
+
+/// A cursor as text, for a host that stores text rather than a serde value.
+///
+/// The text is the cursor's own string, unquoted; [`cursor_from_text`] is its
+/// inverse. It is opaque: store it and hand it back unchanged.
+pub fn cursor_to_text(cursor: &Cursor) -> String {
+    match serde_json::to_value(cursor) {
+        Ok(serde_json::Value::String(text)) => text,
+        other => panic!("a cursor serializes to a JSON string, not {other:?}"),
+    }
+}
+
+/// The cursor whose text [`cursor_to_text`] gave.
+///
+/// Any text makes a cursor, and nothing here checks it: a text this client was
+/// never given is answered by the server as a protocol violation when it is
+/// presented.
+pub fn cursor_from_text(text: &str) -> Cursor {
+    serde_json::from_value(serde_json::Value::String(text.to_string()))
+        .expect("a JSON string always deserializes into a transparent Cursor")
 }
 
 /// What a reader is shown.

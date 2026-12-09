@@ -14,8 +14,16 @@
 //! makes that answerable here, before the store ever sees the position.
 //!
 //! The wire encoding is a JSON string wrapped into a [`Cursor`] via serde. The
-//! attacher never sees inside it, so the encoding can grow server-side with no
-//! wire change — the opacity is what keeps future cursor state additive.
+//! attacher never sees inside it, so the encoding can change server-side with no
+//! wire change — within the rule below.
+//!
+//! An attacher may hold a cursor at rest, across its own restarts, for as long
+//! as it likes, and present it to whatever build of this server is running
+//! then. An unparseable cursor is a protocol violation that reaches fail2ban, so
+//! every encoding any build has ever minted must stay parseable by every later
+//! build: a change to [`Wire`] adds to what parses and never removes, and a
+//! cursor in an encoding no longer honoured is answered as a gap, never as
+//! unparseable. The golden test below pins the current encoding.
 
 use brenn_attach_proto::Cursor;
 use brenn_messaging_store::store::ResumeCursor;
@@ -202,6 +210,30 @@ mod tests {
         assert!(parse(&bogus).is_err());
         let wrong: Cursor = serde_json::from_value(Value::String(r#"{"c":"Z"}"#.into())).unwrap();
         assert!(parse(&wrong).is_err());
+    }
+
+    /// The encoding as minted today, held at rest by attachers. A failure here
+    /// means a cursor some attacher has stored would no longer parse, and its
+    /// next subscribe would be killed as a violation.
+    #[test]
+    fn the_current_encoding_is_pinned() {
+        const GOLDEN: &str =
+            r#"{"i":3,"c":"brenn:room","e":"00000000-0000-0000-0000-000000001234","s":7}"#;
+        let state = CursorState {
+            incarnation: 3,
+            channel: "brenn:room".to_string(),
+            resume: ResumeCursor {
+                epoch: Uuid::from_u128(0x1234),
+                seq: 7,
+            },
+        };
+        let golden: Cursor =
+            serde_json::from_value(Value::String(GOLDEN.to_string())).expect("string cursor");
+        assert_eq!(parse(&golden), Ok(state.clone()));
+        assert_eq!(
+            mint(state.incarnation, &state.channel, state.resume),
+            golden
+        );
     }
 
     #[test]

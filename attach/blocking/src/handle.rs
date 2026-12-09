@@ -14,8 +14,13 @@
 //!
 //! Blob bytes are read from and written to files on the caller's thread, one
 //! chunk or one window at a time, never on the supervisor's.
+//!
+//! A delivery `recv` returns is in hand until the next `recv` call, which
+//! counts it as handled; [`BlockingClient::cursors`] reports handled positions
+//! only.
 
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -40,9 +45,9 @@ use crate::supervisor::{
     Abandoned, Command, Core, Shared, Standing, Timings, UploadStep, conn_config, run,
 };
 use crate::{
-    AlertSeverity, AttachmentFacts, AttachmentName, Blob, CallError, DialFailure, EVENT_CAPACITY,
-    EndCause, Event, FileError, PublishAttachment, PublishOutcome, PublishRequest, ReadRefusal,
-    RecvError, ResumePolicy, Status, SubscribeAnswer, SubscriptionDepths,
+    AlertSeverity, AttachmentFacts, AttachmentName, Blob, CallError, Cursor, DialFailure,
+    EVENT_CAPACITY, EndCause, Event, FileError, PublishAttachment, PublishOutcome, PublishRequest,
+    ReadRefusal, RecvError, ResumePolicy, Status, SubscribeAnswer, SubscriptionDepths,
 };
 
 /// The longest a blocking call waits before running its `interrupted` check.
@@ -127,8 +132,27 @@ impl BlockingClient {
     /// Validate `params`, start the supervisor, and block until the first
     /// attachment, a terminal end, `params.timeout`, or `interrupted` answers
     /// true. On every path but success the supervisor is shut down.
+    ///
+    /// No channel starts with a position: every first subscribe is a fresh
+    /// attach. [`attach_from`](BlockingClient::attach_from) with an empty map
+    /// is the same call.
     pub fn attach(
         params: AttachParams,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<BlockingClient, AttachError> {
+        Self::attach_from(params, BTreeMap::new(), interrupted)
+    }
+
+    /// [`attach`](BlockingClient::attach), with `cursors` as each channel's
+    /// starting position: channel address to the cursor a previous client
+    /// reported for it, from [`cursors`](BlockingClient::cursors) or a
+    /// [`Delivery::cursor`](crate::Delivery::cursor). A `Resume` subscribe of
+    /// a channel in the map presents its cursor, and the server sends what
+    /// followed it. Nothing in the map is checked; an entry whose channel is
+    /// never subscribed stays in every snapshot.
+    pub fn attach_from(
+        params: AttachParams,
+        cursors: BTreeMap<String, Cursor>,
         interrupted: &mut dyn FnMut() -> bool,
     ) -> Result<BlockingClient, AttachError> {
         let invalid = |detail: String| AttachError::Invalid { detail };
@@ -147,21 +171,30 @@ impl BlockingClient {
         };
         let dial = DialCell::default();
         let connector = BlockingConnector::new(params.token, trust, dial.clone());
-        let client = Self::spawn(params.url, params.ident, connector, dial, Timings::DEFAULT);
+        let client = Self::spawn(
+            params.url,
+            params.ident,
+            connector,
+            dial,
+            Timings::DEFAULT,
+            cursors,
+        );
         client.await_attachment(params.timeout, interrupted)?;
         Ok(client)
     }
 
     /// Start a supervisor over any connector; `dial` is where the connector
-    /// leaves each failed attempt's [`DialFailure`].
+    /// leaves each failed attempt's [`DialFailure`], and `cursors` the
+    /// starting positions.
     pub(crate) fn spawn<C: TransportConnector + Send + 'static>(
         url: String,
         ident: String,
         connector: C,
         dial: DialCell,
         timings: Timings,
+        cursors: BTreeMap<String, Cursor>,
     ) -> BlockingClient {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(cursors));
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let seed = RandomState::new().build_hasher().finish();
         let config = conn_config(url, ident, timings, seed);
@@ -323,6 +356,20 @@ impl BlockingClient {
     }
 
     /// Hold `channel` and wait for the server's settlement.
+    ///
+    /// With [`ResumePolicy::Resume`], the channel's position, if it has one,
+    /// is presented and the server sends what followed it; with none, or with
+    /// [`ResumePolicy::Cursorless`], the server sends its retained window.
+    /// `Cursorless` also gives up the channel's position.
+    ///
+    /// [`CallError::ConnectionLost`] means the channel's position, if it had
+    /// one, is gone: a position presented and unanswered at a drop is
+    /// discarded, because the drop may be the server refusing it. The next
+    /// subscribe of the channel is a fresh attach. A subscribe that returned
+    /// [`CallError::Timeout`] or [`CallError::Interrupted`] loses the position
+    /// the same way if the connection drops before the server answers it.
+    /// A starting cursor lost this way is named by
+    /// [`lost_places`](BlockingClient::lost_places).
     pub fn subscribe(
         &self,
         channel: &str,
@@ -355,7 +402,8 @@ impl BlockingClient {
     }
 
     /// Drop the hold on `channel`, in any state; no read yields an event of it
-    /// afterwards until it is subscribed again. Fails only with
+    /// afterwards until it is subscribed again. The channel's position goes
+    /// with it: a later subscribe is a fresh attach. Fails only with
     /// [`CallError::NotSubscribed`] or [`CallError::Ended`] (or
     /// [`CallError::Interrupted`], when `interrupted` asked; the hold is then
     /// dropped or not, as the supervisor reached it).
@@ -643,12 +691,17 @@ impl BlockingClient {
     /// The next event: subscription events first, in wire order, then the
     /// latest connection state not yet seen. `Ok(None)` when `timeout` passed;
     /// `None` waits indefinitely.
+    ///
+    /// Every call, whatever it returns, first counts the delivery the previous
+    /// call returned as handled. A delivery this call returns is in hand until
+    /// the next.
     pub fn recv(
         &self,
         timeout: Option<Duration>,
         interrupted: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Event>, RecvError> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        self.shared.lock().count_handled();
         loop {
             {
                 let mut state = self.shared.lock();
@@ -656,6 +709,7 @@ impl BlockingClient {
                     if state.buffer.len() < EVENT_CAPACITY {
                         self.shared.room.notify_one();
                     }
+                    state.take_in_hand(&event);
                     return Ok(Some(event));
                 }
                 if let Some(signal) = state.signal.take() {
@@ -680,6 +734,55 @@ impl BlockingClient {
                 return Err(RecvError::Interrupted);
             }
         }
+    }
+
+    /// Every channel's handled position, keyed by channel address: the map to
+    /// pass to [`attach_from`](BlockingClient::attach_from) next time.
+    ///
+    /// A channel's position is its starting cursor until a delivery of it has
+    /// been handled, and the last handled delivery's cursor from then on. A
+    /// delivery counts as handled when `recv` is called again after it, so a
+    /// snapshot never runs past the message the application holds. A channel
+    /// leaves the map when it is unsubscribed, subscribed
+    /// [`Cursorless`](ResumePolicy::Cursorless), or loses its position to a
+    /// drop (see [`subscribe`](BlockingClient::subscribe)).
+    ///
+    /// Takes one lock and never waits on the supervisor; it answers after
+    /// [`close`](BlockingClient::close) and after the attachment has ended.
+    /// `close` does not count the delivery in hand.
+    pub fn cursors(&self) -> BTreeMap<String, Cursor> {
+        self.shared.lock().snapshot()
+    }
+
+    /// The channels whose starting cursor was discarded as possibly refused
+    /// and of which `recv` has returned no delivery.
+    ///
+    /// A channel is named when a connection drop finds a subscribe that
+    /// presented its starting cursor unanswered (see
+    /// [`subscribe`](BlockingClient::subscribe)), provided `recv` has never
+    /// returned a delivery of it. It leaves the set when `recv` returns a
+    /// delivery of it, and for no other reason: not when it is subscribed
+    /// again, unsubscribed or subscribed cursorless, not at `close`, and not
+    /// when this is called.
+    ///
+    /// An application that saves each delivery's cursor deletes its stored
+    /// cursor for every channel named. A channel is named on every call until
+    /// it leaves, so a delete of a channel the store no longer holds does
+    /// nothing and writes nothing. That is right only if each delete
+    /// reaches the store before the cursor of any delivery that a `recv` after
+    /// this call returns: the thread that calls `recv` calls this before each
+    /// `recv` and once after its last, and finishes the deletes before it
+    /// calls `recv` again, or puts them, before that `recv`, on a single
+    /// ordered path that every later cursor write to the store also goes
+    /// through, which a delete handed to one of several workers that each
+    /// write cursors is not. An application that calls `recv` on several
+    /// threads makes the call and the deletes under the lock that guards its
+    /// store's cursor writes.
+    ///
+    /// Takes one lock and never waits on the supervisor; it answers after
+    /// [`close`](BlockingClient::close) and after the attachment has ended.
+    pub fn lost_places(&self) -> BTreeSet<String> {
+        self.shared.lock().lost.clone()
     }
 
     /// End the attachment and join the supervisor thread. Idempotent.
