@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.43.0] — 2026-12-09
+
 - **New: remote-attach clients can keep their place on a channel across a
   restart.** A program attached to the bus from outside Brenn (through the
   Python `brenn_bus` module or the blocking Rust client,
