@@ -363,37 +363,6 @@ stored and wire timestamp formats. Done = neither crate is in `Cargo.lock` or
 `brenn-wasm/components/Cargo.lock`, and both `ignore` entries are gone from
 `deny.toml`.
 
-## `claude-entrypoint-workaround-retire`
-
-Brenn sets `CLAUDE_CODE_ENTRYPOINT=brenn` for an agent with
-`claude_profiles` under a subscription token and removes the variable
-under an API key (`ClaudeCredential::entrypoint`,
-`brenn-lib/src/config/claude_profile.rs`). This works around two observed
-behaviours of Claude Code and Anthropic's service, not a documented
-contract: with the variable unset, Claude Code reports the `sdk-cli`
-entrypoint, which a subscription is charged roughly 1.25x quota for; with
-it set, requests made with an API key are refused as out of credit. The
-trigger to act is Anthropic's open bug report on the entrypoint quota.
-Once Anthropic no longer charges extra quota for the default `sdk-cli`
-entrypoint and no longer refuses API keys when the variable is set,
-delete the rule and everything that exists only for it:
-`ClaudeCredential::entrypoint`, `CLAUDE_CODE_ENTRYPOINT_VAR` and
-`BRENN_ENTRYPOINT`; the load refusal in `app_claude_profiles`
-(`brenn-lib/src/config/dsl_lower.rs`); the backstop and the push in
-`build_cc_session_config`
-(`brenn-server/src/active_bridge/cc_spawn_config.rs`); the
-`unset_env_vars` field of `CcSessionConfig` and `SpawnCommand` with its
-`--unsetenv` flags and `env_remove` calls (`brenn-cc/src/session/mod.rs`),
-if nothing else uses them; their tests; the `CLAUDE_CODE_ENTRYPOINT`
-sections of `docs/claude-accounts.md` and `docs/config-dsl.md`; and the
-`CLAUDE_CODE_ENTRYPOINT_VAR` exception in
-`the_operator_guide_names_exactly_the_credential_and_entrypoint_variables`
-(`brenn-cc-profile/src/lib.rs`). If only one of the two behaviours
-changes, narrow the rule to the one that remains: with only the quota
-fixed, stop setting the variable and keep its removal under a key
-profile; with only the key refusal fixed, keep setting it under a token
-and drop the removal.
-
 ## `component-ingress-port-depths-inherited`
 
 A component's `in` port bound to an ingress-family channel (`mqtt:`,

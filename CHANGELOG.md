@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.44.0] — 2026-12-10
+
 - **Changed: Brenn now manages `CLAUDE_CODE_ENTRYPOINT` for agents with
   `claude_profiles`, according to the kind of account they run under.** This
   variable tells Claude Code which wrapper is calling it, and Anthropic's

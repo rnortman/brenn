@@ -176,8 +176,6 @@ impl ClaudeCredential {
     /// the `sdk-cli` entrypoint, which a subscription is charged extra quota
     /// for. With it set, requests made with an API key are refused as out of
     /// credit.
-    // TODO(claude-entrypoint-workaround-retire): delete this rule and what exists
-    // only for it once Anthropic changes the behaviours above.
     pub fn entrypoint(&self) -> Option<&'static str> {
         match self {
             ClaudeCredential::OauthToken(_) => Some(BRENN_ENTRYPOINT),
