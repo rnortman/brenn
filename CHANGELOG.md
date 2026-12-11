@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.44.1] — 2026-12-11
+
 - **Fixed: tool-summary cards are back in apps that use the pfin (personal
   finance) integration.** Every tool call is meant to leave one summary card
   in the conversation. Since v0.5.0, in any app with pfin enabled, calls to
