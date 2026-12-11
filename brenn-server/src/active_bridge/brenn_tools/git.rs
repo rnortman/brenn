@@ -1,6 +1,5 @@
 //! Git tools: list/status/pull (read), commit-and-push/run (mutating). Uses `resolve_mounts` to dispatch slugs to working-tree paths.
 
-use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use tracing::info;
 
@@ -9,7 +8,9 @@ use super::super::mcp_constants::{
     MCP_GIT_LIST_REPOS_TOOL, MCP_GIT_REPO_COMMIT_AND_PUSH_TOOL, MCP_GIT_REPO_RUN_TOOL,
     MCP_GIT_REPO_STATUS_TOOL,
 };
-use super::super::tool_summary::{HandleBrennToolResult, emit_tool_summary, mark_tool_handled};
+use super::super::tool_summary::{
+    FamilyCard, HandleBrennToolResult, emit_family_card, mark_tool_handled,
+};
 use super::execute::ToolOutcome;
 use crate::intercept_helpers::{PostCard, answer_post_tool_use};
 
@@ -81,20 +82,12 @@ pub(super) async fn handle(
             tool_use_id,
             ..
         } if tool_name == MCP_GIT_REPO_COMMIT_AND_PUSH_TOOL => {
-            mark_tool_handled(bridge, tool_use_id).await;
+            mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
 
             let message = match tool_input.get("message").and_then(|v| v.as_str()) {
                 Some(s) if !s.is_empty() => s,
                 _ => {
-                    emit_tool_summary(
-                        bridge,
-                        tool_name,
-                        tool_input,
-                        None,
-                        Some(&ApprovalMatch::GlobalTool),
-                        true,
-                    )
-                    .await;
+                    emit_family_card(bridge, tool_use_id, tool_name, tool_input, true).await;
                     return Some(HandleBrennToolResult::Respond(
                         CcApprovalDecision::Continue {
                             updated_output: Some(
@@ -186,15 +179,7 @@ pub(super) async fn handle(
 
             let output = serde_json::json!({ "repos": results });
 
-            emit_tool_summary(
-                bridge,
-                tool_name,
-                tool_input,
-                None,
-                Some(&ApprovalMatch::GlobalTool),
-                false,
-            )
-            .await;
+            emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
 
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {
@@ -213,20 +198,12 @@ pub(super) async fn handle(
             tool_use_id,
             ..
         } if tool_name == MCP_GIT_REPO_RUN_TOOL => {
-            mark_tool_handled(bridge, tool_use_id).await;
+            mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
 
             let repo_slug = match tool_input.get("repo").and_then(|v| v.as_str()) {
                 Some(s) if !s.is_empty() => s,
                 _ => {
-                    emit_tool_summary(
-                        bridge,
-                        tool_name,
-                        tool_input,
-                        None,
-                        Some(&ApprovalMatch::GlobalTool),
-                        true,
-                    )
-                    .await;
+                    emit_family_card(bridge, tool_use_id, tool_name, tool_input, true).await;
                     return Some(HandleBrennToolResult::Respond(
                         CcApprovalDecision::Continue {
                             updated_output: Some(
@@ -263,15 +240,7 @@ pub(super) async fn handle(
                 }),
             };
 
-            emit_tool_summary(
-                bridge,
-                tool_name,
-                tool_input,
-                None,
-                Some(&ApprovalMatch::GlobalTool),
-                false,
-            )
-            .await;
+            emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
 
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {

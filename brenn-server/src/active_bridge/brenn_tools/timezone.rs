@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::super::ActiveBridge;
 use super::super::mcp_constants::{MCP_BRENN_PREFIX, MCP_SET_USER_TIMEZONE_TOOL};
-use super::super::tool_summary::{HandleBrennToolResult, mark_tool_handled};
+use super::super::tool_summary::{FamilyCard, HandleBrennToolResult, mark_tool_handled};
 use super::device::resolve_user_scope_for_write;
 use super::execute::{ToolOutcome, execute_admitted};
 use crate::intercept_helpers::warn_if_unexpected_tool_response;
@@ -51,7 +51,7 @@ pub(super) async fn handle(
             // Admitted at the handle_brenn_tools choke point.
             let outcome = execute_admitted(bridge, short_name, tool_input).await;
             if !outcome.is_error() {
-                mark_tool_handled(bridge, tool_use_id).await;
+                mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::NoneByDesign).await;
             }
             Some(HandleBrennToolResult::Respond(outcome.into_continue()))
         }

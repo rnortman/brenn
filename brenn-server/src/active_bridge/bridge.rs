@@ -1,6 +1,6 @@
 //! The ActiveBridge struct (per-conversation CC subprocess wrapper) + constructor + small accessors that don't fit elsewhere.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -27,7 +27,7 @@ use super::lifecycle::Subscriber;
 use super::mcp_constants::*;
 use super::permission_sync::PendingPermission;
 use super::registry::ActiveBridges;
-use super::tool_summary::{ApprovalOutcome, PendingToolUse};
+use super::tool_summary::{ApprovalOutcome, HandledToolUse, PendingToolUse};
 
 /// A live CC session shared across WS connections.
 ///
@@ -116,10 +116,11 @@ pub struct ActiveBridge {
     /// content blocks. Consumed by the ToolResult handler to emit summaries.
     /// Missing from both this map AND `handled_tool_uses` = protocol violation + alert.
     pub(super) pending_tool_uses: tokio::sync::Mutex<HashMap<String, PendingToolUse>>,
-    /// Tool use IDs that were already handled by a specialized path (e.g., noop
-    /// tools emit summaries from PostToolUse). The ToolResult handler checks this
-    /// to avoid duplicate summaries and false alerts.
-    pub(super) handled_tool_uses: tokio::sync::Mutex<HashSet<String>>,
+    /// Tool calls a brenn tool family answered at PostToolUse, keyed by
+    /// tool_use_id. An entry means the family owns the call's card; it says
+    /// whether that card is still owed, emitted, or none by design. The
+    /// ToolResult handler consumes the entry and emits no card of its own.
+    pub(super) handled_tool_uses: tokio::sync::Mutex<HashMap<String, HandledToolUse>>,
     /// Last model sent via `set_model`, to avoid redundant calls.
     pub(super) last_set_model: tokio::sync::Mutex<Option<String>>,
     /// Per-app integration instances, cloned from `app_config.integrations` at
@@ -645,7 +646,7 @@ impl ActiveBridge {
             approval_rules,
             approval_outcomes: tokio::sync::Mutex::new(HashMap::new()),
             pending_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
-            handled_tool_uses: tokio::sync::Mutex::new(HashSet::new()),
+            handled_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
             last_set_model: tokio::sync::Mutex::new(spawn_model),
             integrations: app_config.integrations.clone(),
             container_spawn: app_config.container_spawn.clone(),

@@ -86,7 +86,7 @@ mod openat2_sys {
 
 use super::super::ActiveBridge;
 use super::super::mcp_constants::MCP_EXPORT_USAGE_TOOL;
-use super::super::tool_summary::{HandleBrennToolResult, mark_tool_handled};
+use super::super::tool_summary::{FamilyCard, HandleBrennToolResult, mark_tool_handled};
 
 /// Handle PostToolUse for `MCP_EXPORT_USAGE_TOOL`.
 ///
@@ -109,7 +109,7 @@ pub(super) async fn handle(
             tool_use_id,
             ..
         } if tool_name == MCP_EXPORT_USAGE_TOOL => {
-            mark_tool_handled(bridge, tool_use_id).await;
+            mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::NoneByDesign).await;
             let result = handle_export_usage(bridge, tool_input).await;
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {

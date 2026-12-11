@@ -1,4 +1,18 @@
 //! Tool-summary emission: tool_use → tool_result rendering, persistence, and broadcast.
+//!
+//! The rule every tool call follows:
+//!
+//! - Every tool call ends with exactly one tool-summary card, or with a "no
+//!   card" that a brenn tool family declared for it.
+//! - A call is either answered by a brenn tool family at PostToolUse, which
+//!   marks it with [`mark_tool_handled`] and owns its card, or left to the
+//!   ToolResult path ([`emit_tool_result_summaries`]), which emits its card.
+//! - A family that marks a call as owing a card emits it through
+//!   [`emit_family_card`] before it answers. The dispatcher checks this after
+//!   every PostToolUse (`brenn_tools::enforce_card_contract`).
+//! - A Brenn-side deviation from this rule is a logic error and panics.
+//! - A Claude Code-side anomaly in a tool result warns and alerts, and never
+//!   panics.
 
 use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::ApprovalDecision as CcApprovalDecision;
@@ -40,30 +54,114 @@ pub(super) enum HandleBrennToolResult {
     },
 }
 
-/// Mark a tool_use_id as handled by a specialized path (e.g., noop tools that
-/// emit their own summaries from PostToolUse). Consumes from `pending_tool_uses`
-/// and inserts into `handled_tool_uses` so the ToolResult handler knows to skip it.
-/// Remove `tool_use_id` from the pending set and record it as handled.
-/// Used by intercept modules (messaging, pwa_push) to acknowledge tool calls
-/// before returning a `Continue` decision.
-pub(crate) async fn mark_tool_handled(bridge: &ActiveBridge, tool_use_id: &str) {
-    bridge.pending_tool_uses.lock().await.remove(tool_use_id);
-    bridge
-        .handled_tool_uses
-        .lock()
-        .await
-        .insert(tool_use_id.to_string());
+/// What a brenn tool family declares about a call's card when it marks the
+/// call handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FamilyCard {
+    /// The family emits the call's card through [`emit_family_card`].
+    Owed,
+    /// The family shows no card for this call, by design.
+    NoneByDesign,
 }
 
-/// Render and broadcast a tool-use summary for an auto-approved global tool.
-/// All intercept modules (messaging, pwa_push) use `ApprovalMatch::GlobalTool`
-/// with `tool_response = None`.
-pub(crate) async fn emit_tool_summary_for_intercept(
+/// Where a handled call's card stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardState {
+    Owed,
+    Emitted,
+    NoneByDesign,
+}
+
+/// A call a brenn tool family answered at PostToolUse.
+#[derive(Debug)]
+pub(super) struct HandledToolUse {
+    pub(super) tool_name: String,
+    pub(super) card: CardState,
+}
+
+/// Panic on a call a brenn tool family answered at PostToolUse, marked
+/// [`CardState::Owed`], and never gave its card. `site` names where the breach
+/// was caught.
+pub(super) fn card_owed_breach(tool_name: &str, tool_use_id: &str, site: &str) -> ! {
+    panic!(
+        "{tool_name} ({tool_use_id}) was answered at PostToolUse by a brenn tool family \
+         that marked it as owing a card and emitted none (caught at {site})"
+    )
+}
+
+/// Record that a brenn tool family answered this call's PostToolUse and owns
+/// its card, declaring whether the card is owed or none by design.
+///
+/// A family that calls this must answer the request (return `Some` from its
+/// handler), and a call marked [`FamilyCard::Owed`] must get its card through
+/// [`emit_family_card`] before the family returns. See the module doc for the
+/// rule this follows.
+///
+/// Panics if the call is already marked: a call is marked at most once, and a
+/// second mark would overwrite the first declaration and let a second card
+/// through.
+pub(crate) async fn mark_tool_handled(
     bridge: &ActiveBridge,
+    tool_use_id: &str,
+    tool_name: &str,
+    card: FamilyCard,
+) {
+    bridge.pending_tool_uses.lock().await.remove(tool_use_id);
+    let card = match card {
+        FamilyCard::Owed => CardState::Owed,
+        FamilyCard::NoneByDesign => CardState::NoneByDesign,
+    };
+    let mut handled = bridge.handled_tool_uses.lock().await;
+    if let Some(existing) = handled.get(tool_use_id) {
+        panic!(
+            "{tool_name} ({tool_use_id}) marked handled twice — already marked for {} \
+             with state {:?}",
+            existing.tool_name, existing.card
+        );
+    }
+    handled.insert(
+        tool_use_id.to_string(),
+        HandledToolUse {
+            tool_name: tool_name.to_string(),
+            card,
+        },
+    );
+}
+
+/// Emit the card a brenn tool family owes for a call it marked
+/// [`FamilyCard::Owed`], and record it as emitted.
+///
+/// Panics when the call is not marked, is marked none by design, or already
+/// had its card: each is a family logic error that would show a duplicate or
+/// unwanted card. Family cards carry no tool response and
+/// `ApprovalMatch::GlobalTool`.
+pub(crate) async fn emit_family_card(
+    bridge: &ActiveBridge,
+    tool_use_id: &str,
     tool_name: &str,
     tool_input: &serde_json::Value,
     is_error: bool,
 ) {
+    {
+        let mut handled = bridge.handled_tool_uses.lock().await;
+        match handled.get_mut(tool_use_id) {
+            None => panic!(
+                "family card for {tool_name} ({tool_use_id}) emitted for a call no brenn \
+                 tool family marked handled — the ToolResult path would emit a second card"
+            ),
+            Some(entry) => match entry.card {
+                CardState::Owed => entry.card = CardState::Emitted,
+                CardState::Emitted => panic!(
+                    "family card for {tool_name} ({tool_use_id}) emitted twice — \
+                     state is Emitted"
+                ),
+                CardState::NoneByDesign => panic!(
+                    "family card for {tool_name} ({tool_use_id}) emitted for a call its \
+                     family declared as having no card — state is NoneByDesign"
+                ),
+            },
+        }
+    }
     emit_tool_summary(
         bridge,
         tool_name,
@@ -122,13 +220,11 @@ pub(super) async fn emit_prerendered_summary(
 
 /// Render, persist, and broadcast a tool-use summary for the chat history.
 ///
-/// Emit a tool-use summary to chat history and broadcast to connected clients.
-///
-/// Called from `emit_tool_result_summaries` (for generic tools) and from
-/// brenn noop tool PostToolUse handlers (DisplayFile, ProposeReconciliation, etc.).
+/// Private so that every card goes through `emit_tool_result_summaries` or
+/// `emit_family_card` and their card-ownership checks.
 /// `approval_match` describes how the tool was approved (auto-rule, manual, etc.).
 /// `None` means CC auto-approved internally — the detail view will say so.
-pub(super) async fn emit_tool_summary(
+async fn emit_tool_summary(
     bridge: &ActiveBridge,
     tool_name: &str,
     tool_input: &serde_json::Value,
@@ -207,15 +303,21 @@ pub(super) async fn emit_tool_summary(
 /// message arrived). Approval info comes from `approval_outcomes` as optional
 /// enrichment — absent means CC auto-approved internally, which is fine.
 ///
-/// Brenn noop tools (DisplayFile, ProposeReconciliation, BatchReconcile) emit
-/// their summaries from PostToolUse instead, since they have special handling
-/// and their ToolResult is just `__NOOP__`.
+/// A call a brenn tool family answered at PostToolUse is skipped here: its
+/// family owns its card, which may be no card by design.
+///
+/// A `user` message whose content is not an array, and any non-`tool_result`
+/// block, carries no tool result and is passed over silently. A `tool_result`
+/// block that cannot be read (no `tool_use_id`, non-boolean `is_error`) warns
+/// on every occurrence and alerts once per process per anomaly: the anomaly is
+/// a property of the CC version, so every later tool result repeats it. Neither
+/// the log line nor the alert carries the block's content, which is the tool's
+/// output.
 pub(super) async fn emit_tool_result_summaries(
     bridge: &ActiveBridge,
     msg: &brenn_cc::protocol::incoming::UserMessage,
     alert_dispatcher: &AlertDispatcher,
 ) {
-    // Extract tool_use_id from the tool_result content block.
     let content = match msg.message.get("content").and_then(|c| c.as_array()) {
         Some(c) => c,
         None => return,
@@ -227,7 +329,25 @@ pub(super) async fn emit_tool_result_summaries(
         }
         let tool_use_id = match block.get("tool_use_id").and_then(|id| id.as_str()) {
             Some(id) => id,
-            None => continue,
+            None => {
+                let shape = tool_result_shape(block);
+                warn!(
+                    shape = %shape,
+                    "tool_result block without a string tool_use_id — no card emitted"
+                );
+                alert_dispatcher.alert_once_per_process(
+                    brenn_obs::alerting::AlertSeverity::Warning,
+                    "tool_result without tool_use_id".into(),
+                    "tool_result.tool_use_id",
+                    format!(
+                        "Received a tool_result block with no string tool_use_id, so no tool \
+                         summary can be attributed to it. This may indicate a CC protocol \
+                         change. Block shape: {shape}. The full message is stored with the \
+                         conversation's messages."
+                    ),
+                );
+                continue;
+            }
         };
 
         // Extract tool response from the content block. The "content" field
@@ -242,18 +362,55 @@ pub(super) async fn emit_tool_result_summaries(
             }
         });
 
-        let is_error = block
-            .get("is_error")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        // Check if this tool was already handled by a specialized path (e.g., noop
-        // tools that emit their own summaries from PostToolUse).
-        {
-            let mut handled = bridge.handled_tool_uses.lock().await;
-            if handled.remove(tool_use_id) {
-                continue;
+        // Absent `is_error` is CC's success shape. A present but non-boolean
+        // value cannot be read, so the card renders as an error.
+        let is_error = match block.get("is_error") {
+            None => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(other) => {
+                let is_error_type = json_type_name(other);
+                warn!(
+                    tool_use_id = %tool_use_id,
+                    is_error_type,
+                    "tool_result is_error is not a boolean — rendering as an error"
+                );
+                let shape = tool_result_shape(block);
+                alert_dispatcher.alert_once_per_process(
+                    brenn_obs::alerting::AlertSeverity::Warning,
+                    "tool_result is_error is not a boolean".into(),
+                    "tool_result.is_error",
+                    format!(
+                        "Received a tool_result for tool_use_id {tool_use_id} whose is_error \
+                         is a JSON {is_error_type}, not a boolean; its summary renders as an \
+                         error. This may indicate a CC protocol change. Block shape: {shape}. \
+                         The full message is stored with the conversation's messages."
+                    ),
+                );
+                true
             }
+        };
+
+        // Consumed for every tool result, so no entry outlives its call.
+        let approval_outcome = bridge.approval_outcomes.lock().await.remove(tool_use_id);
+
+        // A call a brenn tool family answered: the family owns its card. Family
+        // cards carry `ApprovalMatch::GlobalTool`, so the outcome is dropped.
+        let handled = bridge.handled_tool_uses.lock().await.remove(tool_use_id);
+        if let Some(handled) = handled {
+            match handled.card {
+                CardState::Emitted => info!(
+                    tool = %handled.tool_name,
+                    tool_use_id = %tool_use_id,
+                    "tool summary emitted by its tool family — none emitted from ToolResult"
+                ),
+                CardState::NoneByDesign => info!(
+                    tool = %handled.tool_name,
+                    tool_use_id = %tool_use_id,
+                    "no tool summary by design of its tool family — none emitted from ToolResult"
+                ),
+                CardState::Owed => card_owed_breach(&handled.tool_name, tool_use_id, "ToolResult"),
+            }
+            continue;
         }
 
         // Look up the tool invocation context from the assistant message.
@@ -287,10 +444,7 @@ pub(super) async fn emit_tool_result_summaries(
 
         // Optionally enrich with approval info (which rule approved it).
         // Absent = CC auto-approved internally; show "Auto-approved by CC" in detail.
-        let approval_match = {
-            let mut outcomes = bridge.approval_outcomes.lock().await;
-            outcomes.remove(tool_use_id).map(|o| o.approval_match)
-        };
+        let approval_match = approval_outcome.map(|o| o.approval_match);
 
         info!(
             tool = %tool_name,
@@ -310,10 +464,50 @@ pub(super) async fn emit_tool_result_summaries(
     }
 }
 
+/// Longest block description, in characters, that goes into a log line or an
+/// alert.
+const TOOL_RESULT_SHAPE_MAX_CHARS: usize = 200;
+
+/// Describe a `tool_result` block by its keys and the JSON type of its
+/// `is_error`, never by its values: `content` is the tool's output (file
+/// contents, mail, guest-produced text). Keys are debug-quoted, so control
+/// characters are escaped, and the result is cut at
+/// [`TOOL_RESULT_SHAPE_MAX_CHARS`].
+fn tool_result_shape(block: &serde_json::Value) -> String {
+    // Only an object can carry `"type": "tool_result"`.
+    let keys = block
+        .as_object()
+        .expect("a tool_result block is a JSON object")
+        .keys()
+        .map(|k| format!("{k:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let is_error = block.get("is_error").map_or("absent", json_type_name);
+    let shape = format!("keys [{keys}], is_error {is_error}");
+    if shape.chars().count() <= TOOL_RESULT_SHAPE_MAX_CHARS {
+        return shape;
+    }
+    let mut cut: String = shape.chars().take(TOOL_RESULT_SHAPE_MAX_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
         await_fence, drain_broadcast, event_fence, test_bridge, test_bridge_with_cwd,
+        tool_result_msg,
     };
     use super::*;
     use brenn_cc::session::{ApprovalKind, ApprovalRequest, SessionEvent};
@@ -438,10 +632,22 @@ mod tests {
             .filter(|m| matches!(m, WsServerMessage::ToolUseSummary { .. }))
             .count();
         assert_eq!(summary_count, 1, "should emit exactly one ToolUseSummary");
-        assert!(
-            matches!(&msgs.last().unwrap(), WsServerMessage::ToolUseSummary { tool_name, .. } if tool_name == "Read"),
-            "should be a ToolUseSummary for Read"
-        );
+        match msgs.last().unwrap() {
+            WsServerMessage::ToolUseSummary {
+                tool_name,
+                detail_html,
+                ..
+            } => {
+                assert_eq!(tool_name, "Read");
+                let detail = detail_html.as_deref().unwrap();
+                assert!(
+                    detail.contains("Auto-approved:</span> global read-only tool"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected a ToolUseSummary for Read, got {other:?}"),
+        }
+        assert!(_bridge.approval_outcomes.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -772,5 +978,323 @@ mod tests {
 
         // Clean up.
         let _ = std::fs::remove_file(&test_file);
+    }
+
+    fn summaries(msgs: &[WsServerMessage]) -> Vec<&WsServerMessage> {
+        msgs.iter()
+            .filter(|m| matches!(m, WsServerMessage::ToolUseSummary { .. }))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "emitted for a call no brenn tool family marked handled")]
+    async fn family_card_for_an_unmarked_call_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        emit_family_card(
+            &bridge,
+            "tu_unmarked",
+            "Bash",
+            &serde_json::json!({}),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "emitted twice")]
+    async fn second_family_card_for_one_call_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_twice", "Bash", FamilyCard::Owed).await;
+        emit_family_card(&bridge, "tu_twice", "Bash", &serde_json::json!({}), false).await;
+        emit_family_card(&bridge, "tu_twice", "Bash", &serde_json::json!({}), false).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "declared as having no card")]
+    async fn family_card_for_a_none_by_design_call_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_none", "Bash", FamilyCard::NoneByDesign).await;
+        emit_family_card(&bridge, "tu_none", "Bash", &serde_json::json!({}), false).await;
+    }
+
+    #[tokio::test]
+    async fn owed_family_card_is_emitted_once_and_recorded() {
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_owed", "Bash", FamilyCard::Owed).await;
+        emit_family_card(&bridge, "tu_owed", "Bash", &serde_json::json!({}), false).await;
+        let msgs = drain_broadcast(&mut broadcast_rx);
+        assert_eq!(summaries(&msgs).len(), 1, "{msgs:?}");
+        assert_eq!(
+            bridge.handled_tool_uses.lock().await["tu_owed"].card,
+            CardState::Emitted
+        );
+    }
+
+    /// The ToolResult of a call whose family emitted its card logs that, names
+    /// the tool, and emits no second card. Called directly, not through the
+    /// event loop, so the log lines land in this test's span.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn tool_result_of_a_family_carded_call_logs_and_emits_nothing() {
+        use super::super::brenn_tools::handle_brenn_tools;
+        use super::super::mcp_constants::MCP_DISPLAY_FILE_TOOL;
+        use super::super::test_support::post_tool_use_req_with_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shown.txt");
+        std::fs::write(&file, "content").unwrap();
+        let (bridge, _event_tx, mut broadcast_rx) =
+            test_bridge_with_cwd(dir.path().to_str().unwrap()).await;
+        let req = post_tool_use_req_with_id(
+            MCP_DISPLAY_FILE_TOOL,
+            serde_json::json!({"file_path": file.to_str().unwrap()}),
+            "tu_shown",
+        );
+        assert!(handle_brenn_tools(&bridge, &req).await.is_some());
+        drain_broadcast(&mut broadcast_rx);
+
+        let (ad, _h) = brenn_obs::alerting::noop_alert_dispatcher();
+        let msg = tool_result_msg(serde_json::json!({
+            "type": "tool_result", "tool_use_id": "tu_shown", "content": "shown"
+        }));
+        emit_tool_result_summaries(&bridge, &msg, &ad).await;
+
+        assert!(logs_contain("tool summary emitted by its tool family"));
+        assert!(logs_contain(MCP_DISPLAY_FILE_TOOL));
+        assert!(summaries(&drain_broadcast(&mut broadcast_rx)).is_empty());
+        assert!(bridge.handled_tool_uses.lock().await.is_empty());
+    }
+
+    /// The ToolResult of a call whose family declared no card (a device tool)
+    /// logs that, names the tool, and emits no card.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn tool_result_of_a_no_card_call_logs_and_emits_nothing() {
+        use super::super::brenn_tools::handle_brenn_tools;
+        use super::super::mcp_constants::MCP_DEVICE_LIST_TOOL;
+        use super::super::test_support::post_tool_use_req_with_id;
+
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        let req =
+            post_tool_use_req_with_id(MCP_DEVICE_LIST_TOOL, serde_json::json!({}), "tu_devices");
+        assert!(handle_brenn_tools(&bridge, &req).await.is_some());
+        assert!(summaries(&drain_broadcast(&mut broadcast_rx)).is_empty());
+
+        let (ad, _h) = brenn_obs::alerting::noop_alert_dispatcher();
+        let msg = tool_result_msg(serde_json::json!({
+            "type": "tool_result", "tool_use_id": "tu_devices", "content": "[]"
+        }));
+        emit_tool_result_summaries(&bridge, &msg, &ad).await;
+
+        assert!(logs_contain("no tool summary by design"));
+        assert!(logs_contain(MCP_DEVICE_LIST_TOOL));
+        assert!(summaries(&drain_broadcast(&mut broadcast_rx)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_outcome_of_a_handled_call_is_consumed() {
+        let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        bridge.approval_outcomes.lock().await.insert(
+            "tu_outcome".into(),
+            ApprovalOutcome {
+                approval_match: ApprovalMatch::GlobalTool,
+            },
+        );
+        mark_tool_handled(&bridge, "tu_outcome", "Bash", FamilyCard::NoneByDesign).await;
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::ToolResult(tool_result_msg(
+                serde_json::json!({
+                    "type": "tool_result", "tool_use_id": "tu_outcome", "content": "ok"
+                }),
+            )))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+        assert!(bridge.approval_outcomes.lock().await.is_empty());
+        assert!(bridge.handled_tool_uses.lock().await.is_empty());
+    }
+
+    fn user_msg_with_blocks(
+        blocks: Vec<serde_json::Value>,
+    ) -> brenn_cc::protocol::incoming::UserMessage {
+        brenn_cc::protocol::incoming::UserMessage {
+            message: serde_json::json!({"role": "user", "content": blocks}),
+            uuid: None,
+            session_id: None,
+            tool_use_result: None,
+            extra: serde_json::json!({}),
+        }
+    }
+
+    /// Sends each of `msgs` as a ToolResult; returns the summaries broadcast
+    /// and the `(title, body)` of every alert raised.
+    async fn tool_result_alerts(
+        msgs: Vec<brenn_cc::protocol::incoming::UserMessage>,
+    ) -> (Vec<WsServerMessage>, Vec<(String, String)>) {
+        use super::super::test_support::{drop_and_drain_alerts, test_bridge_with_dispatcher};
+        let (dispatcher, captured, handle) = brenn_obs::alerting::make_capturing_alerter();
+        let (bridge, event_tx, mut broadcast_rx, _ab) =
+            test_bridge_with_dispatcher(dispatcher).await;
+        let fence = event_fence(&bridge);
+        for msg in msgs {
+            event_tx.send(SessionEvent::ToolResult(msg)).await.unwrap();
+        }
+        await_fence(fence).await;
+        let cards = summaries(&drain_broadcast(&mut broadcast_rx))
+            .into_iter()
+            .cloned()
+            .collect();
+        drop_and_drain_alerts(event_tx, bridge, handle).await;
+        let alerts = captured.lock().unwrap().clone();
+        (cards, alerts)
+    }
+
+    /// Tool output that must never reach an alert.
+    const SECRET_OUTPUT: &str = "tool output with a password in it";
+
+    #[tokio::test]
+    async fn tool_result_without_tool_use_id_alerts_once_and_emits_nothing() {
+        let orphan = serde_json::json!({"type": "tool_result", "content": SECRET_OUTPUT});
+        let (cards, alerts) = tool_result_alerts(vec![
+            user_msg_with_blocks(vec![orphan.clone(), orphan.clone()]),
+            user_msg_with_blocks(vec![orphan]),
+        ])
+        .await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        let (title, body) = &alerts[0];
+        assert_eq!(title, "tool_result without tool_use_id");
+        assert!(body.contains(r#"keys ["content", "type"]"#), "{body}");
+        assert!(!body.contains(SECRET_OUTPUT), "{body}");
+        assert!(cards.is_empty(), "{cards:?}");
+    }
+
+    #[tokio::test]
+    async fn tool_result_with_non_boolean_is_error_alerts_once_and_renders_an_error() {
+        // A prior assistant tool_use for each id, so the unknown-id alert
+        // stays out of the count.
+        use super::super::test_support::{drop_and_drain_alerts, test_bridge_with_dispatcher};
+        use brenn_cc::protocol::incoming::{AssistantContent, AssistantMessage, ContentBlock};
+        let (dispatcher, captured, handle) = brenn_obs::alerting::make_capturing_alerter();
+        let (bridge, event_tx, mut broadcast_rx, _ab) =
+            test_bridge_with_dispatcher(dispatcher).await;
+        let ids = ["tu_odd_1", "tu_odd_2"];
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::AssistantMessage(AssistantMessage {
+                uuid: "ast_odd".into(),
+                parent_tool_use_id: None,
+                message: AssistantContent {
+                    role: "assistant".into(),
+                    content: ids
+                        .iter()
+                        .map(|id| ContentBlock::ToolUse {
+                            id: (*id).into(),
+                            name: "Bash".into(),
+                            input: serde_json::json!({"command": "true"}),
+                        })
+                        .collect(),
+                    model: None,
+                    usage: None,
+                },
+            }))
+            .await
+            .unwrap();
+        event_tx
+            .send(SessionEvent::ToolResult(user_msg_with_blocks(
+                ids.iter()
+                    .map(|id| {
+                        serde_json::json!({
+                            "type": "tool_result", "tool_use_id": id,
+                            "content": SECRET_OUTPUT, "is_error": "yes"
+                        })
+                    })
+                    .collect(),
+            )))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+        let cards: Vec<WsServerMessage> = summaries(&drain_broadcast(&mut broadcast_rx))
+            .into_iter()
+            .cloned()
+            .collect();
+        drop_and_drain_alerts(event_tx, bridge, handle).await;
+        let alerts = captured.lock().unwrap().clone();
+
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        let (title, body) = &alerts[0];
+        assert_eq!(title, "tool_result is_error is not a boolean");
+        assert!(body.contains("is a JSON string, not a boolean"), "{body}");
+        assert!(!body.contains(SECRET_OUTPUT), "{body}");
+        assert_eq!(cards.len(), 2, "{cards:?}");
+        for card in &cards {
+            match card {
+                WsServerMessage::ToolUseSummary {
+                    rendered_summary, ..
+                } => assert!(rendered_summary.contains("ts-denied"), "{rendered_summary}"),
+                other => panic!("expected ToolUseSummary, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn user_message_with_string_content_is_silent() {
+        let (cards, alerts) = tool_result_alerts(vec![brenn_cc::protocol::incoming::UserMessage {
+            message: serde_json::json!({"role": "user", "content": "hello"}),
+            uuid: None,
+            session_id: None,
+            tool_use_result: None,
+            extra: serde_json::json!({}),
+        }])
+        .await;
+        assert!(alerts.is_empty(), "{alerts:?}");
+        assert!(cards.is_empty(), "{cards:?}");
+    }
+
+    #[test]
+    fn tool_result_shape_names_keys_and_is_error_type_and_is_bounded() {
+        let shape = tool_result_shape(&serde_json::json!({
+            "type": "tool_result", "content": SECRET_OUTPUT, "is_error": null
+        }));
+        assert_eq!(
+            shape,
+            r#"keys ["content", "is_error", "type"], is_error null"#
+        );
+
+        let mut wide = serde_json::Map::new();
+        wide.insert("type".into(), serde_json::json!("tool_result"));
+        for i in 0..100 {
+            wide.insert(format!("key_{i}"), serde_json::json!(i));
+        }
+        let shape = tool_result_shape(&serde_json::Value::Object(wide));
+        assert_eq!(
+            shape.chars().count(),
+            TOOL_RESULT_SHAPE_MAX_CHARS + 1,
+            "{shape}"
+        );
+        assert!(shape.ends_with('…'), "{shape}");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "marked handled twice")]
+    async fn second_mark_of_one_call_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_remark", "Bash", FamilyCard::Owed).await;
+        emit_family_card(&bridge, "tu_remark", "Bash", &serde_json::json!({}), false).await;
+        mark_tool_handled(&bridge, "tu_remark", "Bash", FamilyCard::Owed).await;
+    }
+
+    /// Called directly, not through the event loop, so the panic surfaces in
+    /// the test task.
+    #[tokio::test]
+    #[should_panic(expected = "marked it as owing a card and emitted none (caught at ToolResult)")]
+    async fn tool_result_of_a_call_still_owing_its_card_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_owed_tr", "Bash", FamilyCard::Owed).await;
+        let (ad, _h) = brenn_obs::alerting::noop_alert_dispatcher();
+        let msg = tool_result_msg(serde_json::json!({
+            "type": "tool_result", "tool_use_id": "tu_owed_tr", "content": "x"
+        }));
+        emit_tool_result_summaries(&bridge, &msg, &ad).await;
     }
 }

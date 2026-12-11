@@ -1,6 +1,5 @@
 //! DisplayFile tool: artifact viewer; sandbox path validation against cwd + RW mount roots.
 
-use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use brenn_db::conversation;
 use brenn_ws_types::WsServerMessage;
@@ -9,7 +8,9 @@ use tracing::{info, warn};
 
 use super::super::ActiveBridge;
 use super::super::mcp_constants::MCP_DISPLAY_FILE_TOOL;
-use super::super::tool_summary::{HandleBrennToolResult, emit_tool_summary, mark_tool_handled};
+use super::super::tool_summary::{
+    FamilyCard, HandleBrennToolResult, emit_family_card, mark_tool_handled,
+};
 
 /// Handle both PreToolUse and PostToolUse arms for `MCP_DISPLAY_FILE_TOOL`.
 ///
@@ -187,19 +188,9 @@ pub(super) async fn handle(
                 .and_then(|v| v.as_str())
                 .unwrap_or("(unknown)");
 
-            // Consume from pending_tool_uses and mark as handled so the ToolResult
-            // handler doesn't emit a duplicate summary.
-            mark_tool_handled(bridge, tool_use_id).await;
+            mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
 
-            emit_tool_summary(
-                bridge,
-                tool_name,
-                tool_input,
-                None,
-                Some(&ApprovalMatch::GlobalTool),
-                false,
-            )
-            .await;
+            emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {
                     updated_output: Some(format!(

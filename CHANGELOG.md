@@ -4,6 +4,32 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Fixed: tool-summary cards are back in apps that use the pfin (personal
+  finance) integration.** Every tool call is meant to leave one summary card
+  in the conversation. Since v0.5.0, in any app with pfin enabled, calls to
+  every tool other than pfin's own — Claude Code's built-in tools such as
+  `Edit` and `Bash`, and other MCP tools such as graf's — left no card unless
+  the call failed. The same bug also dropped the matching tool-use events on
+  the bus chat channel, the approval detail on those cards (which rule
+  or decision allowed the call), and the error card for a rejected `SetUserTimezone`. All of these
+  now appear again. Cards lost before this release are not restored.
+- **Changed: pfin errors now show an error card.** When a pfin tool call is
+  refused (an invalid request, too many items in a batch, or every item
+  failing to load), the chat now shows an error card for it instead of
+  nothing. What the model is told is unchanged.
+- **Changed: a bug that would lose a tool-summary card now stops the
+  conversation's turn and alerts, instead of failing silently.** If Brenn
+  itself gets a summary card wrong — a tool handler claims a call and shows no
+  card, shows a card it should not, or claims a call it did not answer — the
+  affected conversation's turn ends with a panic. Operators get a Critical
+  "Brenn PANIC" alert followed by a "Bridge wedged" alert, and the next
+  message starts a fresh session. A tool result from Claude Code in a shape
+  Brenn does not recognise (no tool-call id, or an error flag that is not
+  true/false) raises a Warning alert once per server process instead; a
+  result whose error flag cannot be read is shown as an error. Every tool
+  result now also writes an info log line naming the tool and saying which
+  part of Brenn produced its card, or that it has none by design.
+
 ## [0.44.0] — 2026-12-10
 
 - **Changed: Brenn now manages `CLAUDE_CODE_ENTRYPOINT` for agents with

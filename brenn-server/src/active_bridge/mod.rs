@@ -54,9 +54,9 @@ pub(in crate::active_bridge) use compaction::CompactionPhase;
 pub use profile_swap::SwapHostSeed;
 pub use registry::ActiveBridges;
 pub use reload_retire::RetireOutcome;
+pub(crate) use tool_summary::{FamilyCard, emit_family_card, mark_tool_handled};
 pub(in crate::active_bridge) use tool_summary::{
     PendingToolUse, emit_prerendered_summary, emit_tool_result_summaries,
 };
-pub(crate) use tool_summary::{emit_tool_summary_for_intercept, mark_tool_handled};
 pub(crate) use user_send::{AcceptedSend, Interstitial, SendOrigin, accept_user_send};
 pub use watchdog::spawn_watchdog;

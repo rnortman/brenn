@@ -6,14 +6,15 @@
 //! progress), Post sets `CompactionPhase::PendingTurnCompletion` so the
 //! existing turn-completion path actually runs `/compact`.
 
-use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use tracing::info;
 
 use super::super::ActiveBridge;
 use super::super::compaction::CompactionPhase;
 use super::super::mcp_constants::MCP_REQUEST_COMPACTION_TOOL;
-use super::super::tool_summary::{HandleBrennToolResult, emit_tool_summary, mark_tool_handled};
+use super::super::tool_summary::{
+    FamilyCard, HandleBrennToolResult, emit_family_card, mark_tool_handled,
+};
 
 /// Handle both PreToolUse and PostToolUse arms for `MCP_REQUEST_COMPACTION_TOOL`.
 ///
@@ -69,7 +70,7 @@ pub(super) async fn handle(
             tool_use_id,
             ..
         } if tool_name == MCP_REQUEST_COMPACTION_TOOL => {
-            mark_tool_handled(bridge, tool_use_id).await;
+            mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
 
             let hints = tool_input
                 .get("hints")
@@ -84,15 +85,7 @@ pub(super) async fn handle(
 
             info!("RequestCompaction PostToolUse — compaction pending turn completion");
 
-            emit_tool_summary(
-                bridge,
-                tool_name,
-                tool_input,
-                None,
-                Some(&ApprovalMatch::GlobalTool),
-                false,
-            )
-            .await;
+            emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
 
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {

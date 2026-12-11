@@ -14,12 +14,13 @@
 //! and matches both the `PreToolUse` and `PostToolUse` arms for its tool(s).
 //! Returning `Some(...)` means the request is for this family; the dispatcher
 //! returns immediately with that result. Returning `None` lets the dispatcher
-//! fall through to the next family or the inline match arms (which will be
-//! migrated to per-family modules in subsequent phases).
+//! fall through to the next family.
 //!
-//! Phase 6.1 extracts only `compaction_tool` to validate the pattern.
-//! Subsequent phases extract the remaining families (display_file,
-//! propose_reconciliation, batch_*, git_repo_*, device_*, export_usage).
+//! The card contract (see `tool_summary`'s module doc): a family that calls
+//! `mark_tool_handled` for a request must return `Some` for that request. A
+//! family that marks a call as owing a card must emit that card, through
+//! `emit_family_card`, before it returns. `handle_brenn_tools` checks both
+//! after every PostToolUse and panics on a breach.
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use tracing::warn;
@@ -27,7 +28,8 @@ use tracing::warn;
 use super::ActiveBridge;
 use super::mcp_constants::MCP_BRENN_PREFIX;
 use super::tool_summary::{
-    HandleBrennToolResult, emit_tool_summary_for_intercept, mark_tool_handled,
+    CardState, FamilyCard, HandleBrennToolResult, card_owed_breach, emit_family_card,
+    mark_tool_handled,
 };
 
 mod compaction_tool;
@@ -57,15 +59,59 @@ pub(crate) use pfin::render_pending_tool_request;
 /// For interactive tools (ProposeReconciliation, BatchReconcile), PostToolUse persists
 /// the request to `pending_tool_requests` in the DB and returns immediately. The user's
 /// response arrives later as an ApprovalResponse and is handled by handle_async_tool_response.
+///
+/// After the families run, a PostToolUse is checked against the card
+/// contract (see the module doc); a breach panics.
 pub(in crate::active_bridge) async fn handle_brenn_tools(
+    bridge: &ActiveBridge,
+    req: &ApprovalRequest,
+) -> Option<HandleBrennToolResult> {
+    let result = dispatch_to_families(bridge, req).await;
+    enforce_card_contract(bridge, req, result.is_some()).await;
+    result
+}
+
+/// Panic if a PostToolUse leaves the handled map in a state the card contract
+/// forbids: a call no family answered (`claimed == false`) but marked, or a
+/// call a family answered with its card still owed. Every other state passes.
+async fn enforce_card_contract(bridge: &ActiveBridge, req: &ApprovalRequest, claimed: bool) {
+    let ApprovalKind::PostToolUse {
+        tool_name,
+        tool_use_id,
+        ..
+    } = &req.kind
+    else {
+        return;
+    };
+    let card = bridge
+        .handled_tool_uses
+        .lock()
+        .await
+        .get(tool_use_id.as_str())
+        .map(|entry| entry.card);
+    match (claimed, card) {
+        (false, Some(_)) => panic!(
+            "PostToolUse for {tool_name} ({tool_use_id}) fell through every brenn tool family \
+             but is marked handled — a family marked a call it did not answer"
+        ),
+        (true, Some(CardState::Owed)) => {
+            card_owed_breach(tool_name, tool_use_id, "the end of PostToolUse dispatch")
+        }
+        (true, Some(CardState::Emitted | CardState::NoneByDesign)) | (_, None) => {}
+    }
+}
+
+/// Run admission, then every brenn tool family in order; the first `Some`
+/// answers the request.
+async fn dispatch_to_families(
     bridge: &ActiveBridge,
     req: &ApprovalRequest,
 ) -> Option<HandleBrennToolResult> {
     if let Some(refusal) = refuse_inadmissible_post(bridge, req).await {
         return Some(refusal);
     }
-    // First-class tool registry adapter. Runs ahead of the legacy per-family
-    // handlers: any tool name that resolves to a registered tool is owned here.
+    // Runs ahead of the families: any tool name that resolves to a registered
+    // tool is owned by the registry adapter.
     if let Some(result) = registry_adapter::handle(bridge, req).await {
         return Some(result);
     }
@@ -74,44 +120,34 @@ pub(in crate::active_bridge) async fn handle_brenn_tools(
     {
         return Some(HandleBrennToolResult::Respond(decision));
     }
-    // Try automation intercepts: AutoCreate, AutoList, AutoEdit, AutoDelete.
     if let Some(crate::automation_intercept::AutomationHandled::Respond(decision)) =
         crate::automation_intercept::try_handle_automation_tool(bridge, req).await
     {
         return Some(HandleBrennToolResult::Respond(decision));
     }
-    // Try pwa_push intercepts: PushSend + PushListTargets.
     if let Some(crate::pwa_push_intercept::PwaPushHandled::Respond(decision)) =
         crate::pwa_push_intercept::try_handle_pwa_push_tool(bridge, req).await
     {
         return Some(HandleBrennToolResult::Respond(decision));
     }
-    // Try RequestCompaction (per-family handler — phase 6.1 extraction).
     if let Some(result) = compaction_tool::handle(bridge, req).await {
         return Some(result);
     }
-    // Try DisplayFile (per-family handler — phase 6.2 extraction).
     if let Some(result) = display_file::handle(bridge, req).await {
         return Some(result);
     }
-    // Try Device tools (per-family handler — phase 6.3 extraction).
     if let Some(result) = device::handle(bridge, req).await {
         return Some(result);
     }
-    // Try Git tools (per-family handler — phase 6.4 extraction).
     if let Some(result) = git::handle(bridge, req).await {
         return Some(result);
     }
-    // Try ExportUsage (per-family handler — phase 6.5 extraction).
     if let Some(result) = export_usage::handle(bridge, req).await {
         return Some(result);
     }
-    // Try pfin tools: ProposeReconciliation, BatchReconcile, BatchAssign
-    // (per-family handler — phase 6.6 extraction).
     if let Some(result) = pfin::handle(bridge, req).await {
         return Some(result);
     }
-    // Try SetUserTimezone (timezone override tool).
     if let Some(result) = timezone::handle(bridge, req).await {
         return Some(result);
     }
@@ -145,8 +181,8 @@ async fn refuse_inadmissible_post(
         detail = %err.detail(short_name),
         "brenn tool call refused at admission",
     );
-    mark_tool_handled(bridge, tool_use_id).await;
-    emit_tool_summary_for_intercept(bridge, tool_name, tool_input, true).await;
+    mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
+    emit_family_card(bridge, tool_use_id, tool_name, tool_input, true).await;
     Some(HandleBrennToolResult::Respond(
         CcApprovalDecision::Continue {
             updated_output: Some(err.to_json(short_name).to_string()),
@@ -160,7 +196,7 @@ mod tests {
     use brenn_cc::session::{ApprovalKind, ApprovalRequest};
     use tokio::sync::oneshot;
 
-    use super::super::test_support::test_bridge;
+    use super::super::test_support::{post_tool_use_req_with_id, test_bridge};
 
     #[tokio::test]
     async fn non_brenn_tool_returns_none() {
@@ -181,21 +217,6 @@ mod tests {
 
         let result = handle_brenn_tools(&bridge, &req).await;
         assert!(result.is_none(), "non-brenn tool should return None");
-    }
-
-    fn post_req(tool_name: &str, input: serde_json::Value, tool_use_id: &str) -> ApprovalRequest {
-        let (resp_tx, _) = oneshot::channel();
-        ApprovalRequest {
-            request_id: format!("req_{tool_use_id}"),
-            kind: ApprovalKind::PostToolUse {
-                callback_id: "brenn_post_tool_0".into(),
-                tool_name: tool_name.into(),
-                tool_input: input,
-                tool_use_id: tool_use_id.into(),
-                tool_response: serde_json::json!("__NOOP__"),
-            },
-            response_tx: resp_tx,
-        }
     }
 
     /// The parsed `updated_output` of a `Continue` answer.
@@ -222,14 +243,14 @@ mod tests {
             )])),
         );
         let bridge = execute::tests::full_catalog_bridge(dir.path(), Some(sender)).await;
-        let req = post_req(
+        let req = post_tool_use_req_with_id(
             "mcp__brenn__GitRepoCommitAndPush",
             serde_json::json!({"message": "m", "repos": "x"}),
             "tu_cp",
         );
         let out = continue_output(handle_brenn_tools(&bridge, &req).await);
         assert_eq!(out["error"], "invalid_args", "{out}");
-        assert!(bridge.handled_tool_uses.lock().await.contains("tu_cp"));
+        assert!(bridge.handled_tool_uses.lock().await.contains_key("tu_cp"));
         assert!(
             trigger_rx.try_recv().is_err(),
             "nothing may reach repo sync"
@@ -241,7 +262,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bridge = execute::tests::full_catalog_bridge(dir.path(), None).await;
         let out_path = dir.path().join("export.csv");
-        let req = post_req(
+        let req = post_tool_use_req_with_id(
             "mcp__brenn__ExportUsage",
             serde_json::json!({
                 "kind": "sessions",
@@ -289,7 +310,7 @@ mod tests {
         assert!(catalog.len() > 25, "fixture should offer the whole catalog");
         for def in &catalog {
             let tool_use_id = format!("tu_{}", def.name);
-            let req = post_req(
+            let req = post_tool_use_req_with_id(
                 &format!("{MCP_BRENN_PREFIX}{}", def.name),
                 serde_json::json!({"bogus": 1}),
                 &tool_use_id,
@@ -297,7 +318,11 @@ mod tests {
             let out = continue_output(handle_brenn_tools(&bridge, &req).await);
             assert_eq!(out["error"], "invalid_args", "{}: {out}", def.name);
             assert!(
-                bridge.handled_tool_uses.lock().await.contains(&tool_use_id),
+                bridge
+                    .handled_tool_uses
+                    .lock()
+                    .await
+                    .contains_key(&tool_use_id),
                 "{} should be marked handled",
                 def.name
             );
@@ -312,7 +337,7 @@ mod tests {
         use brenn_render::tools::messaging::MCP_MESSAGE_SUBSCRIBE_TOOL;
         for (address, filter) in execute::tests::QOS_SUBSCRIBES {
             let bridge = super::super::ActiveBridge::test_new_for_mqtt_subscribe().await;
-            let req = post_req(
+            let req = post_tool_use_req_with_id(
                 MCP_MESSAGE_SUBSCRIBE_TOOL,
                 execute::tests::subscribe_with_qos(address),
                 "tu_subscribe_qos",
@@ -331,7 +356,54 @@ mod tests {
     #[tokio::test]
     async fn post_tool_use_for_a_non_brenn_tool_is_not_admitted() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
-        let req = post_req("Bash", serde_json::json!({"command": "ls"}), "tu_bash");
+        let req =
+            post_tool_use_req_with_id("Bash", serde_json::json!({"command": "ls"}), "tu_bash");
         assert!(handle_brenn_tools(&bridge, &req).await.is_none());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "fell through every brenn tool family but is marked handled")]
+    async fn fall_through_of_a_marked_call_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_x", "Bash", FamilyCard::Owed).await;
+        let req = post_tool_use_req_with_id("Bash", serde_json::json!({"command": "ls"}), "tu_x");
+        handle_brenn_tools(&bridge, &req).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "marked it as owing a card and emitted none")]
+    async fn answered_call_with_its_card_still_owed_panics() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_y", "Bash", FamilyCard::Owed).await;
+        let req = post_tool_use_req_with_id("Bash", serde_json::json!({}), "tu_y");
+        enforce_card_contract(&bridge, &req, true).await;
+    }
+
+    #[tokio::test]
+    async fn answered_calls_that_settled_their_card_pass() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        mark_tool_handled(&bridge, "tu_none", "Bash", FamilyCard::NoneByDesign).await;
+        enforce_card_contract(
+            &bridge,
+            &post_tool_use_req_with_id("Bash", serde_json::json!({}), "tu_none"),
+            true,
+        )
+        .await;
+
+        mark_tool_handled(&bridge, "tu_emitted", "Bash", FamilyCard::Owed).await;
+        emit_family_card(&bridge, "tu_emitted", "Bash", &serde_json::json!({}), false).await;
+        enforce_card_contract(
+            &bridge,
+            &post_tool_use_req_with_id("Bash", serde_json::json!({}), "tu_emitted"),
+            true,
+        )
+        .await;
+
+        enforce_card_contract(
+            &bridge,
+            &post_tool_use_req_with_id("Bash", serde_json::json!({}), "tu_unmarked"),
+            true,
+        )
+        .await;
     }
 }

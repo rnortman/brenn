@@ -7,7 +7,7 @@
 // `testutils` for the crates above, which reach only the entry points below.
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -639,7 +639,7 @@ impl ActiveBridge {
             ),
             approval_outcomes: tokio::sync::Mutex::new(HashMap::new()),
             pending_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
-            handled_tool_uses: tokio::sync::Mutex::new(HashSet::new()),
+            handled_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
             last_set_model: tokio::sync::Mutex::new(None),
             integrations,
             container_spawn: None,

@@ -144,7 +144,12 @@ pub(crate) async fn answer_post_tool_use(
     card: PostCard,
 ) -> CcApprovalDecision {
     warn_if_unexpected_tool_response(context, tool_name, tool_response);
-    crate::active_bridge::mark_tool_handled(bridge, tool_use_id).await;
+    let declared = if card == PostCard::None {
+        crate::active_bridge::FamilyCard::NoneByDesign
+    } else {
+        crate::active_bridge::FamilyCard::Owed
+    };
+    crate::active_bridge::mark_tool_handled(bridge, tool_use_id, tool_name, declared).await;
     let short_name = tool_name
         .strip_prefix(MCP_BRENN_PREFIX)
         .expect("intercepted brenn tool names carry the brenn prefix");
@@ -162,8 +167,9 @@ pub(crate) async fn answer_post_tool_use(
         }
     };
     if let Some(card_input) = card_input {
-        crate::active_bridge::emit_tool_summary_for_intercept(
+        crate::active_bridge::emit_family_card(
             bridge,
+            tool_use_id,
             tool_name,
             &card_input,
             outcome.is_error(),

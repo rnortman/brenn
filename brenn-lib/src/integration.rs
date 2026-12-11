@@ -225,20 +225,26 @@ pub trait Integration: Send + Sync + 'static {
 
     /// Pre/PostToolUse interception for this integration's virtual tools.
     ///
-    /// Called by the brenn tool-dispatch loop for every brenn noop-MCP tool
-    /// event. Returns `None` if `tool_name` is not one of this integration's
-    /// tools, letting the dispatcher fall through to the next integration or
-    /// the inline handlers.
+    /// The glue calls this method for the Pre- and PostToolUse of any tool
+    /// name — built-in tools, other MCP servers' tools, and other brenn
+    /// tools — not only this integration's tools. `None` means "not one of
+    /// mine" and must be returned for every other name.
     ///
     /// Implementations must only match tools they own and must not spawn
     /// subprocesses or touch `ActiveBridge` — this method decides *what*
     /// to do, not *how* to do it. Enrichment orchestration stays in the
     /// brenn glue.
     ///
+    /// Only integrations with glue in `brenn-server` have this method invoked
+    /// (`brenn_tools/pfin.rs`, for pfin); an override on another integration
+    /// needs its own glue there.
+    ///
     /// # Invariant
     ///
-    /// The brenn glue calls `mark_tool_handled` before calling this method,
-    /// and the tool stays handled regardless of the returned action.
+    /// The glue marks a call handled only after this method returns `Some`
+    /// for the Post phase, and the call then stays handled whatever the
+    /// action is. A `None` leaves the call untouched, so the ToolResult path
+    /// emits its card.
     async fn intercept_tool(
         &self,
         _phase: ToolPhase,

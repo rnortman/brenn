@@ -470,20 +470,49 @@ pub(in crate::active_bridge) async fn create_test_device_for_user(
 /// that call `is_noop_tool_response` / `warn_if_unexpected_tool_response` see a
 /// well-formed response and don't emit spurious warnings.
 ///
-/// Shared by `device.rs`, `export_usage.rs`, `messaging_intercept`,
-/// `pwa_push_intercept`, `automation_intercept`, and `send` test modules.
+/// Each call gets a fresh `tool_use_id` (`use_post_<n>`), as CC gives each
+/// tool call its own, so a test may send several on one bridge. See
+/// [`post_tool_use_req_with_id`] for a caller-chosen `tool_use_id`.
 pub(crate) fn post_tool_use_req(tool_name: &str, tool_input: serde_json::Value) -> ApprovalRequest {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    post_tool_use_req_with_id(tool_name, tool_input, &format!("use_post_{n}"))
+}
+
+/// Build an `ApprovalRequest` for a `PostToolUse` of the given tool with the
+/// given `tool_use_id`, for tests that track several calls on one bridge.
+///
+/// `request_id` is `req_{tool_use_id}`; `callback_id` is `cb1`; the response
+/// is the canonical `__NOOP__` object, as in [`post_tool_use_req`].
+pub(crate) fn post_tool_use_req_with_id(
+    tool_name: &str,
+    tool_input: serde_json::Value,
+    tool_use_id: &str,
+) -> ApprovalRequest {
     let (tx, _rx) = oneshot::channel();
     ApprovalRequest {
-        request_id: "req1".into(),
+        request_id: format!("req_{tool_use_id}"),
         kind: ApprovalKind::PostToolUse {
             callback_id: "cb1".into(),
             tool_name: tool_name.to_string(),
             tool_input,
-            tool_use_id: "use1".to_string(),
+            tool_use_id: tool_use_id.to_string(),
             tool_response: serde_json::json!({"content": [{"type": "text", "text": "__NOOP__"}]}),
         },
         response_tx: tx,
+    }
+}
+
+/// A CC `user` message carrying one `tool_result` block built from `block`.
+pub(crate) fn tool_result_msg(
+    block: serde_json::Value,
+) -> brenn_cc::protocol::incoming::UserMessage {
+    brenn_cc::protocol::incoming::UserMessage {
+        message: serde_json::json!({"role": "user", "content": [block]}),
+        uuid: None,
+        session_id: None,
+        tool_use_result: None,
+        extra: serde_json::json!({}),
     }
 }
 

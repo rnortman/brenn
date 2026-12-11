@@ -2,7 +2,6 @@
 //! Includes pfin-specific batch-item enrichment, persisted-extra decoding,
 //! and the render-dispatch override for pfin tool cards.
 
-use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use brenn_lib::integration::{IntegrationToolAction, ToolPhase};
 use brenn_lib::subprocess::SubprocessExecContext;
@@ -13,7 +12,9 @@ use super::super::ActiveBridge;
 use super::super::mcp_constants::{
     MCP_BATCH_ASSIGN_TOOL, MCP_BATCH_RECONCILE_TOOL, MCP_PROPOSE_RECONCILIATION_TOOL,
 };
-use super::super::tool_summary::{HandleBrennToolResult, emit_tool_summary, mark_tool_handled};
+use super::super::tool_summary::{
+    FamilyCard, HandleBrennToolResult, emit_family_card, mark_tool_handled,
+};
 
 /// Handle ProposeReconciliation, BatchReconcile, and BatchAssign Pre+Post
 /// approval flows.
@@ -55,23 +56,17 @@ pub(super) async fn handle(
         .get(brenn_pfin::INTEGRATION_NAME)
         .cloned()?;
 
-    // Delegate decision logic to PfinIntegration::intercept_tool.
-    // Returns None if tool_name is not a pfin tool — fall through.
-    //
-    // For PostToolUse, `mark_tool_handled` runs *before* `intercept_tool`.
-    // The tool is already ours (guard above passed), so we
-    // mark it handled unconditionally before dispatching. This ensures the
-    // Reject early-return path also leaves the tool correctly marked, and
-    // means the ordering invariant holds regardless of any future side effects
-    // `intercept_tool` might acquire. PreToolUse uses Respond(Allow) which
-    // does not go through mark_tool_handled.
-    if phase == ToolPhase::Post {
-        mark_tool_handled(bridge, tool_use_id).await;
-    }
-
+    // Reached for every tool name. `None` means not a pfin tool; that call
+    // must fall through unmarked so the ToolResult path emits its card.
     let action = integration
         .intercept_tool(phase, tool_name, tool_input)
         .await?;
+
+    // Mark before matching the action: every PostToolUse answer below emits a
+    // family card, which requires a marked call. PreToolUse marks nothing.
+    if phase == ToolPhase::Post {
+        mark_tool_handled(bridge, tool_use_id, tool_name, FamilyCard::Owed).await;
+    }
 
     match action {
         // --- PreToolUse: grant permission immediately ---
@@ -90,13 +85,14 @@ pub(super) async fn handle(
         // --- PostToolUse validation failed ---
         IntegrationToolAction::Reject { message } => {
             warn!("{tool_name}: intercept_tool rejected: {message}");
-            Some(HandleBrennToolResult::Respond(
-                CcApprovalDecision::Continue {
-                    updated_output: Some(
-                        serde_json::json!({"status": "error", "error": message}).to_string(),
-                    ),
-                },
-            ))
+            answer_error(
+                bridge,
+                tool_use_id,
+                tool_name,
+                tool_input,
+                serde_json::json!({"status": "error", "error": message}),
+            )
+            .await
         }
 
         // --- PostToolUse: proceed with brenn-side enrichment orchestration ---
@@ -106,18 +102,8 @@ pub(super) async fn handle(
                 // Fetch pending import details from pfin to display as context.
                 let enriched_input = bridge.enrich_with_import_details(tool_input.clone()).await;
 
-                // Emit summary for chat history.
-                emit_tool_summary(
-                    bridge,
-                    tool_name,
-                    tool_input,
-                    None,
-                    Some(&ApprovalMatch::GlobalTool),
-                    false,
-                )
-                .await;
+                emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
 
-                // Persist to DB and broadcast.
                 Some(HandleBrennToolResult::PersistAndBroadcast {
                     tool_name: tool_name.clone(),
                     tool_input: enriched_input,
@@ -126,7 +112,7 @@ pub(super) async fn handle(
             } else if tool_name == MCP_BATCH_RECONCILE_TOOL || tool_name == MCP_BATCH_ASSIGN_TOOL {
                 // BatchReconcile or BatchAssign: shared enrichment scaffold.
                 // No extra_validation needed — intercept_tool already validated.
-                handle_batch_post_tool_use(bridge, tool_name, tool_input).await
+                handle_batch_post_tool_use(bridge, tool_use_id, tool_name, tool_input).await
             } else {
                 // intercept_tool returned Proceed for a tool name not handled here.
                 // This is an invariant violation: a new pfin tool was added to
@@ -147,11 +133,11 @@ pub(super) async fn handle(
 /// `intercept_tool` before dispatching here.
 ///
 /// # Pre-condition
-/// The caller must call `mark_tool_handled(bridge, tool_use_id).await` before
-/// invoking this function. The `Respond` early-return paths here require the
-/// tool to already be marked handled.
+/// The caller has established that `tool_name` is a pfin tool and marked the
+/// call handled with `FamilyCard::Owed`. Every path emits that card.
 async fn handle_batch_post_tool_use(
     bridge: &ActiveBridge,
+    tool_use_id: &str,
     tool_name: &str,
     tool_input: &serde_json::Value,
 ) -> Option<HandleBrennToolResult> {
@@ -159,17 +145,17 @@ async fn handle_batch_post_tool_use(
         Some(items) => items,
         None => {
             warn!("{tool_name}: missing items array");
-            return Some(HandleBrennToolResult::Respond(
-                CcApprovalDecision::Continue {
-                    updated_output: Some(
-                        serde_json::json!({
-                            "status": "error",
-                            "error": "missing items array in tool input",
-                        })
-                        .to_string(),
-                    ),
-                },
-            ));
+            return answer_error(
+                bridge,
+                tool_use_id,
+                tool_name,
+                tool_input,
+                serde_json::json!({
+                    "status": "error",
+                    "error": "missing items array in tool input",
+                }),
+            )
+            .await;
         }
     };
 
@@ -180,21 +166,21 @@ async fn handle_batch_post_tool_use(
             max = brenn_pfin::batch::MAX_BATCH_ITEMS,
             "{tool_name}: too many items"
         );
-        return Some(HandleBrennToolResult::Respond(
-            CcApprovalDecision::Continue {
-                updated_output: Some(
-                    serde_json::json!({
-                        "status": "error",
-                        "error": format!(
-                            "too many items: {} (max {})",
-                            items.len(),
-                            brenn_pfin::batch::MAX_BATCH_ITEMS,
-                        ),
-                    })
-                    .to_string(),
+        return answer_error(
+            bridge,
+            tool_use_id,
+            tool_name,
+            tool_input,
+            serde_json::json!({
+                "status": "error",
+                "error": format!(
+                    "too many items: {} (max {})",
+                    items.len(),
+                    brenn_pfin::batch::MAX_BATCH_ITEMS,
                 ),
-            },
-        ));
+            }),
+        )
+        .await;
     }
 
     // Parallel enrichment with bounded concurrency.
@@ -221,25 +207,10 @@ async fn handle_batch_post_tool_use(
             })
             .collect();
         result["results"] = serde_json::Value::Array(failures);
-        return Some(HandleBrennToolResult::Respond(
-            CcApprovalDecision::Continue {
-                updated_output: Some(
-                    serde_json::to_string(&result).expect("JSON serialization cannot fail"),
-                ),
-            },
-        ));
+        return answer_error(bridge, tool_use_id, tool_name, tool_input, result).await;
     }
 
-    // Emit summary for chat history.
-    emit_tool_summary(
-        bridge,
-        tool_name,
-        tool_input,
-        None,
-        Some(&ApprovalMatch::GlobalTool),
-        false,
-    )
-    .await;
+    emit_family_card(bridge, tool_use_id, tool_name, tool_input, false).await;
 
     // Serialize enriched items and enrichment failures for DB storage.
     // The enriched items are needed to render on replay without re-enriching.
@@ -275,6 +246,23 @@ async fn handle_batch_post_tool_use(
         tool_input: tool_input.clone(),
         extra: Some(extra_obj.to_string()),
     })
+}
+
+/// Answer a marked pfin PostToolUse with an error: emit the call's error card
+/// and hand `output` to the model as the tool's result.
+async fn answer_error(
+    bridge: &ActiveBridge,
+    tool_use_id: &str,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    output: serde_json::Value,
+) -> Option<HandleBrennToolResult> {
+    emit_family_card(bridge, tool_use_id, tool_name, tool_input, true).await;
+    Some(HandleBrennToolResult::Respond(
+        CcApprovalDecision::Continue {
+            updated_output: Some(output.to_string()),
+        },
+    ))
 }
 
 /// Render a pending tool request for display in the browser.
@@ -472,8 +460,11 @@ mod tests {
         MCP_BATCH_ASSIGN_TOOL, MCP_BATCH_RECONCILE_TOOL, MCP_PROPOSE_RECONCILIATION_TOOL,
     };
     use super::super::super::test_fixtures::{TestBridgeConfig, pfin_test_integrations};
-    use super::super::super::test_support::{recv_broadcast, test_bridge, test_bridge_with_config};
-    use super::super::super::tool_summary::HandleBrennToolResult;
+    use super::super::super::test_support::{
+        await_fence, drain_broadcast, event_fence, post_tool_use_req_with_id, recv_broadcast,
+        test_bridge, test_bridge_with_config, tool_result_msg,
+    };
+    use super::super::super::tool_summary::{CardState, HandleBrennToolResult};
     use super::super::handle_brenn_tools;
     use super::render_pending_tool_request;
 
@@ -512,6 +503,249 @@ mod tests {
         assert!(
             result.is_none(),
             "pfin tool on pfin-less bridge should fall through (None), got {result:?}"
+        );
+    }
+
+    async fn pfin_bridge() -> (
+        std::sync::Arc<super::super::super::ActiveBridge>,
+        tokio::sync::mpsc::Sender<SessionEvent>,
+        tokio::sync::broadcast::Receiver<WsServerMessage>,
+        super::super::super::ActiveBridges,
+    ) {
+        test_bridge_with_config(
+            TestBridgeConfig {
+                integrations: pfin_test_integrations(),
+                ..Default::default()
+            },
+            brenn_obs::alerting::noop_alert_dispatcher().0,
+        )
+        .await
+    }
+
+    /// A non-pfin tool on a pfin-enabled bridge, driven through the event
+    /// loop: tool_use, PostToolUse, ToolResult. The ToolResult path emits its
+    /// one card, with the recorded approval outcome in its detail, persists
+    /// one row, and consumes the outcome.
+    async fn non_pfin_tool_gets_its_card(tool_name: &str, tool_input: serde_json::Value) {
+        use brenn_cc::protocol::incoming::{AssistantContent, AssistantMessage, ContentBlock};
+        let (bridge, event_tx, mut broadcast_rx, _ab) = pfin_bridge().await;
+        let tool_use_id = "tu_non_pfin";
+
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::AssistantMessage(AssistantMessage {
+                uuid: "ast_non_pfin".into(),
+                parent_tool_use_id: None,
+                message: AssistantContent {
+                    role: "assistant".into(),
+                    content: vec![ContentBlock::ToolUse {
+                        id: tool_use_id.into(),
+                        name: tool_name.into(),
+                        input: tool_input.clone(),
+                    }],
+                    model: None,
+                    usage: None,
+                },
+            }))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        event_tx
+            .send(SessionEvent::ApprovalRequired(ApprovalRequest {
+                request_id: "req_non_pfin".into(),
+                kind: ApprovalKind::PostToolUse {
+                    callback_id: "hook_post_0".into(),
+                    tool_name: tool_name.into(),
+                    tool_input: tool_input.clone(),
+                    tool_response: serde_json::json!("ok"),
+                    tool_use_id: tool_use_id.into(),
+                },
+                response_tx: resp_tx,
+            }))
+            .await
+            .unwrap();
+        match resp_rx.await.unwrap() {
+            CcApprovalDecision::Continue {
+                updated_output: None,
+            } => {}
+            other => panic!("{tool_name}: expected a bare Continue, got {other:?}"),
+        }
+        drain_broadcast(&mut broadcast_rx);
+
+        // As a Permission decision by a config rule would have recorded it.
+        bridge.approval_outcomes.lock().await.insert(
+            tool_use_id.into(),
+            super::super::super::tool_summary::ApprovalOutcome {
+                approval_match: brenn_approval_rules::ApprovalMatch::ConfigRule {
+                    pattern: "rule_for_test".into(),
+                },
+            },
+        );
+
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::ToolResult(tool_result_msg(
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": "ok"
+                }),
+            )))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+
+        let cards: Vec<(String, Option<String>)> = drain_broadcast(&mut broadcast_rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                WsServerMessage::ToolUseSummary {
+                    tool_name,
+                    detail_html,
+                    ..
+                } => Some((tool_name, detail_html)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{tool_name}: {cards:?}");
+        let (card_tool, detail) = &cards[0];
+        assert_eq!(card_tool, tool_name);
+        let detail = detail.as_deref().unwrap();
+        assert!(
+            detail.contains("Auto-approved:</span> config rule <code>rule_for_test</code>"),
+            "{tool_name}: {detail}"
+        );
+        assert!(bridge.approval_outcomes.lock().await.is_empty());
+        let rows = {
+            let conn = bridge.db.lock().await;
+            brenn_db::conversation::get_messages(&conn, bridge.conversation_id)
+                .into_iter()
+                .filter(|m| m.msg_type == "tool_summary")
+                .count()
+        };
+        assert_eq!(rows, 1, "{tool_name}: one tool_summary row");
+        assert!(bridge.handled_tool_uses.lock().await.is_empty());
+        assert!(bridge.pending_tool_uses.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn built_in_tool_in_a_pfin_app_gets_its_card() {
+        non_pfin_tool_gets_its_card(
+            "Edit",
+            serde_json::json!({"file_path": "/tmp/x", "old_string": "a", "new_string": "b"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn other_mcp_tool_in_a_pfin_app_gets_its_card() {
+        non_pfin_tool_gets_its_card(
+            "mcp__graf__graf_todo_done",
+            serde_json::json!({"path": "todo/x.md"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pfin_handle_leaves_non_pfin_tools_unmarked() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = pfin_bridge().await;
+        for (i, tool_name) in [
+            "Bash",
+            "mcp__pfin__email_search",
+            "mcp__brenn__SetUserTimezone",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tool_use_id = format!("tu_{i}");
+            let req = post_tool_use_req_with_id(tool_name, serde_json::json!({}), &tool_use_id);
+            let result = super::handle(&bridge, &req).await;
+            assert!(result.is_none(), "{tool_name}: got {result:?}");
+            assert!(
+                !bridge
+                    .handled_tool_uses
+                    .lock()
+                    .await
+                    .contains_key(&tool_use_id),
+                "{tool_name} must not be marked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_set_user_timezone_in_a_pfin_app_stays_unmarked() {
+        use super::super::super::mcp_constants::MCP_SET_USER_TIMEZONE_TOOL;
+        use super::super::super::test_support::create_test_device_for_user;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = pfin_bridge().await;
+        let device_id =
+            create_test_device_for_user(&bridge.db, bridge.user_id, "Mozilla/5.0 Chrome/125").await;
+        let req = post_tool_use_req_with_id(
+            MCP_SET_USER_TIMEZONE_TOOL,
+            serde_json::json!({
+                "device": device_id.to_string(),
+                "timezone": "Not/AValidZone"
+            }),
+            "tu_tz",
+        );
+        match handle_brenn_tools(&bridge, &req).await {
+            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
+                updated_output: Some(output),
+            })) => assert!(output.contains("invalid_timezone"), "{output}"),
+            other => panic!("expected the timezone error, got {other:?}"),
+        }
+        assert!(!bridge.handled_tool_uses.lock().await.contains_key("tu_tz"));
+    }
+
+    /// Asserts the answer is pfin's error JSON, the call is marked with its
+    /// card emitted, and exactly one error card was broadcast. Returns the
+    /// error JSON.
+    async fn assert_error_answer(
+        bridge: &super::super::super::ActiveBridge,
+        broadcast_rx: &mut tokio::sync::broadcast::Receiver<WsServerMessage>,
+        result: Option<HandleBrennToolResult>,
+        tool_use_id: &str,
+    ) -> serde_json::Value {
+        let output = match result {
+            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
+                updated_output: Some(output),
+            })) => serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            other => panic!("expected Continue with error, got {other:?}"),
+        };
+        assert_eq!(output["status"], "error", "{output}");
+        assert_eq!(
+            bridge.handled_tool_uses.lock().await[tool_use_id].card,
+            CardState::Emitted
+        );
+        let cards: Vec<String> = drain_broadcast(broadcast_rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                WsServerMessage::ToolUseSummary {
+                    rendered_summary, ..
+                } => Some(rendered_summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert!(cards[0].contains("ts-denied"), "{}", cards[0]);
+        output
+    }
+
+    #[tokio::test]
+    async fn pfin_missing_items_shows_an_error_card() {
+        // Admission refuses a missing `items` before the family runs, so this
+        // calls the family directly.
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = pfin_bridge().await;
+        let req = post_tool_use_req_with_id(
+            MCP_BATCH_RECONCILE_TOOL,
+            serde_json::json!({}),
+            "tu_no_items",
+        );
+        let result = super::handle(&bridge, &req).await;
+        let output = assert_error_answer(&bridge, &mut broadcast_rx, result, "tu_no_items").await;
+        assert_eq!(
+            output["error"], "missing items array in tool input",
+            "{output}"
         );
     }
 
@@ -904,51 +1138,28 @@ mod tests {
 
     #[tokio::test]
     async fn batch_post_tool_use_all_enrichment_fails_returns_error() {
-        // When all items fail enrichment (pfin binary unavailable),
-        // should return an immediate error to CC without stashing.
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_config(
-            TestBridgeConfig {
-                integrations: pfin_test_integrations(),
-                ..Default::default()
-            },
-            brenn_obs::alerting::noop_alert_dispatcher().0,
-        )
-        .await;
-
-        let (resp_tx, _) = oneshot::channel();
-        let req = ApprovalRequest {
-            request_id: "req_batch_all_fail".into(),
-            kind: ApprovalKind::PostToolUse {
-                callback_id: "brenn_post_tool_0".into(),
-                tool_name: MCP_BATCH_RECONCILE_TOOL.into(),
-                tool_input: serde_json::json!({
-                    "items": [
-                        { "import_id": "imp-1", "transaction": { "splits": [] } },
-                        { "import_id": "imp-2", "transaction": { "splits": [] } },
-                    ]
-                }),
-                tool_response: serde_json::json!("__NOOP__"),
-                tool_use_id: "t_batch_post".into(),
-            },
-            response_tx: resp_tx,
-        };
+        // When all items fail enrichment (the test environment has no `pf`),
+        // pfin answers an immediate error without stashing, and shows an
+        // error card.
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = pfin_bridge().await;
+        let req = post_tool_use_req_with_id(
+            MCP_BATCH_RECONCILE_TOOL,
+            serde_json::json!({
+                "items": [
+                    { "import_id": "imp-1", "transaction": { "splits": [] } },
+                    { "import_id": "imp-2", "transaction": { "splits": [] } },
+                ]
+            }),
+            "t_batch_post",
+        );
 
         let result = handle_brenn_tools(&bridge, &req).await;
-        match result {
-            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
-                updated_output: Some(output),
-            })) => {
-                assert!(
-                    output.contains("all items failed enrichment"),
-                    "should report all enrichment failed: {output}"
-                );
-                assert!(
-                    output.contains("enrichment_failed"),
-                    "should include per-item failures: {output}"
-                );
-            }
-            other => panic!("expected Continue with error, got {other:?}"),
-        }
+        let output = assert_error_answer(&bridge, &mut broadcast_rx, result, "t_batch_post").await;
+        assert_eq!(output["error"], "all items failed enrichment", "{output}");
+        assert!(
+            output.to_string().contains("enrichment_failed"),
+            "should include per-item failures: {output}"
+        );
     }
 
     #[tokio::test]
@@ -1409,95 +1620,52 @@ mod tests {
 
     #[tokio::test]
     async fn batch_assign_post_tool_use_rejects_empty_user() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_config(
-            TestBridgeConfig {
-                integrations: pfin_test_integrations(),
-                ..Default::default()
-            },
-            brenn_obs::alerting::noop_alert_dispatcher().0,
-        )
-        .await;
-
-        let (resp_tx, _) = oneshot::channel();
-        let req = ApprovalRequest {
-            request_id: "req_assign_empty_user".into(),
-            kind: ApprovalKind::PostToolUse {
-                callback_id: "brenn_post_tool_0".into(),
-                tool_name: MCP_BATCH_ASSIGN_TOOL.into(),
-                tool_input: serde_json::json!({
-                    "user": "",
-                    "items": [{"import_id": "imp-1"}, {"import_id": "imp-2"}]
-                }),
-                tool_response: serde_json::json!("__NOOP__"),
-                tool_use_id: "t_assign_post".into(),
-            },
-            response_tx: resp_tx,
-        };
+        // pfin's own Reject: the schema admits an empty string.
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = pfin_bridge().await;
+        let req = post_tool_use_req_with_id(
+            MCP_BATCH_ASSIGN_TOOL,
+            serde_json::json!({
+                "user": "",
+                "items": [{"import_id": "imp-1"}, {"import_id": "imp-2"}]
+            }),
+            "t_assign_post",
+        );
 
         let result = handle_brenn_tools(&bridge, &req).await;
-        match result {
-            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
-                updated_output: Some(output),
-            })) => {
-                assert!(
-                    output.contains("non-empty"),
-                    "should mention non-empty user requirement: {output}"
-                );
-                assert!(
-                    !output.contains("enrichment"),
-                    "must short-circuit before enrichment: {output}"
-                );
-            }
-            other => panic!("expected Continue with error, got {other:?}"),
-        }
+        let output = assert_error_answer(&bridge, &mut broadcast_rx, result, "t_assign_post").await;
+        let output = output.to_string();
+        assert!(
+            output.contains("non-empty"),
+            "should mention non-empty user requirement: {output}"
+        );
+        assert!(
+            !output.contains("enrichment"),
+            "must short-circuit before enrichment: {output}"
+        );
     }
 
     #[tokio::test]
     async fn batch_assign_post_tool_use_all_enrichment_fails_returns_error() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_config(
-            TestBridgeConfig {
-                integrations: pfin_test_integrations(),
-                ..Default::default()
-            },
-            brenn_obs::alerting::noop_alert_dispatcher().0,
-        )
-        .await;
-
-        let (resp_tx, _) = oneshot::channel();
-        let req = ApprovalRequest {
-            request_id: "req_assign_all_fail".into(),
-            kind: ApprovalKind::PostToolUse {
-                callback_id: "brenn_post_tool_0".into(),
-                tool_name: MCP_BATCH_ASSIGN_TOOL.into(),
-                tool_input: serde_json::json!({
-                    "user": "wonder",
-                    "items": [
-                        { "import_id": "imp-1" },
-                        { "import_id": "imp-2" },
-                    ]
-                }),
-                tool_response: serde_json::json!("__NOOP__"),
-                tool_use_id: "t_assign_post".into(),
-            },
-            response_tx: resp_tx,
-        };
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = pfin_bridge().await;
+        let req = post_tool_use_req_with_id(
+            MCP_BATCH_ASSIGN_TOOL,
+            serde_json::json!({
+                "user": "wonder",
+                "items": [
+                    { "import_id": "imp-1" },
+                    { "import_id": "imp-2" },
+                ]
+            }),
+            "t_assign_post",
+        );
 
         let result = handle_brenn_tools(&bridge, &req).await;
-        match result {
-            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
-                updated_output: Some(output),
-            })) => {
-                assert!(
-                    output.contains("all items failed enrichment"),
-                    "should report all enrichment failed: {output}"
-                );
-                assert!(
-                    output.contains("enrichment_failed"),
-                    "should include per-item failures: {output}"
-                );
-            }
-            other => panic!("expected Continue with error, got {other:?}"),
-        }
+        let output = assert_error_answer(&bridge, &mut broadcast_rx, result, "t_assign_post").await;
+        assert_eq!(output["error"], "all items failed enrichment", "{output}");
+        assert!(
+            output.to_string().contains("enrichment_failed"),
+            "should include per-item failures: {output}"
+        );
     }
 
     #[tokio::test]

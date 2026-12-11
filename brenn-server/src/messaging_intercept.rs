@@ -3022,12 +3022,15 @@ mod tests {
     async fn ephemeral_send_rate_limited_returns_error() {
         let messenger = ephemeral_intercept_messenger();
         let bridge = crate::active_bridge::ActiveBridge::test_new_with_messenger(messenger).await;
-        let req = post_tool_use_req(
-            MCP_MESSAGE_SEND_TOOL,
-            json!({ "to": "ephemeral:protobar", "body": "hi" }),
-        );
+        // One tool call per send, each with its own tool_use_id.
+        let req = || {
+            post_tool_use_req(
+                MCP_MESSAGE_SEND_TOOL,
+                json!({ "to": "ephemeral:protobar", "body": "hi" }),
+            )
+        };
         for _ in 0..FIXTURE_BURST {
-            match try_handle_messaging_tool(&bridge, &req).await {
+            match try_handle_messaging_tool(&bridge, &req()).await {
                 Some(MessagingHandled::Respond(CcApprovalDecision::Continue {
                     updated_output: Some(out),
                 })) => {
@@ -3037,7 +3040,7 @@ mod tests {
                 other => panic!("unexpected result during burst: {other:?}"),
             }
         }
-        match try_handle_messaging_tool(&bridge, &req).await {
+        match try_handle_messaging_tool(&bridge, &req()).await {
             Some(MessagingHandled::Respond(CcApprovalDecision::Continue {
                 updated_output: Some(out),
             })) => {
