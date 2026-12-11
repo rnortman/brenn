@@ -42,8 +42,8 @@ use crate::config::surface_description::SurfaceDescriptionConfig;
 use crate::config::wasm::WasmConfig;
 use crate::config::watchdog::WatchdogConfig;
 use crate::config::{
-    BrennConfig, CLAUDE_OAUTH_TOKEN_VAR, OUTRANKING_CREDENTIAL_VARS, PACKAGED_MODULE,
-    config_from_dsl, lower_document, lower_tree, sole_refusal,
+    BrennConfig, CLAUDE_CODE_ENTRYPOINT_VAR, CLAUDE_OAUTH_TOKEN_VAR, OUTRANKING_CREDENTIAL_VARS,
+    PACKAGED_MODULE, config_from_dsl, lower_document, lower_tree, sole_refusal,
 };
 use crate::messaging::AttachGrant;
 use crate::messaging::ComponentGrant;
@@ -7900,6 +7900,47 @@ new alice: Assistant();
                 "http://llm.example.com:8080".to_string(),
             ),
         ]),
+    );
+}
+
+/// A profiled agent's entrypoint variable is set from its profile's kind, so a
+/// value in its `env` would be a line the process does not get.
+#[test]
+fn an_agent_env_naming_the_entrypoint_beside_accounts_is_refused() {
+    let diagnostic = profile_refusal(
+        r#"
+    claude_profiles = ["main"];
+    env = { CLAUDE_CODE_ENTRYPOINT = "brenn" };
+"#,
+    );
+    assert!(
+        diagnostic.message.contains(CLAUDE_CODE_ENTRYPOINT_VAR),
+        "{}",
+        diagnostic.render(),
+    );
+    assert!(
+        diagnostic.message.contains("Drop it from `env`"),
+        "{}",
+        diagnostic.render(),
+    );
+}
+
+/// Without accounts Brenn cannot tell which kind of login the agent's home
+/// holds, so the entrypoint in its `env` reaches the process as stated.
+#[test]
+fn an_agent_env_naming_the_entrypoint_without_accounts_is_accepted() {
+    let config = config_from_dsl(
+        r#"
+agent Assistant() {
+    env = { CLAUDE_CODE_ENTRYPOINT = "brenn" };
+}
+
+new alice: Assistant();
+"#,
+    );
+    assert_eq!(
+        config.apps[0].env,
+        BTreeMap::from([("CLAUDE_CODE_ENTRYPOINT".to_string(), "brenn".to_string())]),
     );
 }
 

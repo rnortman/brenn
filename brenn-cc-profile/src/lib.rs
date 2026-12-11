@@ -581,13 +581,14 @@ mod tests {
         refuse_outranking_env(&names(&["pa"]), |_| None);
     }
 
-    /// The operator guide lists exactly the variables this constant holds.
+    /// The operator guide lists exactly the variables this constant holds,
+    /// plus the entrypoint variable Brenn sets from the profile's kind.
     ///
     /// Set equality, so drift fails in both directions: a variable added to the
     /// constant and missing from the doc, and a stray credential name in the
     /// prose that the constant does not hold.
     #[test]
-    fn the_operator_guide_names_every_outranking_credential_variable() {
+    fn the_operator_guide_names_exactly_the_credential_and_entrypoint_variables() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/claude-accounts.md");
         let doc = std::fs::read_to_string(&path)
@@ -600,13 +601,17 @@ mod tests {
             }
         }
 
-        let expected: std::collections::BTreeSet<&str> =
-            OUTRANKING_CREDENTIAL_VARS.iter().copied().collect();
+        let expected: std::collections::BTreeSet<&str> = OUTRANKING_CREDENTIAL_VARS
+            .iter()
+            .copied()
+            .chain([brenn_lib::config::CLAUDE_CODE_ENTRYPOINT_VAR])
+            .collect();
         assert_eq!(
             named, expected,
-            "docs/claude-accounts.md and OUTRANKING_CREDENTIAL_VARS disagree about which \
-             credentials outrank the profile token; the document is what an operator checks \
-             their environment against, so update it"
+            "docs/claude-accounts.md may name exactly OUTRANKING_CREDENTIAL_VARS and \
+             CLAUDE_CODE_ENTRYPOINT_VAR; they disagree about which credentials outrank the \
+             profile token or which variable Brenn sets from the profile's kind. The \
+             document is what an operator checks their environment against, so update it"
         );
     }
 }

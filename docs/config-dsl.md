@@ -474,6 +474,11 @@ An agent `env` naming any of the six credential variables together with
 agent's environment holds exactly one credential, the one its profile put
 there.
 
+Brenn sets `CLAUDE_CODE_ENTRYPOINT=brenn` for a profiled agent running under a
+token profile and removes the variable under a key profile, so an agent `env`
+naming it together with `claude_profiles` is refused; the reasons are in
+[the Claude accounts guide](claude-accounts.md#the-entrypoint-variable).
+
 Minting a token, creating a key file, rotating either, publishing a goal by
 hand, and the two ways an outranking credential can make the account a lie
 without Brenn noticing are in
@@ -2367,7 +2372,9 @@ mode keep it the same across spawns. Brenn does not read that directory and
 does not check the path. Refused: `CLAUDE_CODE_OAUTH_TOKEN` (an account is a
 `claude_profile`, never a token in the document); `HOME` (Brenn sets the
 container's); any of the six outranking credential variables together with
-`claude_profiles` (see [Claude accounts](#claude-accounts)); and any key an
+`claude_profiles` (see [Claude accounts](#claude-accounts));
+`CLAUDE_CODE_ENTRYPOINT` together with `claude_profiles`, which Brenn sets from
+the profile's kind; and any key an
 integration on the agent can emit (each integration declares its set, so the
 refusal does not wait on a repo being cloned), or `GRAF_USER_TZ`, refused at
 boot naming the source. An `env` edit is per-process: live sessions retire at their next idle

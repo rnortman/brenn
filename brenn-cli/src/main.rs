@@ -575,6 +575,7 @@ async fn run_cc(cli: CcArgs) {
         // The CLI inherits whatever credential the invoking shell holds; it has
         // no profiles.
         secret_env_vars: vec![],
+        unset_env_vars: vec![],
         shutting_down: None,
         server_shutting_down: None,
     };

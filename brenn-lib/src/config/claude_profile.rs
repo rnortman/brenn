@@ -50,6 +50,14 @@ pub const OUTRANKING_CREDENTIAL_VARS: [&str; 6] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
+/// The environment variable Claude Code reads the name of its calling wrapper
+/// from. Brenn owns it for every profiled agent: see
+/// [`ClaudeCredential::entrypoint`].
+pub const CLAUDE_CODE_ENTRYPOINT_VAR: &str = "CLAUDE_CODE_ENTRYPOINT";
+
+/// The value Brenn gives [`CLAUDE_CODE_ENTRYPOINT_VAR`] when it sets it.
+pub const BRENN_ENTRYPOINT: &str = "brenn";
+
 const EXPIRY_WARNING_DAYS: i64 = 30;
 
 /// Where a profile's credential is read from, by kind, with what only that kind
@@ -156,6 +164,24 @@ impl ClaudeCredential {
             ClaudeCredential::OauthToken(secret) | ClaudeCredential::ApiKey { secret, .. } => {
                 secret
             }
+        }
+    }
+
+    /// The value of [`CLAUDE_CODE_ENTRYPOINT_VAR`] a process running under this
+    /// credential gets: [`BRENN_ENTRYPOINT`] under a subscription token, and
+    /// `None` — the variable absent from the environment — under an API key.
+    ///
+    /// This follows observed behaviour of Claude Code and Anthropic's service,
+    /// not a documented contract. With the variable unset, Claude Code reports
+    /// the `sdk-cli` entrypoint, which a subscription is charged extra quota
+    /// for. With it set, requests made with an API key are refused as out of
+    /// credit.
+    // TODO(claude-entrypoint-workaround-retire): delete this rule and what exists
+    // only for it once Anthropic changes the behaviours above.
+    pub fn entrypoint(&self) -> Option<&'static str> {
+        match self {
+            ClaudeCredential::OauthToken(_) => Some(BRENN_ENTRYPOINT),
+            ClaudeCredential::ApiKey { .. } => None,
         }
     }
 
@@ -428,6 +454,17 @@ mod tests {
         assert_eq!(key.secret().expose(), "k");
         assert_eq!(token.key_settings(), None);
         assert_eq!(key.key_settings(), Some(&settings()));
+    }
+
+    #[test]
+    fn a_token_sets_the_brenn_entrypoint_and_a_key_sets_none() {
+        let token = ClaudeCredential::OauthToken(SecretString::new("t".to_string()));
+        let key = ClaudeCredential::ApiKey {
+            secret: SecretString::new("k".to_string()),
+            settings: settings(),
+        };
+        assert_eq!(token.entrypoint(), Some("brenn"));
+        assert_eq!(key.entrypoint(), None);
     }
 
     #[cfg(unix)]

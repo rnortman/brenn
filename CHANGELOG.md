@@ -4,6 +4,21 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Changed: Brenn now manages `CLAUDE_CODE_ENTRYPOINT` for agents with
+  `claude_profiles`, according to the kind of account they run under.** This
+  variable tells Claude Code which wrapper is calling it, and Anthropic's
+  service currently treats it in two inconvenient ways: left unset, a
+  subscription is charged roughly 1.25x quota; set, an API key is refused as
+  out of credit. So under a subscription token profile Brenn runs Claude Code
+  with `CLAUDE_CODE_ENTRYPOINT=brenn`, and under an API key profile it removes
+  the variable — including a value inherited from the server's environment or
+  supplied by a container image. Agents without `claude_profiles` are
+  untouched. This is a workaround for observed behaviour, not a documented
+  contract, and will be removed once Anthropic changes it. **Upgrade step:**
+  delete `CLAUDE_CODE_ENTRYPOINT` from the `env` of every agent that has
+  `claude_profiles`; such a config is refused at load. See
+  [the Claude accounts guide](docs/claude-accounts.md#the-entrypoint-variable).
+
 ## [0.43.0] — 2026-12-09
 
 - **New: remote-attach clients can keep their place on a channel across a

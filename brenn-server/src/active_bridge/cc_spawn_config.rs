@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use brenn_cc::protocol::outgoing::{HookMatcher, HooksConfig};
 use brenn_cc::session::CcSessionConfig;
-use brenn_lib::config::OUTRANKING_CREDENTIAL_VARS;
+use brenn_lib::config::{CLAUDE_CODE_ENTRYPOINT_VAR, OUTRANKING_CREDENTIAL_VARS};
 use brenn_obs::alerting::AlertDispatcher;
 use brenn_obs::transcript::TranscriptWriter;
 use tracing::info;
@@ -214,6 +214,27 @@ pub(crate) fn build_cc_session_config(inputs: CcSpawnInputs<'_>) -> CcSessionCon
                  profile would name one account while CC used another",
                 app_config.slug,
             );
+            // The entrypoint is set from the profile's kind below; a value
+            // from anywhere else could be the one the kind forbids.
+            assert!(
+                cc_profile.is_none() || key != CLAUDE_CODE_ENTRYPOINT_VAR,
+                "BUG: env var {key:?} is set from the profile's kind, and app {:?} runs \
+                 under a claude_profile — an integration emitted it, or the agent's env \
+                 carried it past the lowering refusal",
+                app_config.slug,
+            );
+        }
+    }
+
+    // Pushed after the assertions above, which refuse this variable from any
+    // other source.
+    let mut unset_env_vars = Vec::new();
+    if let Some(p) = &cc_profile {
+        match p.credential.entrypoint() {
+            Some(value) => {
+                spawn_env_vars.push((CLAUDE_CODE_ENTRYPOINT_VAR.to_string(), value.to_string()));
+            }
+            None => unset_env_vars.push(CLAUDE_CODE_ENTRYPOINT_VAR.to_string()),
         }
     }
 
@@ -308,6 +329,7 @@ pub(crate) fn build_cc_session_config(inputs: CcSpawnInputs<'_>) -> CcSessionCon
                 )
             })
             .collect(),
+        unset_env_vars,
         shutting_down: None,
         server_shutting_down: Some(server_shutting_down),
     }
@@ -1696,6 +1718,137 @@ mod tests {
                 "{var}: {message}"
             );
         }
+    }
+
+    fn containerized_test_app() -> brenn_lib::config::AppConfig {
+        let mut app = minimal_test_app_config();
+        app.container_spawn = Some(test_container("/host/wd", "/home/user/wd"));
+        app
+    }
+
+    fn entrypoint_flags(cfg: &CcSessionConfig) -> Vec<String> {
+        let spawn = cfg.container.as_ref().expect("containerized");
+        spawn
+            .extra_args
+            .windows(2)
+            .filter(|pair| pair[0] == "-e" && pair[1].starts_with("CLAUDE_CODE_ENTRYPOINT"))
+            .map(|pair| pair[1].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_bare_token_spawn_sets_the_brenn_entrypoint() {
+        let cfg = run_build_cc_session_config_with_profile(
+            &minimal_test_app_config(),
+            "main",
+            "sk-ant-oat-token",
+        );
+        assert!(
+            cfg.env_vars
+                .contains(&("CLAUDE_CODE_ENTRYPOINT".to_string(), "brenn".to_string())),
+            "{:?}",
+            cfg.env_vars,
+        );
+        assert!(cfg.unset_env_vars.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_containerized_token_spawn_sets_the_brenn_entrypoint_as_a_podman_flag() {
+        let cfg = run_build_cc_session_config_with_profile(
+            &containerized_test_app(),
+            "main",
+            "sk-ant-oat-token",
+        );
+        assert_eq!(entrypoint_flags(&cfg), vec!["CLAUDE_CODE_ENTRYPOINT=brenn"]);
+        assert!(cfg.env_vars.is_empty(), "{:?}", cfg.env_vars);
+        assert!(cfg.unset_env_vars.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_key_spawn_removes_the_entrypoint_in_either_mode() {
+        let bare = run_build_cc_session_config_with_key(
+            &minimal_test_app_config(),
+            "work-key",
+            "sk-ant-api03-key",
+        );
+        assert!(
+            !bare
+                .env_vars
+                .iter()
+                .any(|(k, _)| k == "CLAUDE_CODE_ENTRYPOINT"),
+            "{:?}",
+            bare.env_vars,
+        );
+        assert_eq!(bare.unset_env_vars, vec!["CLAUDE_CODE_ENTRYPOINT"]);
+
+        let contained = run_build_cc_session_config_with_key(
+            &containerized_test_app(),
+            "work-key",
+            "sk-ant-api03-key",
+        );
+        assert!(entrypoint_flags(&contained).is_empty());
+        assert_eq!(contained.unset_env_vars, vec!["CLAUDE_CODE_ENTRYPOINT"]);
+    }
+
+    /// Without profiles Brenn cannot tell which kind of login the home holds,
+    /// so the agent's own value passes through and nothing is removed.
+    #[tokio::test]
+    async fn an_unprofiled_spawn_passes_the_agents_entrypoint_through() {
+        let mut app = minimal_test_app_config();
+        app.env = std::collections::BTreeMap::from([(
+            "CLAUDE_CODE_ENTRYPOINT".to_string(),
+            "custom".to_string(),
+        )]);
+        let cfg = run_build_cc_session_config(&app);
+        assert!(
+            cfg.env_vars
+                .contains(&("CLAUDE_CODE_ENTRYPOINT".to_string(), "custom".to_string())),
+            "{:?}",
+            cfg.env_vars,
+        );
+        assert!(cfg.unset_env_vars.is_empty());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "is set from the profile's kind")]
+    async fn an_integration_emitting_the_entrypoint_beside_a_token_profile_is_a_bug() {
+        let mut app = minimal_test_app_config();
+        app.integrations.insert(
+            "alpha".to_string(),
+            Arc::new(ConstEnvIntegration {
+                name: "alpha",
+                key: "CLAUDE_CODE_ENTRYPOINT",
+                value: "alpha",
+            }),
+        );
+        run_build_cc_session_config_with_profile(&app, "main", "sk-ant-oat-token");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "is set from the profile's kind")]
+    async fn an_integration_emitting_the_entrypoint_beside_a_key_profile_is_a_bug() {
+        let mut app = minimal_test_app_config();
+        app.integrations.insert(
+            "alpha".to_string(),
+            Arc::new(ConstEnvIntegration {
+                name: "alpha",
+                key: "CLAUDE_CODE_ENTRYPOINT",
+                value: "alpha",
+            }),
+        );
+        run_build_cc_session_config_with_key(&app, "work-key", "sk-ant-api03-key");
+    }
+
+    /// Refused at lowering; the spawn backstop catches a lowering regression.
+    #[tokio::test]
+    #[should_panic(expected = "is set from the profile's kind")]
+    async fn an_agent_env_carrying_the_entrypoint_beside_a_profile_is_a_bug() {
+        let mut app = minimal_test_app_config();
+        app.env = std::collections::BTreeMap::from([(
+            "CLAUDE_CODE_ENTRYPOINT".to_string(),
+            "brenn".to_string(),
+        )]);
+        run_build_cc_session_config_with_profile(&app, "main", "sk-ant-oat-token");
     }
 
     /// A messenger whose read record holds one message for each of

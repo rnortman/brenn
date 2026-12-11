@@ -85,8 +85,8 @@ use super::automation::AutomationGlobalConfig;
 use super::brenn::BrennConfig;
 use super::claude_defaults::ClaudeDefaultsConfig;
 use super::claude_profile::{
-    AppClaudeProfiles, CLAUDE_OAUTH_TOKEN_VAR, ClaudeCredentialFile, ClaudeProfileRaw,
-    DEFAULT_EXHAUSTED_MARKERS, KeyProfileSettings, OUTRANKING_CREDENTIAL_VARS,
+    AppClaudeProfiles, CLAUDE_CODE_ENTRYPOINT_VAR, CLAUDE_OAUTH_TOKEN_VAR, ClaudeCredentialFile,
+    ClaudeProfileRaw, DEFAULT_EXHAUSTED_MARKERS, KeyProfileSettings, OUTRANKING_CREDENTIAL_VARS,
     default_token_file_name,
 };
 use super::container::{ContainerConfig, default_container_home};
@@ -2344,6 +2344,18 @@ fn app_claude_profiles(
                          sit beside the profile's credential: the profile this agent runs \
                          under would name one account while Claude Code billed another. \
                          Drop the variable or the `claude_profiles`"
+                    ),
+                    at.value.span().clone(),
+                ));
+                admitted = false;
+            }
+            if key == CLAUDE_CODE_ENTRYPOINT_VAR {
+                errors.push(Diagnostic::at(
+                    format!(
+                        "`env` sets `{key}`, which Brenn sets for an agent with \
+                         `claude_profiles` from the kind of the profile it runs under — \
+                         `brenn` under a subscription token, absent under an API key. \
+                         Drop it from `env`"
                     ),
                     at.value.span().clone(),
                 ));

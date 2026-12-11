@@ -26,6 +26,29 @@ The consequence is that an account is fixed for the life of a Claude Code
 process. Changing one means replacing the process, which Brenn does at a turn
 boundary — never in the middle of a turn.
 
+### The entrypoint variable
+
+For an agent with `claude_profiles`, Brenn also owns `CLAUDE_CODE_ENTRYPOINT`,
+from the kind of the profile the agent runs under:
+
+- **Token profile:** Brenn sets `CLAUDE_CODE_ENTRYPOINT=brenn`. Unset, Claude
+  Code reports the `sdk-cli` entrypoint, and a subscription is charged roughly
+  1.25x quota for turns made under it.
+- **Key profile:** Brenn removes the variable. Set, requests made with an API
+  key are refused as out of credit.
+
+Both are observed behaviour of Claude Code and Anthropic's service, not a
+documented contract; Brenn will drop the rule when they change.
+
+An `env` attr naming `CLAUDE_CODE_ENTRYPOINT` on an agent with
+`claude_profiles` is a config error, refused where the document is loaded. A
+value the server's environment would pass to a bare child, or that a container
+image, podman or `containers.conf` would supply by default, is overridden under
+a token profile and removed under a key profile. Moving an agent between kinds
+respawns it, so the variable appears or disappears with the move. An agent
+without profiles is untouched: Brenn cannot tell which kind of login its home
+holds, so its `env` may set the variable and a bare child inherits the server's.
+
 ## Adding an account
 
 1. On any machine with a browser — it does not have to be the Brenn host — run
@@ -460,13 +483,25 @@ Brenn refuses the cases it can see:
   under `--bare` Claude Code does not use the token, and Brenn has not
   established what it bills when handed an API key.
 
-Three it cannot see, which are yours to keep clean:
+Five it cannot see, which are yours to keep clean:
 
 - `apiKeyHelper` in the `settings.json` of the agent's home.
 - For a key profile, the `/login` credential in the agent's home, if Claude Code
   prefers it to the key — the check under
   [Adding an API key](#adding-an-api-key) is how you find out.
 - A credential variable baked into a container image.
+- The `env` block of the `settings.json` in the agent's home. Claude Code
+  applies it itself, so Brenn can neither refuse a credential variable there
+  nor clear [the entrypoint variable](#the-entrypoint-variable) from it.
+- Environment flags in a `container` definition's `extra_args` — `-e`,
+  `--env`, `--env-file`, `--env-host` — which Brenn passes to podman verbatim
+  and does not inspect. A variable set there reaches the container whatever the
+  profile: Brenn's `--unsetenv` removes only the defaults of podman, the image
+  and `containers.conf`, not an explicit `-e`. That holds for the six
+  credential variables and for the entrypoint variable alike. (`--env-host`
+  copies the podman client's environment, from which Brenn has already removed
+  the entrypoint variable under a key profile; the credential variables it
+  would still carry.)
 
 None of them produces any signal from inside Brenn. Check them when you build a home
 or an image, not when the bill arrives.

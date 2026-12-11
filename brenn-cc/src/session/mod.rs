@@ -87,11 +87,21 @@ pub struct CcSessionConfig {
     /// Extra environment variables for the CC process (bare apps only).
     /// For containerized apps, env vars are injected as podman -e flags instead.
     pub env_vars: Vec<(String, String)>,
-    /// Environment variables whose value is a credential — today,
-    /// `CLAUDE_CODE_OAUTH_TOKEN`. Separate from `env_vars` because these must
-    /// never reach a command line: containerized apps get `-e NAME` and the
-    /// value travels through the podman client's own environment.
+    /// Environment variables whose value is a credential — the variable the
+    /// profile's credential kind selects. Separate from `env_vars` because
+    /// these must never reach a command line: containerized apps get
+    /// `-e NAME` and the value travels through the podman client's own
+    /// environment.
     pub secret_env_vars: Vec<(String, SecretString)>,
+    /// Environment variable names removed from the CC process's environment,
+    /// in both modes: dropped from what the spawned process inherits and,
+    /// when containerized, passed to podman as `--unsetenv` so an image or
+    /// `containers.conf` default is removed too. A name here must not also
+    /// appear in `env_vars` or `secret_env_vars` (`build_spawn_command` panics
+    /// if it does), and the caller must not put it in an `-e` flag of the
+    /// container's `extra_args`, which this crate cannot tell from the
+    /// operator's own flags.
+    pub unset_env_vars: Vec<String>,
     /// Pre-created **per-session** shutdown flag for the reader task to check
     /// on EOF.
     ///
@@ -300,6 +310,10 @@ pub(crate) struct SpawnCommand {
     /// when containerized, where the matching `-e NAME` flag copies the value
     /// across without it ever reaching an argument vector.
     pub secret_env_vars: Vec<(String, SecretString)>,
+    /// Environment variable names removed from the spawned process in **both**
+    /// modes: from the CC child when bare, and from the podman client when
+    /// containerized, beside the `--unsetenv` flags in `args`.
+    pub unset_env_vars: Vec<String>,
     /// Name of the container this command creates. `None` for bare-process mode.
     pub container_name: Option<String>,
 }
@@ -562,6 +576,19 @@ fn build_cc_args(config: &CcSessionConfig) -> Vec<String> {
 /// Separated from `spawn()` so the command construction logic can be tested
 /// without actually executing anything.
 pub(crate) fn build_spawn_command(config: &CcSessionConfig) -> SpawnCommand {
+    // Bare, a removed name that is also set would be dropped by `env_remove`;
+    // containerized, its `-e` would survive `--unsetenv`. The two modes would
+    // disagree silently.
+    for name in &config.unset_env_vars {
+        assert!(
+            !config.env_vars.iter().any(|(key, _)| key == name)
+                && !config.secret_env_vars.iter().any(|(key, _)| key == name),
+            "BUG: env var {name:?} is both set and removed for the Claude Code process of \
+             app {:?}",
+            config.app_slug,
+        );
+    }
+
     let cc_args = build_cc_args(config);
 
     if let Some(ref container) = config.container {
@@ -583,6 +610,12 @@ pub(crate) fn build_spawn_command(config: &CcSessionConfig) -> SpawnCommand {
             extra_flags.push("-e".into());
             extra_flags.push(key.clone());
         }
+        // Removes a default the image, podman or `containers.conf` would
+        // otherwise supply; an explicit `-e` is not a default and survives it.
+        for name in &config.unset_env_vars {
+            extra_flags.push("--unsetenv".into());
+            extra_flags.push(name.clone());
+        }
         ContainerSpawnConfig::insert_podman_flags(&mut podman_args, &extra_flags);
 
         // Command: claude + its args.
@@ -597,6 +630,7 @@ pub(crate) fn build_spawn_command(config: &CcSessionConfig) -> SpawnCommand {
             // On the podman process, not on the container command line — that
             // is what `-e NAME` above reads from.
             secret_env_vars: config.secret_env_vars.clone(),
+            unset_env_vars: config.unset_env_vars.clone(),
             container_name: Some(container_name),
         }
     } else {
@@ -606,8 +640,24 @@ pub(crate) fn build_spawn_command(config: &CcSessionConfig) -> SpawnCommand {
             cwd: Some(config.cwd.clone()),
             env_vars: config.env_vars.clone(),
             secret_env_vars: config.secret_env_vars.clone(),
+            unset_env_vars: config.unset_env_vars.clone(),
             container_name: None,
         }
+    }
+}
+
+/// Apply a spawn command's environment to the process about to be spawned:
+/// its plain and credential variables set, its removals dropped from what the
+/// process would otherwise inherit.
+fn apply_spawn_env(command: &mut Command, cmd: &SpawnCommand) {
+    command.envs(cmd.env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    command.envs(
+        cmd.secret_env_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.expose())),
+    );
+    for name in &cmd.unset_env_vars {
+        command.env_remove(name);
     }
 }
 
@@ -660,16 +710,7 @@ impl CcSession {
         if let Some(ref cwd) = cmd.cwd {
             command.current_dir(cwd);
         }
-        if !cmd.env_vars.is_empty() {
-            command.envs(cmd.env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        }
-        if !cmd.secret_env_vars.is_empty() {
-            command.envs(
-                cmd.secret_env_vars
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.expose())),
-            );
-        }
+        apply_spawn_env(&mut command, &cmd);
 
         let mut child = command.spawn().map_err(CcError::SpawnFailed)?;
 
@@ -1129,6 +1170,7 @@ mod tests {
             cc_extra_args: vec![],
             env_vars: vec![],
             secret_env_vars: vec![],
+            unset_env_vars: vec![],
             shutting_down: None,
             server_shutting_down: None,
         }
@@ -2146,6 +2188,126 @@ mod tests {
             build_spawn_command(&container_config())
                 .secret_env_vars
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_command_copies_the_removals_and_adds_no_podman_flag() {
+        let mut config = bare_config();
+        config.unset_env_vars = vec!["CLAUDE_CODE_ENTRYPOINT".to_string()];
+        let cmd = build_spawn_command(&config);
+        assert_eq!(cmd.program, "claude");
+        assert_eq!(
+            cmd.unset_env_vars,
+            vec!["CLAUDE_CODE_ENTRYPOINT".to_string()]
+        );
+        assert!(
+            !cmd.args.iter().any(|a| a == "--unsetenv"),
+            "a bare child has no podman to pass `--unsetenv` to: {:?}",
+            cmd.args
+        );
+    }
+
+    /// `--unsetenv` is a `podman run` flag, so it must sit before the image;
+    /// after it, it would be an argument to `claude`.
+    #[tokio::test]
+    async fn container_command_unsets_the_removals_before_the_image() {
+        let mut config = container_config();
+        config.unset_env_vars = vec!["CLAUDE_CODE_ENTRYPOINT".to_string()];
+        let cmd = build_spawn_command(&config);
+        assert_eq!(cmd.program, "podman");
+        assert_eq!(
+            cmd.unset_env_vars,
+            vec!["CLAUDE_CODE_ENTRYPOINT".to_string()]
+        );
+        let flag = cmd
+            .args
+            .iter()
+            .position(|a| a == "--unsetenv")
+            .expect("the removal is passed to podman");
+        assert_eq!(cmd.args[flag + 1], "CLAUDE_CODE_ENTRYPOINT");
+        let image = cmd
+            .args
+            .iter()
+            .position(|a| a == "brenn-cc:latest")
+            .expect("the image is on the command line");
+        assert!(flag < image, "`--unsetenv` after the image: {:?}", cmd.args);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "is both set and removed")]
+    async fn a_name_both_set_and_removed_panics() {
+        let mut config = bare_config();
+        config.env_vars = vec![("CLAUDE_CODE_ENTRYPOINT".to_string(), "brenn".to_string())];
+        config.unset_env_vars = vec!["CLAUDE_CODE_ENTRYPOINT".to_string()];
+        build_spawn_command(&config);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "is both set and removed")]
+    async fn a_name_both_secret_and_removed_panics() {
+        let mut config = container_config();
+        config.secret_env_vars = vec![(
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+            SecretString::new("sk-ant-oat-secret".to_string()),
+        )];
+        config.unset_env_vars = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_string()];
+        build_spawn_command(&config);
+    }
+
+    #[tokio::test]
+    async fn no_removals_means_no_unsetenv_in_either_mode() {
+        for cmd in [
+            build_spawn_command(&bare_config()),
+            build_spawn_command(&container_config()),
+        ] {
+            assert!(cmd.unset_env_vars.is_empty());
+            assert!(
+                !cmd.args.iter().any(|a| a == "--unsetenv"),
+                "{:?}",
+                cmd.args
+            );
+        }
+    }
+
+    /// The environment the spawned process gets: plain and credential values
+    /// set, removals recorded as removals, read back without spawning.
+    #[test]
+    fn apply_spawn_env_sets_the_values_and_removes_the_removals() {
+        let cmd = SpawnCommand {
+            program: "claude".into(),
+            args: vec![],
+            cwd: None,
+            env_vars: vec![("PLAIN".to_string(), "p".to_string())],
+            secret_env_vars: vec![(
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                SecretString::new("sk-ant-oat-secret".to_string()),
+            )],
+            unset_env_vars: vec!["CLAUDE_CODE_ENTRYPOINT".to_string()],
+            container_name: None,
+        };
+        let mut command = Command::new(&cmd.program);
+        apply_spawn_env(&mut command, &cmd);
+        let envs: std::collections::BTreeMap<String, Option<String>> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_str().unwrap().to_string(),
+                    v.map(|v| v.to_str().unwrap().to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            std::collections::BTreeMap::from([
+                ("PLAIN".to_string(), Some("p".to_string())),
+                (
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    Some("sk-ant-oat-secret".to_string())
+                ),
+                ("CLAUDE_CODE_ENTRYPOINT".to_string(), None),
+            ]),
         );
     }
 }
