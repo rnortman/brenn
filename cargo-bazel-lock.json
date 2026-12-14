@@ -1,5 +1,5 @@
 {
-  "checksum": "3966f05d0c74f01a6764adc9ad4a61af2e31eeb72d57b0d442e91f77da5a3eb9",
+  "checksum": "2bc3ead978ca84323a211a08d52643b16b27a5c08267f6048c4e87e579ec86f5",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -11100,14 +11100,14 @@
       ],
       "license_file": "LICENSE"
     },
-    "ecdsa 0.17.0": {
+    "ecdsa 0.17.1": {
       "name": "ecdsa",
-      "version": "0.17.0",
+      "version": "0.17.1",
       "package_url": "https://github.com/RustCrypto/signatures",
       "repository": {
         "Http": {
-          "url": "https://static.crates.io/crates/ecdsa/0.17.0/download",
-          "sha256": "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+          "url": "https://static.crates.io/crates/ecdsa/0.17.1/download",
+          "sha256": "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
         }
       },
       "targets": [
@@ -11176,7 +11176,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.17.0"
+        "version": "0.17.1"
       },
       "license": "Apache-2.0 OR MIT",
       "license_ids": [
@@ -19290,7 +19290,7 @@
         "deps": {
           "common": [
             {
-              "id": "ecdsa 0.17.0",
+              "id": "ecdsa 0.17.1",
               "target": "ecdsa",
               "alias": "ecdsa_core"
             },
@@ -28022,13 +28022,13 @@
           "selects": {
             "aarch64-apple-darwin": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ],
             "aarch64-unknown-linux-gnu": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ],
@@ -28046,25 +28046,25 @@
             ],
             "wasm32-wasip1": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ],
             "x86_64-pc-windows-msvc": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ],
             "x86_64-unknown-linux-gnu": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ],
             "x86_64-unknown-nixos-gnu": [
               {
-                "id": "getrandom 0.4.2",
+                "id": "getrandom 0.3.4",
                 "target": "getrandom"
               }
             ]
