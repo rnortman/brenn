@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.45.1] — 2026-12-14
+
 - **Changed: the meeting countdown spells its units and shows seconds only
   near the start.** The `Meeting` panel's countdown used to read `1:33:22` or
   `45:30`: nothing said which number was hours and which minutes, a narrow
