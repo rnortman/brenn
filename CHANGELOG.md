@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.45.0] — 2026-12-13
+
 - **Fixed: background work now keeps a session alive.** An agent can start
   work that keeps running after its turn ends: a subagent launched in the
   background, or a shell command run with `run_in_background`. Until now Brenn
