@@ -177,7 +177,7 @@ impl ActiveBridge {
     /// process, or a podman container, that the shutdown path has already
     /// walked past.
     pub fn reconsider_profile(self: &Arc<Self>) {
-        if !self.cc_idle.load(Ordering::SeqCst)
+        if !self.is_quiescent()
             || self.drain_on_idle.load(Ordering::SeqCst)
             || self.swapping.load(Ordering::SeqCst)
             || self.server_shutting_down.load(Ordering::SeqCst)
@@ -212,7 +212,7 @@ async fn swap_session(bridge: &Arc<ActiveBridge>, target: ResolvedProfile) {
     let mut guard = bridge.session.lock().await;
 
     // Re-check everything under the lock: the caller's read was outside it.
-    if !bridge.cc_idle.load(Ordering::SeqCst)
+    if !bridge.is_quiescent()
         || bridge.drain_on_idle.load(Ordering::SeqCst)
         || bridge.swapping.load(Ordering::SeqCst)
         || bridge.server_shutting_down.load(Ordering::SeqCst)

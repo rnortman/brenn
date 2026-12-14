@@ -562,6 +562,12 @@ fn compare_app(
     // Class B: baked into a Claude Code process at spawn, or copied onto its
     // bridge at construction. The swap reaches the next process; the live one
     // is retired at its next idle moment.
+    //
+    // TODO(reload-keeps-background-work): a move of only the fields here that
+    // carry no authority (the idle and compaction settings, singleton,
+    // persistent, frontmatter) still condemns every live session of the agent,
+    // and reload retirement does not wait for background work, so the edit
+    // kills that work.
     let spawn_changed = moved_any(&[
         moved(working_dir, b_working_dir),
         moved(model, b_model),

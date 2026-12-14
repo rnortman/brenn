@@ -15,6 +15,7 @@ use super::bridge_io::persist_incoming_message;
 use super::compaction::handle_turn_completed;
 use super::{ActiveBridge, CompactionPhase, emit_tool_result_summaries};
 
+mod background;
 mod death;
 pub(super) mod drain;
 mod initialized;
@@ -22,6 +23,7 @@ mod rate_limit;
 mod status;
 mod streaming;
 
+use background::{handle_background_tasks_changed, note_primary_tool_result};
 use death::reset_session_runtime_state;
 pub(in crate::active_bridge) use death::{reset_dead_session, session_stderr_tail};
 pub(super) use drain::drain_pending_events;
@@ -117,6 +119,11 @@ pub(super) async fn cc_event_loop(
     while let Some(event) = event_rx.recv().await {
         match event {
             SessionEvent::Initialized(info) => {
+                // `system/init` starts every turn. A turn that starts while
+                // CC is marked idle is one CC began on its own.
+                if bridge.is_cc_idle() {
+                    bridge.set_cc_busy("cc_initiated_turn");
+                }
                 handle_initialized(&bridge, &info, &alert_dispatcher).await;
             }
             SessionEvent::StreamEvent(evt) => {
@@ -130,9 +137,17 @@ pub(super) async fn cc_event_loop(
                 // seq is not forwarded via broadcast — ToolResult itself is not broadcast.
                 // The downstream emit_tool_result_summaries captures its own seq via
                 // emit_tool_summary → append_message and stamps the ToolUseSummary broadcast.
-                let _tool_result_seq =
-                    persist_incoming_message(&bridge, "user", msg.uuid.as_deref(), None, &msg)
-                        .await;
+                let _tool_result_seq = persist_incoming_message(
+                    &bridge,
+                    "user",
+                    msg.uuid.as_deref(),
+                    msg.attribution.parent_tool_use_id.as_deref(),
+                    &msg,
+                )
+                .await;
+                if msg.attribution.subagent().is_none() {
+                    note_primary_tool_result(&bridge);
+                }
                 // Emit tool-use summaries from ToolResult — this always fires,
                 // unlike PostToolUse which CC skips on tool errors.
                 emit_tool_result_summaries(&bridge, &msg, &alert_dispatcher).await;
@@ -197,6 +212,9 @@ pub(super) async fn cc_event_loop(
                     &evt,
                 )
                 .await;
+            }
+            SessionEvent::BackgroundTasksChanged { tasks } => {
+                handle_background_tasks_changed(&bridge, tasks);
             }
             SessionEvent::TurnCompleted(result) => {
                 handle_turn_completed(&bridge, &result, &alert_dispatcher).await;

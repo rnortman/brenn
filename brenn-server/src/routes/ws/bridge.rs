@@ -367,6 +367,7 @@ mod tests {
                 "mcp__brenn__ProposeReconciliation",
                 r#"{"import_id":"imp","proposals":[{"label":"X","transaction":{}}]}"#,
                 None,
+                None,
             );
         }
 
@@ -405,6 +406,7 @@ mod tests {
                 conv_id,
                 "mcp__brenn__ProposeReconciliation",
                 r#"{"import_id":"imp","proposals":[{"label":"X","transaction":{}}]}"#,
+                None,
                 None,
             );
         }
@@ -478,6 +480,7 @@ mod tests {
                 "req_switch_back",
                 "Bash",
                 serde_json::json!({"command": "echo hi"}),
+                None,
             )
             .await;
         conn.state.active_bridges.insert(conv_id, bridge).await;
@@ -525,7 +528,15 @@ mod tests {
         // Seed a resolved-but-undelivered tool result row.
         {
             let db_conn = db.lock().await;
-            insert_pending_tool_request(&db_conn, "test-req-1", conv_id, "SomeTool", "{}", None);
+            insert_pending_tool_request(
+                &db_conn,
+                "test-req-1",
+                conv_id,
+                "SomeTool",
+                "{}",
+                None,
+                None,
+            );
             assert!(
                 resolve_pending_tool_request(
                     &db_conn,
@@ -603,6 +614,7 @@ mod tests {
                 conv_id,
                 "SomeTool",
                 "{}",
+                None,
                 None,
             );
             assert!(

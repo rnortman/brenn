@@ -1,13 +1,62 @@
 //! Top-level approval-request dispatcher: routes ApprovalRequest events from CC to browser, AlwaysAllow rules, auto-approval for read-only tools, and PreToolUse intercept paths.
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
-use brenn_ws_types::{CcState, WsServerMessage};
+use brenn_ws_types::{CcState, SubagentRef, WsServerMessage};
 use tracing::{info, warn};
 
 use super::mcp_constants::{MCP_EXPORT_USAGE_TOOL, MCP_RECONCILE_TOOL};
 use super::permission_sync::PendingPermission;
 use super::tool_summary::{ApprovalOutcome, HandleBrennToolResult};
 use super::{ActiveBridge, handle_brenn_tools, render_pending_tool_request};
+
+/// The label of a `can_use_tool` dialog: the label recorded for the call it is
+/// about. The request's own `agent_id` is cross-checked against the label's;
+/// a disagreement is a CC protocol change and alerts, and the dialog keeps the
+/// recorded label, since a dialog withheld strands the agent that asked.
+async fn permission_label(
+    bridge: &ActiveBridge,
+    request_id: &str,
+    tool_use_id: &str,
+    agent_id: Option<&str>,
+) -> Option<SubagentRef> {
+    let label = bridge.subagent_of_tool_use(tool_use_id).await;
+    let label_agent = label.as_ref().and_then(|l| l.agent_id.as_deref());
+    if label_agent != agent_id {
+        let labelled = label.is_some();
+        warn!(
+            request_id = %request_id,
+            tool_use_id = %tool_use_id,
+            ?agent_id,
+            ?label_agent,
+            labelled,
+            "can_use_tool agent_id disagrees with the label of the call it is about — \
+             broadcasting the dialog with the call's label"
+        );
+        bridge.alert_dispatcher.alert_once_per_process(
+            brenn_obs::alerting::AlertSeverity::Warning,
+            "can_use_tool agent_id mismatch".into(),
+            "can_use_tool.agent_id",
+            format!(
+                "A can_use_tool for tool_use_id {tool_use_id} carries agent_id {agent_id:?}, \
+                 but the call it is about was recorded with agent_id {label_agent:?} \
+                 (labelled: {labelled}). This may indicate a CC protocol change. The dialog \
+                 is broadcast with the call's label."
+            ),
+        );
+    }
+    label
+}
+
+/// The `tool_use_id` an approval request is about; `None` for hooks that name
+/// no tool call.
+fn tool_use_id_of(kind: &ApprovalKind) -> Option<&str> {
+    match kind {
+        ApprovalKind::Permission { tool_use_id, .. }
+        | ApprovalKind::PreToolUse { tool_use_id, .. }
+        | ApprovalKind::PostToolUse { tool_use_id, .. } => Some(tool_use_id),
+        ApprovalKind::OtherHook { .. } => None,
+    }
+}
 
 pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: ApprovalRequest) {
     let request_id = req.request_id.clone();
@@ -28,6 +77,13 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
             } => {
                 let tool_input_str =
                     serde_json::to_string(&tool_input).expect("JSON serialization cannot fail");
+                let subagent = match tool_use_id_of(&req.kind) {
+                    Some(id) => bridge.subagent_of_tool_use(id).await,
+                    None => None,
+                };
+                let subagent_json = subagent
+                    .as_ref()
+                    .map(|l| serde_json::to_string(l).expect("JSON serialization cannot fail"));
 
                 // Persist to DB.
                 {
@@ -39,6 +95,7 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
                         &tool_name,
                         &tool_input_str,
                         extra.as_deref(),
+                        subagent_json.as_deref(),
                     );
                 }
 
@@ -57,6 +114,7 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
                     tool_name: tool_name.clone(),
                     tool_input: tool_input.clone(),
                     formatted_display,
+                    subagent,
                 });
                 bridge.broadcast(WsServerMessage::Status {
                     state: CcState::AwaitingApproval,
@@ -125,12 +183,18 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
     // Auto-approve read-only tools that CC doesn't handle internally.
     // Everything else goes to the browser as an approval dialog.
 
-    let (tool_name, original_input, tool_use_id) = match &req.kind {
+    let (tool_name, original_input, tool_use_id, agent_id) = match &req.kind {
         ApprovalKind::Permission {
             tool_name,
             input,
             tool_use_id,
-        } => (tool_name.clone(), input.clone(), tool_use_id.clone()),
+            agent_id,
+        } => (
+            tool_name.clone(),
+            input.clone(),
+            tool_use_id.clone(),
+            agent_id.clone(),
+        ),
         _ => unreachable!("all non-Permission kinds handled above"),
     };
 
@@ -188,6 +252,8 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
         _ => original_input.clone(),
     };
 
+    let subagent = permission_label(bridge, &request_id, &tool_use_id, agent_id.as_deref()).await;
+
     // Stash the pending permission; `display_input` is stored so a
     // late-attaching tab can re-render the dialog from the same input.
     {
@@ -200,6 +266,7 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
                 tool_use_id: tool_use_id.clone(),
                 tool_name: tool_name.clone(),
                 display_input: display_input.clone(),
+                subagent: subagent.clone(),
             },
         );
     }
@@ -215,6 +282,7 @@ pub(super) async fn handle_approval_required(bridge: &ActiveBridge, req: Approva
         tool_name,
         tool_input: original_input,
         formatted_display,
+        subagent,
     });
     bridge.broadcast(WsServerMessage::Status {
         state: CcState::AwaitingApproval,
@@ -243,6 +311,7 @@ mod tests {
                 tool_name: "Read".into(),
                 tool_use_id: "t1".into(),
                 input: serde_json::json!({"file_path": "/tmp/foo"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -283,6 +352,7 @@ mod tests {
                 tool_name: "Read".into(),
                 tool_use_id: "t_auto".into(),
                 input: original_input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -320,6 +390,7 @@ mod tests {
                 tool_name: "Write".into(),
                 tool_use_id: "t2".into(),
                 input: serde_json::json!({"file_path": "/tmp/foo", "content": "bar"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -443,6 +514,7 @@ mod tests {
                         ]
                     }]
                 }),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -485,6 +557,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_dp".into(),
                 input: serde_json::json!({"command": "git status --porcelain"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };

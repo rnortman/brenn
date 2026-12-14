@@ -41,13 +41,14 @@ impl ActiveBridge {
     /// The guards are `retire_if_stale_and_idle`'s: mid-turn waits for the turn
     /// end, a draining bridge dies anyway, a bridge mid-swap is having its
     /// process replaced already, and a server on its way down starts nothing
-    /// and kills nothing the shutdown has walked past. Unlike that path, an
-    /// attached subscriber does not defer the kill: the tab follows the agent to
+    /// and kills nothing the shutdown has walked past. Unlike that path,
+    /// outstanding background work defers the kill, condemned by a reload or
+    /// not, and an attached subscriber does not: the tab follows the agent to
     /// its current conversation. The row is completed before the kill, since
     /// nothing will resume it.
     pub(crate) async fn retire_if_superseded_and_idle(self: &Arc<Self>) -> bool {
         if !self.is_superseded()
-            || !self.cc_idle.load(Ordering::SeqCst)
+            || !self.is_quiescent()
             || self.drain_on_idle.load(Ordering::SeqCst)
             || self.swapping.load(Ordering::SeqCst)
             || self.server_shutting_down.load(Ordering::SeqCst)
@@ -312,6 +313,29 @@ mod tests {
         assert!(
             registry.get(bridge.conversation_id).await.is_none(),
             "the turn end is the retirement"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_work_holds_a_superseded_bridge_until_it_ends() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let bridge = plain(&db, &registry, "u1", true).await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+        bridge.mark_superseded();
+        assert!(
+            !bridge.retire_if_superseded_and_idle().await,
+            "outstanding background work holds the process"
+        );
+        crate::active_bridge::compaction::set_idle_and_drain(&bridge).await;
+        assert!(registry.get(bridge.conversation_id).await.is_some());
+
+        // The work ends; the turn CC runs about it ends.
+        bridge.set_background_tasks_for_test(&[]);
+        crate::active_bridge::compaction::set_idle_and_drain(&bridge).await;
+        assert!(
+            registry.get(bridge.conversation_id).await.is_none(),
+            "the turn end after the work is the retirement"
         );
     }
 

@@ -148,7 +148,9 @@ impl ActiveBridge {
         // guard would deadlock against if it were still alive.
         let subscribers = { self.subscribers.read().await.len() };
         match self.lifetime.verdict(subscribers) {
-            Verdict::Drain => self.maybe_drain().await,
+            Verdict::Drain => {
+                self.maybe_drain().await;
+            }
             Verdict::KeepAlive {
                 recheck: Some(after),
             } => {
@@ -195,17 +197,20 @@ impl ActiveBridge {
     /// before killing. If a hook delivers a message, CC becomes busy
     /// again and the kill defers to the next turn end.
     ///
-    /// Called from `remove_subscriber` (subscriber-leave path) and from
-    /// the persistent-app idle timer. The turn-end path uses
+    /// Called from `remove_subscriber` (subscriber-leave path), from
+    /// the persistent-app idle timer, and from `retire_for_reload` for an
+    /// idle, draining bridge a reload condemns. The turn-end path uses
     /// `drain_no_hooks` instead — it already ran hooks in
     /// `set_idle_and_drain` and would otherwise pay for the same
     /// `git status` fan-out twice.
-    async fn maybe_drain(self: &Arc<Self>) {
+    ///
+    /// Returns whether it killed the process.
+    pub(in crate::active_bridge) async fn maybe_drain(self: &Arc<Self>) -> bool {
         {
             let subs = self.subscribers.write().await;
             if let Verdict::KeepAlive { .. } = self.lifetime.verdict(subs.len()) {
                 // A door took hold between the caller's check and now.
-                return;
+                return false;
             }
             self.drain_on_idle.store(true, Ordering::SeqCst);
             // Lock released here.
@@ -216,8 +221,7 @@ impl ActiveBridge {
             "nothing holds this bridge open, marked drain_on_idle"
         );
 
-        // If CC is idle, try to kill now. Re-check drain_on_idle first.
-        if self.cc_idle.load(Ordering::SeqCst) {
+        if self.is_cc_idle() && !self.background_work_holds() {
             // Re-read drain_on_idle: a subscriber may have arrived and
             // cleared it between steps 3 and 5. Not fully race-free, but
             // narrows the window dramatically.
@@ -226,13 +230,13 @@ impl ActiveBridge {
                     conversation_id = self.conversation_id,
                     "drain_on_idle cleared by concurrent subscriber, aborting drain"
                 );
-                return;
+                return false;
             }
 
             // Last chance: let hooks fire before we kill CC. Same bounded
             // path as `set_idle_and_drain`.
             crate::idle_hooks::run_idle_hooks_for_shutdown(self).await;
-            if !self.cc_idle.load(Ordering::SeqCst) {
+            if !self.is_cc_idle() || self.background_work_holds() {
                 // Hooks delivered a message; CC is now busy. Let
                 // `set_idle_and_drain` handle the kill at the next turn
                 // end. `drain_on_idle` is still set.
@@ -240,7 +244,7 @@ impl ActiveBridge {
                     conversation_id = self.conversation_id,
                     "idle-hook delivered a message, deferring kill to next turn end"
                 );
-                return;
+                return false;
             }
 
             info!(
@@ -248,15 +252,27 @@ impl ActiveBridge {
                 "CC idle at drain time, killing session"
             );
             self.complete_and_kill().await;
-        } else {
+            true
+        } else if !self.is_cc_idle() {
             // CC is mid-turn. Leave it alone — CC may be doing real work
-            // (background coding task, long tool call) and we want it to
-            // finish. `handle_turn_completed` will check `drain_on_idle`
-            // when CC eventually goes idle and shut things down then.
+            // (long tool call) and we want it to finish. `handle_turn_completed`
+            // will check `drain_on_idle` when CC eventually goes idle and shut
+            // things down then.
             info!(
                 conversation_id = self.conversation_id,
                 "CC mid-turn at drain time, deferring kill until CC idles"
             );
+            false
+        } else {
+            // No turn runs, and background work holds an uncondemned
+            // process. When the last task leaves the set CC runs a turn about
+            // it, and that turn's end drains.
+            info!(
+                conversation_id = self.conversation_id,
+                task_ids = ?self.outstanding_task_ids(),
+                "background work outstanding at drain time, deferring kill until it ends"
+            );
+            false
         }
     }
 
@@ -283,9 +299,10 @@ impl ActiveBridge {
             );
             return;
         }
-        if !self.cc_idle.load(Ordering::SeqCst) {
+        if !self.is_cc_idle() || self.background_work_holds() {
             // A hook (or any other path) flipped CC busy after our
-            // caller's check. Defer to the next turn end.
+            // caller's check, or background work holds the process. Defer
+            // to the next turn end.
             return;
         }
         info!(
@@ -375,6 +392,46 @@ impl ActiveBridge {
     /// Whether CC is alive but idle (between turns, waiting for input).
     pub fn is_cc_idle(&self) -> bool {
         self.cc_idle.load(Ordering::SeqCst)
+    }
+
+    /// Whether no turn is running and no background task is outstanding. Unlike
+    /// [`ActiveBridge::background_work_holds`], a reload's condemnation does
+    /// not lift the background-work condition.
+    pub fn is_quiescent(&self) -> bool {
+        self.is_cc_idle() && !self.has_background_work()
+    }
+
+    /// Whether background work holds this process open: CC lists a background
+    /// task and no reload has condemned the process. A condemned process does
+    /// not wait for its background work; the work dies with it.
+    pub(super) fn background_work_holds(&self) -> bool {
+        self.has_background_work() && !self.is_reload_stale()
+    }
+
+    /// Whether CC's latest snapshot lists any background task.
+    pub(super) fn has_background_work(&self) -> bool {
+        !self
+            .background_task_ids
+            .lock()
+            .expect("background_task_ids lock")
+            .is_empty()
+    }
+
+    /// Replace the background-task set with these ids.
+    #[cfg(test)]
+    pub(in crate::active_bridge) fn set_background_tasks_for_test(&self, ids: &[&str]) {
+        *self
+            .background_task_ids
+            .lock()
+            .expect("background_task_ids lock") = ids.iter().map(|id| (*id).to_string()).collect();
+    }
+
+    /// A copy of the task ids of CC's latest background-task snapshot, for logs.
+    pub(super) fn outstanding_task_ids(&self) -> Vec<String> {
+        self.background_task_ids
+            .lock()
+            .expect("background_task_ids lock")
+            .clone()
     }
 
     /// Snapshot the CC state for an attach-site `ConversationSwitched` message.
@@ -1300,7 +1357,7 @@ mod tests {
             let bridge =
                 ActiveBridge::inject_for_test(1, 1, "test", db.clone(), broadcast_tx.clone());
             bridge
-                .insert_pending_permission_for_test("req1", "bash", serde_json::json!({}))
+                .insert_pending_permission_for_test("req1", "bash", serde_json::json!({}), None)
                 .await;
             assert_eq!(
                 bridge.resolve_cc_state().await,

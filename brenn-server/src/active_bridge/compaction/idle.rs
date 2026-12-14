@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use brenn_ws_types::{CcState, WsServerMessage};
+use brenn_ws_types::WsServerMessage;
 use tracing::debug;
 
 use crate::active_bridge::ActiveBridge;
@@ -19,12 +19,27 @@ use crate::active_bridge::ActiveBridge;
 /// will return without sending anything new, after which the kill
 /// proceeds. Otherwise, arms the per-bridge idle-hook timer fresh from
 /// this moment.
+///
+/// The broadcast status is `resolve_cc_state()`: a dialog still open keeps
+/// it at `AwaitingApproval`. While CC lists background work, everything
+/// after the broadcast waits for the turn end that follows that work,
+/// unless a reload condemned the process.
 pub(in crate::active_bridge) async fn set_idle_and_drain(bridge: &Arc<ActiveBridge>) {
     bridge.cc_idle.store(true, Ordering::SeqCst);
+    // An `interrupt` written while this turn was ending may have set the flag
+    // after the turn end read it; no turn runs now, so it is cleared.
+    bridge.interrupt_sent.store(false, Ordering::SeqCst);
     debug!(conversation_id = bridge.conversation_id, "cc_idle → true");
-    bridge.broadcast(WsServerMessage::Status {
-        state: CcState::Idle,
-    });
+    let state = bridge.resolve_cc_state().await;
+    bridge.broadcast(WsServerMessage::Status { state });
+    if bridge.background_work_holds() {
+        debug!(
+            conversation_id = bridge.conversation_id,
+            task_ids = ?bridge.outstanding_task_ids(),
+            "turn ended with background work outstanding; turn-end actions wait for it"
+        );
+        return;
+    }
     if bridge.drain_on_idle.load(Ordering::SeqCst) {
         // Last chance: let hooks fire before we kill CC. Bounded by the
         // per-hook timeouts (`GIT_TIMEOUT` etc.) inside `check()` plus an

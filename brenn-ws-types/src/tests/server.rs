@@ -32,12 +32,14 @@ fn server_message_variants_serialize() {
             content: "hello world".into(),
             seq: None,
             text: Some("hello world".into()),
+            subagent: None,
         },
         WsServerMessage::PermissionRequest {
             request_id: "req_1".into(),
             tool_name: "Bash".into(),
             tool_input: serde_json::json!({"command": "ls"}),
             formatted_display: "<pre>ls</pre>".into(),
+            subagent: None,
         },
         WsServerMessage::PermissionCancelled {
             request_id: "req_1".into(),
@@ -53,6 +55,7 @@ fn server_message_variants_serialize() {
             tool_name: "mcp__pfin__reconcile".into(),
             tool_input: serde_json::json!({"proposals": []}),
             formatted_display: "<div>card</div>".into(),
+            subagent: None,
         },
         WsServerMessage::ToolCardResolved {
             request_id: "req_3".into(),
@@ -145,6 +148,7 @@ fn server_message_variants_serialize() {
             detail_html: None,
             seq: None,
             summary_text: Some("src/main.rs".into()),
+            subagent: None,
         },
         WsServerMessage::ArtifactIndex {
             files: vec![ArtifactFileInfo {
@@ -308,6 +312,7 @@ fn server_message_variants_serialize() {
                 username: Some("bob".into()),
                 category: None,
                 attachments: vec![],
+                subagent: None,
             }],
             has_more: false,
         },
@@ -547,6 +552,7 @@ fn history_page_wire_format() {
                 username: None,
                 category: Some(SystemMessageCategory::EventDrain),
                 attachments: vec![],
+                subagent: None,
             },
             // Chat user row: `username` + `attachments` present; `category` absent.
             HistoryPageMessage {
@@ -563,6 +569,7 @@ fn history_page_wire_format() {
                     size: 123456,
                     secret: false,
                 }],
+                subagent: None,
             },
         ],
         has_more: true,
@@ -656,4 +663,102 @@ fn welcome_device_location_enabled_round_trips_and_defaults_false() {
         } => assert!(!device_location_enabled),
         other => panic!("wrong variant: {other:?}"),
     }
+}
+
+/// The `subagent` label is present with all four keys on a subagent's output
+/// and absent on the primary agent's.
+#[test]
+fn subagent_label_wire_format() {
+    let label = SubagentRef {
+        parent_tool_use_id: "toolu_agent".into(),
+        agent_id: Some("a1b2".into()),
+        subagent_type: Some("general-purpose".into()),
+        description: None,
+    };
+    assert_wire(
+        &WsServerMessage::AssistantMessage {
+            content: "<p>hi</p>".into(),
+            seq: Some(7),
+            text: None,
+            subagent: Some(label.clone()),
+        },
+        r#"{"type":"AssistantMessage","content":"<p>hi</p>","seq":7,
+            "subagent":{"parent_tool_use_id":"toolu_agent","agent_id":"a1b2",
+                        "subagent_type":"general-purpose","description":null}}"#,
+    );
+    assert_wire(
+        &WsServerMessage::AssistantMessage {
+            content: "<p>hi</p>".into(),
+            seq: Some(8),
+            text: None,
+            subagent: None,
+        },
+        r#"{"type":"AssistantMessage","content":"<p>hi</p>","seq":8}"#,
+    );
+    assert_wire(
+        &WsServerMessage::ToolUseSummary {
+            tool_name: "Bash".into(),
+            rendered_summary: "ls".into(),
+            detail_html: None,
+            seq: Some(9),
+            summary_text: None,
+            subagent: Some(label.clone()),
+        },
+        r#"{"type":"ToolUseSummary","tool_name":"Bash","rendered_summary":"ls","seq":9,
+            "subagent":{"parent_tool_use_id":"toolu_agent","agent_id":"a1b2",
+                        "subagent_type":"general-purpose","description":null}}"#,
+    );
+    assert_wire(
+        &HistoryPageMessage {
+            seq: 10,
+            role: "assistant".into(),
+            rendered_html: "<p>hi</p>".into(),
+            timestamp: "2026-01-01T00:00:00+00:00".into(),
+            username: None,
+            category: None,
+            attachments: vec![],
+            subagent: Some(label.clone()),
+        },
+        r#"{"seq":10,"role":"assistant","rendered_html":"<p>hi</p>",
+            "timestamp":"2026-01-01T00:00:00+00:00",
+            "subagent":{"parent_tool_use_id":"toolu_agent","agent_id":"a1b2",
+                        "subagent_type":"general-purpose","description":null}}"#,
+    );
+    assert_wire(
+        &WsServerMessage::PermissionRequest {
+            request_id: "req_1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({"command": "ls"}),
+            formatted_display: "<pre>ls</pre>".into(),
+            subagent: Some(label.clone()),
+        },
+        r#"{"type":"PermissionRequest","request_id":"req_1","tool_name":"Bash",
+            "tool_input":{"command":"ls"},"formatted_display":"<pre>ls</pre>",
+            "subagent":{"parent_tool_use_id":"toolu_agent","agent_id":"a1b2",
+                        "subagent_type":"general-purpose","description":null}}"#,
+    );
+    assert_wire(
+        &WsServerMessage::PermissionRequest {
+            request_id: "req_2".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({"command": "ls"}),
+            formatted_display: "<pre>ls</pre>".into(),
+            subagent: None,
+        },
+        r#"{"type":"PermissionRequest","request_id":"req_2","tool_name":"Bash",
+            "tool_input":{"command":"ls"},"formatted_display":"<pre>ls</pre>"}"#,
+    );
+    assert_wire(
+        &WsServerMessage::ToolCardRequest {
+            request_id: "req_3".into(),
+            tool_name: "mcp__pfin__reconcile".into(),
+            tool_input: serde_json::json!({}),
+            formatted_display: "<div>card</div>".into(),
+            subagent: Some(label),
+        },
+        r#"{"type":"ToolCardRequest","request_id":"req_3","tool_name":"mcp__pfin__reconcile",
+            "tool_input":{},"formatted_display":"<div>card</div>",
+            "subagent":{"parent_tool_use_id":"toolu_agent","agent_id":"a1b2",
+                        "subagent_type":"general-purpose","description":null}}"#,
+    );
 }

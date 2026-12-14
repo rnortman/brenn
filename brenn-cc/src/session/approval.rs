@@ -20,6 +20,8 @@ pub enum ApprovalKind {
         tool_name: String,
         tool_use_id: String,
         input: serde_json::Value,
+        /// The asking subagent's id; `None` when the primary agent asks.
+        agent_id: Option<String>,
     },
     /// PreToolUse hook — can allow, deny, or modify input.
     PreToolUse {

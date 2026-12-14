@@ -6,6 +6,7 @@ use super::super::super::test_support::{
 };
 use super::super::*;
 
+use brenn_cc::protocol::incoming::SubagentFields;
 use brenn_cc::protocol::incoming::{
     AssistantContent, AssistantMessage as CcAssistantMessage, ContentBlock, StreamEventMessage,
 };
@@ -26,6 +27,7 @@ async fn stream_event_produces_stream_token() {
             "type": "content_block_delta",
             "delta": { "type": "text_delta", "text": "Hello" }
         }),
+        parent_tool_use_id: None,
     };
     event_tx
         .send(SessionEvent::StreamEvent(stream_evt))
@@ -50,6 +52,7 @@ async fn thinking_delta_produces_thinking_token() {
             "type": "content_block_delta",
             "delta": { "type": "thinking_delta", "thinking": "Let me think..." }
         }),
+        parent_tool_use_id: None,
     };
     event_tx
         .send(SessionEvent::StreamEvent(stream_evt))
@@ -69,7 +72,6 @@ async fn assistant_message_extracts_text_and_thinking() {
 
     let assistant_msg = CcAssistantMessage {
         uuid: "msg-2".into(),
-        parent_tool_use_id: None,
         message: AssistantContent {
             role: "assistant".into(),
             content: vec![
@@ -89,6 +91,7 @@ async fn assistant_message_extracts_text_and_thinking() {
             model: None,
             usage: None,
         },
+        attribution: SubagentFields::default(),
     };
     let fence = event_fence(&bridge);
     event_tx
@@ -181,7 +184,7 @@ async fn slug_change_caller_seeds_from_cache() {
             usage: None,
         },
         uuid: "u-cache-seed".into(),
-        parent_tool_use_id: None,
+        attribution: SubagentFields::default(),
     };
     handle_assistant_message(&bridge, &switch_msg, &ad).await;
 
@@ -241,7 +244,7 @@ async fn slug_change_caller_cache_miss_leaves_none() {
             usage: None,
         },
         uuid: "u-cache-miss".into(),
-        parent_tool_use_id: None,
+        attribution: SubagentFields::default(),
     };
     handle_assistant_message(&bridge, &switch_msg, &ad).await;
 

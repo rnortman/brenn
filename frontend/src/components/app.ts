@@ -43,6 +43,7 @@ import type { RectData } from "../generated/RectData.js";
 import type { VisualViewportData } from "../generated/VisualViewportData.js";
 import { BUILD_ID } from "../build-info.js";
 import { BrennWs } from "../ws.js";
+import { isSubagentOutput } from "../subagent-output.js";
 import { readMaxImageLongEdge, MissingClientConfigError } from "../image-resize.js";
 import { setReporterTarget, reportClientError } from "../error-reporter.js";
 import { openShareDb } from "../share-db.js";
@@ -931,6 +932,12 @@ export class BrennApp extends LitElement {
         if (mSeq !== null) {
           flushLastSeq = Math.max(flushLastSeq ?? 0, mSeq);
         }
+        if (
+          (m.type === "AssistantMessage" || m.type === "ToolUseSummary") &&
+          isSubagentOutput(m)
+        ) {
+          continue;
+        }
         listBatch.push(this._toBatchItem(m)!);
       } else if (kind === "side") {
         sideBatch.push(m);
@@ -1066,6 +1073,7 @@ export class BrennApp extends LitElement {
         if (BrennApp.shouldDrop(msg.seq, prevLastSeq, "AssistantMessage")) {
           break;
         }
+        if (isSubagentOutput(msg)) break;
         this.messageList.appendAssistantMessage(msg.content);
         break;
       case "PermissionRequest":
@@ -1263,6 +1271,7 @@ export class BrennApp extends LitElement {
         if (BrennApp.shouldDrop(msg.seq, prevLastSeq, "ToolUseSummary")) {
           break;
         }
+        if (isSubagentOutput(msg)) break;
         this.messageList.appendToolUseSummary(
           msg.tool_name,
           msg.rendered_summary,

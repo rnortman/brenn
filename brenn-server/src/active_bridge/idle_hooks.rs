@@ -1,7 +1,6 @@
 //! Idle-hook timer machinery: arming, cancellation, delay computation, and per-hook fan-out on fire.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tracing::debug;
@@ -84,11 +83,15 @@ impl ActiveBridge {
     /// have pending work. Returns immediately when:
     /// - `idle_hook_secs == 0` (idle hooks disabled), or
     /// - no hooks are registered, or
-    /// - no registered hook reports `has_pending_work() == true`.
+    /// - no registered hook reports `has_pending_work() == true`, or
+    /// - CC lists background work, whoever the caller is.
     ///
     /// Otherwise: aborts any existing timer and spawns a new one for
     /// the computed delay measured from now.
     pub(crate) async fn maybe_arm_idle_hook_timer(self: &Arc<Self>) {
+        if self.has_background_work() {
+            return;
+        }
         // Snapshot once and reuse for the floor computation and the
         // pending-work check. `idle_hook_delay` returns `None` when
         // hooks are disabled (`idle_hook_secs == 0`).
@@ -150,15 +153,15 @@ impl ActiveBridge {
     }
 
     /// UI-channel activity: cancel any pending idle-hook timer, and if
-    /// CC is currently idle, re-arm it for `delay` from now. If CC is
-    /// not idle, just cancel; the next `set_idle_and_drain` will arm
-    /// fresh from that idle moment.
+    /// CC is currently quiescent, re-arm it for `delay` from now. If a turn
+    /// runs or background work is outstanding, just cancel; the next
+    /// quiescent `set_idle_and_drain` will arm fresh from that moment.
     pub(crate) async fn touch_ui_activity(self: &Arc<Self>, reason: &str) {
         debug!(
             conversation_id = self.conversation_id,
             reason, "touch_ui_activity"
         );
-        if self.cc_idle.load(Ordering::SeqCst) {
+        if self.is_quiescent() {
             // `maybe_arm_idle_hook_timer` already cancels any existing
             // handle under the same lock acquisition — no need for a
             // separate cancel pass.
@@ -409,7 +412,7 @@ mod tests {
         assert!(original.is_some());
 
         // CC idle → touch should cancel and re-arm.
-        assert!(bridge.cc_idle.load(Ordering::SeqCst));
+        assert!(bridge.cc_idle.load(AtomicOrdering::SeqCst));
         bridge.touch_ui_activity("test").await;
 
         let after = {
@@ -428,11 +431,115 @@ mod tests {
         bridge.maybe_arm_idle_hook_timer().await;
         assert!(bridge.idle_hook_timer.lock().expect("lock").is_some());
 
-        bridge.cc_idle.store(false, Ordering::SeqCst);
+        bridge.cc_idle.store(false, AtomicOrdering::SeqCst);
         bridge.touch_ui_activity("test").await;
         assert!(
             bridge.idle_hook_timer.lock().expect("lock").is_none(),
             "touch_ui_activity must NOT re-arm when CC is busy"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_work_arms_no_timer_at_turn_end_or_on_touch() {
+        let bridge = idle_hook_bridge(60).await;
+        let hook = FakeHook::new("h", serde_json::json!({"x": 1}));
+        bridge.register_idle_hook(hook);
+        bridge.set_background_tasks_for_test(&["task-1"]);
+
+        crate::active_bridge::compaction::set_idle_and_drain(&bridge).await;
+        assert!(
+            bridge.idle_hook_timer.lock().expect("lock").is_none(),
+            "a turn end with background work outstanding must not arm the timer"
+        );
+
+        bridge.touch_ui_activity("test").await;
+        assert!(
+            bridge.idle_hook_timer.lock().expect("lock").is_none(),
+            "touch_ui_activity must not arm the timer while background work is outstanding"
+        );
+    }
+
+    /// A condemned bridge the turn end cannot retire — non-persistent, with a
+    /// tab attached — arms no idle-hook timer while its work is listed.
+    #[tokio::test]
+    async fn a_condemned_bridge_with_work_arms_no_timer_at_turn_end() {
+        let bridge = idle_hook_bridge(60).await;
+        bridge
+            .active_bridges
+            .clone()
+            .insert(bridge.conversation_id, bridge.clone())
+            .await;
+        bridge.register_idle_hook(FakeHook::new("h", serde_json::json!({"x": 1})));
+        bridge.add_subscriber(1, "alice").await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+        bridge.mark_reload_stale();
+
+        set_idle_and_drain(&bridge).await;
+        assert!(
+            bridge
+                .active_bridges
+                .get(bridge.conversation_id)
+                .await
+                .is_some(),
+            "a non-persistent bridge with a tab attached waits for the detach"
+        );
+        assert!(
+            bridge.idle_hook_timer_handle_id_for_test().is_none(),
+            "no idle-hook timer arms while background work is listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn arm_noop_while_background_work_listed() {
+        let bridge = idle_hook_bridge(60).await;
+        bridge.register_idle_hook(FakeHook::new("h", serde_json::json!({"x": 1})));
+        bridge.set_background_tasks_for_test(&["task-1"]);
+        bridge.maybe_arm_idle_hook_timer().await;
+        assert!(
+            bridge.idle_hook_timer_handle_id_for_test().is_none(),
+            "the timer must not arm while background work is listed"
+        );
+    }
+
+    /// A drain flagged while background work is outstanding runs no shutdown
+    /// hooks, neither at a turn end nor at a tab close; once the work is gone
+    /// the turn end runs them.
+    #[tokio::test]
+    async fn background_work_runs_no_shutdown_hooks() {
+        let bridge = idle_hook_bridge(60).await;
+        bridge
+            .active_bridges
+            .clone()
+            .insert(bridge.conversation_id, bridge.clone())
+            .await;
+        let hook = FakeHook::new(
+            "dirty_repos",
+            serde_json::json!({"by_slug": {"a": {"uncommitted": 1, "unpushed": 0}}}),
+        );
+        bridge.register_idle_hook(hook.clone());
+        bridge.set_background_tasks_for_test(&["task-1"]);
+
+        bridge.add_subscriber(1, "alice").await;
+        bridge.remove_subscriber(1).await;
+        assert!(bridge.drain_on_idle.load(AtomicOrdering::SeqCst));
+        assert_eq!(
+            hook.check_count.load(AtomicOrdering::SeqCst),
+            0,
+            "a tab close with background work outstanding must not run the hooks"
+        );
+
+        set_idle_and_drain(&bridge).await;
+        assert_eq!(
+            hook.check_count.load(AtomicOrdering::SeqCst),
+            0,
+            "a turn end with background work outstanding must not run the hooks"
+        );
+
+        bridge.set_background_tasks_for_test(&[]);
+        set_idle_and_drain(&bridge).await;
+        assert!(
+            hook.check_count.load(AtomicOrdering::SeqCst) >= 1,
+            "the turn end after the work runs the hooks"
         );
     }
 
@@ -587,7 +694,7 @@ mod tests {
         bridge.register_idle_hook(hook.clone());
 
         // Set drain_on_idle, but no subscribers (drain path entrance).
-        bridge.drain_on_idle.store(true, Ordering::SeqCst);
+        bridge.drain_on_idle.store(true, AtomicOrdering::SeqCst);
 
         // Use set_idle_and_drain to trigger the shutdown hook path.
         set_idle_and_drain(&bridge).await;

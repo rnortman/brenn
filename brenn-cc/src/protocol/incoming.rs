@@ -1,6 +1,6 @@
 //! Types for messages received from CC's stdout (CC → Brenn).
 
-use brenn_ws_types::PermissionModeValue;
+use brenn_ws_types::{PermissionModeValue, SubagentRef};
 use serde::{Deserialize, Serialize};
 
 /// A message received from CC's stdout.
@@ -36,6 +36,9 @@ pub enum CcIncoming {
 
     #[serde(rename = "control_cancel_request")]
     ControlCancelRequest { request_id: String },
+
+    #[serde(rename = "tool_progress")]
+    ToolProgress(ToolProgressMessage),
 }
 
 // --- Control Response ---
@@ -126,6 +129,13 @@ pub enum SystemMessage {
         tool_use_id: Option<String>,
         #[serde(default)]
         task_type: Option<String>,
+        /// `true` for work that outlives the tool call that started it
+        /// (`run_in_background` Bash, a background subagent).
+        #[serde(default)]
+        is_backgrounded: Option<bool>,
+        /// `true` for a task a subagent started rather than the primary agent.
+        #[serde(default)]
+        owned_by_subagent: Option<bool>,
         #[serde(default)]
         session_id: Option<String>,
         #[serde(flatten)]
@@ -181,10 +191,34 @@ pub enum SystemMessage {
         #[serde(flatten)]
         extra: serde_json::Value,
     },
+    /// Full snapshot of the background tasks CC has running: non-empty from a
+    /// task's launch, `[]` when none remain. `tasks` is required, so a frame
+    /// without it fails to parse.
+    #[serde(rename = "background_tasks_changed")]
+    BackgroundTasksChanged {
+        tasks: Vec<BackgroundTask>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(flatten)]
+        extra: serde_json::Value,
+    },
     /// Unknown system subtype. CC may add new subtypes at any time — these are
     /// informational (no response expected), so we accept them and alert.
     #[serde(other)]
     Unknown,
+}
+
+/// One entry of a `background_tasks_changed` snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub task_id: String,
+    /// `local_bash`, `local_agent`, …; kept as a string because CC may add kinds.
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Value,
 }
 
 /// Metadata from a compact_boundary message.
@@ -216,8 +250,38 @@ pub struct McpServerStatus {
 pub struct AssistantMessage {
     pub message: AssistantContent,
     pub uuid: String,
+    #[serde(flatten)]
+    pub attribution: SubagentFields,
+}
+
+/// CC's subagent attribution keys, stamped on every `assistant` and `user`
+/// line a subagent emits and absent or `null` on the primary agent's. Stored
+/// `assistant` payloads are read back through this struct, so its keys are
+/// part of the stored format.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubagentFields {
+    /// The parent's Agent tool-use id on a subagent's line; `None` on the
+    /// primary agent's.
     #[serde(default)]
     pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub subagent_type: Option<String>,
+    #[serde(default)]
+    pub task_description: Option<String>,
+}
+
+impl SubagentFields {
+    /// The subagent label: `Some` exactly when `parent_tool_use_id` is set.
+    pub fn subagent(&self) -> Option<SubagentRef> {
+        Some(SubagentRef {
+            parent_tool_use_id: self.parent_tool_use_id.clone()?,
+            agent_id: self.agent_id.clone(),
+            subagent_type: self.subagent_type.clone(),
+            description: self.task_description.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +343,27 @@ pub struct StreamEventMessage {
     #[serde(default)]
     pub session_id: Option<String>,
     pub event: serde_json::Value,
+    /// `null` on every stream event CC has been seen to emit.
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+}
+
+/// Heartbeat CC emits while a foreground tool call runs past 30 s. Its
+/// `parent_tool_use_id` is the running tool's own id, not a subagent's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolProgressMessage {
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    pub elapsed_time_seconds: Option<f64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Value,
 }
 
 // --- User (tool results from CC) ---
@@ -292,6 +377,10 @@ pub struct UserMessage {
     pub session_id: Option<String>,
     #[serde(default)]
     pub tool_use_result: Option<serde_json::Value>,
+    /// Declared before `extra`: serde fills flattened fields in order, so the
+    /// attribution keys land here and not in the bag.
+    #[serde(flatten)]
+    pub attribution: SubagentFields,
     #[serde(flatten)]
     pub extra: serde_json::Value,
 }
@@ -310,6 +399,9 @@ pub enum CcControlRequest {
         permission_suggestions: Option<Vec<serde_json::Value>>,
         #[serde(default)]
         decision_reason: Option<String>,
+        /// Set on a subagent's request, absent on the primary agent's.
+        #[serde(default)]
+        agent_id: Option<String>,
         #[serde(flatten)]
         extra: serde_json::Value,
     },
@@ -795,6 +887,192 @@ mod tests {
     }
 
     #[test]
+    fn parse_background_tasks_changed_with_one_task() {
+        let json = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b2aidc9pl","run_id":"0mxmaucq7-1fde4a60","task_type":"local_bash","description":"Run sleep 20 then echo done in background","start_time":1797193895407}],"uuid":"e3e0b791-02ed-4325-97d9-878637a7c5ef","session_id":"2f2591b6-3857-415a-be29-e517c076e53d"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse background_tasks_changed");
+        match msg {
+            CcIncoming::System(SystemMessage::BackgroundTasksChanged { tasks, .. }) => {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].task_id, "b2aidc9pl");
+                assert_eq!(tasks[0].task_type.as_deref(), Some("local_bash"));
+                assert_eq!(
+                    tasks[0].description.as_deref(),
+                    Some("Run sleep 20 then echo done in background")
+                );
+                assert_eq!(
+                    tasks[0].extra.get("run_id").and_then(|v| v.as_str()),
+                    Some("0mxmaucq7-1fde4a60")
+                );
+            }
+            other => panic!("expected System/BackgroundTasksChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_background_tasks_changed_empty() {
+        let json = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"b91b890c","session_id":"s1"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse empty snapshot");
+        match msg {
+            CcIncoming::System(SystemMessage::BackgroundTasksChanged { tasks, .. }) => {
+                assert!(tasks.is_empty());
+            }
+            other => panic!("expected System/BackgroundTasksChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn background_tasks_changed_without_tasks_fails_to_parse() {
+        let json = r#"{"type":"system","subtype":"background_tasks_changed","uuid":"u1"}"#;
+        assert!(serde_json::from_str::<CcIncoming>(json).is_err());
+    }
+
+    #[test]
+    fn background_task_without_task_id_fails_to_parse() {
+        let json = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#;
+        assert!(serde_json::from_str::<CcIncoming>(json).is_err());
+    }
+
+    #[test]
+    fn parse_task_started_background_flags() {
+        let json = r#"{"type":"system","subtype":"task_started","task_id":"b2aidc9pl","run_id":"0mxmaucq7-1fde4a60","tool_use_id":"toolu_01YWzCtreqKNbnGrxrKBz1bG","description":"Run sleep 20 then echo done in background","is_backgrounded":true,"task_type":"local_bash","uuid":"8bd6bd21","session_id":"s1"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse task_started");
+        match msg {
+            CcIncoming::System(SystemMessage::TaskStarted {
+                is_backgrounded,
+                owned_by_subagent,
+                ..
+            }) => {
+                assert_eq!(is_backgrounded, Some(true));
+                assert_eq!(owned_by_subagent, None);
+            }
+            other => panic!("expected System/TaskStarted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_tool_progress_heartbeat() {
+        let json = r#"{"type": "tool_progress", "tool_use_id": "toolu_01FzGptQe5kK9TgAuDzQhCGv-heartbeat-0", "tool_name": "Bash", "parent_tool_use_id": "toolu_01FzGptQe5kK9TgAuDzQhCGv", "elapsed_time_seconds": 30, "heartbeat": true, "description": "Run python sleep 30 and print 1 in foreground", "session_id": "2f2591b6-3857-415a-be29-e517c076e53d", "uuid": "fed8d073-6bc5-43be-a0df-5493d42c1a15", "written_at": "2026-12-13T20:32:12.082Z"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse tool_progress");
+        match msg {
+            CcIncoming::ToolProgress(tp) => {
+                assert_eq!(tp.tool_name.as_deref(), Some("Bash"));
+                assert_eq!(
+                    tp.parent_tool_use_id.as_deref(),
+                    Some("toolu_01FzGptQe5kK9TgAuDzQhCGv")
+                );
+                assert_eq!(tp.elapsed_time_seconds, Some(30.0));
+            }
+            other => panic!("expected ToolProgress, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subagent_assistant_line_carries_its_label() {
+        let json = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Running it now."}]},"parent_tool_use_id":"toolu_01PrRxGfSPm22PiPeEsn9fy3","agent_id":"a0e8c3a3469e89caa","subagent_type":"general-purpose","task_description":"Run sleep command and report output","session_id":"s1","uuid":"u1"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse subagent assistant");
+        let CcIncoming::Assistant(asst) = msg else {
+            panic!("expected Assistant");
+        };
+        assert_eq!(
+            asst.attribution.subagent(),
+            Some(SubagentRef {
+                parent_tool_use_id: "toolu_01PrRxGfSPm22PiPeEsn9fy3".into(),
+                agent_id: Some("a0e8c3a3469e89caa".into()),
+                subagent_type: Some("general-purpose".into()),
+                description: Some("Run sleep command and report output".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn subagent_user_line_carries_its_label() {
+        let json = r#"{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "toolu_01UxvJ6jSSZuRABhmALavgvH", "type": "tool_result", "content": "1", "is_error": false}]}, "parent_tool_use_id": "toolu_01PrRxGfSPm22PiPeEsn9fy3", "agent_id": "a0e8c3a3469e89caa", "session_id": "5c2c97ad-4147-40f3-a73b-e01bfad22a1e", "uuid": "44cbe824-cd6e-4e9a-b381-28fae36e38f6", "timestamp": "2026-12-13T20:32:10.310Z", "subagent_type": "general-purpose", "task_description": "Run sleep command and report output"}"#;
+        let msg: CcIncoming = serde_json::from_str(json).expect("parse subagent user");
+        let CcIncoming::User(user) = msg else {
+            panic!("expected User");
+        };
+        let label = user.attribution.subagent().expect("subagent label");
+        assert_eq!(label.parent_tool_use_id, "toolu_01PrRxGfSPm22PiPeEsn9fy3");
+        assert_eq!(label.agent_id.as_deref(), Some("a0e8c3a3469e89caa"));
+        assert_eq!(label.subagent_type.as_deref(), Some("general-purpose"));
+        assert_eq!(
+            label.description.as_deref(),
+            Some("Run sleep command and report output")
+        );
+        for key in [
+            "parent_tool_use_id",
+            "agent_id",
+            "subagent_type",
+            "task_description",
+        ] {
+            assert!(
+                user.extra.get(key).is_none(),
+                "the attribution struct takes {key} out of the flatten bag"
+            );
+        }
+    }
+
+    #[test]
+    fn attribution_serializes_as_top_level_keys() {
+        let json = r#"{"type":"assistant","message":{"role":"assistant","content":[]},"parent_tool_use_id":"toolu_p","agent_id":"a1","subagent_type":"general-purpose","task_description":"Count files","uuid":"u1"}"#;
+        let CcIncoming::Assistant(asst) = serde_json::from_str(json).expect("parse") else {
+            panic!("expected Assistant");
+        };
+        let stored = serde_json::to_value(&asst).expect("serialize");
+        assert_eq!(stored["parent_tool_use_id"], "toolu_p");
+        assert_eq!(stored["agent_id"], "a1");
+        assert_eq!(stored["subagent_type"], "general-purpose");
+        assert_eq!(stored["task_description"], "Count files");
+        assert!(stored.get("attribution").is_none());
+        let back = SubagentFields::deserialize(&stored).expect("read back");
+        assert_eq!(back, asst.attribution);
+    }
+
+    #[test]
+    fn primary_lines_carry_no_label() {
+        let asst = r#"{"type":"assistant","message":{"role":"assistant","content":[]},"parent_tool_use_id":null,"uuid":"u1"}"#;
+        let CcIncoming::Assistant(asst) = serde_json::from_str(asst).expect("parse") else {
+            panic!("expected Assistant");
+        };
+        assert_eq!(asst.attribution.subagent(), None);
+        let user = r#"{"type":"user","message":{"role":"user","content":[]},"parent_tool_use_id":null,"uuid":"u2"}"#;
+        let CcIncoming::User(user) = serde_json::from_str(user).expect("parse") else {
+            panic!("expected User");
+        };
+        assert_eq!(user.attribution.subagent(), None);
+    }
+
+    #[test]
+    fn can_use_tool_agent_id_marks_a_subagent_request() {
+        let sub = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch marker.txt"},"description":"Create marker","tool_use_id":"toolu_011wwSxJkVYVrQmsWuQe4rDa","agent_id":"add06ccb78ec02b6e"}}"#;
+        let primary = r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"toolu_02"}}"#;
+        for (json, want) in [(sub, Some("add06ccb78ec02b6e")), (primary, None)] {
+            match serde_json::from_str::<CcIncoming>(json).expect("parse can_use_tool") {
+                CcIncoming::ControlRequest {
+                    request:
+                        CcControlRequest::CanUseTool {
+                            agent_id, extra, ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(agent_id.as_deref(), want);
+                    assert!(extra.get("agent_id").is_none());
+                }
+                other => panic!("expected CanUseTool, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn stream_event_parent_tool_use_id_is_typed() {
+        let json = r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"s1","parent_tool_use_id":null,"uuid":"u1"}"#;
+        let CcIncoming::StreamEvent(se) = serde_json::from_str(json).expect("parse") else {
+            panic!("expected StreamEvent");
+        };
+        assert!(se.parent_tool_use_id.is_none());
+    }
+
+    #[test]
     fn parse_system_status_compacting() {
         let json = r#"{
             "type": "system",
@@ -884,7 +1162,7 @@ mod tests {
         match msg {
             CcIncoming::Assistant(asst) => {
                 assert_eq!(asst.uuid, "msg-uuid-1");
-                assert!(asst.parent_tool_use_id.is_none());
+                assert!(asst.attribution.parent_tool_use_id.is_none());
                 assert_eq!(asst.message.content.len(), 3);
                 match &asst.message.content[0] {
                     ContentBlock::Text { text } => assert_eq!(text, "Let me check that."),

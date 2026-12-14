@@ -561,6 +561,9 @@ pub enum WsServerMessage {
         #[serde(skip)]
         #[ts(skip)]
         text: Option<String>,
+        /// The subagent that wrote this message; `None` for the primary agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<SubagentRef>,
     },
     /// CC requests permission to use a tool (synchronous — CC blocks waiting).
     PermissionRequest {
@@ -574,6 +577,10 @@ pub enum WsServerMessage {
         /// Contains an interactive component (`<brenn-tool-approve>` or a custom
         /// element) that handles user interaction and dispatches events.
         formatted_display: String,
+        /// The subagent whose tool call this request is about; `None` for the
+        /// primary agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<SubagentRef>,
     },
     /// A pending permission request was cancelled by CC.
     PermissionCancelled { request_id: String },
@@ -591,6 +598,10 @@ pub enum WsServerMessage {
         tool_input: serde_json::Value,
         /// Pre-rendered HTML display of the tool card, formatted by the backend.
         formatted_display: String,
+        /// The subagent whose tool call raised this card; `None` for the
+        /// primary agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<SubagentRef>,
     },
     /// An interactive tool card was resolved by a user (in any tab).
     ToolCardResolved {
@@ -729,6 +740,10 @@ pub enum WsServerMessage {
         #[serde(skip)]
         #[ts(skip)]
         summary_text: Option<String>,
+        /// The subagent whose tool call this summarises; `None` for the
+        /// primary agent and for Brenn's own cards.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<SubagentRef>,
     },
     /// Index of all artifact files and their versions for a conversation.
     /// Sent after history replay, after live DisplayFile, and on conversation clear.
@@ -1111,6 +1126,25 @@ pub struct HistoryPageMessage {
     /// Absent from JSON when empty (matches `UserMessageEcho` convention).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentMeta>,
+    /// The subagent that wrote this message; `None` for the primary agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentRef>,
+}
+
+/// Labels a message, tool card or dialog as a subagent's rather than the
+/// primary agent's. Where a message carries `subagent: Option<SubagentRef>`,
+/// `None` means the primary agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../frontend/src/generated/")]
+pub struct SubagentRef {
+    /// The parent's Agent tool-use id: the join key to the parent's Agent tool card.
+    pub parent_tool_use_id: String,
+    /// CC's id for the subagent (the `task_id` of its `task_*` frames).
+    pub agent_id: Option<String>,
+    /// The subagent's type as CC names it (e.g. `general-purpose`).
+    pub subagent_type: Option<String>,
+    /// The task description the parent gave the subagent.
+    pub description: Option<String>,
 }
 
 /// A single task from the graf todo system.

@@ -513,6 +513,7 @@ pub(crate) fn tool_result_msg(
         session_id: None,
         tool_use_result: None,
         extra: serde_json::json!({}),
+        attribution: brenn_cc::protocol::incoming::SubagentFields::default(),
     }
 }
 

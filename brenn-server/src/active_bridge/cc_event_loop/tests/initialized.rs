@@ -44,11 +44,27 @@ async fn initialized_updates_conversation_metadata() {
 
     await_fence(fence).await;
 
-    // Initialized is informational except for the PermissionMode
-    // broadcast (one per CC spawn, carrying the mode CC reported).
+    // An init on an idle bridge starts a CC-initiated turn: `Thinking`, then
+    // the PermissionMode broadcast (one per CC spawn, carrying the mode CC
+    // reported).
     let msgs = drain_broadcast(&mut broadcast_rx);
-    assert_eq!(msgs.len(), 1, "expected only PermissionMode, got {msgs:?}");
-    match &msgs[0] {
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected Thinking and PermissionMode, got {msgs:?}"
+    );
+    assert!(
+        matches!(
+            msgs[0],
+            WsServerMessage::Status {
+                state: brenn_ws_types::CcState::Thinking
+            }
+        ),
+        "expected Status(Thinking) first, got {:?}",
+        msgs[0]
+    );
+    assert!(!bridge.is_cc_idle(), "a CC-initiated turn is busy");
+    match &msgs[1] {
         WsServerMessage::PermissionMode { mode } => {
             assert_eq!(*mode, Some(PermissionModeValue::Auto))
         }

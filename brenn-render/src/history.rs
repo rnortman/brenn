@@ -3,13 +3,14 @@
 //! Reuses the same message types the frontend handles during live conversations.
 //! No separate "history message" type — one code path for live and replayed messages.
 
-use brenn_cc::protocol::incoming::ContentBlock;
+use brenn_cc::protocol::incoming::{ContentBlock, SubagentFields};
 use brenn_db::conversation::{self, ConversationStatus, MessageDirection};
 use brenn_lib::rusqlite::Connection;
 use brenn_ws_types::{
-    ConversationListStatus, ConversationSummary, HistoryPageMessage, SystemMessageCategory,
-    WsServerMessage,
+    ConversationListStatus, ConversationSummary, HistoryPageMessage, SubagentRef,
+    SystemMessageCategory, WsServerMessage,
 };
+use serde::Deserialize;
 
 /// Find the replay seam for bounded history replay.
 ///
@@ -248,6 +249,7 @@ pub fn build_history(
                         content: rendered,
                         seq: Some(msg.seq),
                         text: None,
+                        subagent: assistant_subagent(&payload, msg.id),
                     })
                 }
                 "tool_summary" => {
@@ -262,6 +264,7 @@ pub fn build_history(
                         detail_html,
                         seq: Some(msg.seq),
                         summary_text: None,
+                        subagent: tool_summary_subagent(&payload, msg.id),
                     })
                 }
                 "artifact" => {
@@ -425,6 +428,7 @@ pub fn build_simplified_page(
                             username: None,
                             category: Some(category),
                             attachments: vec![],
+                            subagent: None,
                         })
                     } else {
                         // Chat-input row (or pre-1e8bb906 legacy system row):
@@ -451,6 +455,7 @@ pub fn build_simplified_page(
                             username,
                             category: None,
                             attachments,
+                            subagent: None,
                         })
                     }
                 }
@@ -476,6 +481,7 @@ pub fn build_simplified_page(
                         username: None,
                         category: None,
                         attachments: vec![],
+                        subagent: assistant_subagent(&payload, msg.id),
                     })
                 }
                 _ => None,
@@ -484,6 +490,30 @@ pub fn build_simplified_page(
         .collect();
 
     (messages, has_more)
+}
+
+/// The subagent label of a stored `assistant` row; `None` for the primary
+/// agent. The payload is the serialized CC message, so its attribution keys
+/// are read back through the same struct that parsed them. Panics on a key of
+/// the wrong type: Brenn wrote these payloads.
+fn assistant_subagent(payload: &serde_json::Value, msg_id: i64) -> Option<SubagentRef> {
+    SubagentFields::deserialize(payload)
+        .unwrap_or_else(|e| {
+            panic!("stored assistant message {msg_id} has malformed attribution keys: {e}")
+        })
+        .subagent()
+}
+
+/// The subagent label of a stored `tool_summary` row, carried as its
+/// `"subagent"` object; `None` for the primary agent and for rows written
+/// without one. Panics on a malformed label: Brenn wrote these payloads.
+fn tool_summary_subagent(payload: &serde_json::Value, msg_id: i64) -> Option<SubagentRef> {
+    match payload.get("subagent") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(label) => Some(SubagentRef::deserialize(label).unwrap_or_else(|e| {
+            panic!("stored tool_summary {msg_id} has a malformed subagent label: {e}")
+        })),
+    }
 }
 
 /// Parse ContentBlock array from a stored assistant message payload.
@@ -2969,5 +2999,171 @@ mod tests {
             !history_stale.is_empty(),
             "full replay must include the one persisted message"
         );
+    }
+
+    /// Appends an incoming row of `msg_type` with `payload` stored verbatim.
+    fn append_incoming(conn: &Connection, conv_id: i64, msg_type: &str, payload: &str) {
+        let _ = conversation::append_message(
+            conn,
+            conv_id,
+            MessageDirection::Incoming,
+            msg_type,
+            None,
+            None,
+            payload,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// A subagent assistant payload as Brenn stores it: the serialized CC
+    /// message with its attribution keys.
+    const SUBAGENT_ASSISTANT: &str = r#"{"message":{"content":[{"type":"text","text":"from the subagent"}]},"parent_tool_use_id":"toolu_agent","agent_id":"a1b2","subagent_type":"general-purpose","task_description":"Count files"}"#;
+
+    /// A primary-agent assistant payload as Brenn stores it today: the
+    /// attribution keys are present and null.
+    const PRIMARY_ASSISTANT: &str = r#"{"message":{"content":[{"type":"text","text":"from the primary"}]},"parent_tool_use_id":null,"agent_id":null,"subagent_type":null,"task_description":null}"#;
+
+    fn subagent_label() -> SubagentRef {
+        SubagentRef {
+            parent_tool_use_id: "toolu_agent".into(),
+            agent_id: Some("a1b2".into()),
+            subagent_type: Some("general-purpose".into()),
+            description: Some("Count files".into()),
+        }
+    }
+
+    #[test]
+    fn full_replay_labels_subagent_assistant_and_tool_summary_rows() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "test", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+
+        append_incoming(&conn, conv_id, "assistant", SUBAGENT_ASSISTANT);
+        append_incoming(&conn, conv_id, "assistant", PRIMARY_ASSISTANT);
+        let labelled_summary = serde_json::json!({
+            "tool_name": "Bash",
+            "rendered_summary": "ls",
+            "detail_html": null,
+            "subagent": subagent_label(),
+        });
+        append_incoming(
+            &conn,
+            conv_id,
+            "tool_summary",
+            &labelled_summary.to_string(),
+        );
+        // A row written before labels existed carries no `subagent` key.
+        append_incoming(
+            &conn,
+            conv_id,
+            "tool_summary",
+            r#"{"tool_name":"Read","rendered_summary":"read foo","detail_html":null}"#,
+        );
+        // An old assistant row without the optional keys is labelled by its
+        // `parent_tool_use_id` alone.
+        append_incoming(
+            &conn,
+            conv_id,
+            "assistant",
+            r#"{"message":{"content":[{"type":"text","text":"old"}]},"parent_tool_use_id":"toolu_old"}"#,
+        );
+
+        let history = test_build_history(&conn, conv_id);
+        let labels: Vec<Option<SubagentRef>> = history
+            .iter()
+            .map(|m| match m {
+                WsServerMessage::AssistantMessage { subagent, .. }
+                | WsServerMessage::ToolUseSummary { subagent, .. } => subagent.clone(),
+                other => panic!("unexpected replay message {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                Some(subagent_label()),
+                None,
+                Some(subagent_label()),
+                None,
+                Some(SubagentRef {
+                    parent_tool_use_id: "toolu_old".into(),
+                    agent_id: None,
+                    subagent_type: None,
+                    description: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn simplified_page_labels_subagent_assistant_rows() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "test", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+
+        let _ = conversation::append_message(
+            &conn,
+            conv_id,
+            MessageDirection::Outgoing,
+            "user",
+            None,
+            None,
+            r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
+            Some(user_id),
+            None,
+            None,
+        );
+        append_incoming(&conn, conv_id, "assistant", SUBAGENT_ASSISTANT);
+        append_incoming(&conn, conv_id, "assistant", PRIMARY_ASSISTANT);
+
+        let max_seq = conversation::get_max_seq(&conn, conv_id).unwrap();
+        let (page, _) = build_simplified_page(&conn, conv_id, max_seq + 1);
+        let labels: Vec<(&str, Option<SubagentRef>)> = page
+            .iter()
+            .map(|m| (m.role.as_str(), m.subagent.clone()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("user", None),
+                ("assistant", Some(subagent_label())),
+                ("assistant", None),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed attribution keys")]
+    fn malformed_assistant_attribution_panics() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "test", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+        append_incoming(
+            &conn,
+            conv_id,
+            "assistant",
+            r#"{"message":{"content":[{"type":"text","text":"x"}]},"parent_tool_use_id":7}"#,
+        );
+        test_build_history(&conn, conv_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed subagent label")]
+    fn malformed_tool_summary_label_panics() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "test", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+        append_incoming(
+            &conn,
+            conv_id,
+            "tool_summary",
+            r#"{"tool_name":"Bash","rendered_summary":"ls","detail_html":null,"subagent":{"agent_id":"a1b2"}}"#,
+        );
+        test_build_history(&conn, conv_id);
     }
 }

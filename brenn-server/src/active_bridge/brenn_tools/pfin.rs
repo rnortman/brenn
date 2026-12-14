@@ -450,6 +450,7 @@ async fn enrich_batch_items(
 
 #[cfg(test)]
 mod tests {
+    use brenn_cc::protocol::incoming::SubagentFields;
     use brenn_cc::session::{
         ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest, SessionEvent,
     };
@@ -535,7 +536,6 @@ mod tests {
         event_tx
             .send(SessionEvent::AssistantMessage(AssistantMessage {
                 uuid: "ast_non_pfin".into(),
-                parent_tool_use_id: None,
                 message: AssistantContent {
                     role: "assistant".into(),
                     content: vec![ContentBlock::ToolUse {
@@ -546,6 +546,7 @@ mod tests {
                     model: None,
                     usage: None,
                 },
+                attribution: SubagentFields::default(),
             }))
             .await
             .unwrap();
@@ -788,6 +789,85 @@ mod tests {
         }
     }
 
+    /// A card raised from a subagent's PostToolUse carries the label of the
+    /// assistant message that issued the call, live and in the stored row.
+    #[tokio::test]
+    async fn propose_post_tool_use_from_a_subagent_is_labelled() {
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_with_config(
+            TestBridgeConfig {
+                integrations: pfin_test_integrations(),
+                ..Default::default()
+            },
+            brenn_obs::alerting::noop_alert_dispatcher().0,
+        )
+        .await;
+        let label = brenn_ws_types::SubagentRef {
+            parent_tool_use_id: "toolu_agent".into(),
+            agent_id: Some("a1b2".into()),
+            subagent_type: Some("general-purpose".into()),
+            description: Some("Reconcile".into()),
+        };
+        let tool_input = serde_json::json!({"import_id": "imp-1", "proposals": []});
+        let issuing = brenn_cc::protocol::incoming::AssistantMessage {
+            uuid: "m-sub".into(),
+            message: brenn_cc::protocol::incoming::AssistantContent {
+                role: "assistant".into(),
+                content: vec![brenn_cc::protocol::incoming::ContentBlock::ToolUse {
+                    id: "t_sub_propose".into(),
+                    name: MCP_PROPOSE_RECONCILIATION_TOOL.into(),
+                    input: tool_input.clone(),
+                }],
+                model: None,
+                usage: None,
+            },
+            attribution: SubagentFields {
+                parent_tool_use_id: Some(label.parent_tool_use_id.clone()),
+                agent_id: label.agent_id.clone(),
+                subagent_type: label.subagent_type.clone(),
+                task_description: label.description.clone(),
+            },
+        };
+        let (resp_tx, _resp_rx) = oneshot::channel();
+        let req = ApprovalRequest {
+            request_id: "req_sub_propose".into(),
+            kind: ApprovalKind::PostToolUse {
+                callback_id: "brenn_post_tool_0".into(),
+                tool_name: MCP_PROPOSE_RECONCILIATION_TOOL.into(),
+                tool_input,
+                tool_response: serde_json::json!("__NOOP__"),
+                tool_use_id: "t_sub_propose".into(),
+            },
+            response_tx: resp_tx,
+        };
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::AssistantMessage(issuing))
+            .await
+            .unwrap();
+        event_tx
+            .send(SessionEvent::ApprovalRequired(req))
+            .await
+            .unwrap();
+        await_fence(fence).await;
+
+        let cards: Vec<_> = drain_broadcast(&mut broadcast_rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                WsServerMessage::ToolCardRequest { subagent, .. } => Some(subagent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards, vec![Some(label.clone())]);
+
+        let conn = bridge.db.lock().await;
+        let row = brenn_db::get_pending_tool_request(&conn, "req_sub_propose")
+            .expect("the card is persisted");
+        let stored: brenn_ws_types::SubagentRef =
+            serde_json::from_str(row.subagent.as_deref().expect("the row stores the label"))
+                .unwrap();
+        assert_eq!(stored, label);
+    }
+
     #[tokio::test]
     async fn propose_post_tool_use_persists_and_broadcasts() {
         // PostToolUse for ProposeReconciliation should persist to DB
@@ -852,6 +932,7 @@ mod tests {
                 tool_name,
                 tool_input: broadcast_tool_input,
                 formatted_display,
+                subagent: None,
             } => {
                 assert_eq!(request_id, "req_propose_post");
                 assert_eq!(tool_name, MCP_PROPOSE_RECONCILIATION_TOOL);
@@ -910,6 +991,7 @@ mod tests {
             let req = req.unwrap();
             assert_eq!(req.status, "pending");
             assert_eq!(req.tool_name, MCP_PROPOSE_RECONCILIATION_TOOL);
+            assert_eq!(req.subagent, None, "a primary-agent card stores no label");
         }
 
         // Now simulate user denying the proposal.
@@ -1182,6 +1264,7 @@ mod tests {
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
                 None,
+                None,
             );
         }
 
@@ -1235,6 +1318,7 @@ mod tests {
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
                 None,
+                None,
             );
         }
 
@@ -1283,6 +1367,7 @@ mod tests {
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::json!({ "items": [] }).to_string(),
                 Some(&extra.to_string()),
+                None,
             );
         }
 
@@ -1685,6 +1770,7 @@ mod tests {
                 MCP_BATCH_ASSIGN_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
                 None,
+                None,
             );
         }
 
@@ -1735,6 +1821,7 @@ mod tests {
                 MCP_BATCH_ASSIGN_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
                 None,
+                None,
             );
         }
 
@@ -1781,6 +1868,7 @@ mod tests {
                 MCP_BATCH_ASSIGN_TOOL,
                 &serde_json::json!({ "user": "wonder", "items": [] }).to_string(),
                 Some(&extra.to_string()),
+                None,
             );
         }
 

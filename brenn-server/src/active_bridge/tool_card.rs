@@ -506,6 +506,7 @@ mod tests {
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
                 None,
+                None,
             );
         }
 
@@ -648,6 +649,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_cross".into(),
                 input: serde_json::json!({"command": "echo hi"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -707,6 +709,7 @@ mod tests {
                 _bridge.conversation_id,
                 "mcp__brenn__ProposeReconciliation",
                 r#"{"proposals":[]}"#,
+                None,
                 None,
             );
         }
@@ -775,6 +778,7 @@ mod tests {
                 conv_b,
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
+                None,
                 None,
             );
         }
@@ -875,6 +879,7 @@ mod tests {
                 conv_b,
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
+                None,
                 None,
             );
         }
@@ -996,6 +1001,7 @@ mod tests {
                 bridge.conversation_id,
                 MCP_BATCH_RECONCILE_TOOL,
                 &serde_json::to_string(&tool_input).unwrap(),
+                None,
                 None,
             );
         }

@@ -81,7 +81,7 @@ pub(in crate::active_bridge) async fn handle_assistant_message(
         bridge,
         "assistant",
         Some(&msg.uuid),
-        msg.parent_tool_use_id.as_deref(),
+        msg.attribution.parent_tool_use_id.as_deref(),
         msg,
     )
     .await;
@@ -89,6 +89,7 @@ pub(in crate::active_bridge) async fn handle_assistant_message(
     // Register pending tool uses from tool_use content blocks. These are consumed
     // by emit_tool_result_summaries when the ToolResult arrives. Every tool use
     // the model invokes passes through here first.
+    let subagent = msg.attribution.subagent();
     {
         use brenn_cc::protocol::incoming::ContentBlock;
         let mut pending = bridge.pending_tool_uses.lock().await;
@@ -99,6 +100,7 @@ pub(in crate::active_bridge) async fn handle_assistant_message(
                     PendingToolUse {
                         tool_name: name.clone(),
                         tool_input: input.clone(),
+                        subagent: subagent.clone(),
                     },
                 );
             }
@@ -137,6 +139,7 @@ pub(in crate::active_bridge) async fn handle_assistant_message(
         content,
         seq: Some(db_seq),
         text: Some(assistant_text(&msg.message.content)),
+        subagent,
     });
     // Thinking state is owned by `set_cc_busy`, not broadcast per message.
 }

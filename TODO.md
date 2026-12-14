@@ -1339,6 +1339,40 @@ one. Done = a real-host test in which an activation traps on a result and
 its caller is answered an error without waiting for the ceiling. The comment
 sits at `fail_delivered_requests` in `brenn-wasm-dispatch/src/lib.rs`.
 
+## `reload-keeps-background-work`
+
+A reload condemns every live session of an agent when any of the agent's
+per-process fields moves (the class-B `spawn_changed` list in `compare_app`,
+`brenn-bootstrap/src/reload/compare.rs`, which sets `AgentChange.respawn`),
+and reload retirement does not wait for background work: the condemned
+process dies, with any `run_in_background` task or background subagent it
+holds, at the next moment no turn runs. Fourteen of those fields carry no
+authority the process acts with: `singleton`, `persistent`,
+`idle_timeout_secs`, `idle_hook_secs`, the nine compaction thresholds
+(`compact_*_pct`, `compact_*_tokens`, `compact_idle_secs`) and
+`frontmatter`. So an edit that changes only an agent's idle timeout or a
+compaction threshold kills the background work of every session of that
+agent that has some. The work: a reload that changes only fields carrying no
+authority no longer kills a session's background work, while a reload that
+moves an authority-bearing per-process field (`working_dir`, `model`,
+`disabled_tools`, `mcp_servers`, `container_working_dir`, `cc_extra_args`,
+`env`, `approval_rules`, `extra_mounts`), restages the agent's virtual
+tools, or denies the session's owner still does, as now. Whether the
+harmless fields are applied to a live session without condemning it, or
+condemned sessions keep the hold when only harmless fields moved, is that
+change's own design. A per-process field added later must not land on the
+harmless side without someone deciding that it does: a wrong harmless
+verdict ships a process acting on authority the operator removed. A
+mechanical check has to enforce that, for example a test that fails on an
+unclassified field; `compare_app` already destructures `AppConfigRaw` with
+no `..`, so a new field fails compilation until it is placed in a class, and
+the harmless/authority split needs the same hold. Done = a reload that moves
+only harmless fields leaves a session's background work running, an
+authority-bearing one still retires the session at its next moment no turn
+runs, tests show both, and the mechanical check is in place. Code site
+(`TODO(reload-keeps-background-work)`): the class-B `spawn_changed` list in
+`compare_app`, `brenn-bootstrap/src/reload/compare.rs`.
+
 ## `shutdown-does-not-quiesce-reload`
 
 Server shutdown does not stop the reload driver before it drains the MQTT
@@ -1359,6 +1393,18 @@ is refused, and a test shows a clean stop overlapping a reload is read as
 `clean` at the next boot; or this is closed as not wanted. Code site
 (`TODO(shutdown-does-not-quiesce-reload)`): the `join_mqtt` call in
 `serve_until_shutdown`, `brenn-bootstrap/src/shutdown.rs`.
+
+## `subagent-display`
+
+Subagent output is hidden in the browser UI. `isSubagentOutput` (`frontend/src`) drops every
+`AssistantMessage`, `ToolUseSummary` and history item that carries a `subagent` label — live,
+in the batched replay and in `HistoryPage` — so nothing a subagent writes or runs appears in the
+chat. Its approval dialogs and tool-card requests already render. Show the output instead,
+attributed to its subagent through the `SubagentRef` label the backend already sends:
+`parent_tool_use_id` joins it to the parent's Agent tool card, and `agent_id`, `subagent_type`
+and `description` name the subagent. Where and how it is laid out is that change's own design.
+Done when labelled output renders, attributed to its subagent, and `isSubagentOutput` no
+longer hides it.
 
 ## `tool-provide-attachment-count`
 

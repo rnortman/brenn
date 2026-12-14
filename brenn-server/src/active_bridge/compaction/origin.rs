@@ -19,9 +19,10 @@ pub(super) enum TurnOrigin {
     /// A turn Brenn initiated (user message, system message, persist prompt).
     /// The mid-compaction arms act on it. Unknown origin kinds fail safe here.
     Foreground,
-    /// A CC-autonomous turn (e.g. `task-notification` after a background
-    /// subagent completes). The mid-compaction arms ignore it — CC is still
-    /// working on the turn they are waiting for.
+    /// A CC-autonomous turn (`task-notification` after background work
+    /// finishes, `peer` when a background subagent hands its report back).
+    /// `PersistingState` ignores it — CC is still working on the turn it is
+    /// waiting for.
     Background,
 }
 
@@ -29,6 +30,10 @@ pub(super) enum TurnOrigin {
 /// Note the hyphen — distinct from the `task_notification` (underscore)
 /// system-message subtype.
 const TASK_NOTIFICATION_KIND: &str = "task-notification";
+
+/// The wire kind CC stamps on the turn in which a background subagent's report
+/// is handed back to the primary agent.
+const PEER_KIND: &str = "peer";
 
 /// Classify a completed turn from its `origin` stamp.
 ///
@@ -43,7 +48,9 @@ pub(super) fn classify_turn_origin(
 ) -> TurnOrigin {
     match &result.origin {
         None => TurnOrigin::Foreground,
-        Some(origin) if origin.kind == TASK_NOTIFICATION_KIND => TurnOrigin::Background,
+        Some(origin) if origin.kind == TASK_NOTIFICATION_KIND || origin.kind == PEER_KIND => {
+            TurnOrigin::Background
+        }
         Some(origin) => {
             // origin.kind is attacker-influenceable CC-output content (posture
             // boundary B3): sanitize before it reaches logs, the pager body, and
@@ -107,6 +114,19 @@ mod tests {
         let (ad, count, handle) = make_counting_alerter();
         let r = result_with_origin(Some(ResultOrigin {
             kind: "task-notification".into(),
+            extra: serde_json::Value::Null,
+        }));
+        assert_eq!(classify_turn_origin(&r, &ad), TurnOrigin::Background);
+        drop(ad);
+        handle.await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0, "no alert for known kind");
+    }
+
+    #[tokio::test]
+    async fn peer_is_background_no_alert() {
+        let (ad, count, handle) = make_counting_alerter();
+        let r = result_with_origin(Some(ResultOrigin {
+            kind: "peer".into(),
             extra: serde_json::Value::Null,
         }));
         assert_eq!(classify_turn_origin(&r, &ad), TurnOrigin::Background);

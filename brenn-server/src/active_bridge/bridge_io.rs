@@ -328,6 +328,11 @@ impl ActiveBridge {
 
     /// Send an interrupt to CC (stop current generation).
     /// CC will finish gracefully and emit a `result` message.
+    ///
+    /// With no turn running (`cc_idle`) there is nothing to stop: nothing is
+    /// written to CC and the call succeeds. Once the `interrupt` is written,
+    /// `interrupt_sent` records that the running turn is followed by no turn of
+    /// CC's own.
     pub async fn interrupt(&self) -> Result<(), String> {
         let session = self.session.lock().await;
         let session = session
@@ -338,10 +343,27 @@ impl ActiveBridge {
             return Err("CC session has died".to_string());
         }
 
+        if self.cc_idle.load(Ordering::SeqCst) {
+            info!(
+                conversation_id = self.conversation_id,
+                "interrupt requested with no turn running, nothing to stop"
+            );
+            return Ok(());
+        }
+
         session
             .interrupt()
             .await
-            .map_err(|e| format!("failed to interrupt CC: {e}"))
+            .map_err(|e| format!("failed to interrupt CC: {e}"))?;
+        self.interrupt_sent.store(true, Ordering::SeqCst);
+        // The turn may have ended between the idle check and this store. The
+        // turn end clears the flag after it stores `cc_idle`, so either that
+        // clear comes after this store, or this read sees idle and clears it:
+        // the flag never outlives the turn it was written in.
+        if self.cc_idle.load(Ordering::SeqCst) {
+            self.interrupt_sent.store(false, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Check if the CC session is still alive.

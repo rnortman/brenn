@@ -591,6 +591,50 @@ async fn a_goal_that_moved_mid_turn_swaps_at_the_turn_end() {
     assert_eq!(host.asked_for(), vec!["spare/-".to_string()]);
 }
 
+/// Outstanding background work defers a swap like a running turn; the turn end
+/// after the work swaps.
+#[tokio::test]
+async fn background_work_defers_a_swap_until_it_ends() {
+    let (replacement, _new_outgoing) = CcSession::recording_for_test();
+    let host = FakeHost::spawning(replacement);
+    let (bridge, event_tx, _broadcast_rx, _old_outgoing) =
+        swappable_bridge(host.clone(), &["spare", "main"], "main").await;
+
+    bridge.set_background_tasks_for_test(&["task-1"]);
+    bridge.reconsider_profile();
+    crate::active_bridge::compaction::set_idle_and_drain(&bridge).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        host.asked_for().is_empty(),
+        "background work in flight is never interrupted"
+    );
+
+    bridge.set_background_tasks_for_test(&[]);
+    ack_the_swap_death(bridge.clone(), event_tx.clone());
+    crate::active_bridge::compaction::set_idle_and_drain(&bridge).await;
+    wait_for_respawn(&host).await;
+    assert_eq!(host.asked_for(), vec!["spare/-".to_string()]);
+}
+
+/// A reload's condemnation does not lift the hold for the swap: a condemned
+/// bridge with background work listed still does not swap.
+#[tokio::test]
+async fn background_work_defers_a_swap_on_a_condemned_bridge() {
+    let (replacement, _new_outgoing) = CcSession::recording_for_test();
+    let host = FakeHost::spawning(replacement);
+    let (bridge, _event_tx, _broadcast_rx, _old_outgoing) =
+        swappable_bridge(host.clone(), &["spare", "main"], "main").await;
+
+    bridge.set_background_tasks_for_test(&["task-1"]);
+    bridge.mark_reload_stale();
+    bridge.reconsider_profile();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        host.asked_for().is_empty(),
+        "the swap waits for background work on a condemned bridge too"
+    );
+}
+
 /// The under-the-lock re-check earning its keep: the goal moved again while the
 /// swap task sat in the run queue, so this swap installs nothing and leaves the
 /// new target to the `reconsider_profile` that follows it.

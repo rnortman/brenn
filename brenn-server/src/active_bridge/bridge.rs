@@ -77,6 +77,19 @@ pub struct ActiveBridge {
     /// set to `false` by `send_message` (user sends a new message → CC starts working).
     /// Used by `maybe_drain` to decide kill-now vs wait-for-turn.
     pub(super) cc_idle: AtomicBool,
+    /// The task ids of CC's latest snapshot of its outstanding background
+    /// tasks (`background_tasks_changed`), in CC's order. A non-empty set holds
+    /// the process open at every kill point that waits for quiescence
+    /// (`is_quiescent`).
+    pub(super) background_task_ids: std::sync::Mutex<Vec<String>>,
+    /// A background task left the set during the running turn and no
+    /// primary-agent tool result has followed, so CC will run a turn of its
+    /// own about it after this turn's `result`. Read and cleared at every
+    /// turn end and on death.
+    pub(super) follow_up_turn_due: AtomicBool,
+    /// Brenn wrote `interrupt` during the running turn, so no turn follows it.
+    /// Cleared at every turn end and on death.
+    pub(super) interrupt_sent: AtomicBool,
     /// The doors that can hold this bridge open — the browser, and the bus where
     /// the deployment has one — and what each has last seen. Every keep-alive
     /// decision is the OR over them; see `lifetime.rs`.
@@ -632,6 +645,9 @@ impl ActiveBridge {
             // waiting for input. No turn is in progress. The system/init message
             // is informational metadata, not a readiness signal.
             cc_idle: AtomicBool::new(true),
+            background_task_ids: std::sync::Mutex::new(Vec::new()),
+            follow_up_turn_due: AtomicBool::new(false),
+            interrupt_sent: AtomicBool::new(false),
             lifetime: super::lifetime::LifetimeArbiter::new(
                 app_config.idle_timeout,
                 bus_idle_timeout,

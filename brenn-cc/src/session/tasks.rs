@@ -5,7 +5,7 @@
 //! 2. Stdin writer — serializes and writes outgoing messages
 //! 3. Stderr drain — logs CC debug output
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -81,6 +81,9 @@ async fn run_stdout_reader<R: tokio::io::AsyncRead + Unpin>(
     let mut reader = NdjsonReader::new(reader);
     let mut init_done = false;
     let mut pending_approvals: HashMap<String, PendingApproval> = HashMap::new();
+    // Task ids of the latest `background_tasks_changed` snapshot, for the
+    // `task_started` cross-check.
+    let mut background_task_ids: HashSet<String> = HashSet::new();
     // Approval wait tasks send their request_id here when they complete,
     // so we can clean up the pending_approvals entry. Unbounded because
     // these are tiny Strings and the count is bounded by approvals in the session.
@@ -146,15 +149,51 @@ async fn run_stdout_reader<R: tokio::io::AsyncRead + Unpin>(
                             .await
                             .is_ok()
                     }
-                    // Task tool lifecycle: informational-only; Brenn's turn
-                    // model has no slot for subtask telemetry today.
+                    CcIncoming::System(SystemMessage::BackgroundTasksChanged { tasks, .. }) => {
+                        background_task_ids = tasks.iter().map(|t| t.task_id.clone()).collect();
+                        event_tx
+                            .send(SessionEvent::BackgroundTasksChanged { tasks })
+                            .await
+                            .is_ok()
+                    }
+                    // Task tool lifecycle: logged and dropped. The background
+                    // set comes from `background_tasks_changed`; `task_started`
+                    // only cross-checks that CC is still sending it.
                     CcIncoming::System(SystemMessage::TaskStarted {
                         task_id,
                         description,
                         task_type,
+                        is_backgrounded,
+                        owned_by_subagent,
                         ..
                     }) => {
-                        tracing::debug!(?task_id, ?description, ?task_type, "CC task started");
+                        tracing::debug!(
+                            ?task_id,
+                            ?description,
+                            ?task_type,
+                            ?is_backgrounded,
+                            ?owned_by_subagent,
+                            "CC task started"
+                        );
+                        let tracked = task_id
+                            .as_ref()
+                            .is_some_and(|id| background_task_ids.contains(id));
+                        if is_backgrounded == Some(true)
+                            && owned_by_subagent != Some(true)
+                            && !tracked
+                        {
+                            tracing::warn!(
+                                ?task_id,
+                                raw_line = %raw_line,
+                                "CC started background work absent from its background task snapshot"
+                            );
+                            alert_dispatcher.alert_once_per_process(
+                                AlertSeverity::Warning,
+                                "CC reported background work Brenn is not tracking — sessions may be killed while it runs".into(),
+                                "untracked-background-task",
+                                format!("CC sent task_started with is_backgrounded=true for a task absent from the latest background_tasks_changed snapshot. CC may have stopped sending the snapshot.\nRaw: {raw_line}"),
+                            );
+                        }
                         true
                     }
                     CcIncoming::System(SystemMessage::TaskProgress {
@@ -222,8 +261,36 @@ async fn run_stdout_reader<R: tokio::io::AsyncRead + Unpin>(
                         .send(SessionEvent::AssistantMessage(asst))
                         .await
                         .is_ok(),
+                    // Every stream event CC has been seen to emit is the
+                    // primary agent's (`parent_tool_use_id: null`). One that
+                    // sets the key is a frame shape Brenn cannot attribute.
+                    CcIncoming::StreamEvent(se) if se.parent_tool_use_id.is_some() => {
+                        tracing::warn!(
+                            raw_line = %raw_line,
+                            "stream_event with parent_tool_use_id — possible CC upgrade"
+                        );
+                        alert_dispatcher.alert_once_per_process(
+                            AlertSeverity::Warning,
+                            "CC stream_event with parent_tool_use_id — possible protocol upgrade".into(),
+                            "stream-event-parent-tool-use-id",
+                            format!("CC sent a stream_event with a non-null parent_tool_use_id. Brenn does not forward it.\nRaw: {raw_line}"),
+                        );
+                        event_tx
+                            .send(SessionEvent::UnrecognizedMessage { raw_line })
+                            .await
+                            .is_ok()
+                    }
                     CcIncoming::StreamEvent(se) => {
                         event_tx.send(SessionEvent::StreamEvent(se)).await.is_ok()
+                    }
+                    CcIncoming::ToolProgress(tp) => {
+                        tracing::debug!(
+                            tool_use_id = ?tp.tool_use_id,
+                            tool_name = ?tp.tool_name,
+                            elapsed_time_seconds = ?tp.elapsed_time_seconds,
+                            "CC tool progress"
+                        );
+                        true
                     }
                     CcIncoming::User(u) => event_tx.send(SessionEvent::ToolResult(u)).await.is_ok(),
                     CcIncoming::ControlRequest {
@@ -262,9 +329,9 @@ async fn run_stdout_reader<R: tokio::io::AsyncRead + Unpin>(
                         true
                     }
                     CcIncoming::Result(res) => {
-                        // Turn complete. Clear pending approvals — any in-flight
-                        // approval requests are now invalid (CC moved on).
-                        pending_approvals.clear();
+                        // Turn complete. Pending approvals stay: a background
+                        // subagent's request outlives its parent's turn, and CC
+                        // accepts the answer after the `result`.
                         // Emit TurnCompleted but do NOT break or set alive=false.
                         // CC stays alive, waiting for the next user message.
                         event_tx
@@ -419,11 +486,13 @@ async fn route_control_request(
             tool_name,
             tool_use_id,
             input,
+            agent_id,
             ..
         } => ApprovalKind::Permission {
             tool_name,
             tool_use_id,
             input,
+            agent_id,
         },
         CcControlRequest::HookCallback {
             callback_id, input, ..
@@ -901,6 +970,7 @@ mod tests {
             input: serde_json::json!({"file_path": "/tmp/foo"}),
             permission_suggestions: None,
             decision_reason: None,
+            agent_id: None,
             extra: serde_json::Value::Null,
         };
 
@@ -1017,6 +1087,7 @@ mod tests {
             input: serde_json::json!({}),
             permission_suggestions: None,
             decision_reason: None,
+            agent_id: None,
             extra: serde_json::Value::Null,
         };
 
@@ -1809,11 +1880,12 @@ mod tests {
         );
     }
 
+    /// A `result` ends no pending approval: answering a `can_use_tool` after
+    /// the turn's `result` still writes the `control_response` to CC.
     #[tokio::test]
-    async fn result_clears_pending_approvals() {
-        // When a result message arrives, any pending approvals should be cleared.
-        // This means if we had a pending approval's cancel_tx, dropping it would
-        // signal cancellation to the wait task.
+    async fn approval_answered_after_result_reaches_cc() {
+        use tokio::io::AsyncWriteExt;
+
         let ReaderTestFixture {
             event_tx,
             mut event_rx,
@@ -1829,31 +1901,31 @@ mod tests {
             _transcript_dir,
         } = setup_reader_test();
 
-        // Feed: init ack → permission request → result.
-        // The result should clear the pending approval (dropping cancel_tx),
-        // which means the approval wait task gets cancelled.
+        // The stdout pipe stays open after the result: EOF would end the
+        // reader, and with it every pending approval.
+        let (mut cc_stdout, reader_input) = tokio::io::duplex(8192);
         let input = concat!(
             r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_0"}}"#,
             "\n",
-            r#"{"type":"control_request","request_id":"approval-1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tu-1","input":{"command":"ls"}}}"#,
+            r#"{"type":"control_request","request_id":"approval-1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tu-1","input":{"command":"ls"},"agent_id":"agent-1"}}"#,
             "\n",
             r#"{"type":"result","subtype":"success","is_error":false}"#,
             "\n",
         );
+        cc_stdout.write_all(input.as_bytes()).await.unwrap();
 
         tokio::spawn(run_stdout_reader(
-            input.as_bytes(),
+            reader_input,
             event_tx,
             init_tx,
             outgoing_tx,
             transcript,
             alert,
             alive,
-            shutting_down.clone(),
+            shutting_down,
             None,
         ));
 
-        // First event: ApprovalRequired.
         let event = tokio::time::timeout(tokio::time::Duration::from_secs(1), event_rx.recv())
             .await
             .expect("no timeout")
@@ -1862,22 +1934,6 @@ mod tests {
             SessionEvent::ApprovalRequired(req) => req,
             other => panic!("expected ApprovalRequired, got {other:?}"),
         };
-
-        // Send a decision on the approval — but the result message should have
-        // already cleared pending_approvals (dropping cancel_tx). The wait task
-        // should detect this and NOT send a response to CC.
-        // Send the decision after a brief yield to let the reader process the result.
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-
-        // The approval's response_tx should still work (it's held by the wait task),
-        // but the wait task's cancel_rx was dropped, so it may have already exited.
-        // Either way, no CC response should be generated for a cancelled approval.
-        let _ = approval_req.response_tx.send(ApprovalDecision::Allow {
-            updated_input: None,
-        });
-
-        // Second event: TurnCompleted.
         let event = tokio::time::timeout(tokio::time::Duration::from_secs(1), event_rx.recv())
             .await
             .expect("no timeout")
@@ -1887,21 +1943,22 @@ mod tests {
             "expected TurnCompleted, got {event:?}"
         );
 
-        // Drain any CC responses that might have been generated.
-        // With the approval cleared, we should NOT see a response for "approval-1".
-        // Allow a small window for any async tasks to complete.
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-        let mut responses = vec![];
-        while let Ok(msg) = outgoing_rx.try_recv() {
-            responses.push(msg);
-        }
-        // If any response was sent for the cleared approval, it's a bug.
-        // The responses should be empty (no CC response for a cancelled approval).
-        assert!(
-            responses.is_empty(),
-            "expected no CC responses after approval cleared by result, got {} response(s)",
-            responses.len()
-        );
+        approval_req
+            .response_tx
+            .send(ApprovalDecision::Allow {
+                updated_input: Some(serde_json::json!({"command": "ls"})),
+            })
+            .expect("the wait task must still hold the approval after the result");
+
+        let envelope =
+            tokio::time::timeout(tokio::time::Duration::from_secs(1), outgoing_rx.recv())
+                .await
+                .expect("the answer must reach CC after the result")
+                .expect("outgoing channel open");
+        let json = serde_json::to_value(&envelope.msg).expect("serialize");
+        assert_eq!(json["response"]["request_id"], "approval-1");
+        assert_eq!(json["response"]["response"]["behavior"], "allow");
+        drop(cc_stdout);
     }
 
     #[tokio::test]
@@ -2183,6 +2240,152 @@ mod tests {
             .collect();
         assert!(non_died.is_empty(), "got {non_died:?}");
         assert_eq!(alerts, 1, "only the EOF Died alert; got {alerts}");
+    }
+
+    fn without_died(events: &[SessionEvent]) -> Vec<&SessionEvent> {
+        events
+            .iter()
+            .filter(|e| !matches!(e, SessionEvent::Died(_)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reader_emits_background_tasks_changed_for_one_task_and_for_none() {
+        let line = concat!(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b2aidc9pl","task_type":"local_bash","description":"sleep then echo"}],"uuid":"u1","session_id":"s1"}"#,
+            "\n",
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"u2","session_id":"s1"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        let events = without_died(&events);
+        assert_eq!(events.len(), 2, "got {events:?}");
+        match events[0] {
+            SessionEvent::BackgroundTasksChanged { tasks } => {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].task_id, "b2aidc9pl");
+                assert_eq!(tasks[0].task_type.as_deref(), Some("local_bash"));
+            }
+            other => panic!("expected BackgroundTasksChanged, got {other:?}"),
+        }
+        match events[1] {
+            SessionEvent::BackgroundTasksChanged { tasks } => assert!(tasks.is_empty()),
+            other => panic!("expected BackgroundTasksChanged, got {other:?}"),
+        }
+        assert_eq!(alerts, 1, "only the EOF Died alert; got {alerts}");
+    }
+
+    #[tokio::test]
+    async fn reader_background_tasks_changed_without_tasks_is_unrecognized() {
+        let line = concat!(
+            r#"{"type":"system","subtype":"background_tasks_changed","uuid":"u1"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        let events = without_died(&events);
+        assert_eq!(events.len(), 1, "got {events:?}");
+        assert!(matches!(
+            events[0],
+            SessionEvent::UnrecognizedMessage { .. }
+        ));
+        assert_eq!(
+            alerts, 2,
+            "one parse alert + the EOF Died alert; got {alerts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_alerts_once_for_background_task_absent_from_snapshot() {
+        let line = concat!(
+            r#"{"type":"system","subtype":"task_started","task_id":"t1","is_backgrounded":true,"task_type":"local_bash"}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","task_id":"t2","is_backgrounded":true,"task_type":"local_bash"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        assert!(without_died(&events).is_empty());
+        assert_eq!(
+            alerts, 2,
+            "one cross-check alert + the EOF Died alert; got {alerts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_alert_for_tracked_or_subagent_owned_background_task() {
+        let line = concat!(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t1","task_type":"local_bash"}]}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","task_id":"t1","is_backgrounded":true,"task_type":"local_bash"}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","task_id":"t9","is_backgrounded":true,"owned_by_subagent":true,"task_type":"local_bash"}"#,
+            "\n",
+            r#"{"type":"system","subtype":"task_started","task_id":"t8","is_backgrounded":false,"owned_by_subagent":true,"task_type":"local_bash"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        assert_eq!(without_died(&events).len(), 1);
+        assert_eq!(alerts, 1, "only the EOF Died alert; got {alerts}");
+    }
+
+    #[tokio::test]
+    async fn reader_drops_tool_progress_without_alert_or_event() {
+        let line = concat!(
+            r#"{"type": "tool_progress", "tool_use_id": "toolu_01FzGptQe5kK9TgAuDzQhCGv-heartbeat-0", "tool_name": "Bash", "parent_tool_use_id": "toolu_01FzGptQe5kK9TgAuDzQhCGv", "elapsed_time_seconds": 30, "heartbeat": true, "description": "Run python sleep 30 and print 1 in foreground", "session_id": "2f2591b6-3857-415a-be29-e517c076e53d", "uuid": "fed8d073-6bc5-43be-a0df-5493d42c1a15", "written_at": "2026-12-13T20:32:12.082Z"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        assert!(without_died(&events).is_empty(), "got {events:?}");
+        assert_eq!(alerts, 1, "only the EOF Died alert; got {alerts}");
+    }
+
+    #[tokio::test]
+    async fn reader_refuses_stream_event_with_parent_tool_use_id() {
+        let attributed = r#"{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":"toolu_1","uuid":"u1"}"#;
+        let line = concat!(
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":"toolu_1","uuid":"u1"}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":"toolu_2","uuid":"u2"}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"uuid":"u3"}"#,
+            "\n",
+        );
+        let (events, alerts) = run_reader_with(line).await;
+        let events = without_died(&events);
+        assert_eq!(events.len(), 3, "got {events:?}");
+        match events[0] {
+            SessionEvent::UnrecognizedMessage { raw_line } => assert_eq!(raw_line, attributed),
+            other => panic!("expected UnrecognizedMessage, got {other:?}"),
+        }
+        assert!(matches!(
+            events[1],
+            SessionEvent::UnrecognizedMessage { .. }
+        ));
+        match events[2] {
+            SessionEvent::StreamEvent(se) => assert_eq!(se.uuid, "u3"),
+            other => panic!("expected StreamEvent, got {other:?}"),
+        }
+        assert_eq!(
+            alerts, 2,
+            "one stream_event alert + the EOF Died alert; got {alerts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_passes_can_use_tool_agent_id_to_the_approval() {
+        let line = concat!(
+            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"toolu_1","agent_id":"agent-1"}}"#,
+            "\n",
+        );
+        let (events, _alerts) = run_reader_with(line).await;
+        match without_died(&events)[..] {
+            [SessionEvent::ApprovalRequired(req)] => match &req.kind {
+                ApprovalKind::Permission { agent_id, .. } => {
+                    assert_eq!(agent_id.as_deref(), Some("agent-1"));
+                }
+                other => panic!("expected Permission, got {other:?}"),
+            },
+            ref other => panic!("expected one ApprovalRequired, got {other:?}"),
+        }
     }
 
     #[tokio::test]

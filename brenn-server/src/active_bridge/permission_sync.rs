@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use brenn_approval_rules::{ApprovalMatch, CompiledRule};
 use brenn_cc::session::ApprovalDecision as CcApprovalDecision;
 use brenn_obs::security::{SecurityEventType, log_and_alert_security_event};
-use brenn_ws_types::{CcState, PermissionDecision, RuleScope, WsServerMessage};
+use brenn_ws_types::{PermissionDecision, RuleScope, SubagentRef, WsServerMessage};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
@@ -30,6 +30,9 @@ pub(super) struct PendingPermission {
     /// output. For `mcp__pfin__reconcile` this is the pfin-enriched value;
     /// for other tools it matches `original_input`.
     pub(super) display_input: serde_json::Value,
+    /// The subagent whose tool call the dialog is about; `None` for the
+    /// primary agent. Re-sent with the dialog on attach.
+    pub(super) subagent: Option<SubagentRef>,
 }
 
 /// Snapshot of a pending permission for replay on attach. Produced by
@@ -42,6 +45,8 @@ pub struct PendingPermissionSnapshot {
     pub tool_input: serde_json::Value,
     /// The pfin-enriched value fed to `format_tool_display` on replay.
     pub display_input: serde_json::Value,
+    /// The live broadcast's `subagent` label.
+    pub subagent: Option<SubagentRef>,
 }
 
 impl ActiveBridge {
@@ -58,6 +63,7 @@ impl ActiveBridge {
                 tool_name: pending.tool_name.clone(),
                 tool_input: pending.original_input.clone(),
                 display_input: pending.display_input.clone(),
+                subagent: pending.subagent.clone(),
             })
             .collect()
     }
@@ -73,9 +79,9 @@ impl ActiveBridge {
     /// `PermissionCancelled` for each cleared entry. Returns the request_ids
     /// that were cancelled (useful for logging).
     ///
-    /// Used on bridge-teardown paths where the oneshot senders are about to
-    /// be dropped (turn-completion clear, `cc_event_loop` post-exit). Empty
-    /// maps result in zero broadcasts.
+    /// Used on the bridge-teardown path where the oneshot senders are about
+    /// to be dropped (`cc_event_loop` post-exit). Empty maps result in zero
+    /// broadcasts.
     pub async fn drain_and_cancel_pending_permissions(&self) -> Vec<String> {
         let cleared_ids: Vec<String> = {
             let mut permissions = self.pending_permissions.lock().await;
@@ -210,17 +216,17 @@ impl ActiveBridge {
         });
         match send_result {
             Ok(()) => {
-                // AwaitingApproval → Thinking. This path bypasses
-                // `set_cc_busy` (cc_idle is already false from the original
-                // user message), so the broadcast is explicit.
-                self.broadcast(WsServerMessage::Status {
-                    state: CcState::Thinking,
-                });
+                // Leave AwaitingApproval for whatever the state now is: another
+                // dialog still open, a turn running, or — for a background
+                // subagent's request answered after its parent's turn ended —
+                // idle.
+                let state = self.resolve_cc_state().await;
+                self.broadcast(WsServerMessage::Status { state });
             }
             Err(_) => {
-                // Suppressing the Thinking broadcast: CC already moved on
-                // (receiver dropped), so the UI would be stuck in a state
-                // CC is no longer in.
+                // No status broadcast: CC already moved on (receiver
+                // dropped), so the UI would be stuck in a state CC is no
+                // longer in.
                 warn!("permission response for {request_id} dropped — CC may have moved on");
             }
         }
@@ -300,11 +306,12 @@ pub(super) fn merge_tool_input(
 mod tests {
     use super::super::test_fixtures::{TestBridgeConfig, pfin_test_integrations};
     use super::super::test_support::{
-        await_fence, drain_broadcast, event_fence, recv_broadcast, test_bridge,
-        test_bridge_with_config,
+        await_fence, drain_broadcast, event_fence, install_recording_session, recv_broadcast,
+        test_bridge, test_bridge_with_config,
     };
     use super::*;
     use brenn_cc::session::{ApprovalKind, ApprovalRequest, SessionEvent};
+    use brenn_ws_types::CcState;
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -318,6 +325,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t3".into(),
                 input: serde_json::json!({"command": "rm -rf /"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -372,6 +380,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t1".into(),
                 input: serde_json::json!({}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -432,6 +441,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "tu_snap_1".into(),
                 input: input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -467,6 +477,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "tu_replay".into(),
                 input: input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -552,6 +563,7 @@ mod tests {
                 tool_name: "mcp__pfin__reconcile".into(),
                 tool_use_id: "tu_pfin".into(),
                 input: input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -596,6 +608,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "tu_r".into(),
                 input: serde_json::json!({"command": "echo hi"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -666,6 +679,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "tu_two".into(),
                 input: serde_json::json!({"command": "ls"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -730,6 +744,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_normal".into(),
                 input: original_input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -765,14 +780,15 @@ mod tests {
         }
     }
 
-    /// After the user resolves a permission prompt (Allow or Deny), CC keeps
-    /// working on the same turn — Deny sends the denial reason as input.
-    /// The UI must flip from AwaitingApproval → Thinking immediately instead
-    /// of waiting for CC's next assistant message.
-    /// `handle_permission_response` is a synchronous path that doesn't go
-    /// through `set_cc_busy`, so the broadcast is explicit.
+    /// After the user resolves a permission prompt (Allow or Deny) mid-turn,
+    /// CC keeps working on the same turn — Deny sends the denial reason as
+    /// input. The UI must flip from AwaitingApproval → Thinking immediately
+    /// instead of waiting for CC's next assistant message.
     async fn assert_permission_response_broadcasts_thinking(decision: PermissionDecision) {
         let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        let _cc_rx = install_recording_session(&bridge).await;
+        bridge.set_cc_busy("turn");
+        let _ = recv_broadcast(&mut broadcast_rx).await;
 
         let (resp_tx, _resp_rx) = oneshot::channel();
         let req = ApprovalRequest {
@@ -781,6 +797,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_pt".into(),
                 input: serde_json::json!({"command": "echo hi"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -826,8 +843,55 @@ mod tests {
         .await;
     }
 
+    /// A background subagent's dialog answered after its parent's turn ended:
+    /// no turn runs, so the status leaves AwaitingApproval for Idle, not a
+    /// Thinking that no `result` would clear.
+    #[tokio::test]
+    async fn permission_response_with_no_turn_running_broadcasts_idle() {
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        let _cc_rx = install_recording_session(&bridge).await;
+        assert!(bridge.is_cc_idle());
+
+        let (resp_tx, _resp_rx) = oneshot::channel();
+        let req = ApprovalRequest {
+            request_id: "req_bg".into(),
+            kind: ApprovalKind::Permission {
+                tool_name: "Bash".into(),
+                tool_use_id: "t_bg".into(),
+                input: serde_json::json!({"command": "echo hi"}),
+                agent_id: Some("agent-1".into()),
+            },
+            response_tx: resp_tx,
+        };
+        event_tx
+            .send(SessionEvent::ApprovalRequired(req))
+            .await
+            .unwrap();
+        let _ = recv_broadcast(&mut broadcast_rx).await;
+        let _ = recv_broadcast(&mut broadcast_rx).await;
+
+        bridge
+            .handle_permission_response(
+                "req_bg",
+                PermissionDecision::Allow {
+                    updated_input: None,
+                },
+            )
+            .await;
+
+        let resolved = recv_broadcast(&mut broadcast_rx).await;
+        assert!(
+            matches!(&resolved, WsServerMessage::PermissionResolved { .. }),
+            "expected PermissionResolved, got {resolved:?}"
+        );
+        match recv_broadcast(&mut broadcast_rx).await {
+            WsServerMessage::Status { state } => assert_eq!(state, CcState::Idle),
+            other => panic!("expected Status(Idle), got {other:?}"),
+        }
+    }
+
     /// Dropped oneshot receiver (CC moved on or died) must not trigger a
-    /// Thinking broadcast — it would strand the UI in a state CC is no
+    /// status broadcast — it would strand the UI in a state CC is no
     /// longer in. PermissionResolved still fires so other tabs clear.
     #[tokio::test]
     async fn permission_response_skips_thinking_when_send_fails() {
@@ -840,6 +904,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_drop".into(),
                 input: serde_json::json!({"command": "echo hi"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -892,6 +957,7 @@ mod tests {
                 tool_name: "AskUserQuestion".into(),
                 tool_use_id: "t_ui".into(),
                 input: serde_json::json!({"questions": []}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -957,6 +1023,7 @@ mod tests {
                 tool_name: "mcp__pfin__reconcile".into(),
                 tool_use_id: "t_merge".into(),
                 input: original_input.clone(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1032,6 +1099,9 @@ mod tests {
     #[tokio::test]
     async fn always_allow_creates_rule_and_resolves() {
         let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        let _cc_rx = install_recording_session(&bridge).await;
+        bridge.set_cc_busy("turn");
+        let _ = recv_broadcast(&mut broadcast_rx).await;
 
         // Send a Bash Permission request.
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -1041,6 +1111,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_aa".into(),
                 input: serde_json::json!({"command": "git status --porcelain"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1099,6 +1170,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_aa2".into(),
                 input: serde_json::json!({"command": "git status"}),
+                agent_id: None,
             },
             response_tx: resp_tx2,
         };
@@ -1134,6 +1206,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_nm1".into(),
                 input: serde_json::json!({"command": "git status"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1165,6 +1238,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_nm2".into(),
                 input: serde_json::json!({"command": "git commit -m 'foo'"}),
+                agent_id: None,
             },
             response_tx: resp_tx2,
         };
@@ -1192,6 +1266,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_bad".into(),
                 input: serde_json::json!({"command": "ls"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1255,6 +1330,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_perm".into(),
                 input: serde_json::json!({"command": "make build"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1302,6 +1378,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_conv".into(),
                 input: serde_json::json!({"command": "cargo test"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1347,6 +1424,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_cancel".into(),
                 input: serde_json::json!({"command": "git log"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1395,6 +1473,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_cancel2".into(),
                 input: serde_json::json!({"command": "git log --oneline"}),
+                agent_id: None,
             },
             response_tx: resp_tx2,
         };
@@ -1422,6 +1501,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_multi".into(),
                 input: serde_json::json!({"command": "git status && cargo test"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1468,6 +1548,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_use_id: "t_abort".into(),
                 input: serde_json::json!({"command": "git status && something"}),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -1593,6 +1674,7 @@ mod tests {
                 bridge.conversation_id,
                 "mcp__brenn__ProposeReconciliation",
                 r#"{"proposals":[]}"#,
+                None,
                 None,
             );
         }

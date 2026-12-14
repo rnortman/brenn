@@ -18,7 +18,8 @@ pub(super) async fn mark_conversation_error(bridge: &ActiveBridge) {
 }
 
 /// Reset the bridge's per-session runtime state to a clean slate: compaction
-/// phase + idle timer, context fill, and active model. Any in-progress
+/// phase + idle timer, context fill, active model, the background-task set and
+/// the turn's follow-up and interrupt flags. Any in-progress
 /// compaction is moot once the session is gone, and a reconnecting CC must see
 /// no stale fill or model slug.
 ///
@@ -52,6 +53,16 @@ pub(in crate::active_bridge) async fn reset_session_runtime_state(bridge: &Activ
         .active_model_slug
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    // The process that owned the background work, and any turn it was about to
+    // run, are gone; a death produces no turn end to clear the turn's flags.
+    // Poison-tolerant for the same reason as context_usage above.
+    bridge
+        .background_task_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    bridge.follow_up_turn_due.store(false, Ordering::SeqCst);
+    bridge.interrupt_sent.store(false, Ordering::SeqCst);
 }
 
 /// What CC last wrote to stderr, for the death log and alert at the site that

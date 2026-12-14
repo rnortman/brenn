@@ -293,11 +293,15 @@ impl WsConnection {
                     req.extra.as_deref(),
                     viewport,
                 );
+                let subagent = req.subagent.as_deref().map(|label| {
+                    serde_json::from_str(label).expect("stored subagent label must be valid")
+                });
                 WsServerMessage::ToolCardRequest {
                     request_id: req.request_id,
                     tool_name: req.tool_name,
                     tool_input,
                     formatted_display,
+                    subagent,
                 }
             })
             .collect()
@@ -331,6 +335,7 @@ impl WsConnection {
                 tool_name: snap.tool_name,
                 tool_input: snap.tool_input,
                 formatted_display,
+                subagent: snap.subagent,
             })
             .await?;
         }
@@ -492,6 +497,7 @@ mod tests {
                 "mcp__brenn__ProposeReconciliation",
                 r#"{"proposals":[]}"#,
                 None,
+                None,
             );
         }
 
@@ -503,12 +509,80 @@ mod tests {
             WsServerMessage::ToolCardRequest {
                 request_id,
                 tool_name,
+                subagent,
                 ..
             } => {
                 assert_eq!(request_id, "req_pending_1");
                 assert_eq!(tool_name, "mcp__brenn__ProposeReconciliation");
+                assert_eq!(
+                    subagent, &None,
+                    "a row with a NULL label replays unlabelled"
+                );
             }
             other => panic!("expected ToolCardRequest, got {other:?}"),
+        }
+    }
+
+    fn subagent_label() -> brenn_ws_types::SubagentRef {
+        brenn_ws_types::SubagentRef {
+            parent_tool_use_id: "toolu_agent".into(),
+            agent_id: Some("a1b2".into()),
+            subagent_type: Some("general-purpose".into()),
+            description: Some("Count files".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_pending_tool_requests_replays_the_stored_label() {
+        let (conn, mut ws_rx, db, _uid, conv_id) = test_ws_conn_with_resume_conv().await;
+        {
+            let db_conn = db.lock().await;
+            brenn_db::insert_pending_tool_request(
+                &db_conn,
+                "req_labelled",
+                conv_id,
+                "mcp__brenn__ProposeReconciliation",
+                r#"{"proposals":[]}"#,
+                None,
+                Some(&serde_json::to_string(&subagent_label()).unwrap()),
+            );
+        }
+
+        conn.send_pending_tool_requests(conv_id).await;
+
+        let msgs = collect_messages(&mut ws_rx).await;
+        assert_eq!(msgs.len(), 1, "expected 1 message, got: {msgs:?}");
+        match &msgs[0] {
+            WsServerMessage::ToolCardRequest { subagent, .. } => {
+                assert_eq!(subagent, &Some(subagent_label()));
+            }
+            other => panic!("expected ToolCardRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_pending_permissions_replays_the_label() {
+        let (conn, mut ws_rx, _db, _uid, _conv_id) = test_ws_conn_with_resume_conv().await;
+        let bridge = conn.test_bridge.clone().expect("test bridge");
+        bridge
+            .insert_pending_permission_for_test(
+                "req_labelled",
+                "Bash",
+                serde_json::json!({"command": "ls"}),
+                Some(subagent_label()),
+            )
+            .await;
+
+        conn.send_pending_permissions_backpressure(&bridge)
+            .await
+            .expect("send should succeed");
+
+        let msgs = collect_messages(&mut ws_rx).await;
+        match &msgs[0] {
+            WsServerMessage::PermissionRequest { subagent, .. } => {
+                assert_eq!(subagent, &Some(subagent_label()));
+            }
+            other => panic!("expected PermissionRequest, got {other:?}"),
         }
     }
 
@@ -525,6 +599,7 @@ mod tests {
                 "req_replay_1",
                 "Bash",
                 serde_json::json!({"command": "echo hi"}),
+                None,
             )
             .await;
 
@@ -541,6 +616,7 @@ mod tests {
                 tool_name,
                 tool_input,
                 formatted_display,
+                subagent: None,
             } => {
                 assert_eq!(request_id, "req_replay_1");
                 assert_eq!(tool_name, "Bash");
@@ -607,6 +683,7 @@ mod tests {
                 "req_awaiting",
                 "Bash",
                 serde_json::json!({"command": "echo hi"}),
+                None,
             )
             .await;
 

@@ -358,6 +358,7 @@ impl ActiveBridge {
         request_id: &str,
         tool_name: &str,
         tool_input: serde_json::Value,
+        subagent: Option<brenn_ws_types::SubagentRef>,
     ) {
         let (tx, _rx) = oneshot::channel();
         let mut permissions = self.pending_permissions.lock().await;
@@ -369,6 +370,7 @@ impl ActiveBridge {
                 tool_use_id: format!("tu_{request_id}"),
                 tool_name: tool_name.to_string(),
                 display_input: tool_input,
+                subagent,
             },
         );
     }
@@ -621,6 +623,9 @@ impl ActiveBridge {
             subscribers: tokio::sync::RwLock::new(HashMap::new()),
             drain_on_idle: AtomicBool::new(false),
             cc_idle: AtomicBool::new(true),
+            background_task_ids: std::sync::Mutex::new(Vec::new()),
+            follow_up_turn_due: AtomicBool::new(false),
+            interrupt_sent: AtomicBool::new(false),
             lifetime: super::lifetime::LifetimeArbiter::new(idle_timeout, bus_idle_timeout),
             lifetime_timer: std::sync::Mutex::new(None),
             spawn_instant: std::sync::Mutex::new(Instant::now()),

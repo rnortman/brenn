@@ -281,6 +281,23 @@ pub struct AttachmentMeta {
     pub secret: bool,
 }
 
+/// The subagent that produced a [`ChatEvent::AssistantMessage`] or a
+/// [`ChatEvent::ToolUse`]. Absent on the primary agent's events.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatSubagent {
+    /// The tool-use id of the primary agent's call that launched the subagent.
+    pub parent_tool_use_id: String,
+    /// The harness's id for the subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The kind of subagent, as the harness names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    /// The task the subagent was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// A model the conversation may be switched to, as reported by the harness.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelInfo {
@@ -440,8 +457,12 @@ pub enum ChatEvent {
     AssistantMessage {
         text: String,
         /// Server-minted opaque id shared with this message's
-        /// [`ChatStreamEvent::Tokens`] batches.
+        /// [`ChatStreamEvent::Tokens`] batches. A subagent's message streams
+        /// no tokens and gets an id of its own.
         turn: String,
+        /// The subagent that wrote the message; absent for the primary agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<ChatSubagent>,
     },
     /// A Brenn-generated message in the conversation thread.
     SystemMessage {
@@ -481,7 +502,13 @@ pub enum ChatEvent {
     /// subscriber that arrives later.
     Models { available: Vec<ModelInfo> },
     /// A completed tool use, summarized as raw text.
-    ToolUse { tool_name: String, summary: String },
+    ToolUse {
+        tool_name: String,
+        summary: String,
+        /// The subagent whose call this was; absent for the primary agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<ChatSubagent>,
+    },
     /// Context-window telemetry, emitted after each internal context check.
     ContextUsage {
         /// Fraction of the context window in use, 0-100.
@@ -705,6 +732,63 @@ mod tests {
         });
     }
 
+    fn sample_subagent() -> ChatSubagent {
+        ChatSubagent {
+            parent_tool_use_id: "toolu_agent".to_string(),
+            agent_id: Some("a1b2".to_string()),
+            subagent_type: Some("general-purpose".to_string()),
+            description: Some("Count files".to_string()),
+        }
+    }
+
+    /// The label's wire form: present with its keys on a subagent's event,
+    /// absent on the primary agent's, and an absent key reads back as `None`.
+    #[test]
+    fn subagent_label_wire_format() {
+        let labelled = serde_json::to_value(ChatEvent::AssistantMessage {
+            text: "hi".to_string(),
+            turn: "t".to_string(),
+            subagent: Some(sample_subagent()),
+        })
+        .unwrap();
+        assert_eq!(
+            labelled,
+            serde_json::json!({
+                "type": "assistant_message", "text": "hi", "turn": "t",
+                "subagent": {"parent_tool_use_id": "toolu_agent", "agent_id": "a1b2",
+                             "subagent_type": "general-purpose", "description": "Count files"}
+            })
+        );
+        let primary = serde_json::to_value(ChatEvent::ToolUse {
+            tool_name: "Read".to_string(),
+            summary: "s".to_string(),
+            subagent: None,
+        })
+        .unwrap();
+        assert_eq!(
+            primary,
+            serde_json::json!({"type": "tool_use", "tool_name": "Read", "summary": "s"})
+        );
+        let sparse: ChatEvent = serde_json::from_value(serde_json::json!({
+            "type": "tool_use", "tool_name": "Bash", "summary": "ls",
+            "subagent": {"parent_tool_use_id": "toolu_agent"}
+        }))
+        .unwrap();
+        assert_eq!(
+            sparse,
+            ChatEvent::ToolUse {
+                tool_name: "Bash".to_string(),
+                summary: "ls".to_string(),
+                subagent: Some(ChatSubagent {
+                    parent_tool_use_id: "toolu_agent".to_string(),
+                    agent_id: None,
+                    subagent_type: None,
+                    description: None,
+                }),
+            }
+        );
+    }
+
     #[test]
     fn every_event_round_trips() {
         round_trip_event(ChatEvent::UserMessage {
@@ -734,6 +818,12 @@ mod tests {
         round_trip_event(ChatEvent::AssistantMessage {
             text: "# heading\n\nbody".to_string(),
             turn: "turn-1".to_string(),
+            subagent: None,
+        });
+        round_trip_event(ChatEvent::AssistantMessage {
+            text: "found 3 files".to_string(),
+            turn: "turn-2".to_string(),
+            subagent: Some(sample_subagent()),
         });
         round_trip_event(ChatEvent::SystemMessage {
             text: "compaction finished".to_string(),
@@ -764,6 +854,17 @@ mod tests {
         round_trip_event(ChatEvent::ToolUse {
             tool_name: "Read".to_string(),
             summary: "read 3 files".to_string(),
+            subagent: None,
+        });
+        round_trip_event(ChatEvent::ToolUse {
+            tool_name: "Bash".to_string(),
+            summary: "ls".to_string(),
+            subagent: Some(ChatSubagent {
+                parent_tool_use_id: "toolu_agent".to_string(),
+                agent_id: None,
+                subagent_type: None,
+                description: None,
+            }),
         });
         round_trip_event(ChatEvent::ContextUsage {
             usage_pct: 42,
@@ -1007,6 +1108,7 @@ mod tests {
                 sample ChatEvent::AssistantMessage {
                     text: "hello".to_string(),
                     turn: "t1".to_string(),
+                    subagent: None,
                 };
             ChatEvent::SystemMessage { .. } => "system_message", sample ChatEvent::SystemMessage {
                 text: "note".to_string(),
@@ -1033,6 +1135,7 @@ mod tests {
             ChatEvent::ToolUse { .. } => "tool_use", sample ChatEvent::ToolUse {
                 tool_name: "Read".to_string(),
                 summary: "read a file".to_string(),
+                subagent: None,
             };
             ChatEvent::ContextUsage { .. } => "context_usage", sample ChatEvent::ContextUsage {
                 usage_pct: 1,

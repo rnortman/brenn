@@ -771,6 +771,10 @@ async fn run_cc(cli: CcArgs) {
             SessionEvent::UnrecognizedMessage { raw_line } => {
                 tracing::warn!(raw = %raw_line, "unrecognized CC message");
             }
+            SessionEvent::BackgroundTasksChanged { tasks } => {
+                let task_ids: Vec<&str> = tasks.iter().map(|t| t.task_id.as_str()).collect();
+                tracing::info!(?task_ids, "CC background tasks changed");
+            }
         }
     }
 }

@@ -187,6 +187,7 @@ impl SessionInfo {
             | SystemMessage::TaskProgress { .. }
             | SystemMessage::TaskNotification { .. }
             | SystemMessage::TaskUpdated { .. }
+            | SystemMessage::BackgroundTasksChanged { .. }
             | SystemMessage::Unknown => {
                 panic!("from_system_init called with non-Init system message: {msg:?}");
             }
@@ -218,6 +219,10 @@ pub enum SessionEvent {
     /// Compact boundary — compaction completed. Carries metadata about the compaction.
     CompactBoundary {
         metadata: Option<crate::protocol::incoming::CompactMetadata>,
+    },
+    /// CC's full snapshot of its live background tasks; empty when none remain.
+    BackgroundTasksChanged {
+        tasks: Vec<crate::protocol::incoming::BackgroundTask>,
     },
     /// Turn complete (CC emitted a `result` message). The session stays alive —
     /// CC is waiting for the next user message on stdin.
@@ -253,6 +258,10 @@ impl std::fmt::Debug for SessionEvent {
                 )
             }
             Self::CompactBoundary { .. } => write!(f, "CompactBoundary(...)"),
+            Self::BackgroundTasksChanged { tasks } => {
+                let ids: Vec<&str> = tasks.iter().map(|t| t.task_id.as_str()).collect();
+                write!(f, "BackgroundTasksChanged({ids:?})")
+            }
             Self::TurnCompleted(_) => write!(f, "TurnCompleted(...)"),
             Self::Died(e) => write!(f, "Died({e})"),
             Self::UnrecognizedMessage { raw_line } => {

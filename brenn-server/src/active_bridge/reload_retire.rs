@@ -21,7 +21,9 @@
 //!
 //! A retire never interrupts a turn. A bridge that is mid-turn keeps its flag
 //! and retires at its turn end, where [`ActiveBridge::reconsider_profile`]
-//! already runs.
+//! already runs. Background work does not hold a condemned process: it dies
+//! with it, as on session steal and server shutdown, so a reload converges at
+//! the next moment no turn runs.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -77,19 +79,22 @@ impl ActiveBridge {
     /// Kill a condemned process, if this is a moment where that is allowed.
     /// Returns whether it was killed.
     ///
-    /// The guard is [`ActiveBridge::reconsider_profile`]'s, for the same
-    /// reasons: a draining bridge dies anyway and the next wake spawns from the
-    /// table; a bridge mid-swap is having its process replaced already; a server
-    /// on its way down must start no CC process and no podman container the
-    /// shutdown has walked past. One condition is this path's own — a
-    /// non-persistent agent with a subscriber attached is left alone, because
-    /// the tab's detach kills it, and that death *is* the retirement. That
-    /// question is asked of the map this process was spawned from, not of the
-    /// table: what the detach does is decided by the `LifetimeArbiter` built
-    /// from that same snapshot, and `persistent` is a field a reload moves.
+    /// It waits for no turn to be running, and not for background work: that
+    /// work dies with the condemned process. The other guards are
+    /// [`ActiveBridge::reconsider_profile`]'s, for the same reasons: a draining
+    /// bridge dies anyway (the drain does not wait for a condemned bridge's
+    /// background work either) and the next wake spawns from the table; a
+    /// bridge mid-swap is having its process replaced already; a server on its
+    /// way down must start no CC process and no podman container the shutdown
+    /// has walked past. One condition is this path's own — a non-persistent
+    /// agent with a subscriber attached is left alone, because the tab's detach
+    /// kills it, and that death *is* the retirement. That question is asked of
+    /// the map this process was spawned from, not of the table: what the detach
+    /// does is decided by the `LifetimeArbiter` built from that same snapshot,
+    /// and `persistent` is a field a reload moves.
     pub(crate) async fn retire_if_stale_and_idle(self: &Arc<Self>) -> bool {
         if !self.is_reload_stale()
-            || !self.cc_idle.load(Ordering::SeqCst)
+            || !self.is_cc_idle()
             || self.drain_on_idle.load(Ordering::SeqCst)
             || self.swapping.load(Ordering::SeqCst)
             || self.server_shutting_down.load(Ordering::SeqCst)
@@ -152,7 +157,15 @@ impl ActiveBridges {
                 continue;
             }
             bridge.mark_reload_stale();
-            if bridge.retire_if_stale_and_idle().await {
+            // An idle bridge already draining is refused by the retirement and
+            // may be resting there on background work the drain waited for;
+            // nothing else re-runs its drain, so it runs now, without that
+            // wait.
+            let killed = bridge.retire_if_stale_and_idle().await
+                || (bridge.is_cc_idle()
+                    && bridge.drain_on_idle.load(Ordering::SeqCst)
+                    && bridge.maybe_drain().await);
+            if killed {
                 outcome.retired.push(bridge.conversation_id);
             } else {
                 outcome.pending.push(bridge.conversation_id);
@@ -442,6 +455,114 @@ mod tests {
             }
             other => panic!("a retired process must die intentionally, got {other:?}"),
         }
+    }
+
+    async fn conversation_status(
+        db: &brenn_db::Db,
+        cid: i64,
+    ) -> brenn_db::conversation::ConversationStatus {
+        let conn = db.lock().await;
+        brenn_db::conversation::get_conversation(&conn, cid).status
+    }
+
+    /// Background work does not hold a condemned process: an idle session with
+    /// a listed task retires at once.
+    #[tokio::test]
+    async fn background_work_does_not_hold_a_condemned_session() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let bridge = registered(&db, &registry, "test", "u1", true).await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+
+        let outcome = registry.retire_for_reload("test", true, None).await;
+        assert_eq!(outcome.retired, vec![bridge.conversation_id]);
+        assert!(outcome.pending.is_empty());
+        assert!(registry.get(bridge.conversation_id).await.is_none());
+    }
+
+    /// The same for a session whose owner the candidate denies.
+    #[tokio::test]
+    async fn background_work_does_not_hold_a_denied_users_session() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let denied = registered(&db, &registry, "test", "u1", true).await;
+        let kept = registered(&db, &registry, "test", "u2", true).await;
+        denied.set_background_tasks_for_test(&["task-1"]);
+        kept.set_background_tasks_for_test(&["task-2"]);
+
+        let outcome = registry
+            .retire_for_reload("test", false, Some(&[kept.user_id]))
+            .await;
+        assert_eq!(outcome.retired, vec![denied.conversation_id]);
+        assert!(outcome.pending.is_empty());
+        assert!(registry.get(denied.conversation_id).await.is_none());
+        assert!(
+            registry.get(kept.conversation_id).await.is_some(),
+            "an allowed user's session keeps its background work"
+        );
+    }
+
+    /// An idle bridge whose drain waits on background work is drained the
+    /// moment a reload condemns it.
+    #[tokio::test]
+    async fn a_draining_bridge_held_by_background_work_drains_at_condemnation() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let bridge = registered(&db, &registry, "test", "u1", false).await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+        bridge.add_subscriber(bridge.user_id, "u1").await;
+        bridge.remove_subscriber(bridge.user_id).await;
+        assert!(bridge.drain_on_idle.load(Ordering::SeqCst));
+        assert!(
+            registry.get(bridge.conversation_id).await.is_some(),
+            "uncondemned, the drain waits for the work"
+        );
+
+        let outcome = registry.retire_for_reload("test", true, None).await;
+        assert_eq!(outcome.retired, vec![bridge.conversation_id]);
+        assert!(outcome.pending.is_empty());
+        assert!(registry.get(bridge.conversation_id).await.is_none());
+        assert_eq!(
+            conversation_status(&db, bridge.conversation_id).await,
+            brenn_db::conversation::ConversationStatus::Completed,
+            "the drain completes the conversation"
+        );
+    }
+
+    /// A non-persistent bridge with a tab attached waits for the tab's detach,
+    /// background work or not; the detach's drain then kills it.
+    #[tokio::test]
+    async fn a_condemned_non_persistent_bridge_with_work_dies_at_its_detach() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let bridge = registered(&db, &registry, "test", "u1", false).await;
+        bridge.add_subscriber(bridge.user_id, "u1").await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+
+        let outcome = registry.retire_for_reload("test", true, None).await;
+        assert!(outcome.retired.is_empty());
+        assert_eq!(outcome.pending, vec![bridge.conversation_id]);
+        assert!(registry.get(bridge.conversation_id).await.is_some());
+
+        bridge.remove_subscriber(bridge.user_id).await;
+        assert!(
+            registry.get(bridge.conversation_id).await.is_none(),
+            "the detach drains a condemned bridge despite its work"
+        );
+    }
+
+    /// The exemption is reload retirement's and the drain's: superseded
+    /// retirement still waits for background work on a condemned bridge.
+    #[tokio::test]
+    async fn superseded_retirement_still_waits_for_work_on_a_condemned_bridge() {
+        let db = init_db_memory();
+        let registry = ActiveBridges::new();
+        let bridge = registered(&db, &registry, "test", "u1", true).await;
+        bridge.set_background_tasks_for_test(&["task-1"]);
+        bridge.mark_reload_stale();
+        bridge.mark_superseded();
+        assert!(!bridge.retire_if_superseded_and_idle().await);
+        assert!(registry.get(bridge.conversation_id).await.is_some());
     }
 
     /// A session mid-turn is reported pending and dies at its turn end, which is

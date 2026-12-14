@@ -1111,6 +1111,7 @@ mod tests {
             content: "hello".into(),
             seq: Some(42),
             text: Some("hello".into()),
+            subagent: None,
         };
         assert_eq!(WsConnection::extract_seq(&msg), Some(42));
     }
@@ -1122,6 +1123,7 @@ mod tests {
             content: "hello".into(),
             seq: None,
             text: Some("hello".into()),
+            subagent: None,
         };
         assert_eq!(WsConnection::extract_seq(&msg), None);
     }
@@ -1162,6 +1164,7 @@ mod tests {
                 content: "hello".into(),
                 seq: Some(3),
                 text: Some("hello".into()),
+                subagent: None,
             },
             WsServerMessage::ToolUseSummary {
                 tool_name: "Read".into(),
@@ -1169,6 +1172,7 @@ mod tests {
                 detail_html: None,
                 seq: Some(4),
                 summary_text: Some("Read: /etc/hosts".into()),
+                subagent: None,
             },
             WsServerMessage::ArtifactContent {
                 file_path: "f.md".into(),

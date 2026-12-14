@@ -18,7 +18,7 @@ use brenn_approval_rules::ApprovalMatch;
 use brenn_cc::session::ApprovalDecision as CcApprovalDecision;
 use brenn_db::conversation::{self, MessageDirection};
 use brenn_obs::alerting::AlertDispatcher;
-use brenn_ws_types::{ToolResponseDecision, WsServerMessage};
+use brenn_ws_types::{SubagentRef, ToolResponseDecision, WsServerMessage};
 use tracing::{info, warn};
 
 use super::ActiveBridge;
@@ -37,6 +37,9 @@ pub(crate) struct ApprovalOutcome {
 pub(crate) struct PendingToolUse {
     pub(super) tool_name: String,
     pub(super) tool_input: serde_json::Value,
+    /// The subagent whose assistant message issued the call; `None` for the
+    /// primary agent.
+    pub(super) subagent: Option<SubagentRef>,
 }
 
 /// Result from `handle_brenn_tools`.
@@ -77,6 +80,9 @@ pub(super) enum CardState {
 pub(super) struct HandledToolUse {
     pub(super) tool_name: String,
     pub(super) card: CardState,
+    /// The label the call carried in `pending_tool_uses`; `None` for the
+    /// primary agent, and for a call marked without a pending entry.
+    pub(super) subagent: Option<SubagentRef>,
 }
 
 /// Panic on a call a brenn tool family answered at PostToolUse, marked
@@ -87,6 +93,22 @@ pub(super) fn card_owed_breach(tool_name: &str, tool_use_id: &str, site: &str) -
         "{tool_name} ({tool_use_id}) was answered at PostToolUse by a brenn tool family \
          that marked it as owing a card and emitted none (caught at {site})"
     )
+}
+
+impl ActiveBridge {
+    /// The label recorded for the tool call `tool_use_id`, including a call a
+    /// brenn tool family already answered. `None` for a primary-agent call and
+    /// for a call Brenn has no record of.
+    pub(super) async fn subagent_of_tool_use(&self, tool_use_id: &str) -> Option<SubagentRef> {
+        if let Some(p) = self.pending_tool_uses.lock().await.get(tool_use_id) {
+            return p.subagent.clone();
+        }
+        self.handled_tool_uses
+            .lock()
+            .await
+            .get(tool_use_id)
+            .and_then(|h| h.subagent.clone())
+    }
 }
 
 /// Record that a brenn tool family answered this call's PostToolUse and owns
@@ -106,7 +128,12 @@ pub(crate) async fn mark_tool_handled(
     tool_name: &str,
     card: FamilyCard,
 ) {
-    bridge.pending_tool_uses.lock().await.remove(tool_use_id);
+    let subagent = bridge
+        .pending_tool_uses
+        .lock()
+        .await
+        .remove(tool_use_id)
+        .and_then(|p| p.subagent);
     let card = match card {
         FamilyCard::Owed => CardState::Owed,
         FamilyCard::NoneByDesign => CardState::NoneByDesign,
@@ -124,6 +151,7 @@ pub(crate) async fn mark_tool_handled(
         HandledToolUse {
             tool_name: tool_name.to_string(),
             card,
+            subagent,
         },
     );
 }
@@ -142,7 +170,7 @@ pub(crate) async fn emit_family_card(
     tool_input: &serde_json::Value,
     is_error: bool,
 ) {
-    {
+    let subagent = {
         let mut handled = bridge.handled_tool_uses.lock().await;
         match handled.get_mut(tool_use_id) {
             None => panic!(
@@ -161,7 +189,12 @@ pub(crate) async fn emit_family_card(
                 ),
             },
         }
-    }
+        handled
+            .get(tool_use_id)
+            .expect("entry checked above")
+            .subagent
+            .clone()
+    };
     emit_tool_summary(
         bridge,
         tool_name,
@@ -169,6 +202,7 @@ pub(crate) async fn emit_family_card(
         None,
         Some(&ApprovalMatch::GlobalTool),
         is_error,
+        subagent,
     )
     .await;
 }
@@ -215,6 +249,7 @@ pub(super) async fn emit_prerendered_summary(
         detail_html: None,
         seq: Some(db_seq),
         summary_text: Some(summary_text),
+        subagent: None,
     });
 }
 
@@ -224,6 +259,7 @@ pub(super) async fn emit_prerendered_summary(
 /// `emit_family_card` and their card-ownership checks.
 /// `approval_match` describes how the tool was approved (auto-rule, manual, etc.).
 /// `None` means CC auto-approved internally — the detail view will say so.
+/// `subagent` labels the card, in the broadcast and in the stored row.
 async fn emit_tool_summary(
     bridge: &ActiveBridge,
     tool_name: &str,
@@ -231,6 +267,7 @@ async fn emit_tool_summary(
     tool_response: Option<&serde_json::Value>,
     approval_match: Option<&ApprovalMatch>,
     is_error: bool,
+    subagent: Option<SubagentRef>,
 ) {
     // All PostToolUse summaries are "allowed" — the tool ran.
     let decision = ToolResponseDecision::Allow {
@@ -259,11 +296,14 @@ async fn emit_tool_summary(
         approval_match,
     ));
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "tool_name": tool_name,
         "rendered_summary": rendered,
         "detail_html": detail_html,
     });
+    if let Some(label) = &subagent {
+        payload["subagent"] = serde_json::to_value(label).expect("SubagentRef serializes");
+    }
     let db_seq = {
         let conn = bridge.db.lock().await;
         let (_id, seq) = conversation::append_message(
@@ -272,7 +312,7 @@ async fn emit_tool_summary(
             MessageDirection::Incoming,
             "tool_summary",
             None,
-            None,
+            subagent.as_ref().map(|l| l.parent_tool_use_id.as_str()),
             &payload.to_string(),
             None,
             None,
@@ -290,6 +330,7 @@ async fn emit_tool_summary(
         summary_text: Some(brenn_render::approval_formatter::format_tool_summary_text(
             tool_name, tool_input,
         )),
+        subagent,
     });
 }
 
@@ -419,8 +460,11 @@ pub(super) async fn emit_tool_result_summaries(
             pending.remove(tool_use_id)
         };
 
-        let (tool_name, tool_input) = match pending {
-            Some(p) => (p.tool_name, p.tool_input),
+        let (tool_name, tool_input, subagent) = match pending {
+            Some(p) => {
+                check_result_label(tool_use_id, p.subagent.as_ref(), msg, alert_dispatcher);
+                (p.tool_name, p.tool_input, p.subagent)
+            }
             None => {
                 // Protocol violation: ToolResult for a tool_use_id we never saw
                 // in an assistant message. Display a degraded summary and alert.
@@ -437,8 +481,13 @@ pub(super) async fn emit_tool_result_summaries(
                          protocol change or a Brenn bug."
                     ),
                 );
-                // Best-effort degraded display.
-                ("unknown".to_string(), serde_json::json!({}))
+                // Best-effort degraded display, labelled by the result frame:
+                // no assistant message issued the call.
+                (
+                    "unknown".to_string(),
+                    serde_json::json!({}),
+                    msg.attribution.subagent(),
+                )
             }
         };
 
@@ -459,9 +508,45 @@ pub(super) async fn emit_tool_result_summaries(
             tool_response.as_ref(),
             approval_match.as_ref(),
             is_error,
+            subagent,
         )
         .await;
     }
+}
+
+/// Warn and alert once per process when a `tool_result` frame names a
+/// different subagent (by `parent_tool_use_id`) than the assistant message that
+/// issued the call. The card keeps the issuing message's label.
+fn check_result_label(
+    tool_use_id: &str,
+    issued: Option<&SubagentRef>,
+    msg: &brenn_cc::protocol::incoming::UserMessage,
+    alert_dispatcher: &AlertDispatcher,
+) {
+    let carried = msg.attribution.subagent();
+    let issued_parent = issued.map(|l| l.parent_tool_use_id.as_str());
+    let carried_parent = carried.as_ref().map(|l| l.parent_tool_use_id.as_str());
+    if carried_parent == issued_parent {
+        return;
+    }
+    warn!(
+        tool_use_id = %tool_use_id,
+        ?issued_parent,
+        ?carried_parent,
+        "tool_result subagent label disagrees with the tool_use that issued it — \
+         keeping the tool_use's label"
+    );
+    alert_dispatcher.alert_once_per_process(
+        brenn_obs::alerting::AlertSeverity::Warning,
+        "tool_result subagent label mismatch".into(),
+        "tool_result.subagent",
+        format!(
+            "A tool_result for tool_use_id {tool_use_id} carries subagent parent \
+             {carried_parent:?}, but the assistant message that issued the call carried \
+             {issued_parent:?}. This may indicate a CC protocol change. The card keeps the \
+             issuing message's label."
+        ),
+    );
 }
 
 /// Longest block description, in characters, that goes into a log line or an
@@ -510,6 +595,7 @@ mod tests {
         tool_result_msg,
     };
     use super::*;
+    use brenn_cc::protocol::incoming::SubagentFields;
     use brenn_cc::session::{ApprovalKind, ApprovalRequest, SessionEvent};
     use tokio::sync::oneshot;
 
@@ -562,7 +648,6 @@ mod tests {
         // Step 0: Send AssistantMessage with tool_use block to populate pending_tool_uses.
         let assistant_msg = AssistantMessage {
             uuid: "ast_1".into(),
-            parent_tool_use_id: None,
             message: AssistantContent {
                 role: "assistant".into(),
                 content: vec![ContentBlock::ToolUse {
@@ -573,6 +658,7 @@ mod tests {
                 model: None,
                 usage: None,
             },
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -592,6 +678,7 @@ mod tests {
                 tool_name: "Read".into(),
                 input: serde_json::json!({"file_path": "/tmp/foo"}),
                 tool_use_id: "t_read_1".into(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -619,6 +706,7 @@ mod tests {
             session_id: None,
             tool_use_result: Some(serde_json::json!("file contents here")),
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -663,7 +751,6 @@ mod tests {
         // Send AssistantMessage with tool_use block to populate pending_tool_uses.
         let assistant_msg = AssistantMessage {
             uuid: "ast_err".into(),
-            parent_tool_use_id: None,
             message: AssistantContent {
                 role: "assistant".into(),
                 content: vec![ContentBlock::ToolUse {
@@ -674,6 +761,7 @@ mod tests {
                 model: None,
                 usage: None,
             },
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -691,6 +779,7 @@ mod tests {
                 tool_name: "Read".into(),
                 input: serde_json::json!({"file_path": "/nonexistent"}),
                 tool_use_id: "t_err_1".into(),
+                agent_id: None,
             },
             response_tx: resp_tx,
         };
@@ -716,6 +805,7 @@ mod tests {
             session_id: None,
             tool_use_result: Some(serde_json::json!("Error: file not found")),
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -748,7 +838,6 @@ mod tests {
         // Step 1: AssistantMessage with tool_use block.
         let assistant_msg = AssistantMessage {
             uuid: "ast_cc_auto".into(),
-            parent_tool_use_id: None,
             message: AssistantContent {
                 role: "assistant".into(),
                 content: vec![ContentBlock::ToolUse {
@@ -759,6 +848,7 @@ mod tests {
                 model: None,
                 usage: None,
             },
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -783,6 +873,7 @@ mod tests {
             session_id: None,
             tool_use_result: Some(serde_json::json!("On branch main\nnothing to commit")),
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -828,6 +919,7 @@ mod tests {
             session_id: None,
             tool_use_result: Some(serde_json::json!("some output")),
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -876,7 +968,6 @@ mod tests {
         // Step 1: AssistantMessage with DisplayFile tool_use.
         let assistant_msg = AssistantMessage {
             uuid: "ast_noop".into(),
-            parent_tool_use_id: None,
             message: AssistantContent {
                 role: "assistant".into(),
                 content: vec![ContentBlock::ToolUse {
@@ -887,6 +978,7 @@ mod tests {
                 model: None,
                 usage: None,
             },
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -959,6 +1051,7 @@ mod tests {
             session_id: None,
             tool_use_result: Some(serde_json::json!("File displayed")),
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         };
         let fence = event_fence(&_bridge);
         event_tx
@@ -1124,6 +1217,7 @@ mod tests {
             session_id: None,
             tool_use_result: None,
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         }
     }
 
@@ -1183,7 +1277,6 @@ mod tests {
         event_tx
             .send(SessionEvent::AssistantMessage(AssistantMessage {
                 uuid: "ast_odd".into(),
-                parent_tool_use_id: None,
                 message: AssistantContent {
                     role: "assistant".into(),
                     content: ids
@@ -1197,6 +1290,7 @@ mod tests {
                     model: None,
                     usage: None,
                 },
+                attribution: SubagentFields::default(),
             }))
             .await
             .unwrap();
@@ -1245,6 +1339,7 @@ mod tests {
             session_id: None,
             tool_use_result: None,
             extra: serde_json::json!({}),
+            attribution: SubagentFields::default(),
         }])
         .await;
         assert!(alerts.is_empty(), "{alerts:?}");

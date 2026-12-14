@@ -4,6 +4,43 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Fixed: background work now keeps a session alive.** An agent can start
+  work that keeps running after its turn ends: a subagent launched in the
+  background, or a shell command run with `run_in_background`. Until now Brenn
+  treated such an agent as idle as soon as its turn ended. Closing the tab,
+  replacing the conversation, an idle timeout or a profile swap could kill
+  the Claude Code process and the work with it. Brenn now tracks the
+  background work Claude Code reports. It keeps the process alive until that
+  work has finished and Claude Code has finished its own follow-up turn about
+  it. Turns that Claude Code starts by itself now count as busy, so nothing
+  kills the process in the middle of one. One exception: a config reload that
+  restarts an agent's sessions still ends their background work at the next
+  moment no turn is running, just as before. This is tracked as
+  `reload-keeps-background-work` in `TODO.md`.
+- **Fixed: subagent output no longer appears as the main agent's.** Messages
+  and tool cards written by a subagent showed up in the chat as if the
+  primary agent had written them. Brenn now labels everything a subagent
+  produces as it arrives, in stored history and in replays. For now the
+  browser hides subagent output completely, live and in history; you see only
+  the primary agent's `Agent` tool card and its reply. A later release will
+  show it, attributed to its subagent. Permission dialogs and tool-card
+  requests from a subagent still appear as before.
+- **Changed: bus chat records mark subagent output.** On a conversation's
+  chat channel, `assistant_message` and `tool_use` records from a subagent
+  now carry a `subagent` object. It names the primary agent's tool call that
+  launched the subagent and, where Claude Code reported them, the
+  subagent's id, type and task description. A subagent's message also gets
+  its own `turn` id, so it no longer ends the primary agent's streaming turn.
+  Peers that ignore the new field read subagent messages as the agent's, as
+  before. See `docs/chat-protocol.md`.
+- **Fixed: a permission dialog raised by background work survives the end of
+  its parent's turn.** Before, the dialog was cancelled when the parent turn
+  ended, and the work waiting on it could not continue.
+- Pressing Stop on a conversation where no turn is running now does nothing,
+  instead of sending Claude Code an interrupt. Claude Code's
+  `background_tasks_changed` events no longer raise the "Claude Code probably
+  upgraded" alert.
+
 ## [0.44.1] — 2026-12-11
 
 - **Fixed: tool-summary cards are back in apps that use the pfin (personal

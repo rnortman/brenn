@@ -277,6 +277,7 @@ async fn subprocess_crash_broadcasts_cancel() {
             tool_name: "Bash".into(),
             tool_use_id: "tu_crash".into(),
             input: serde_json::json!({"command": "true"}),
+            agent_id: None,
         },
         response_tx: resp_tx,
     };

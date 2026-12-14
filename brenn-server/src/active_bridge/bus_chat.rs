@@ -36,14 +36,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use brenn_cc::session::ModelOption;
 use brenn_common::{MAX_LOGGED_UNTRUSTED_BYTES, sanitize_untrusted_str};
 use brenn_envelope::chat::{
-    self, ChatCommand, ChatEvent, ChatLeaf, ChatStreamEvent, ModelInfo, TokenKind, chat_address,
-    legacy_ws_sender,
+    self, ChatCommand, ChatEvent, ChatLeaf, ChatStreamEvent, ChatSubagent, ModelInfo, TokenKind,
+    chat_address, legacy_ws_sender,
 };
 
 use brenn_lib::messaging::{Depth, MessageEnvelope, ParticipantId, Urgency};
 use brenn_messaging::{Messenger, PublishResult};
 use brenn_obs::security::{SecurityEventType, log_component_security_event};
-use brenn_ws_types::WsServerMessage;
+use brenn_ws_types::{SubagentRef, WsServerMessage};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -1114,6 +1114,16 @@ async fn reject(
     .await;
 }
 
+/// The bus record's form of a browser message's subagent label.
+fn chat_subagent(label: SubagentRef) -> ChatSubagent {
+    ChatSubagent {
+        parent_tool_use_id: label.parent_tool_use_id,
+        agent_id: label.agent_id,
+        subagent_type: label.subagent_type,
+        description: label.description,
+    }
+}
+
 /// What one bridge broadcast becomes on the bus: zero, one, or more messages.
 ///
 /// Exhaustive by construction. The variants that produce nothing are the ones
@@ -1134,10 +1144,17 @@ fn translate(msg: WsServerMessage, turns: &mut TurnIds) -> Vec<Outbound> {
                 turn: turns.current(),
             })]
         }
-        WsServerMessage::AssistantMessage { text, .. } => {
+        // A subagent streams no tokens, so its message belongs to no stream
+        // turn: it gets an id of its own and leaves the primary's turn open.
+        WsServerMessage::AssistantMessage { text, subagent, .. } => {
+            let turn = match subagent {
+                Some(_) => uuid::Uuid::new_v4().to_string(),
+                None => turns.finish(),
+            };
             vec![Outbound::Record(ChatEvent::AssistantMessage {
                 text: expect_live(text, "AssistantMessage"),
-                turn: turns.finish(),
+                turn,
+                subagent: subagent.map(chat_subagent),
             })]
         }
         WsServerMessage::SystemMessageBroadcast { text, category, .. } => {
@@ -1149,10 +1166,12 @@ fn translate(msg: WsServerMessage, turns: &mut TurnIds) -> Vec<Outbound> {
         WsServerMessage::ToolUseSummary {
             tool_name,
             summary_text,
+            subagent,
             ..
         } => vec![Outbound::Record(ChatEvent::ToolUse {
             summary: expect_live(summary_text, "ToolUseSummary"),
             tool_name,
+            subagent: subagent.map(chat_subagent),
         })],
         // A bus-origin send is already on the record, published by the inbound
         // leg with the participant that sent it. The echo exists for the
@@ -1356,6 +1375,7 @@ mod tests {
                 content: "<p>hi</p>".to_string(),
                 seq: Some(1),
                 text: Some("hi".to_string()),
+                subagent: None,
             },
             &mut turns,
         );
@@ -1378,12 +1398,94 @@ mod tests {
         );
     }
 
+    /// A subagent's message between two primary tokens is labelled, gets a
+    /// turn id of its own, and leaves the primary's turn open for the
+    /// primary's completed message.
+    #[test]
+    fn a_subagent_message_gets_its_own_turn_and_leaves_the_primary_turn_open() {
+        let label = SubagentRef {
+            parent_tool_use_id: "toolu_agent".to_string(),
+            agent_id: Some("a1b2".to_string()),
+            subagent_type: Some("general-purpose".to_string()),
+            description: None,
+        };
+        let assistant =
+            |text: &str, subagent: Option<SubagentRef>| WsServerMessage::AssistantMessage {
+                content: format!("<p>{text}</p>"),
+                seq: None,
+                text: Some(text.to_string()),
+                subagent,
+            };
+        let token = |t: &str| WsServerMessage::StreamToken {
+            token: t.to_string(),
+        };
+        let mut turns = TurnIds::default();
+        let mut out = Vec::new();
+        for msg in [
+            token("par"),
+            assistant("from the subagent", Some(label.clone())),
+            token("tial"),
+            assistant("partial", None),
+        ] {
+            out.extend(translate(msg, &mut turns));
+        }
+        let [
+            Outbound::Stream(ChatStreamEvent::Tokens { turn: t1, .. }),
+            Outbound::Record(ChatEvent::AssistantMessage {
+                turn: sub_turn,
+                subagent: sub_label,
+                ..
+            }),
+            Outbound::Stream(ChatStreamEvent::Tokens { turn: t2, .. }),
+            Outbound::Record(ChatEvent::AssistantMessage {
+                turn: primary_turn,
+                subagent: None,
+                ..
+            }),
+        ] = &out[..]
+        else {
+            panic!("unexpected translation: {out:?}");
+        };
+        assert_eq!(
+            t1, t2,
+            "the subagent message did not retire the primary's turn"
+        );
+        assert_eq!(
+            primary_turn, t1,
+            "the primary's message carries its tokens' turn"
+        );
+        assert_ne!(sub_turn, t1, "the subagent message has a turn of its own");
+        assert_eq!(
+            sub_label,
+            &Some(ChatSubagent {
+                parent_tool_use_id: "toolu_agent".to_string(),
+                agent_id: Some("a1b2".to_string()),
+                subagent_type: Some("general-purpose".to_string()),
+                description: None,
+            })
+        );
+
+        let card = record(WsServerMessage::ToolUseSummary {
+            tool_name: "Bash".to_string(),
+            rendered_summary: "<span>ls</span>".to_string(),
+            detail_html: None,
+            seq: None,
+            summary_text: Some("Bash: ls".to_string()),
+            subagent: Some(label),
+        });
+        assert!(
+            matches!(&card, ChatEvent::ToolUse { subagent: Some(s), .. } if s.parent_tool_use_id == "toolu_agent"),
+            "{card:?}"
+        );
+    }
+
     #[test]
     fn the_record_carries_raw_text_never_html() {
         let event = record(WsServerMessage::AssistantMessage {
             content: "<h1>heading</h1>".to_string(),
             seq: None,
             text: Some("# heading".to_string()),
+            subagent: None,
         });
         match event {
             ChatEvent::AssistantMessage { text, .. } => assert_eq!(text, "# heading"),
@@ -1398,6 +1500,7 @@ mod tests {
             content: "<h1>heading</h1>".to_string(),
             seq: Some(7),
             text: None,
+            subagent: None,
         });
     }
 
@@ -1424,10 +1527,12 @@ mod tests {
                 detail_html: None,
                 seq: Some(4),
                 summary_text: Some("Read: /etc/hosts".to_string()),
+                subagent: None,
             }),
             ChatEvent::ToolUse {
                 tool_name: "Read".to_string(),
                 summary: "Read: /etc/hosts".to_string(),
+                subagent: None,
             }
         );
 
@@ -1851,6 +1956,7 @@ mod tests {
             content: "<p>hello</p>".to_string(),
             seq: Some(1),
             text: Some("hello".to_string()),
+            subagent: None,
         })
         .unwrap();
         drop(tx);
@@ -1862,7 +1968,11 @@ mod tests {
         let turn = match &events[..] {
             [
                 ChatEvent::Models { available },
-                ChatEvent::AssistantMessage { text, turn },
+                ChatEvent::AssistantMessage {
+                    text,
+                    turn,
+                    subagent: None,
+                },
             ] => {
                 assert_eq!(available.len(), 1, "the model list opens the record");
                 assert_eq!(text, "hello", "the record carries raw text");
@@ -2696,6 +2806,7 @@ mod tests {
             &Outbound::Record(ChatEvent::AssistantMessage {
                 text: "x".repeat(1_000),
                 turn: "t-1".to_string(),
+                subagent: None,
             }),
         )
         .await;
@@ -2974,6 +3085,8 @@ mod tests {
         let conversation_id = bridge.conversation_id;
         let mut cc_rx =
             crate::active_bridge::test_support::install_recording_session(&bridge).await;
+        // A turn is running: only then is there anything to interrupt.
+        bridge.set_cc_busy("turn");
 
         publish_command(
             &messenger,
@@ -3030,6 +3143,53 @@ mod tests {
             ],
             "the peer hears its ack and then the state the interrupt produced",
         );
+    }
+
+    /// Stopping an idle conversation is acknowledged and writes nothing to CC.
+    #[tokio::test]
+    async fn a_stop_on_an_idle_conversation_is_acked_and_writes_nothing() {
+        let (bridge, messenger, db) = chat_bridge().await;
+        let conversation_id = bridge.conversation_id;
+        let mut cc_rx =
+            crate::active_bridge::test_support::install_recording_session(&bridge).await;
+        assert!(bridge.is_cc_idle());
+
+        publish_command(
+            &messenger,
+            conversation_id,
+            &chat::encode(&ChatCommand::Stop {
+                correlation: Some("s-idle".to_string()),
+            }),
+        )
+        .await;
+
+        let (_tx, rx) = broadcast::channel(8);
+        let adapter = tokio::spawn(run_bus_chat_adapter(bridge.clone(), rx, vec![]));
+
+        let ack = ChatEvent::Ack {
+            command: "stop".to_string(),
+            correlation: Some("s-idle".to_string()),
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !record_bodies(&messenger, &db, conversation_id)
+                .await
+                .contains(&ack)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stop is acknowledged");
+        assert!(
+            cc_rx.try_recv().is_err(),
+            "an idle stop writes nothing to CC"
+        );
+
+        bridge.stop_chat_adapter();
+        tokio::time::timeout(Duration::from_secs(5), adapter)
+            .await
+            .expect("the adapter ends on the teardown signal")
+            .expect("and ends without panicking");
     }
 
     /// Both doors feed one conversation, and the record is the shared one: a
@@ -3135,6 +3295,7 @@ mod tests {
             content: "<p>last words</p>".to_string(),
             seq: Some(1),
             text: Some("last words".to_string()),
+            subagent: None,
         })
         .unwrap();
         bridge.stop_chat_adapter();

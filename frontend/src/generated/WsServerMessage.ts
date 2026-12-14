@@ -11,6 +11,7 @@ import type { PermissionDecision } from "./PermissionDecision";
 import type { PresenceUser } from "./PresenceUser";
 import type { SelectedTask } from "./SelectedTask";
 import type { SnapshotMetadata } from "./SnapshotMetadata";
+import type { SubagentRef } from "./SubagentRef";
 import type { SystemMessageCategory } from "./SystemMessageCategory";
 import type { TargetInfo } from "./TargetInfo";
 import type { TodoItem } from "./TodoItem";
@@ -23,7 +24,11 @@ import type { ToolResponseDecision } from "./ToolResponseDecision";
  * Protocol convention: no `#[serde(other)]` on TS-exported enums.
  * Backend-internal catch-all enums must not derive `TS`.
  */
-export type WsServerMessage = { "type": "StreamToken", token: string, } | { "type": "ThinkingToken", token: string, } | { "type": "AssistantMessage", content: string, seq?: number | null, } | { "type": "PermissionRequest", request_id: string, 
+export type WsServerMessage = { "type": "StreamToken", token: string, } | { "type": "ThinkingToken", token: string, } | { "type": "AssistantMessage", content: string, seq?: number | null, 
+/**
+ * The subagent that wrote this message; `None` for the primary agent.
+ */
+subagent?: SubagentRef | null, } | { "type": "PermissionRequest", request_id: string, 
 /**
  * Tool name, kept for logging/debugging. The frontend does not use this
  * for display or dispatch — all display data is embedded in `formatted_display`.
@@ -34,7 +39,12 @@ tool_name: string, tool_input: Record<string, unknown>,
  * Contains an interactive component (`<brenn-tool-approve>` or a custom
  * element) that handles user interaction and dispatches events.
  */
-formatted_display: string, } | { "type": "PermissionCancelled", request_id: string, } | { "type": "PermissionResolved", request_id: string, decision: PermissionDecision, } | { "type": "ToolCardRequest", request_id: string, 
+formatted_display: string, 
+/**
+ * The subagent whose tool call this request is about; `None` for the
+ * primary agent.
+ */
+subagent?: SubagentRef | null, } | { "type": "PermissionCancelled", request_id: string, } | { "type": "PermissionResolved", request_id: string, decision: PermissionDecision, } | { "type": "ToolCardRequest", request_id: string, 
 /**
  * Tool name, kept for logging/debugging.
  */
@@ -42,7 +52,12 @@ tool_name: string, tool_input: Record<string, unknown>,
 /**
  * Pre-rendered HTML display of the tool card, formatted by the backend.
  */
-formatted_display: string, } | { "type": "ToolCardResolved", request_id: string, decision: ToolResponseDecision, } | { "type": "Status", state: CcState, } | { "type": "Error", message: string, } | { "type": "ConversationList", conversations: Array<ConversationSummary>, } | { "type": "ConversationSwitched", conversation_id: number | null, state: CcState, 
+formatted_display: string, 
+/**
+ * The subagent whose tool call raised this card; `None` for the
+ * primary agent.
+ */
+subagent?: SubagentRef | null, } | { "type": "ToolCardResolved", request_id: string, decision: ToolResponseDecision, } | { "type": "Status", state: CcState, } | { "type": "Error", message: string, } | { "type": "ConversationList", conversations: Array<ConversationSummary>, } | { "type": "ConversationSwitched", conversation_id: number | null, state: CcState, 
 /**
  * Whether the receiving user owns this conversation.
  */
@@ -132,7 +147,12 @@ detail_html?: string | null,
 /**
  * DB sequence number for incremental reconnect. Omitted for live summaries.
  */
-seq?: number | null, } | { "type": "ArtifactIndex", files: Array<ArtifactFileInfo>, } | { "type": "SessionStolen", message: string, } | { "type": "AppBusy", message: string, } | { "type": "Welcome", 
+seq?: number | null, 
+/**
+ * The subagent whose tool call this summarises; `None` for the
+ * primary agent and for Brenn's own cards.
+ */
+subagent?: SubagentRef | null, } | { "type": "ArtifactIndex", files: Array<ArtifactFileInfo>, } | { "type": "SessionStolen", message: string, } | { "type": "AppBusy", message: string, } | { "type": "Welcome", 
 /**
  * Current user's username.
  */

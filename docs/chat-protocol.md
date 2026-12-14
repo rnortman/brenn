@@ -269,7 +269,15 @@ A completed assistant message. Authoritative over anything seen on `stream`.
 | field | type | meaning |
 |---|---|---|
 | `text` | string | the message |
-| `turn` | string | server-minted opaque id shared with this message's `tokens` batches |
+| `turn` | string | server-minted opaque id shared with this message's `tokens` batches; a subagent's message streams no tokens and gets an id no batch shares |
+| `subagent` | object | the subagent that wrote the message (see below); omitted for the primary agent |
+
+A `subagent` object has `parent_tool_use_id` (string: the id of the primary
+agent's tool call that launched the subagent, always present) and, each omitted
+when the harness did not report it, `agent_id` (string: the harness's id for the
+subagent), `subagent_type` (string) and `description` (string: the task the
+subagent was given). A peer that ignores `subagent` reads a subagent's message
+as the agent's.
 
 ### `system_message`
 
@@ -343,6 +351,7 @@ A completed tool use, summarized as raw text.
 |---|---|---|
 | `tool_name` | string | the tool |
 | `summary` | string | human-readable summary |
+| `subagent` | object | the subagent whose call this was, in the form described under `assistant_message`; omitted for the primary agent |
 
 ### `context_usage`
 

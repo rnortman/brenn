@@ -1,9 +1,11 @@
 use super::*;
 
 mod agent_status;
+mod background;
 mod death;
 mod drain;
 mod initialized;
+mod labels;
 mod rate_limit;
 mod status;
 mod streaming;

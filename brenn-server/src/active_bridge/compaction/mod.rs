@@ -262,18 +262,16 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
         last_24h_usd: last_24h,
     });
 
-    // Clear synchronous permission approvals — any in-flight permission requests
-    // are invalid now that the turn is complete. Async tool requests (in the DB)
-    // are NOT cleared — they persist across turns. A non-empty map here is a
-    // CC-protocol anomaly (CC should not complete a turn with an open
-    // can_use_tool). Broadcast so stranded dialogs dismiss.
-    let cleared_ids = bridge.drain_and_cancel_pending_permissions().await;
-    if !cleared_ids.is_empty() {
-        warn!(
-            count = cleared_ids.len(),
-            "pending permissions cleared at turn completion — should be empty"
-        );
-    }
+    // Pending approvals outlive the turn: a background subagent's request can
+    // be open across a `result`, and CC still accepts its answer. They end by a
+    // decision, CC's cancel, or the process ending.
+
+    // Whether CC runs a turn of its own after this one: a background task left
+    // the set during this turn, no primary-agent tool result absorbed it, and
+    // Brenn did not interrupt the turn. Both flags belong to this turn.
+    let follow_up_turn_due = bridge.follow_up_turn_due.swap(false, Ordering::SeqCst);
+    let interrupt_sent = bridge.interrupt_sent.swap(false, Ordering::SeqCst);
+    let hold_for_follow_up = follow_up_turn_due && !interrupt_sent;
 
     // --- Compaction phase handling ---
     // Determine action under lock, then execute after dropping it.
@@ -296,30 +294,16 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
         let mut state = bridge.compaction.lock().await;
         match &state.phase {
             CompactionPhase::PendingTurnCompletion { .. } => {
-                // Only the foreground turn that called RequestCompaction should
-                // fire /compact and consume the hints. A background turn arriving
-                // first would compact early and lose the hints — hold instead.
-                match classify_turn_origin(result, alert_dispatcher) {
-                    TurnOrigin::Background => {
-                        note_background_hold(
-                            &mut state,
-                            bridge,
-                            "PendingTurnCompletion",
-                            result,
-                            alert_dispatcher,
-                        );
-                        CompactionAction::HoldForBackgroundTurn
-                    }
-                    TurnOrigin::Foreground => {
-                        state.background_holds = 0;
-                        let hints = match std::mem::take(&mut state.phase) {
-                            CompactionPhase::PendingTurnCompletion { hints } => hints,
-                            _ => unreachable!(),
-                        };
-                        state.phase = CompactionPhase::Compacting;
-                        CompactionAction::SendCompact { hints }
-                    }
-                }
+                // The phase is entered from the RequestCompaction PostToolUse,
+                // inside the turn that called the tool, and CC runs one turn at
+                // a time: this result is that turn's, whatever its origin.
+                state.background_holds = 0;
+                let hints = match std::mem::take(&mut state.phase) {
+                    CompactionPhase::PendingTurnCompletion { hints } => hints,
+                    _ => unreachable!(),
+                };
+                state.phase = CompactionPhase::Compacting;
+                CompactionAction::SendCompact { hints }
             }
             CompactionPhase::PersistingState => {
                 // Only the foreground persist turn's completion confirms CC is
@@ -436,6 +420,16 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
     let sent_message = evaluate_compaction_triggers(bridge).await;
     if sent_message {
         // A reminder or hard-trigger persist message was sent — CC is working.
+        return;
+    }
+
+    if hold_for_follow_up {
+        // CC starts its own turn about the finished work milliseconds after
+        // this result; stay busy across the gap so no kill point lands in it.
+        info!(
+            conversation_id = bridge.conversation_id,
+            "background work finished during this turn; staying busy for CC's own turn about it"
+        );
         return;
     }
 
@@ -650,8 +644,45 @@ pub(super) mod tests {
         );
     }
 
+    /// A subagent hand-back (`"peer"`) turn completing during `PersistingState`
+    /// is held like any background turn, and leaves CC busy: the persist turn
+    /// Brenn sent is still to come.
+    #[tokio::test]
+    async fn persisting_state_peer_turn_stays_busy() {
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
+        let (ad, count, handle) = brenn_obs::alerting::make_counting_alerter();
+        let mut rx = install_recording_session(&bridge).await;
+        bridge.set_cc_busy("persist prompt");
+        bridge.compaction.lock().await.phase = CompactionPhase::PersistingState;
+
+        handle_turn_completed(&bridge, &result_with_origin_kind("peer"), &ad).await;
+
+        assert!(matches!(
+            bridge.compaction.lock().await.phase,
+            CompactionPhase::PersistingState
+        ));
+        assert!(rx.try_recv().is_err(), "no /compact on a peer turn");
+        assert!(!bridge.is_cc_idle(), "CC stays busy for the persist turn");
+        assert!(
+            !drain_broadcast(&mut broadcast_rx).iter().any(|m| matches!(
+                m,
+                WsServerMessage::Status {
+                    state: CcState::Idle
+                }
+            )),
+            "no idle broadcast while holding"
+        );
+        drop(ad);
+        handle.await.unwrap();
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "peer is a known origin kind"
+        );
+    }
+
     /// A foreground turn completing during `PersistingState` proceeds to
-    /// `Compacting` and sends `/compact` (today's behavior; the Foreground path).
+    /// `Compacting` and sends `/compact`.
     #[tokio::test]
     async fn persisting_state_foreground_turn_compacts() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
@@ -672,11 +703,11 @@ pub(super) mod tests {
         assert_eq!(user_text(&msg), "/compact");
     }
 
-    /// A background turn during `PendingTurnCompletion` preserves both the phase
-    /// and the LLM hints; the following foreground turn compacts with the
-    /// original hints intact.
+    /// `PendingTurnCompletion` acts on the next result whatever its origin: a
+    /// CC-initiated turn that requested compaction gets its `/compact`, with
+    /// the hints, at its own result.
     #[tokio::test]
-    async fn pending_turn_completion_background_turn_stays() {
+    async fn pending_turn_completion_background_turn_compacts() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         let (ad, _h) = brenn_obs::alerting::noop_alert_dispatcher();
         let mut rx = install_recording_session(&bridge).await;
@@ -684,26 +715,16 @@ pub(super) mod tests {
             hints: Some("remember X".into()),
         };
 
-        // Background turn: phase + hints preserved, nothing sent.
         handle_turn_completed(&bridge, &result_with_origin_kind("task-notification"), &ad).await;
-        match &bridge.compaction.lock().await.phase {
-            CompactionPhase::PendingTurnCompletion { hints } => {
-                assert_eq!(hints.as_deref(), Some("remember X"), "hints must survive");
-            }
-            other => panic!("expected PendingTurnCompletion, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err(), "no /compact on the background turn");
-
-        // Foreground turn: compacts with the original hints.
-        handle_turn_completed(&bridge, &stub_result(), &ad).await;
         assert!(matches!(
             bridge.compaction.lock().await.phase,
             CompactionPhase::Compacting
         ));
         let msg = rx
             .try_recv()
-            .expect("/compact must be sent on the foreground turn");
+            .expect("/compact must be sent on the requesting turn's result");
         assert_eq!(user_text(&msg), "/compact remember X");
+        assert!(!bridge.is_cc_idle(), "the /compact turn is busy");
     }
 
     /// An unknown origin kind is treated as Foreground (proceeds to Compacting)
@@ -749,18 +770,25 @@ pub(super) mod tests {
         );
     }
 
+    /// A pending permission survives `TurnCompleted` (a background subagent's
+    /// request outlives its parent's turn): nothing is cancelled, the turn-end
+    /// status stays `AwaitingApproval`, and answering it with no turn running
+    /// returns the status to `Idle`.
     #[tokio::test]
-    async fn turn_completion_with_pending_permissions_broadcasts_cancel() {
+    async fn pending_permission_survives_turn_completion() {
         let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
+        let _cc_rx = install_recording_session(&bridge).await;
+        bridge.set_cc_busy("turn");
+        let _ = recv_broadcast(&mut broadcast_rx).await;
 
-        // Insert a pending permission by firing ApprovalRequired.
-        let (resp_tx, _resp_rx) = oneshot::channel();
+        let (resp_tx, resp_rx) = oneshot::channel();
         let req = ApprovalRequest {
-            request_id: "req_turn_cancel".into(),
+            request_id: "req_bg".into(),
             kind: ApprovalKind::Permission {
                 tool_name: "Bash".into(),
-                tool_use_id: "tu_turn".into(),
+                tool_use_id: "tu_bg".into(),
                 input: serde_json::json!({"command": "true"}),
+                agent_id: Some("agent-1".into()),
             },
             response_tx: resp_tx,
         };
@@ -772,48 +800,59 @@ pub(super) mod tests {
         let _ = recv_broadcast(&mut broadcast_rx).await;
         let _ = recv_broadcast(&mut broadcast_rx).await;
 
-        // Fire TurnCompleted — should clear the map and emit
-        // PermissionCancelled for the stranded entry, plus Status(Idle).
+        let fence = event_fence(&bridge);
         event_tx
             .send(SessionEvent::TurnCompleted(Box::new(stub_result())))
             .await
             .unwrap();
+        await_fence(fence).await;
 
-        // Collect the next couple of broadcasts. We expect PermissionCancelled
-        // (for the stranded entry) and Status(Idle). Order matches the
-        // handler's emit sequence: cancel first, then idle.
-        let mut saw_cancel = false;
-        let mut saw_idle_status = false;
-        for _ in 0..4 {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), broadcast_rx.recv())
-                .await
-            {
-                Ok(Ok(WsServerMessage::PermissionCancelled { request_id })) => {
-                    assert_eq!(request_id, "req_turn_cancel");
-                    saw_cancel = true;
-                }
-                Ok(Ok(WsServerMessage::Status {
-                    state: CcState::Idle,
-                })) => {
-                    saw_idle_status = true;
-                }
-                Ok(Ok(_other)) => continue,
-                _ => break,
-            }
-        }
+        let msgs = drain_broadcast(&mut broadcast_rx);
         assert!(
-            saw_cancel,
-            "TurnCompleted must emit PermissionCancelled for stranded entries"
+            !msgs
+                .iter()
+                .any(|m| matches!(m, WsServerMessage::PermissionCancelled { .. })),
+            "a result must not cancel a pending permission, got {msgs:?}"
         );
-        assert!(saw_idle_status, "TurnCompleted must emit Status(Idle)");
-        assert!(bridge.pending_permission_snapshots().await.is_empty());
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                WsServerMessage::Status {
+                    state: CcState::AwaitingApproval
+                }
+            )),
+            "turn-end status must stay AwaitingApproval, got {msgs:?}"
+        );
+        assert!(bridge.is_cc_idle());
+        assert_eq!(bridge.pending_permission_snapshots().await.len(), 1);
+
+        bridge
+            .handle_permission_response(
+                "req_bg",
+                brenn_ws_types::PermissionDecision::Deny { reason: None },
+            )
+            .await;
+        assert!(
+            matches!(
+                resp_rx.await.expect("decision reaches CC"),
+                brenn_cc::session::ApprovalDecision::Deny { .. }
+            ),
+            "the answer after the result is still delivered"
+        );
+        let msgs = drain_broadcast(&mut broadcast_rx);
+        assert!(
+            matches!(
+                msgs.last(),
+                Some(WsServerMessage::Status {
+                    state: CcState::Idle
+                })
+            ),
+            "answering with no turn running returns to Idle, got {msgs:?}"
+        );
     }
 
-    /// Regression guard on the `!cleared_ids.is_empty()` check in
-    /// `handle_turn_completed`: a normal turn completion with an empty
-    /// `pending_permissions` map must NOT broadcast any `PermissionCancelled`
-    /// (the frontend's `removeFromApprovalQueue` is a no-op on unknown ids
-    /// but we should not broadcast spurious dismiss signals).
+    /// A normal turn completion with an empty `pending_permissions` map
+    /// broadcasts no `PermissionCancelled`.
     #[tokio::test]
     async fn turn_completion_with_empty_permissions_is_silent() {
         let (_bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
@@ -850,57 +889,6 @@ pub(super) mod tests {
             saw_idle_status,
             "TurnCompleted must still emit Status(Idle)"
         );
-    }
-
-    /// Turn-completion cancel broadcast must fire for *every* entry in the
-    /// map, not just the first. Guards against a `for id in [ids[0]]`-style
-    /// regression.
-    #[tokio::test]
-    async fn turn_completion_broadcasts_cancel_for_multiple_entries() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
-
-        // Insert two pending permissions via the test helper (bypasses the
-        // live ApprovalRequired flow — acceptable because this test doesn't
-        // exercise the oneshot path).
-        bridge
-            .insert_pending_permission_for_test(
-                "req_multi_a",
-                "Bash",
-                serde_json::json!({"command": "a"}),
-            )
-            .await;
-        bridge
-            .insert_pending_permission_for_test(
-                "req_multi_b",
-                "Bash",
-                serde_json::json!({"command": "b"}),
-            )
-            .await;
-
-        event_tx
-            .send(SessionEvent::TurnCompleted(Box::new(stub_result())))
-            .await
-            .unwrap();
-
-        // Collect the broadcast; both ids must appear in a PermissionCancelled
-        // frame before Status(Idle).
-        let mut cancelled_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for _ in 0..8 {
-            match tokio::time::timeout(std::time::Duration::from_millis(200), broadcast_rx.recv())
-                .await
-            {
-                Ok(Ok(WsServerMessage::PermissionCancelled { request_id })) => {
-                    cancelled_ids.insert(request_id);
-                }
-                Ok(Ok(_other)) => continue,
-                _ => break,
-            }
-        }
-        assert!(
-            cancelled_ids.contains("req_multi_a") && cancelled_ids.contains("req_multi_b"),
-            "TurnCompleted must cancel every entry; got: {cancelled_ids:?}"
-        );
-        assert!(bridge.pending_permission_snapshots().await.is_empty());
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
     msg: &brenn_cc::protocol::incoming::AssistantMessage,
     alert_dispatcher: &AlertDispatcher,
 ) -> Option<String> {
-    if msg.parent_tool_use_id.is_some() {
+    if msg.attribution.parent_tool_use_id.is_some() {
         return None; // Subagent — skip.
     }
 
@@ -360,6 +360,7 @@ mod tests {
     use super::super::super::ActiveBridges;
     use super::super::super::test_support::drain_broadcast;
     use super::*;
+    use brenn_cc::protocol::incoming::SubagentFields;
     use brenn_db::conversation;
     use brenn_ws_types::WsServerMessage;
 
@@ -423,10 +424,10 @@ mod tests {
                 }),
             },
             uuid: "u".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
-        // Subscribe before the call so we can assert the broadcast fired (A8,
-        // test-6: ContextUsage must be visible on the wire before any result).
+        // Subscribe before the call so we can assert the broadcast fired:
+        // ContextUsage must be visible on the wire before any result.
         let mut broadcast_rx2 = bridge.subscribe();
 
         update_context_from_assistant(&bridge, &msg, &ad);
@@ -504,7 +505,10 @@ mod tests {
                 }),
             },
             uuid: "u".into(),
-            parent_tool_use_id: Some("parent-tool-use-id".into()),
+            attribution: SubagentFields {
+                parent_tool_use_id: Some("parent-tool-use-id".into()),
+                ..SubagentFields::default()
+            },
         };
         update_context_from_assistant(&bridge, &msg, &ad);
         // context_usage must remain None because this was a subagent message.
@@ -990,7 +994,7 @@ mod tests {
                 usage: None,
             },
             uuid: "u-init".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         let ret = update_context_from_assistant(&bridge, &initial_msg, &ad);
         assert_eq!(ret, None, "initial assignment must return None (no signal)");
@@ -1025,7 +1029,7 @@ mod tests {
                 }),
             },
             uuid: "u-switch".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         let ret = update_context_from_assistant(&bridge, &switch_msg, &ad);
         assert_eq!(
@@ -1111,7 +1115,7 @@ mod tests {
                 }),
             },
             uuid: "u".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         let (ad, _h) = brenn_obs::alerting::noop_alert_dispatcher();
 
@@ -1194,7 +1198,7 @@ mod tests {
                 }),
             },
             uuid: "u".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         update_context_from_assistant(&bridge, &msg, &ad);
 
@@ -1283,7 +1287,7 @@ mod tests {
                 }),
             },
             uuid: "u".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         update_context_from_assistant(&bridge, &msg, &ad);
 
@@ -1370,7 +1374,7 @@ mod tests {
                 }),
             },
             uuid: "u-init-usage".into(),
-            parent_tool_use_id: None,
+            attribution: SubagentFields::default(),
         };
         let ret = update_context_from_assistant(&bridge, &msg, &ad);
 

@@ -423,6 +423,10 @@ pub fn run_base_migrations(conn: &Connection) {
         "INTEGER NOT NULL DEFAULT 0",
     );
 
+    // NULL for the primary agent's cards and for every row written before the
+    // column existed, so no backfill is needed.
+    add_column_if_missing(conn, "pending_tool_requests", "subagent", "TEXT");
+
     // Active-devices view: the safe default for any query that should exclude
     // unenrolled devices. SQLite views are syntactic rewrites; the query planner
     // inlines `WHERE unenrolled_at IS NULL` at compile time, so there is no
@@ -622,9 +626,14 @@ pub struct PendingToolRequest {
     pub delivered_to_cc: bool,
     pub created_at: String,
     pub resolved_at: Option<String>,
+    /// Serialized label of the subagent whose tool call raised the card;
+    /// `None` for the primary agent.
+    pub subagent: Option<String>,
 }
 
 /// Insert a new pending tool request. Panics on DB errors (fail-fast).
+/// `subagent` is the serialized label of the subagent whose tool call raised
+/// the card, `None` for the primary agent.
 pub fn insert_pending_tool_request(
     conn: &Connection,
     request_id: &str,
@@ -632,19 +641,21 @@ pub fn insert_pending_tool_request(
     tool_name: &str,
     tool_input: &str,
     extra: Option<&str>,
+    subagent: Option<&str>,
 ) {
     let now = format_ts_for_db(chrono::Utc::now());
     conn.execute(
         "INSERT INTO pending_tool_requests \
-         (request_id, conversation_id, tool_name, tool_input, extra, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         (request_id, conversation_id, tool_name, tool_input, extra, created_at, subagent) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![
             request_id,
             conversation_id,
             tool_name,
             tool_input,
             extra,
-            now
+            now,
+            subagent
         ],
     )
     .expect("insert_pending_tool_request");
@@ -691,7 +702,7 @@ pub fn update_pending_tool_result(
 pub fn get_pending_tool_request(conn: &Connection, request_id: &str) -> Option<PendingToolRequest> {
     match conn.query_row(
         "SELECT request_id, conversation_id, tool_name, tool_input, \
-         extra, status, result, delivered_to_cc, created_at, resolved_at \
+         extra, status, result, delivered_to_cc, created_at, resolved_at, subagent \
          FROM pending_tool_requests WHERE request_id = ?1",
         rusqlite::params![request_id],
         |row| Ok(row_to_pending_tool_request(row)),
@@ -711,7 +722,7 @@ pub fn get_pending_tool_requests_for_conversation(
     let mut stmt = conn
         .prepare(
             "SELECT request_id, conversation_id, tool_name, tool_input, \
-             extra, status, result, delivered_to_cc, created_at, resolved_at \
+             extra, status, result, delivered_to_cc, created_at, resolved_at, subagent \
              FROM pending_tool_requests \
              WHERE conversation_id = ?1 AND status = 'pending' \
              ORDER BY created_at",
@@ -731,7 +742,7 @@ pub fn get_undelivered_results(conn: &Connection, conversation_id: i64) -> Vec<P
     let mut stmt = conn
         .prepare(
             "SELECT request_id, conversation_id, tool_name, tool_input, \
-             extra, status, result, delivered_to_cc, created_at, resolved_at \
+             extra, status, result, delivered_to_cc, created_at, resolved_at, subagent \
              FROM pending_tool_requests \
              WHERE conversation_id = ?1 AND status IN ('completed', 'denied') \
              AND delivered_to_cc = 0 \
@@ -767,6 +778,7 @@ fn row_to_pending_tool_request(row: &rusqlite::Row) -> PendingToolRequest {
         delivered_to_cc: row.get::<_, i64>(7).expect("delivered_to_cc") != 0,
         created_at: row.get(8).expect("created_at"),
         resolved_at: row.get(9).expect("resolved_at"),
+        subagent: row.get(10).expect("subagent"),
     }
 }
 
@@ -870,6 +882,42 @@ mod tests {
         assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
         drop(conn);
         remove_store(&path);
+    }
+
+    /// A database whose `pending_tool_requests` predates the `subagent` column
+    /// gains it on migration; its old rows read back unlabelled and new rows
+    /// store the label.
+    #[test]
+    fn migration_adds_the_subagent_column_to_pending_tool_requests() {
+        let conn = open_connection_memory();
+        conn.execute_batch(
+            "CREATE TABLE pending_tool_requests (
+                request_id TEXT PRIMARY KEY,
+                conversation_id INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                tool_input TEXT NOT NULL,
+                extra TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT,
+                delivered_to_cc INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            INSERT INTO pending_tool_requests
+                (request_id, conversation_id, tool_name, tool_input, created_at)
+                VALUES ('req-old', 1, 'T', '{}', 'now');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "pending_tool_requests", "subagent"));
+
+        run_migrations(&conn);
+
+        assert!(column_exists(&conn, "pending_tool_requests", "subagent"));
+        let old = get_pending_tool_request(&conn, "req-old").unwrap();
+        assert_eq!(old.subagent, None);
+        insert_pending_tool_request(&conn, "req-new", 1, "T", "{}", None, Some("{\"x\":1}"));
+        let new = get_pending_tool_request(&conn, "req-new").unwrap();
+        assert_eq!(new.subagent.as_deref(), Some("{\"x\":1}"));
     }
 
     #[test]
@@ -1125,7 +1173,7 @@ mod tests {
             [],
         ).unwrap();
 
-        insert_pending_tool_request(&conn, "req-1", 1, "TestTool", "{}", None);
+        insert_pending_tool_request(&conn, "req-1", 1, "TestTool", "{}", None, None);
 
         // Claim it (resolve with placeholder).
         assert!(resolve_pending_tool_request(
@@ -1164,7 +1212,7 @@ mod tests {
             [],
         ).unwrap();
 
-        insert_pending_tool_request(&conn, "req-d", 1, "TestTool", "{}", None);
+        insert_pending_tool_request(&conn, "req-d", 1, "TestTool", "{}", None, None);
         assert!(resolve_pending_tool_request(
             &conn,
             "req-d",
@@ -1191,8 +1239,8 @@ mod tests {
         ).unwrap();
 
         // Two requests: one delivered, one not.
-        insert_pending_tool_request(&conn, "req-a", 1, "T", "{}", None);
-        insert_pending_tool_request(&conn, "req-b", 1, "T", "{}", None);
+        insert_pending_tool_request(&conn, "req-a", 1, "T", "{}", None, None);
+        insert_pending_tool_request(&conn, "req-b", 1, "T", "{}", None, None);
 
         resolve_pending_tool_request(&conn, "req-a", "completed", Some("{}"));
         resolve_pending_tool_request(&conn, "req-b", "completed", Some("{}"));
@@ -1217,8 +1265,8 @@ mod tests {
             [],
         ).unwrap();
 
-        insert_pending_tool_request(&conn, "req-p", 1, "T", "{}", None);
-        insert_pending_tool_request(&conn, "req-c", 1, "T", "{}", None);
+        insert_pending_tool_request(&conn, "req-p", 1, "T", "{}", None, None);
+        insert_pending_tool_request(&conn, "req-c", 1, "T", "{}", None, None);
 
         resolve_pending_tool_request(&conn, "req-c", "completed", Some("{}"));
 

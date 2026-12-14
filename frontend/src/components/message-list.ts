@@ -16,6 +16,7 @@ import type { SelectedTask } from "../generated/SelectedTask.js";
 import type { HistoryPageMessage } from "../generated/HistoryPageMessage.js";
 import type { SystemMessageCategory } from "../generated/SystemMessageCategory.js";
 import { SECRET_ATTACHMENT_TITLE } from "./secret-attachment.js";
+import { isSubagentOutput } from "../subagent-output.js";
 
 /**
  * Typed batch item for `BrennMessageList.bulkAppend`. The wire-format
@@ -880,6 +881,7 @@ export class BrennMessageList extends LitElement {
       : this.container.firstChild;
 
     for (const msg of messages) {
+      if (isSubagentOutput(msg)) continue;
       let el: HTMLElement;
       if (msg.category) {
         // System-origin row — route through the same builder the live path uses.

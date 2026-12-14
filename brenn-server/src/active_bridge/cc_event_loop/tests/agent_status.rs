@@ -378,12 +378,14 @@ async fn a_status_broadcast_reaches_the_session() {
     let rig = quiet_rig(None).await;
     rig.send(initialized()).await;
     rig.published().await;
+    // The init marked the CC-initiated turn busy (`Thinking`); a broadcast of
+    // another state must reach the session.
     rig.bridge.broadcast(WsServerMessage::Status {
-        state: CcState::Thinking,
+        state: CcState::Idle,
     });
     let published = rig.published().await;
     assert_eq!(
         sessions_of(&published.last().expect("a snapshot").1)[0].state,
-        brenn_envelope::chat::CcState::Thinking
+        brenn_envelope::chat::CcState::Idle
     );
 }

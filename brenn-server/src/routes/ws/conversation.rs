@@ -2308,6 +2308,7 @@ mod tests {
             content: "<p>live response</p>".to_string(),
             seq: Some(1),
             text: Some("live response".to_string()),
+            subagent: None,
         };
         {
             let db_conn = db.lock().await;
