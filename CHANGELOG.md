@@ -4,6 +4,28 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Changed: the meeting countdown spells its units and shows seconds only
+  near the start.** The `Meeting` panel's countdown used to read `1:33:22` or
+  `45:30`: nothing said which number was hours and which minutes, a narrow
+  display could clip the last digit, and more than an hour out the seconds sat
+  frozen for a minute at a time. It now reads `1h33m` or `45m`, and adds
+  seconds (`9m07s`) only when the meeting is less than 10 minutes away or less
+  than 10 minutes overdue. Overdue time keeps its leading `+` (`+2m05s`,
+  `+40m`). While seconds show, the panel redraws on the turn of each second, so
+  they never look frozen, and one late redraw does not put the rest out of
+  step. Phase changes such as the fullscreen takeover now happen on their
+  exact second rather than up to a minute late.
+- **Added: the seconds threshold is configurable.** `Meeting` has a new
+  optional `config` input port taking a JSON snapshot such as
+  `{"v":1,"show_seconds_below_mins":10}`; the latest message wins, so bind it
+  to a retained channel. `show_seconds_below_mins` is in whole minutes, `0`
+  never shows seconds, and when the port is unbound or the field absent the
+  default is 10. Existing configurations need no change.
+- **Changed: the meeting sub-line agrees with the countdown.** Where the
+  countdown shows minutes only, the sub-line uses the same count (`45m` above
+  `in 45 min`); where it shows seconds, the sub-line still rounds up (`9m07s`
+  above `in 10 min`).
+
 ## [0.45.0] — 2026-12-13
 
 - **Fixed: background work now keeps a session alive.** An agent can start

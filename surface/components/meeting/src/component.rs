@@ -1,7 +1,7 @@
 //! The meeting component — page-hosted target only.
 //!
-//! Builds its panel in the mount activation and wires the `agenda` and `acks`
-//! ports to the DOM-free [`crate::logic::MeetingState`]. It renders a semantic
+//! Builds its panel in the mount activation and wires the `agenda`, `acks` and
+//! `config` ports to the DOM-free [`crate::logic::MeetingState`]. It renders a semantic
 //! panel (label / title / big countdown / sub-line + a Dismiss/Snooze button
 //! row) with a `data-state` hook the skins dress, publishes a takeover
 //! request/release on the `takeover` port as the phase crosses the threshold,
@@ -13,9 +13,11 @@
 //!
 //! The phase is a pure function of the wall clock, so the panel recomputes on
 //! every activation from that activation's own clock reading — never trusting
-//! elapsed time. The next boundary is a deferred self-publish on the `tick`
-//! in/out port, re-parked from each recompute; near a meeting the recommended
-//! interval is 1 s for a smooth countdown, coarser otherwise.
+//! elapsed time. The next wake is a deferred self-publish on the `tick` in/out
+//! port, re-parked from each recompute at the instant the view next changes:
+//! every second while the countdown shows seconds, on the meeting's minute
+//! while it shows minutes, and on any phase boundary or snooze expiry exactly.
+//! A quota-refused takeover announcement is retried within a second.
 //!
 //! Each button is its own sync port. The press names no occurrence: the sync
 //! call runs on the press's own event stack, so the occurrence this component
@@ -40,6 +42,9 @@ use crate::spec::{
 /// The body of a boundary wake. The tick's payload is irrelevant — the wake is
 /// the message — but every body on this bus is JSON.
 const TICK_BODY: &str = "{}";
+
+/// How soon a quota-refused takeover announcement is retried, in milliseconds.
+const TAKEOVER_RETRY_MS: u64 = 1_000;
 
 /// The marker attribute on this instance's host element. Every meeting rule in
 /// `meeting.css` and both skins descends from it, so dropping the stamp
@@ -168,11 +173,26 @@ fn on_activation(activation: &Activation, panel: &mut Panel) -> Result<(), Error
     let view = panel.state.recompute(now);
     render(panel.view(), &view);
     panel.active = view.active.clone();
-    announce_takeover(panel, view.want_takeover);
-    // Every activation re-aims the boundary: the recommended interval tightens
-    // to a second near a meeting and relaxes away from one, so the wake that
-    // just fired is rarely the wake now wanted.
-    let release_at = now_ms + u64::from(view.next_tick_secs) * 1_000;
+    let takeover_pending = announce_takeover(panel, view.want_takeover);
+    // Every activation re-aims the wake at the next instant the view changes,
+    // measured from this activation's own clock, so a late wake costs one late
+    // render and never shifts the phase of the ones after it. The instant is
+    // after `now_ms`, so a pre-epoch one is a broken invariant and fails the
+    // activation.
+    let next_change = u64::try_from(view.next_wake.timestamp_millis()).map_err(|_| {
+        Error::failed(format!(
+            "meeting: next wake {} is before the epoch",
+            view.next_wake
+        ))
+    })?;
+    // A refused takeover announcement is not part of the view, so the view's
+    // next change can be a minute away; the retry wakes sooner. The retry
+    // renders the same view and re-aims, so the phase is untouched.
+    let release_at = if takeover_pending {
+        next_change.min(now_ms.saturating_add(TAKEOVER_RETRY_MS))
+    } else {
+        next_change
+    };
     repark(activation, TICK, TICK_BODY, Some(release_at));
     Ok(())
 }
@@ -210,11 +230,12 @@ fn on_gesture(port: SyncPort, panel: &mut Panel, now: DateTime<Utc>) -> Result<(
 }
 
 /// Publish a takeover request/release when the desired state changed, and record
-/// it as announced only once the kernel took the publish — a quota-refused
-/// announcement leaves the transition pending for the next recompute to retry.
-fn announce_takeover(panel: &mut Panel, want_takeover: bool) {
+/// it as announced only once the kernel took the publish. Answers whether the
+/// transition is still pending: a quota-refused announcement stays pending, and
+/// the caller wakes within [`TAKEOVER_RETRY_MS`] to retry it.
+fn announce_takeover(panel: &mut Panel, want_takeover: bool) -> bool {
     if want_takeover == panel.last_takeover {
-        return;
+        return false;
     }
     let action = if want_takeover {
         TakeoverAction::Request
@@ -234,13 +255,17 @@ fn announce_takeover(panel: &mut Panel, want_takeover: bool) {
     // whole buffer, including the repark below, and stop the panel's clock. A
     // structural refusal is a deployment fault and traps.
     match crate::spec::takeover().publish(&body) {
-        Ok(()) => panel.last_takeover = want_takeover,
+        Ok(()) => {
+            panel.last_takeover = want_takeover;
+            false
+        }
         Err(err) => {
             assert!(
                 err.is_quota(),
                 "meeting: the takeover announcement was refused: {err:?}"
             );
             log::error("takeover announcement refused: quota exceeded");
+            true
         }
     }
 }

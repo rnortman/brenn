@@ -68,9 +68,11 @@ const FAIL_AFTER_STORE: &str = "__fail-after-store__";
 /// that uses it asserts the observable bound rather than the number.
 const MAX_SCROLLBACK_ENTRIES: usize = 100;
 
-/// meeting's two bound ports, and the two sync ports its buttons ask for.
-const AGENDA_PORT: &str = "agenda";
-const ACKS_PORT: &str = "acks";
+/// meeting's bound input ports, and the two sync ports its buttons ask for.
+const AGENDA_PORT: &str = brenn_meeting::spec::port::AGENDA;
+const ACKS_PORT: &str = brenn_meeting::spec::port::ACKS;
+const MEETING_CONFIG_PORT: &str = brenn_meeting::spec::port::CONFIG;
+const MEETING_TICK_PORT: &str = brenn_meeting::spec::port::TICK;
 const DISMISS: &str = brenn_meeting::spec::SyncPort::Dismiss.name();
 const SNOOZE: &str = brenn_meeting::spec::SyncPort::Snooze.name();
 
@@ -896,17 +898,47 @@ fn occurrence() -> AckTarget {
 
 /// An agenda snapshot carrying that occurrence, or none at all.
 fn agenda(carries_a_meeting: bool) -> String {
-    let target = occurrence();
     let meetings = if carries_a_meeting {
-        vec![serde_json::json!({
-            "id": target.meeting_id,
-            "start": target.start.to_rfc3339(),
-            "title": "Standup",
-        })]
+        vec![occurrence()]
     } else {
         vec![]
     };
+    agenda_of(&meetings)
+}
+
+/// An agenda snapshot carrying `meetings`, each with the default escalation.
+fn agenda_of(meetings: &[AckTarget]) -> String {
+    let meetings: Vec<_> = meetings
+        .iter()
+        .map(|target| {
+            serde_json::json!({
+                "id": target.meeting_id,
+                "start": target.start.to_rfc3339(),
+                "title": "Standup",
+            })
+        })
+        .collect();
     serde_json::json!({ "v": 1, "meetings": meetings }).to_string()
+}
+
+/// The one meeting `secs` seconds from the fixture clock.
+fn seconds_out(secs: i64) -> AckTarget {
+    AckTarget {
+        meeting_id: "m1".to_string(),
+        start: now() + Duration::seconds(secs),
+    }
+}
+
+/// The release instant of every wake meeting has parked on `tick`, in call
+/// order.
+fn meeting_wakes(harness: &mut Harness) -> Vec<Option<u64>> {
+    harness
+        .page()
+        .parked
+        .iter()
+        .filter(|parked| parked.port == MEETING_TICK_PORT)
+        .map(|parked| parked.deliver_after)
+        .collect()
 }
 
 /// meeting, mounted and holding the escalating occurrence on screen.
@@ -1019,6 +1051,115 @@ fn the_takeover_announcement_is_made_once_across_activations() {
     assert_eq!(
         after_second, after_first,
         "the second recompute saw the announcement the first one recorded"
+    );
+}
+
+/// The optional `config` port is a bound input: a settings snapshot delivered to
+/// a mounted panel is folded, not refused as a port the kind does not bind, and
+/// the countdown spells its units in both its shapes.
+#[test]
+fn a_config_snapshot_is_folded_and_the_countdown_spells_its_units() {
+    let mut harness = escalated_meeting();
+    let countdown = meeting_button(&mut harness, "data-meeting-countdown");
+    assert_eq!(
+        harness.page().text_of(countdown),
+        "1m00s",
+        "a minute out is below the default threshold, so seconds show"
+    );
+    harness.call(delivery_on(
+        MEETING_CONFIG_PORT,
+        &[],
+        &[r#"{"v":1,"show_seconds_below_mins":0}"#],
+        0,
+    ));
+    let countdown = meeting_button(&mut harness, "data-meeting-countdown");
+    assert_eq!(
+        harness.page().text_of(countdown),
+        "1m",
+        "a threshold of 0 shows minutes only"
+    );
+}
+
+/// The glue parks the tick at the instant the view next changes, in epoch
+/// milliseconds: the next start-relative second while seconds show, the next
+/// minute change once they do not.
+#[test]
+fn the_tick_is_parked_at_the_next_change_of_the_view() {
+    // 200 s out is ambient, and its next phase boundary is 80 s away.
+    let mut harness = meeting();
+    harness.call(delivery_on(
+        AGENDA_PORT,
+        &[],
+        &[&agenda_of(&[seconds_out(200)])],
+        0,
+    ));
+    // `secs_to_start` first reads 199 one millisecond from now.
+    assert_eq!(meeting_wakes(&mut harness).last(), Some(&Some(NOW_MS + 1)));
+    harness.call(delivery_on(
+        MEETING_CONFIG_PORT,
+        &[],
+        &[r#"{"show_seconds_below_mins":0}"#],
+        0,
+    ));
+    let countdown = meeting_button(&mut harness, "data-meeting-countdown");
+    assert_eq!(harness.page().text_of(countdown), "3m");
+    // `3m` turns to `2m` when `secs_to_start` first reads 179.
+    assert_eq!(
+        meeting_wakes(&mut harness).last(),
+        Some(&Some(NOW_MS + 20_001))
+    );
+}
+
+/// A quota-refused takeover request is retried within a second, even while the
+/// view's next change is half a minute away; once the request is taken, the
+/// wake goes back to the view's next change.
+///
+/// 90 s out is in the default 120 s takeover window, and under threshold `0`
+/// the view next changes at the critical boundary, when `secs_to_start` first
+/// reads 60.
+#[test]
+fn a_refused_takeover_request_is_retried_within_a_second() {
+    let mut harness = meeting();
+    harness.call(delivery_on(
+        MEETING_CONFIG_PORT,
+        &[],
+        &[r#"{"show_seconds_below_mins":0}"#],
+        0,
+    ));
+    harness.page().publish_answer_on.insert(
+        MEETING_TAKEOVER_PORT.to_string(),
+        ports::PublishError::QuotaExceeded,
+    );
+    harness.call(delivery_on(
+        AGENDA_PORT,
+        &[],
+        &[&agenda_of(&[seconds_out(90)])],
+        0,
+    ));
+    assert!(
+        harness
+            .page()
+            .published_on(MEETING_TAKEOVER_PORT)
+            .is_empty()
+    );
+    assert_eq!(
+        meeting_wakes(&mut harness).last(),
+        Some(&Some(NOW_MS + 1_000)),
+        "the pending request wakes the panel within a second"
+    );
+
+    harness.page().publish_answer_on.clear();
+    harness.call(delivery_on(
+        AGENDA_PORT,
+        &[&agenda_of(&[seconds_out(90)])],
+        &[],
+        0,
+    ));
+    assert_eq!(harness.page().published_on(MEETING_TAKEOVER_PORT).len(), 1);
+    assert_eq!(
+        meeting_wakes(&mut harness).last(),
+        Some(&Some(NOW_MS + 29_001)),
+        "nothing pending, the wake is the view's next change again"
     );
 }
 

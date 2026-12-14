@@ -23,7 +23,7 @@ use brenn_envelope::MessageEnvelope;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::spec::port::{ACKS, AGENDA};
+use crate::spec::port::{ACKS, AGENDA, CONFIG};
 
 // TODO(surface-fault-report): the malformed-body log line below is spelled here
 // because every kind spells its own copy. The home for it is guest-side.
@@ -101,9 +101,14 @@ const ACK_STALE_SECS: i64 = 24 * 60 * 60;
 /// The default snooze duration the Snooze button applies (5 minutes).
 pub const SNOOZE_SECS: i64 = 5 * 60;
 
-/// A meeting counts as "near" (fast 1 s countdown ticks) when its start is within
-/// this window of now, in either direction; otherwise recomputes are coarse.
-const NEAR_SECS: i64 = 60 * 60;
+/// The countdown shows seconds while the time to or past the start is below
+/// this many minutes, unless a `config` snapshot sets otherwise.
+pub(crate) const DEFAULT_SHOW_SECONDS_BELOW_MINS: u32 = 10;
+
+/// The longest a panel goes between wakes when nothing it shows changes with
+/// the clock sooner. It bounds the lateness of changes that are not a function
+/// of a meeting's start, such as an ack ageing out of the prune window.
+const WAKE_CEILING_MS: i64 = 60 * 1_000;
 
 /// The rendered escalation state — the `data-state` hook the skins dress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +309,7 @@ impl AckRecord {
 }
 
 /// The result of a recompute: the full desired view plus the takeover intent and
-/// the recommended next wakeup.
+/// the instant the view next changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recompute {
     pub state: DisplayState,
@@ -312,7 +317,8 @@ pub struct Recompute {
     pub label: String,
     /// The active meeting's title, or empty in the idle state.
     pub title: String,
-    /// The big countdown value (e.g. "2:00", "+1:30"), or empty in idle.
+    /// The big countdown value (e.g. "1h33m", "45m", "9m07s", "+1m30s"), or
+    /// empty in idle.
     pub countdown: String,
     /// A coarse human sub-line (e.g. "in 3 min", "1 min ago"), or empty in idle.
     pub subline: String,
@@ -322,8 +328,44 @@ pub struct Recompute {
     pub want_takeover: bool,
     /// The active meeting's occurrence — the target for a Dismiss/Snooze press.
     pub active: Option<AckTarget>,
-    /// Seconds until the next recommended recompute.
-    pub next_tick_secs: u32,
+    /// The earliest instant within the wake ceiling at which any other field
+    /// changes, or the ceiling itself when none does.
+    pub next_wake: DateTime<Utc>,
+}
+
+/// The panel's display settings, replaced wholesale by each accepted `config`
+/// snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingSettings {
+    /// The countdown shows seconds while the time to or past the start is
+    /// strictly below this many minutes. `0` never shows seconds.
+    pub show_seconds_below_mins: u32,
+}
+
+// Written by hand, not derived: a derived default is `0`, which never shows
+// seconds, and both a fresh state and a state stored before settings existed
+// take this value.
+impl Default for MeetingSettings {
+    fn default() -> Self {
+        MeetingSettings {
+            show_seconds_below_mins: DEFAULT_SHOW_SECONDS_BELOW_MINS,
+        }
+    }
+}
+
+/// Raw `config` snapshot as serde sees it. Unknown fields are ignored (additive
+/// external contract); an absent `show_seconds_below_mins` is the default. A
+/// negative or fractional value fails `u32` and so the whole body.
+///
+/// `Serialize` is here for the same reason as on [`RawSnapshot`]: the help
+/// generator emits the documented body by serializing one.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RawConfig {
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) v: Option<u32>,
+    #[serde(default)]
+    pub(crate) show_seconds_below_mins: Option<u32>,
 }
 
 /// Raw agenda snapshot as serde sees it. Unknown fields are ignored (additive
@@ -383,12 +425,14 @@ enum AckParse {
     Startless(String),
 }
 
-/// Meeting escalation state: the last-good snapshot, the ack map, and a
-/// page-lifetime fault counter.
+/// Meeting escalation state: the last-good snapshot, the ack map, the display
+/// settings, and a page-lifetime fault counter.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MeetingState {
     meetings: Vec<Meeting>,
     acks: BTreeMap<String, AckRecord>,
+    #[serde(default)]
+    settings: MeetingSettings,
     faults: u64,
 }
 
@@ -402,23 +446,36 @@ impl MeetingState {
         self.faults
     }
 
-    /// Handle a delivery on the `agenda` or `acks` port. Rejects a wrong port (a
-    /// `ContractViolation`, panic-worthy skew). An envelope whose body violates the convention returns
-    /// `IngestOutcome::Malformed` — state untouched, counter bumped — so one buggy
-    /// publisher cannot brick the panel.
+    /// The display settings in effect.
+    pub fn settings(&self) -> MeetingSettings {
+        self.settings
+    }
+
+    /// Handle a delivery on the `agenda`, `acks` or `config` port. Rejects a
+    /// wrong port (a `ContractViolation`, panic-worthy skew). An envelope whose
+    /// body violates the convention returns `IngestOutcome::Malformed` — state
+    /// untouched, counter bumped — so one buggy publisher cannot brick the panel.
     pub fn on_message(
         &mut self,
         port: &str,
         envelope: &MessageEnvelope,
         now: DateTime<Utc>,
     ) -> Result<IngestOutcome, ContractViolation> {
-        if port != AGENDA && port != ACKS {
+        if !is_bound_port(port) {
             return Err(ContractViolation::WrongPort {
                 port: port.to_string(),
             });
         }
 
-        let outcome = if port == AGENDA {
+        let outcome = if port == CONFIG {
+            match body_text(envelope).and_then(parse_config) {
+                Ok(settings) => {
+                    self.settings = settings;
+                    IngestOutcome::Accepted { warnings: vec![] }
+                }
+                Err(reason) => self.fault(envelope, reason),
+            }
+        } else if port == AGENDA {
             match body_text(envelope).and_then(parse_snapshot) {
                 Ok((meetings, warnings)) => {
                     self.meetings = meetings;
@@ -450,14 +507,16 @@ impl MeetingState {
     /// Fold one activation window, returning the notes the glue logs at each
     /// one's own level.
     ///
-    /// The two ports fold differently because they *are* different: `agenda` is
-    /// latest-wins — each snapshot replaces the meeting set wholesale, so only
-    /// the newest new one is applied and a window carrying more than one is a
-    /// binding whose `push_depth` exceeds 1 — while `acks` accumulates, keyed by
-    /// meeting id, so every new ack matters and one lost to overflow is a
-    /// dismissal made on another device that this one will keep escalating past.
-    /// Hence the `dropped` warning on `acks` and none on `agenda`, where a
-    /// superseded snapshot passing unserved is coalescing working as intended.
+    /// The ports fold differently because they *are* different: `agenda` and
+    /// `config` are latest-wins — each snapshot replaces the meeting set or the
+    /// settings wholesale, so only the newest new one is applied and a window
+    /// carrying more than one is a binding whose `push_depth` exceeds 1 — while
+    /// `acks` accumulates, keyed by meeting id, so every new ack matters and one
+    /// lost to overflow is a dismissal made on another device that this one will
+    /// keep escalating past.
+    /// Hence the `dropped` warning on `acks` and none on the latest-wins ports,
+    /// where a superseded snapshot passing unserved is coalescing working as
+    /// intended.
     ///
     /// The port is checked first, so a window from a port this component does not
     /// bind is the contract violation it is whether or not it happens to carry a
@@ -467,13 +526,13 @@ impl MeetingState {
         window: ActivationWindow<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<IngestWarning>, ContractViolation> {
-        if window.port != AGENDA && window.port != ACKS {
+        if !is_bound_port(window.port) {
             return Err(ContractViolation::WrongPort {
                 port: window.port.to_string(),
             });
         }
         let mut notes = Vec::new();
-        if window.port == AGENDA {
+        if window.port == AGENDA || window.port == CONFIG {
             if window.new.len() > 1 {
                 notes.push(IngestWarning::error(format!(
                     "latest-wins port {:?} presented {} new messages; its binding's push_depth \
@@ -595,8 +654,46 @@ impl MeetingState {
             .min_by_key(|m| m.start)
     }
 
-    /// Compute the full desired view and next wakeup at `now`.
+    /// Compute the full desired view at `now` and the instant it next changes.
+    ///
+    /// `next_wake` is the earliest instant in `(now, now + ceiling]` whose view
+    /// differs from the view at `now`, or the ceiling when none does. Every
+    /// clock-driven input to the view is a meeting's `secs_to_start` or a
+    /// snooze's `until`, so the only instants that can differ are the ones at
+    /// which one of those changes. A wake that fires late renders from its own
+    /// clock and aims at the next change after it, so lateness never accumulates.
     pub fn recompute(&self, now: DateTime<Utc>) -> Recompute {
+        let ceiling = now
+            .checked_add_signed(Duration::milliseconds(WAKE_CEILING_MS))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let view = self.view_at(now, ceiling);
+        let now_ms = now.timestamp_millis();
+        let ceiling_ms = ceiling.timestamp_millis();
+        let mut candidates = Vec::new();
+        for meeting in self.meetings.iter().filter(|m| !m.past_retire_cap(now)) {
+            push_change_instants(meeting.start, now_ms, ceiling_ms, &mut candidates);
+        }
+        for record in self.acks.values() {
+            if let AckAction::Snooze { until } = record.action {
+                let at = ceil_millis(until);
+                if at > now_ms && at <= ceiling_ms {
+                    candidates.push(at);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let next_wake = candidates
+            .into_iter()
+            .filter_map(DateTime::from_timestamp_millis)
+            .find(|&at| self.view_at(at, ceiling) != view)
+            .unwrap_or(ceiling);
+        Recompute { next_wake, ..view }
+    }
+
+    /// The view at `now`, carrying `next_wake` as given. Two views built with
+    /// the same `next_wake` are equal exactly when they show the same panel.
+    fn view_at(&self, now: DateTime<Utc>, next_wake: DateTime<Utc>) -> Recompute {
         let Some(meeting) = self.active(now) else {
             return Recompute {
                 state: DisplayState::Idle,
@@ -607,7 +704,7 @@ impl MeetingState {
                 show_buttons: false,
                 want_takeover: false,
                 active: None,
-                next_tick_secs: 60,
+                next_wake,
             };
         };
         let phase = meeting.phase(now);
@@ -619,12 +716,13 @@ impl MeetingState {
         };
         let escalating = !matches!(phase, Phase::Ambient);
         let secs_to_start = (meeting.start - now).num_seconds();
+        let threshold = self.settings.show_seconds_below_mins;
         Recompute {
             state,
             label: label_for(phase).to_string(),
             title: meeting.title.clone(),
-            countdown: format_countdown(secs_to_start),
-            subline: format_subline(secs_to_start),
+            countdown: format_countdown(secs_to_start, threshold),
+            subline: format_subline(secs_to_start, threshold),
             show_buttons: escalating,
             want_takeover: escalating,
             active: Some(AckTarget {
@@ -632,18 +730,62 @@ impl MeetingState {
                 start: meeting.start,
             }),
             // TODO(meeting-tick-visibility): a headless (no-layout-slot) meeting
-            // ticks at 1 s for the whole ±1 h window even while hidden. Gating the
-            // fast rate on visibility is not a plain glue check: a hidden meeting
-            // must still fire its takeover-request near the boundary (that request
-            // is what makes it visible), so the correct fix is exact next-boundary
-            // scheduling plus 1 s only when a panel is shown — a scheduling change,
-            // not a bucket flip.
-            next_tick_secs: if secs_to_start.abs() < NEAR_SECS {
-                1
-            } else {
-                60
-            },
+            // wakes every second while its countdown shows seconds even though
+            // nothing is drawn. Gating that on visibility is not a plain glue
+            // check: a hidden meeting must still fire its takeover request on
+            // the boundary, and the request is what makes it visible.
+            next_wake,
         }
+    }
+}
+
+fn is_bound_port(port: &str) -> bool {
+    port == AGENDA || port == ACKS || port == CONFIG
+}
+
+/// `at` in epoch milliseconds, rounded up to the next whole millisecond.
+fn ceil_millis(at: DateTime<Utc>) -> i64 {
+    at.timestamp_millis() + i64::from(!at.timestamp_subsec_nanos().is_multiple_of(1_000_000))
+}
+
+/// Push every millisecond in `(now_ms, ceiling_ms]` at which a meeting starting
+/// at `start` first shows a new `secs_to_start`.
+///
+/// `secs_to_start` truncates toward zero, so a value `v >= 1` is first taken
+/// 1 ms after `start - (v + 1) s`, `0` spans the two seconds around the start
+/// and is first taken 1 ms after `start - 1 s`, and `v <= -1` is first taken
+/// exactly at `start + |v| s`. The first family is `start + 1 ms - k s` for
+/// `k >= 1`, the second `start + j s` for `j >= 1`; a start with a sub-
+/// millisecond part rounds down in the first and up in the second, which is the
+/// first whole millisecond on the new value in both.
+fn push_change_instants(start: DateTime<Utc>, now_ms: i64, ceiling_ms: i64, out: &mut Vec<i64>) {
+    let floor = start.timestamp_millis();
+    let ceil = ceil_millis(start);
+    // Before the start: the smallest `k` (the latest instant) at or before the
+    // ceiling, then back in time until the instant is no longer after now.
+    let mut k = (floor + 1 - ceiling_ms).div_euclid(1_000);
+    if floor + 1 - k * 1_000 > ceiling_ms {
+        k += 1;
+    }
+    k = k.max(1);
+    loop {
+        let at = floor + 1 - k * 1_000;
+        if at <= now_ms {
+            break;
+        }
+        out.push(at);
+        k += 1;
+    }
+    // From the start on: the smallest `j` whose instant is after now, then up
+    // in time until the instant passes the ceiling.
+    let mut j = ((now_ms - ceil).div_euclid(1_000) + 1).max(1);
+    loop {
+        let at = ceil + j * 1_000;
+        if at > ceiling_ms {
+            break;
+        }
+        out.push(at);
+        j += 1;
     }
 }
 
@@ -657,26 +799,47 @@ fn label_for(phase: Phase) -> &'static str {
     }
 }
 
+/// The seconds threshold for `show_seconds_below_mins`: seconds show while the
+/// time to or past the start is strictly below it.
+fn seconds_threshold(show_seconds_below_mins: u32) -> u64 {
+    60 * u64::from(show_seconds_below_mins)
+}
+
 /// The big countdown value from `secs_to_start` (positive = future). Overdue
-/// (past start) carries a leading `+`. Formats `H:MM:SS` past an hour, else
-/// `M:SS`.
-fn format_countdown(secs_to_start: i64) -> String {
+/// (past start) carries a leading `+`. Units are spelled out so hours and
+/// minutes cannot be confused: `1h33m` or `45m` while the time to or past the
+/// start is at or above the threshold, `1h33m07s` or `9m07s` below it. The
+/// leading unit is unpadded and the trailing ones two digits.
+fn format_countdown(secs_to_start: i64, show_seconds_below_mins: u32) -> String {
     let overdue = secs_to_start < 0;
     let total = secs_to_start.unsigned_abs();
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;
     let seconds = total % 60;
-    let body = if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
+    let with_seconds = total < seconds_threshold(show_seconds_below_mins);
+    let body = match (hours > 0, with_seconds) {
+        (true, false) => format!("{hours}h{minutes:02}m"),
+        (true, true) => format!("{hours}h{minutes:02}m{seconds:02}s"),
+        (false, false) => format!("{minutes}m"),
+        (false, true) => format!("{minutes}m{seconds:02}s"),
     };
     if overdue { format!("+{body}") } else { body }
 }
 
-/// A coarse human sub-line: minutes to/from start, rounded to whole minutes.
-fn format_subline(secs_to_start: i64) -> String {
-    let minutes = (secs_to_start.abs() + 59) / 60; // round up
+/// A human sub-line: whole minutes to or from the start. Where the countdown
+/// shows minutes only, the count is the countdown's own (truncated), so the two
+/// never disagree; where it shows seconds, the count is rounded up, a gloss of
+/// the exact value that never reads `in 0 min` before the start. Because the
+/// threshold is a whole number of minutes `M`, the two rules give the same `M`
+/// either side of it, so the count never rises as the start approaches and
+/// never falls once overdue.
+fn format_subline(secs_to_start: i64, show_seconds_below_mins: u32) -> String {
+    let total = secs_to_start.unsigned_abs();
+    let minutes = if total >= seconds_threshold(show_seconds_below_mins) {
+        total / 60
+    } else {
+        total.div_ceil(60)
+    };
     if secs_to_start >= 0 {
         format!("in {minutes} min")
     } else {
@@ -700,6 +863,19 @@ fn body_text(envelope: &MessageEnvelope) -> Result<&str, String> {
         .body
         .as_text()
         .ok_or_else(|| "body is not text".to_string())
+}
+
+/// Validate a `config` snapshot into the settings it sets, or a precise fault
+/// reason. An absent field takes its default.
+fn parse_config(body: &str) -> Result<MeetingSettings, String> {
+    let raw: RawConfig =
+        serde_json::from_str(body).map_err(|e| format!("unparseable config: {e}"))?;
+    let defaults = MeetingSettings::default();
+    Ok(MeetingSettings {
+        show_seconds_below_mins: raw
+            .show_seconds_below_mins
+            .unwrap_or(defaults.show_seconds_below_mins),
+    })
 }
 
 fn parse_snapshot(body: &str) -> Result<(Vec<Meeting>, Vec<IngestWarning>), String> {
@@ -1601,46 +1777,455 @@ mod tests {
         assert_eq!(state.recompute(later).state, DisplayState::Idle);
     }
 
+    const DEFAULT_MINS: u32 = DEFAULT_SHOW_SECONDS_BELOW_MINS;
+
     #[test]
     fn countdown_formatting() {
-        assert_eq!(format_countdown(120), "2:00");
-        assert_eq!(format_countdown(5), "0:05");
-        assert_eq!(format_countdown(-90), "+1:30");
-        assert_eq!(format_countdown(3661), "1:01:01");
-        assert_eq!(format_countdown(0), "0:00");
+        for (secs, want) in [
+            (5, "0m05s"),
+            (120, "2m00s"),
+            (599, "9m59s"),
+            (600, "10m"),
+            (3661, "1h01m"),
+            (93 * 3600 + 300, "93h05m"),
+            (0, "0m00s"),
+            (-90, "+1m30s"),
+            (-720, "+12m"),
+        ] {
+            assert_eq!(format_countdown(secs, DEFAULT_MINS), want, "at {secs} s");
+        }
     }
 
     #[test]
     fn subline_formatting() {
-        assert_eq!(format_subline(120), "in 2 min");
-        assert_eq!(format_subline(1), "in 1 min");
-        assert_eq!(format_subline(-90), "2 min ago");
+        for (secs, countdown, subline) in [
+            (2730, "45m", "in 45 min"),
+            (-750, "+12m", "12 min ago"),
+            (5580, "1h33m", "in 93 min"),
+            (600, "10m", "in 10 min"),
+            (599, "9m59s", "in 10 min"),
+            (120, "2m00s", "in 2 min"),
+            (1, "0m01s", "in 1 min"),
+            (-90, "+1m30s", "2 min ago"),
+        ] {
+            assert_eq!(
+                format_countdown(secs, DEFAULT_MINS),
+                countdown,
+                "at {secs} s"
+            );
+            assert_eq!(format_subline(secs, DEFAULT_MINS), subline, "at {secs} s");
+        }
     }
 
     #[test]
-    fn near_meeting_ticks_fast_far_ticks_coarse() {
+    fn a_fresh_state_shows_seconds_below_the_default_threshold() {
         let mut state = MeetingState::new();
+        assert_eq!(state.settings(), MeetingSettings::default());
+        assert_eq!(
+            state.settings().show_seconds_below_mins,
+            DEFAULT_SHOW_SECONDS_BELOW_MINS
+        );
         feed_agenda(
             &mut state,
             &snapshot("2026-07-12T15:00:00Z", "Design"),
-            at("2026-07-12T10:00:00Z"),
+            at("2026-07-12T14:00:00Z"),
         );
-        // 5 h away: coarse.
         assert_eq!(
-            state.recompute(at("2026-07-12T10:00:00Z")).next_tick_secs,
-            60
+            state.recompute(at("2026-07-12T14:50:01Z")).countdown,
+            "9m59s"
         );
-        // 10 min away: fast.
+    }
+
+    #[test]
+    fn non_default_thresholds() {
+        assert_eq!(format_countdown(5, 0), "0m");
+        assert_eq!(format_countdown(-30, 0), "+0m");
+        assert_eq!(format_subline(5, 0), "in 0 min");
+        assert_eq!(format_subline(-30, 0), "0 min ago");
+
+        assert_eq!(format_countdown(3661, 67), "1h01m01s");
+        assert_eq!(format_countdown(4020, 67), "1h07m");
+        assert_eq!(format_subline(4020, 67), "in 67 min");
+        assert_eq!(format_countdown(4019, 67), "1h06m59s");
+        assert_eq!(format_subline(4019, 67), "in 67 min");
+
+        assert_eq!(format_countdown(5, u32::MAX), "0m05s");
+        assert_eq!(format_countdown(93 * 3600, u32::MAX), "93h00m00s");
+    }
+
+    fn subline_minutes(secs_to_start: i64, mins: u32) -> u64 {
+        format_subline(secs_to_start, mins)
+            .split(' ')
+            .find_map(|word| word.parse().ok())
+            .expect("a sub-line carries its minute count")
+    }
+
+    #[test]
+    fn the_subline_is_monotone_at_every_threshold() {
+        for mins in 0..=120 {
+            for secs in -7300..=7300_i64 {
+                let here = subline_minutes(secs, mins);
+                let next = subline_minutes(secs - 1, mins);
+                if secs >= 1 {
+                    assert!(
+                        next <= here,
+                        "threshold {mins}: {secs} s → {here}, then {next}"
+                    );
+                } else if secs <= -1 {
+                    assert!(
+                        next >= here,
+                        "threshold {mins}: {secs} s → {here}, then {next}"
+                    );
+                }
+            }
+        }
+        for (secs, countdown, subline) in [
+            (120, "2m", "in 2 min"),
+            (119, "1m59s", "in 2 min"),
+            (-119, "+1m59s", "2 min ago"),
+            (-120, "+2m", "2 min ago"),
+        ] {
+            assert_eq!(format_countdown(secs, 2), countdown, "at {secs} s");
+            assert_eq!(format_subline(secs, 2), subline, "at {secs} s");
+        }
+    }
+
+    // ── The wake schedule ───────────────────────────────────────────────────
+
+    /// A state holding the one-meeting snapshot starting at `start`.
+    fn with_meeting(start: &str) -> MeetingState {
+        let mut state = MeetingState::new();
+        feed_agenda(
+            &mut state,
+            &snapshot(start, "Design"),
+            at("2026-07-12T00:00:00Z"),
+        );
+        state
+    }
+
+    #[test]
+    fn with_seconds_shown_the_wake_lands_just_past_the_next_whole_second() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        // 5 m 30.250 s before the start.
+        let view = state.recompute(at("2026-07-12T14:54:29.750Z"));
+        assert_eq!(view.countdown, "5m30s");
+        assert_eq!(view.next_wake, at("2026-07-12T14:54:30.001Z"));
+        assert_eq!(state.recompute(view.next_wake).countdown, "5m29s");
+    }
+
+    #[test]
+    fn a_late_activation_keeps_the_phase() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        // Aimed at 14:54:30.001, released 400 ms late.
+        let view = state.recompute(at("2026-07-12T14:54:30.401Z"));
+        assert_eq!(view.countdown, "5m29s");
+        assert_eq!(view.next_wake, at("2026-07-12T14:54:31.001Z"));
+    }
+
+    #[test]
+    fn an_early_fire_re_aims_at_the_same_instant() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        let aimed = state.recompute(at("2026-07-12T14:54:29.750Z")).next_wake;
+        let early = state.recompute(at("2026-07-12T14:54:29.900Z"));
+        assert_eq!(early.countdown, "5m30s");
+        assert_eq!(early.next_wake, aimed);
+    }
+
+    #[test]
+    fn with_minutes_shown_the_wake_is_the_minute_change() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        // 30 m 20 s out: the countdown reads 30m until 30 m 0 s.
+        let now = at("2026-07-12T14:29:40Z");
+        let view = state.recompute(now);
         assert_eq!(
-            state.recompute(at("2026-07-12T14:50:00Z")).next_tick_secs,
-            1
+            (view.countdown.as_str(), view.subline.as_str()),
+            ("30m", "in 30 min")
         );
-        // Idle: coarse.
-        let empty = MeetingState::new();
+        assert_eq!(view.next_wake, at("2026-07-12T14:30:00.001Z"));
+        let there = state.recompute(view.next_wake);
         assert_eq!(
-            empty.recompute(at("2026-07-12T14:50:00Z")).next_tick_secs,
-            60
+            (there.countdown.as_str(), there.subline.as_str()),
+            ("29m", "in 29 min")
         );
+        // Both changed at that instant, not a second later.
+        let before = state.recompute(at("2026-07-12T14:30:00Z"));
+        assert_eq!(
+            (before.countdown.as_str(), before.subline.as_str()),
+            ("30m", "in 30 min")
+        );
+    }
+
+    #[test]
+    fn a_takeover_outside_the_seconds_window_wakes_on_its_second() {
+        let mut state = MeetingState::new();
+        let body = serde_json::json!({
+            "v": 1,
+            "meetings": [{
+                "id": "m1", "start": "2026-07-12T15:00:00Z", "title": "Long lead",
+                "escalation": { "takeover_secs": 900, "critical_secs": 60, "overdue_secs": 60 },
+            }],
+        })
+        .to_string();
+        feed_agenda(&mut state, &body, at("2026-07-12T14:00:00Z"));
+        // 15 m 20 s out: ambient, showing 15m.
+        let view = state.recompute(at("2026-07-12T14:44:40Z"));
+        assert_eq!(view.state, DisplayState::Ambient);
+        // The phase compares whole seconds, so it turns as `secs_to_start` reaches 900.
+        assert_eq!(view.next_wake, at("2026-07-12T14:44:59.001Z"));
+        let there = state.recompute(view.next_wake);
+        assert!(there.want_takeover);
+        assert_eq!(there.state, DisplayState::Takeover);
+        assert_eq!(there.countdown, "15m");
+    }
+
+    #[test]
+    fn a_later_meeting_escalating_supersedes_on_its_instant() {
+        let mut state = MeetingState::new();
+        let body = serde_json::json!({
+            "v": 1,
+            "meetings": [
+                { "id": "early", "start": "2026-07-12T14:30:00Z", "title": "Standup" },
+                { "id": "late", "start": "2026-07-12T15:00:00Z", "title": "Review" },
+            ],
+        })
+        .to_string();
+        feed_agenda(&mut state, &body, at("2026-07-12T14:00:00Z"));
+        // early is overdue and shows minutes; late enters takeover at 120 s.
+        let now = at("2026-07-12T14:57:30Z");
+        let view = state.recompute(now);
+        assert_eq!(view.active.unwrap().meeting_id, "early");
+        assert_eq!(view.next_wake, at("2026-07-12T14:57:59.001Z"));
+        let there = state.recompute(view.next_wake);
+        assert_eq!(there.active.unwrap().meeting_id, "late");
+        assert_eq!(there.state, DisplayState::Takeover);
+    }
+
+    #[test]
+    fn a_snooze_expiry_is_the_wake_when_idle() {
+        let mut state = with_meeting("2026-07-12T15:00:00Z");
+        let now = at("2026-07-12T14:59:00Z");
+        state.apply_local_ack(
+            &target("m1", "2026-07-12T15:00:00Z"),
+            AckAction::Snooze {
+                until: at("2026-07-12T14:59:42.5Z"),
+            },
+            now,
+        );
+        let view = state.recompute(at("2026-07-12T14:59:20Z"));
+        assert_eq!(view.state, DisplayState::Idle);
+        assert_eq!(view.next_wake, at("2026-07-12T14:59:42.5Z"));
+        assert_ne!(state.recompute(view.next_wake).state, DisplayState::Idle);
+    }
+
+    #[test]
+    fn idle_with_nothing_pending_wakes_at_the_ceiling() {
+        let state = MeetingState::new();
+        let now = at("2026-07-12T14:50:00.123Z");
+        assert_eq!(
+            state.recompute(now).next_wake,
+            at("2026-07-12T14:51:00.123Z")
+        );
+        // A meeting a day away wakes on its own minute, not the wall clock's.
+        let far = with_meeting("2026-07-13T15:00:00.500Z");
+        let view = far.recompute(at("2026-07-12T14:50:00Z"));
+        assert_eq!(view.countdown, "24h10m");
+        assert_eq!(view.next_wake, at("2026-07-12T14:50:00.501Z"));
+    }
+
+    #[test]
+    fn the_retire_cap_is_the_wake() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        let view = state.recompute(at("2026-07-12T15:59:30Z"));
+        assert_eq!(view.countdown, "+59m");
+        assert_eq!(view.next_wake, at("2026-07-12T16:00:00Z"));
+        assert_eq!(state.recompute(view.next_wake).state, DisplayState::Idle);
+    }
+
+    #[test]
+    fn overdue_at_the_threshold_edge() {
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        // −599 s: seconds shown, the wake is the next start-relative second.
+        let view = state.recompute(at("2026-07-12T15:09:59Z"));
+        assert_eq!(view.countdown, "+9m59s");
+        assert_eq!(view.next_wake, at("2026-07-12T15:10:00Z"));
+        // −600 s: minutes shown, the wake is the next minute change.
+        let view = state.recompute(view.next_wake);
+        assert_eq!(view.countdown, "+10m");
+        assert_eq!(view.subline, "10 min ago");
+        assert_eq!(view.next_wake, at("2026-07-12T15:11:00Z"));
+    }
+
+    #[test]
+    fn overdue_wakes_land_exactly_on_start_relative_seconds() {
+        let state = with_meeting("2026-07-12T15:00:00.250Z");
+        let mut now = at("2026-07-12T15:00:03.900Z");
+        for want in [
+            "2026-07-12T15:00:04.250Z",
+            "2026-07-12T15:00:05.250Z",
+            "2026-07-12T15:00:06.250Z",
+        ] {
+            now = state.recompute(now).next_wake;
+            assert_eq!(now, at(want));
+        }
+    }
+
+    #[test]
+    fn the_start_second_spans_two_wall_seconds() {
+        // `secs_to_start` truncates toward zero, so 0 runs from 1 ms past
+        // start − 1 s to just before start + 1 s.
+        let state = with_meeting("2026-07-12T15:00:00Z");
+        let view = state.recompute(at("2026-07-12T14:59:58.500Z"));
+        assert_eq!(view.countdown, "0m01s");
+        assert_eq!(view.next_wake, at("2026-07-12T14:59:59.001Z"));
+        let view = state.recompute(view.next_wake);
+        assert_eq!(view.countdown, "0m00s");
+        assert_eq!(view.next_wake, at("2026-07-12T15:00:01Z"));
+        assert_eq!(state.recompute(view.next_wake).countdown, "+0m01s");
+    }
+
+    #[test]
+    fn a_sub_millisecond_start_wakes_on_the_first_whole_millisecond_of_each_value() {
+        let state = with_meeting("2026-07-12T15:00:00.000500Z");
+        // Before the start the change instant rounds down: 329 is first read
+        // 0.5 ms past 14:54:30.000, so 14:54:30.001 is its first whole ms.
+        let view = state.recompute(at("2026-07-12T14:54:29.750Z"));
+        assert_eq!(view.countdown, "5m30s");
+        assert_eq!(view.next_wake, at("2026-07-12T14:54:30.001Z"));
+        assert_eq!(
+            state.recompute(at("2026-07-12T14:54:30Z")).countdown,
+            "5m30s"
+        );
+        assert_eq!(state.recompute(view.next_wake).countdown, "5m29s");
+        // From the start on it rounds up: −4 is first read at 15:00:04.0005.
+        let view = state.recompute(at("2026-07-12T15:00:03.900Z"));
+        assert_eq!(view.countdown, "+0m03s");
+        assert_eq!(view.next_wake, at("2026-07-12T15:00:04.001Z"));
+        assert_eq!(
+            state.recompute(at("2026-07-12T15:00:04Z")).countdown,
+            "+0m03s"
+        );
+        assert_eq!(state.recompute(view.next_wake).countdown, "+0m04s");
+    }
+
+    #[test]
+    fn a_sub_millisecond_snooze_expiry_wakes_on_its_first_whole_millisecond() {
+        let mut state = with_meeting("2026-07-12T15:00:00Z");
+        state.apply_local_ack(
+            &target("m1", "2026-07-12T15:00:00Z"),
+            AckAction::Snooze {
+                until: at("2026-07-12T14:59:42.500300Z"),
+            },
+            at("2026-07-12T14:59:00Z"),
+        );
+        let view = state.recompute(at("2026-07-12T14:59:20Z"));
+        assert_eq!(view.state, DisplayState::Idle);
+        assert_eq!(view.next_wake, at("2026-07-12T14:59:42.501Z"));
+        assert_eq!(
+            state.recompute(at("2026-07-12T14:59:42.500Z")).state,
+            DisplayState::Idle
+        );
+        assert_ne!(state.recompute(view.next_wake).state, DisplayState::Idle);
+    }
+
+    fn feed_config(state: &mut MeetingState, body: &str) -> IngestOutcome {
+        state
+            .on_message(
+                "config",
+                &sample_envelope_at(body, "2026-07-12T00:00:00Z"),
+                at("2026-07-12T14:00:00Z"),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_config_snapshot_changes_the_format() {
+        let mut state = with_meeting("2026-07-12T15:00:00Z");
+        let now = at("2026-07-12T14:45:30Z");
+        assert_eq!(state.recompute(now).countdown, "14m");
+        let outcome = feed_config(&mut state, r#"{"v":1,"show_seconds_below_mins":20}"#);
+        assert_eq!(outcome, IngestOutcome::Accepted { warnings: vec![] });
+        assert_eq!(state.recompute(now).countdown, "14m30s");
+    }
+
+    #[test]
+    fn an_absent_field_restores_the_default() {
+        let mut state = MeetingState::new();
+        feed_config(&mut state, r#"{"show_seconds_below_mins":0}"#);
+        assert_eq!(state.settings().show_seconds_below_mins, 0);
+        let outcome = feed_config(&mut state, r#"{"v":1,"future":"field"}"#);
+        assert_eq!(outcome, IngestOutcome::Accepted { warnings: vec![] });
+        assert_eq!(state.settings(), MeetingSettings::default());
+    }
+
+    #[test]
+    fn a_malformed_config_faults_and_keeps_the_setting() {
+        let mut state = MeetingState::new();
+        feed_config(&mut state, r#"{"show_seconds_below_mins":3}"#);
+        for bad in [
+            r#"{"show_seconds_below_mins":-1}"#,
+            r#"{"show_seconds_below_mins":2.5}"#,
+            r#"{"show_seconds_below_mins":"5"}"#,
+            "not json",
+        ] {
+            assert!(
+                matches!(feed_config(&mut state, bad), IngestOutcome::Malformed(_)),
+                "{bad} is accepted"
+            );
+        }
+        let mut envelope = sample_envelope_at("", "2026-07-12T00:00:00Z");
+        envelope.body = brenn_envelope::MessageBody::from_parts(
+            Some("application/octet-stream"),
+            br#"{"show_seconds_below_mins":7}"#,
+        )
+        .expect("a binary body builds");
+        assert!(matches!(
+            state.on_message("config", &envelope, at("2026-07-12T14:00:00Z")),
+            Ok(IngestOutcome::Malformed(_))
+        ));
+        assert_eq!(state.faults(), 5);
+        assert_eq!(state.settings().show_seconds_below_mins, 3);
+    }
+
+    #[test]
+    fn a_config_window_with_two_new_messages_notes_the_push_depth() {
+        let mut state = MeetingState::new();
+        let notes = state
+            .on_window(
+                window(
+                    "config",
+                    &new_envelopes(&[
+                        r#"{"show_seconds_below_mins":1}"#.to_string(),
+                        r#"{"show_seconds_below_mins":2}"#.to_string(),
+                    ]),
+                ),
+                at("2026-07-12T14:00:00Z"),
+            )
+            .expect("the config port satisfies the contract");
+        match notes.as_slice() {
+            [note] => {
+                assert_eq!(note.level, WarningLevel::Error);
+                assert!(note.message.contains("\"config\""), "{}", note.message);
+                assert!(note.message.contains("push_depth"), "{}", note.message);
+            }
+            other => panic!("expected one misconfiguration note, got {other:?}"),
+        }
+        assert_eq!(state.settings().show_seconds_below_mins, 2);
+    }
+
+    #[test]
+    fn the_setting_survives_a_state_round_trip() {
+        let mut state = MeetingState::new();
+        feed_config(&mut state, r#"{"show_seconds_below_mins":42}"#);
+        let stored = serde_json::to_string(&state).expect("the state serializes");
+        let back: MeetingState = serde_json::from_str(&stored).expect("and reads back");
+        assert_eq!(back.settings().show_seconds_below_mins, 42);
+    }
+
+    #[test]
+    fn a_state_stored_without_settings_reads_back_at_the_default() {
+        let stored = r#"{"meetings":[],"acks":{},"faults":0}"#;
+        let back: MeetingState = serde_json::from_str(stored).expect("an older state reads");
+        assert_eq!(back.settings().show_seconds_below_mins, 10);
     }
 
     #[test]

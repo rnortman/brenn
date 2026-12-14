@@ -45,3 +45,20 @@ ack with no parseable `start` names no occurrence, so it is dropped with a warni
 and suppresses nothing.
 
 To cancel an alarm from the agent side, drop the meeting from the next snapshot (or publish a dismiss ack). At the `takeover` threshold (120 s before start by default) the panel publishes a takeover request on its `takeover` output port (bound to `local:brenn/takeover`); chrome pushes a fullscreen overlay, granted only on a takeover-granted surface. The kernel's router stamps the publishing instance onto the request, so a component cannot request or release another's overlay.
+
+The optional `config` port carries the panel's display settings as a latest-wins snapshot (use a retained channel). Unbound, the defaults apply. Body:
+
+```json
+{"v":1,"show_seconds_below_mins":10}
+```
+
+`show_seconds_below_mins` is a whole number of minutes, default 10; absent, it takes the default, and `0` never shows seconds. Unknown fields are ignored. A body that does not parse, or a negative or fractional value, is ignored and the current setting kept.
+
+The countdown spells its units. While the time to or past the start is at or above
+the threshold it shows minutes only, `1h33m` or `45m`; strictly below it, it adds
+seconds, `9m07s` (or `1h07m30s` under a threshold above an hour). Overdue time
+carries a leading `+` and is compared with the threshold by magnitude, so a meeting
+two minutes late reads `+2m05s` and one forty minutes late `+40m`. The sub-line's
+minute count is the countdown's own, truncated, where the countdown shows minutes
+only, and rounded up where it shows seconds (`9m07s` above `in 10 min`); because
+the threshold is whole minutes the two rules agree at it.

@@ -7,12 +7,18 @@
 /// Its state machine, its view handles and the occurrence a button press acks
 /// ride the retained `state` port between activations, because linear memory
 /// does not.
+///
+/// `config` carries the panel's display settings as a latest-wins snapshot,
+/// `{"v":1,"show_seconds_below_mins":10}`: the countdown shows seconds only
+/// while the time to or past the start is below that many minutes. Unbound,
+/// or with the field absent, the panel uses the default of 10.
 component Meeting {
   abi = processor;
   requires = [ports, log, takeover, dom];
   sync dismiss;
   sync snooze;
   in agenda;
+  optional in config;
   io acks;
   out takeover: "brenn.surface.takeover@1";
   io tick;

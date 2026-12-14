@@ -18,11 +18,11 @@ use brenn_surface_schema::LOCAL_TAKEOVER_CHANNEL;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::logic::{
-    AckTarget, DEFAULT_CRITICAL_SECS, DEFAULT_OVERDUE_SECS, DEFAULT_TAKEOVER_SECS, DisplayState,
-    ESCALATION_LADDER, RETIRE_AFTER_SECS, RawEscalation, RawMeeting, RawSnapshot, SNOOZE_SECS,
-    dismiss_body, snooze_body,
+    AckTarget, DEFAULT_CRITICAL_SECS, DEFAULT_OVERDUE_SECS, DEFAULT_SHOW_SECONDS_BELOW_MINS,
+    DEFAULT_TAKEOVER_SECS, DisplayState, ESCALATION_LADDER, RETIRE_AFTER_SECS, RawConfig,
+    RawEscalation, RawMeeting, RawSnapshot, SNOOZE_SECS, dismiss_body, snooze_body,
 };
-use crate::spec::port::{ACKS, AGENDA, TAKEOVER};
+use crate::spec::port::{ACKS, AGENDA, CONFIG, TAKEOVER};
 
 /// Meeting's help sidecar, in full.
 pub fn help_markdown() -> String {
@@ -31,6 +31,7 @@ pub fn help_markdown() -> String {
     agenda_section(&mut out);
     ack_section(&mut out);
     takeover_section(&mut out);
+    config_section(&mut out);
     out
 }
 
@@ -171,6 +172,48 @@ fn takeover_section(out: &mut String) {
     );
 }
 
+fn config_section(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "\nThe optional `{CONFIG}` port carries the panel's display settings as a \
+         latest-wins snapshot (use a retained channel). Unbound, the defaults apply. \
+         Body:\n\n```json\n{}\n```",
+        config_sketch(),
+    );
+    let _ = writeln!(
+        out,
+        "\n`show_seconds_below_mins` is a whole number of minutes, default \
+         {DEFAULT_SHOW_SECONDS_BELOW_MINS}; absent, it takes the default, and `0` never \
+         shows seconds. Unknown fields are ignored. A body that does not parse, or a \
+         negative or fractional value, is ignored and the current setting kept.",
+    );
+    out.push('\n');
+    out.push_str(COUNTDOWN_PROSE);
+}
+
+/// The documented `config` body: a `RawConfig` holding the default, serialized
+/// by the deserializer's own struct, so the field name is the accepted one.
+fn config_sketch() -> String {
+    let example = RawConfig {
+        v: Some(1),
+        show_seconds_below_mins: Some(DEFAULT_SHOW_SECONDS_BELOW_MINS),
+    };
+    serde_json::to_string(&example).expect("a RawConfig serializes to JSON")
+}
+
+/// The countdown's two shapes and the sub-line's rounding rule. Behavior with no
+/// enumerable counterpart.
+const COUNTDOWN_PROSE: &str = "\
+The countdown spells its units. While the time to or past the start is at or above
+the threshold it shows minutes only, `1h33m` or `45m`; strictly below it, it adds
+seconds, `9m07s` (or `1h07m30s` under a threshold above an hour). Overdue time
+carries a leading `+` and is compared with the threshold by magnitude, so a meeting
+two minutes late reads `+2m05s` and one forty minutes late `+40m`. The sub-line's
+minute count is the countdown's own, truncated, where the countdown shows minutes
+only, and rounded up where it shows seconds (`9m07s` above `in 10 min`); because
+the threshold is whole minutes the two rules agree at it.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,7 +263,7 @@ mod tests {
     #[test]
     fn the_documented_acks_are_accepted() {
         let blocks = json_blocks(&help_markdown());
-        let acks = &blocks[1..];
+        let acks = &blocks[1..3];
         assert_eq!(acks.len(), 2, "the doc carries a dismiss and a snooze ack");
         for ack in acks {
             let mut state = MeetingState::new();
@@ -294,7 +337,7 @@ mod tests {
     #[test]
     fn ports_and_channel_are_interpolated() {
         let doc = help_markdown();
-        for port in [AGENDA, ACKS, TAKEOVER] {
+        for port in [AGENDA, ACKS, TAKEOVER, CONFIG] {
             assert!(
                 doc.contains(&format!("`{port}`")),
                 "generated meeting help does not name port {port}"
@@ -320,5 +363,33 @@ mod tests {
                 "generated meeting help does not carry default {value}"
             );
         }
+    }
+
+    #[test]
+    fn the_config_port_is_documented() {
+        let doc = help_markdown();
+        assert!(doc.contains(&format!("optional `{CONFIG}` port")));
+        assert!(doc.contains("`show_seconds_below_mins`"));
+        assert!(doc.contains(&format!("default {DEFAULT_SHOW_SECONDS_BELOW_MINS};")));
+        for shape in ["`1h33m`", "`45m`", "`9m07s`"] {
+            assert!(doc.contains(shape), "the doc does not show {shape}");
+        }
+        let body = json_blocks(&doc)
+            .last()
+            .expect("the doc carries a config block")
+            .clone();
+        assert!(body.contains("show_seconds_below_mins"), "{body}");
+        let mut state = MeetingState::new();
+        assert_eq!(
+            state
+                .on_message(CONFIG, &sample_envelope_at(&body, EXAMPLE_START), now())
+                .expect("a well-formed envelope on the config port"),
+            IngestOutcome::Accepted { warnings: vec![] },
+            "the documented config body is not accepted: {body}"
+        );
+        assert_eq!(
+            state.settings().show_seconds_below_mins,
+            DEFAULT_SHOW_SECONDS_BELOW_MINS
+        );
     }
 }

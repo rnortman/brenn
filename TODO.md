@@ -3641,21 +3641,24 @@ registration panic), `TODO(tool-registry-idempotency-dedupe)`.
 
 ## `meeting-tick-visibility`
 
-A headless (no-layout-slot) meeting component ticks at 1 s for the entire ±1 h
-window around a meeting's start even while hidden — ~7200 wakeups + full
-recompute per meeting, a battery/CPU cost on a kiosk with no user-visible
+A headless (no-layout-slot) meeting component wakes every second while its
+countdown shows seconds, even though nothing is drawn: the threshold window
+either side of a meeting's start, 1 200 wakeups and full recomputes per meeting
+at the default 10 minutes, a battery/CPU cost on a kiosk with no user-visible
 benefit. Design §4.2 scopes the 1 s countdown rate to "while a panel is visible."
 
-The naive fix (gate 1 s on the host carrying `data-panel`) is wrong: a hidden
-meeting must still fire its `takeover-request` near the boundary, and that request
-is precisely what makes the shell overlay it visible — so coarse-ticking a hidden
-meeting would delay its own takeover by up to 60 s. The correct fix computes the
-exact next phase-boundary as the wakeup and uses the 1 s rate only for smooth
-countdown when a panel is actually shown — a scheduling-model change, not a bucket
-flip, so it warrants a design pass.
+The wake is already the exact next instant the view changes, so phase
+boundaries fire on their second whatever the countdown shows. What remains is
+using the per-second rate only when a panel is actually shown. The naive gate
+(on the host carrying `data-panel`) is wrong as a whole-schedule switch: a
+hidden meeting must still fire its `takeover-request` on the boundary, and that
+request is precisely what makes the shell overlay it visible. A hidden panel
+would have to drop the countdown and subline from its change test and keep the
+phase, the active pick and the takeover intent, which needs a visibility signal
+the component does not have today.
 
 Code site: `surface/components/meeting/src/logic.rs` (`recompute`,
-`next_tick_secs`), `TODO(meeting-tick-visibility)`.
+`next_wake`), `TODO(meeting-tick-visibility)`.
 
 ---
 
