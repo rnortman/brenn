@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.46.0] — 2026-12-14
+
 - **Breaking for container images: containerized agents run the MCP stub with
   `/usr/bin/python3`, not `uv run python`.** The `uv` process stayed
   alive for the whole session and held a shared lock on the agent's uv cache,
