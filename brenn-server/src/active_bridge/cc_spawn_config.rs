@@ -19,6 +19,12 @@ pub(super) const MCP_SERVER_NAME: &str = "brenn";
 /// Container-side path where noop_mcp.py is bind-mounted.
 pub(super) const CONTAINER_MCP_SCRIPT_PATH: &str = "/opt/brenn/noop_mcp.py";
 
+/// Container-side interpreter the noop MCP stub runs on. A fixed path, so a
+/// `python3` in the agent's home cannot stand in for it. An image without it
+/// still starts Claude Code, but the `brenn` MCP server does not start and the
+/// agent has none of Brenn's MCP tools.
+const CONTAINER_PYTHON: &str = "/usr/bin/python3";
+
 /// Container-side path where the `brenn-tool` binary is bind-mounted: on the
 /// default `PATH` of any image.
 pub(super) const CONTAINER_TOOL_CLI_PATH: &str = "/usr/local/bin/brenn-tool";
@@ -549,21 +555,20 @@ pub(super) fn build_mcp_config(
 ) -> serde_json::Value {
     let mcp_script = mcp_script_path.to_string_lossy();
     let tools_path = virtual_tools_path.to_string_lossy();
-    // Inside containers, python3 isn't on PATH — use `uv run python` instead.
-    let (command, args) = if containerized {
-        (
-            "uv",
-            vec!["run", "python", &mcp_script, "--tools", &tools_path],
-        )
+    // The stub runs directly on an interpreter, never under `uv run`: a `uv`
+    // parent holds a shared lock on the agent's uv cache for the whole session,
+    // so the agent's own `uv cache prune` would block until the session ends.
+    let python = if containerized {
+        CONTAINER_PYTHON
     } else {
-        ("python3", vec![&*mcp_script, "--tools", &tools_path])
+        "python3"
     };
     let mut mcp_servers = serde_json::Map::new();
     mcp_servers.insert(
         MCP_SERVER_NAME.to_string(),
         serde_json::json!({
-            "command": command,
-            "args": args
+            "command": python,
+            "args": [&*mcp_script, "--tools", &*tools_path]
         }),
     );
 
@@ -673,24 +678,6 @@ mod tests {
             servers["brenn"]["args"][2],
             "/tmp/.brenn/virtual-tools-test.json"
         );
-    }
-
-    #[test]
-    fn build_mcp_config_containerized() {
-        let app = minimal_test_app_config();
-        let config = build_mcp_config(
-            Path::new("/opt/brenn/noop_mcp.py"),
-            Path::new("/tmp/tools.json"),
-            &app,
-            true,
-        );
-        let servers = config["mcpServers"].as_object().unwrap();
-        assert_eq!(servers["brenn"]["command"], "uv");
-        assert_eq!(servers["brenn"]["args"][0], "run");
-        assert_eq!(servers["brenn"]["args"][1], "python");
-        assert_eq!(servers["brenn"]["args"][2], "/opt/brenn/noop_mcp.py");
-        assert_eq!(servers["brenn"]["args"][3], "--tools");
-        assert_eq!(servers["brenn"]["args"][4], "/tmp/tools.json");
     }
 
     #[test]
@@ -846,6 +833,10 @@ mod tests {
         run_build_cc_session_config(&app);
     }
 
+    /// Host path of the noop MCP script in these tests; distinct from
+    /// `CONTAINER_MCP_SCRIPT_PATH` so a test can tell which one a config used.
+    const TEST_HOST_MCP_SCRIPT: &str = "/srv/brenn/noop_mcp.py";
+
     /// Helper: invoke `build_cc_session_config` with test-grade defaults.
     fn run_build_cc_session_config(app_config: &brenn_lib::config::AppConfig) -> CcSessionConfig {
         run_build_cc_session_config_with_tz(app_config, chrono_tz::UTC)
@@ -933,7 +924,7 @@ mod tests {
         let (alert_dispatcher, _handle) = brenn_obs::alerting::noop_alert_dispatcher();
         build_cc_session_config(CcSpawnInputs {
             app_config,
-            mcp_script_path: Path::new("/opt/brenn/noop_mcp.py"),
+            mcp_script_path: Path::new(TEST_HOST_MCP_SCRIPT),
             tool_socket_dir: Path::new(TEST_TOOL_SOCKET_DIR),
             tool_cli_path: Path::new("/opt/brenn/brenn-tool"),
             model: "sonnet".to_string(),
@@ -1021,29 +1012,29 @@ mod tests {
     // in `brenn-lib` covering the "containerized app with missing
     // container_path" invariant, so we don't duplicate it here.
 
-    /// Extract the `--tools <path>` argument passed to the noop MCP server
-    /// from a rendered `CcSessionConfig`. Panics if missing — test helper.
-    fn mcp_virtual_tools_path(cfg: &CcSessionConfig) -> String {
+    /// The `command` and `args` of the noop MCP server in a rendered
+    /// `CcSessionConfig`. Panics if missing — test helper.
+    fn brenn_mcp_server(cfg: &CcSessionConfig) -> (String, Vec<String>) {
         let mcp_cfg = cfg.mcp_config.as_ref().expect("mcp_config must be set");
-        let args = mcp_cfg["mcpServers"]["brenn"]["args"]
-            .as_array()
-            .expect("brenn MCP server args must be an array");
-        // Bare: [script, --tools, path]. Container: [run, python, script, --tools, path].
-        let tools_idx = args
-            .iter()
-            .position(|a| a.as_str() == Some("--tools"))
-            .expect("args must contain --tools")
-            + 1;
-        args[tools_idx]
+        let server = &mcp_cfg["mcpServers"][MCP_SERVER_NAME];
+        let command = server["command"]
             .as_str()
-            .expect("path arg must be a string")
-            .to_string()
+            .expect("brenn MCP server command must be a string")
+            .to_string();
+        let args = server["args"]
+            .as_array()
+            .expect("brenn MCP server args must be an array")
+            .iter()
+            .map(|a| a.as_str().expect("args must be strings").to_string())
+            .collect();
+        (command, args)
     }
 
-    /// Bare app: the MCP config must carry the host-side state_dir path
-    /// verbatim, with no PathMapper translation.
+    /// Bare app: the stub runs on `python3` from the server's PATH, with the
+    /// host script and the host-side state_dir path verbatim, with no
+    /// PathMapper translation.
     #[tokio::test]
-    async fn build_cc_session_config_bare_passes_host_virtual_tools_path_to_mcp() {
+    async fn build_cc_session_config_bare_runs_mcp_stub_on_host_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = minimal_test_app_config();
         app.state_dir = tmp.path().to_path_buf();
@@ -1051,17 +1042,25 @@ mod tests {
         let cfg = run_build_cc_session_config(&app);
 
         assert_eq!(
-            mcp_virtual_tools_path(&cfg),
-            app.virtual_tools_path().display().to_string(),
+            brenn_mcp_server(&cfg),
+            (
+                "python3".to_string(),
+                vec![
+                    TEST_HOST_MCP_SCRIPT.to_string(),
+                    "--tools".to_string(),
+                    app.virtual_tools_path().display().to_string(),
+                ]
+            ),
         );
     }
 
-    /// Containerized app: the MCP config must carry the container-visible
-    /// path (PathMapper::to_container applied to the host state_dir),
-    /// because the noop MCP server runs inside the container and only sees
-    /// container paths.
+    /// Containerized app: the stub runs directly on `/usr/bin/python3` (never
+    /// `uv run`, which would hold a lock on the agent's uv cache for the whole
+    /// session), with the container-side script and the container-visible
+    /// tools path (PathMapper::to_container applied to the host state_dir),
+    /// because it runs inside the container and only sees container paths.
     #[tokio::test]
-    async fn build_cc_session_config_containerized_translates_virtual_tools_path_in_mcp() {
+    async fn build_cc_session_config_containerized_runs_mcp_stub_on_container_python() {
         let host_home = PathBuf::from("/host/home/test");
         let container_home = PathBuf::from("/home/user");
         let mut app = minimal_test_app_config();
@@ -1076,9 +1075,15 @@ mod tests {
         let cfg = run_build_cc_session_config(&app);
 
         assert_eq!(
-            mcp_virtual_tools_path(&cfg),
-            "/home/user/.config/brenn/test/virtual-tools.json",
-            "containerized virtual-tools path must be translated via PathMapper",
+            brenn_mcp_server(&cfg),
+            (
+                "/usr/bin/python3".to_string(),
+                vec![
+                    CONTAINER_MCP_SCRIPT_PATH.to_string(),
+                    "--tools".to_string(),
+                    "/home/user/.config/brenn/test/virtual-tools.json".to_string(),
+                ]
+            ),
         );
     }
 

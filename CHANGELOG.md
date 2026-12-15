@@ -4,6 +4,24 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking for container images: containerized agents run the MCP stub with
+  `/usr/bin/python3`, not `uv run python`.** The `uv` process stayed
+  alive for the whole session and held a shared lock on the agent's uv cache,
+  so the agent's own `uv cache prune` or `uv cache clean` blocked until the
+  session ended. The interpreter is a fixed path, so a `python3` in the
+  agent's home cannot stand in for it; the stub needs only the standard
+  library. Every container image must now provide an executable
+  `/usr/bin/python3`. In an image without one, Claude Code still starts but
+  the `brenn` MCP server does not, so the agent has none of Brenn's MCP tools;
+  there is no spawn error. `brenn-tool` is unaffected: it does not go through
+  the stub. Rebuild any such image before deploying. Bare agents still run the
+  stub with `python3` from Brenn's `PATH`.
+- **Changed: `Containerfile.cc-example` builds on `fedora:44`.** The image now
+  gets system Python 3.14, and Node comes from the versioned `nodejs22`
+  package, whose docs package is `nodejs22-docs`; the `dnf` exclude is now the
+  glob `nodejs*-docs` so it matches it. The example now installs `python3`
+  explicitly, since Brenn requires `/usr/bin/python3` in every image (above).
+
 ## [0.45.1] — 2026-12-14
 
 - **Changed: the meeting countdown spells its units and shows seconds only

@@ -13,11 +13,13 @@
 # Or use brenn-setup-home as a start_hooks.container entry to keep tools
 # current on each new conversation.
 
-FROM fedora:43
+FROM fedora:44
 
-# System packages (gcc needed as Rust linker)
-RUN dnf install -y --exclude='nodejs-docs' \
-        git nodejs npm ripgrep openssh-clients curl gcc unzip && \
+# System packages. gcc is the Rust linker. python3 is required: Brenn runs its
+# MCP server with /usr/bin/python3, and without it the agent has none of
+# Brenn's MCP tools.
+RUN dnf install -y --exclude='nodejs*-docs' \
+        git nodejs npm ripgrep openssh-clients curl gcc unzip python3 && \
     dnf clean all
 
 # Home directory bootstrap script — run once per persistent home_dir:

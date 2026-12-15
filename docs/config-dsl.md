@@ -1092,7 +1092,16 @@ claude_defaults {
 ```
 
 - `mcp_script_path` — the noop MCP server every agent's Brenn tools ride on.
-  Default `/opt/brenn/noop_mcp.py`. Always checked at boot.
+  Default `/opt/brenn/noop_mcp.py`. Always checked at boot. It needs only the
+  Python standard library, and it runs on an interpreter directly, never
+  under `uv run`. A bare agent's Claude Code runs it as `python3` from
+  Brenn's own `PATH`. A containerized agent's runs it, bind-mounted
+  read-only at `/opt/brenn/noop_mcp.py`, as `/usr/bin/python3`: a fixed
+  path, so a `python3` in the agent's home cannot stand in for it. Every
+  container image must therefore provide an executable `/usr/bin/python3`.
+  Brenn does not check the image for it: in an image without it, Claude Code
+  starts but the `brenn` MCP server does not, and the agent has none of
+  Brenn's MCP tools.
 - `tool_cli_path` — the `brenn-tool` binary, bind-mounted read-only into every
   containerized agent's container at `/usr/local/bin/brenn-tool`. Default
   `/opt/brenn/brenn-tool`. Read only for containerized agents, and checked at
