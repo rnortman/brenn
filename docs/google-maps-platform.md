@@ -263,8 +263,10 @@ nothing wider. Only the details path takes `*`, for its one variable segment,
 the place id. A clause that does not admit a call's method, host and path is
 refused before anything is sent (section 6, step 4). The `rate_limit` is one
 bucket for the instance across every user it serves, and is the spend bound
-on the key: a burst of ten two-call tools, then one Google call a second.
-Callers over it are delayed, never refused.
+on the key: a burst of twenty Google calls, then one a second. Most tools make
+one or two calls; `SearchAlongRoute` makes up to nine (below), so the burst is
+ten two-call tools or two of the costliest route searches. Callers over it are
+delayed, never refused.
 
 **Acting for the caller.** Places text search and Routes are `POST`s. A
 component may make a `POST` through a key provider only while serving a
@@ -273,6 +275,28 @@ and the call then acts as that user. `PlacesSearch`, `Directions` and
 `SearchAlongRoute` asked for by a component on its own account are answered
 `denied`, with the reason. `Weather`, `Geocode` and `PlaceDetails` are reads
 and work for any caller.
+
+**`SearchAlongRoute`.** The tool computes the route once, then searches it in
+windows, each a part of the route's line sent to Google as its own text
+search, and places every result on the route itself. Its arguments beyond
+`origin`, `destination`, `query` and `mode` are positions along the route,
+each a string of a number and a unit (`"300 km"`, `"186 mi"`, `"180 min"`,
+`"3 h"`): `from` and `to` bound the stretch searched; `at` asks for one window
+centred on a position; `every` asks for windows at a spacing; `span` sets
+their width (2 to 150 km, default 50 km; a span in time is that much travel
+around the window's centre, refused where it covers more than 150 km of
+road). Without `at` or `every` the stretch
+is cut into equal windows of at most 150 km, no more than eight. `max` (1 to
+80, default 20) is the most places in the whole answer, shared among the
+windows. The answer states the route's distance and duration, each window's
+ends, the places it added and whether Google held more for it, and each
+place's `along_km` (or `along_mi`), `along_minutes` and `off_route_km` (or
+`off_route_mi`). One call makes at most nine Google requests: one Routes call
+and eight text searches, a window's further pages included. Each search is
+billed as a text search. A route is refused only when Google states it as
+taking `"0s"` over no distance (two ends at one place), when Google's Routes
+answer is larger than the provider's `max_response_bytes` (section 3), or when
+its line cannot be simplified enough to send.
 
 **`config`.** The map is flat:
 
@@ -421,6 +445,71 @@ conversation's transcript in the log directory, and in the conversation's
 history in the database (`/var/lib/brenn/brenn.db` by default). Step 7 finds
 a copy in the log directory; it does not search the database or the bus
 store. Nothing prevents any of these copies.
+
+### Checks not yet run against Google
+
+These checks are not part of steps 1 to 8 above: they are made once, not per
+deployment, on any deployed instance whose key has billing, by anyone whose
+assistant is granted the Maps tools. The component's route search, opening
+hours and transit times are built from Google's reference and tested only
+against hand-written answers; these calls are what shows they hold against
+Google itself.
+
+**The calls and what passes.**
+
+1. `SearchAlongRoute` on a drive of about 600 km, `query: "EV charger"`,
+   default arguments. Passes if every window has `found` above 0 and the
+   places' `along_km` run across the whole route and do not bunch at the
+   start.
+2. The same route with `at: "300 km"`. Passes if every place's `along_km`
+   lies inside the answer's one window, or its `off_route_km` shows it as a
+   stray.
+3. The same route with `at: "180 min"`, `query: "food"`. Passes if the
+   places' `along_minutes` are near 180.
+4. A drive of 4000 km or more (for example Miami to Seattle), default
+   arguments. Passes if it completes with `found` above 0 in all eight
+   windows. A refusal reading "route too long to search along: …" is the key
+   provider's read limit on the Routes answer (`max_response_bytes`, section
+   3), not the component: the check is then repeated on a shorter drive of
+   over 1200 km, and the length that was refused is recorded in the tool's
+   description of its remaining limit.
+5. One window of call 1 whose `more` was true, passed back as `from` and
+   `to` with `max: 60`. Passes if more than 20 places come back: the
+   follow-up page was accepted immediately after the first.
+6. A `PlaceDetails` call on a place with opening hours, and a transit
+   `Directions` call. Passes if `hours` reads as seven 24-hour lines and
+   `departs` and `arrives` are present as `HH:MM`. A missing `departs` or
+   `arrives` beside a present `departs_at` means Google's time text has a
+   form the component does not read.
+
+**What the component relies on and nobody has observed.**
+
+- A search along part of a route returns places around that part (calls 1,
+  2 and 3). Google says only that results are not guaranteed to be along
+  the route; each place's `along` and `off_route` are the component's own
+  arithmetic, so a stray is reported where it is.
+- A next-page token is accepted in the request that follows at once
+  (call 5).
+- The two step fields the route search asks Routes for
+  (`routes.legs.steps.distanceMeters`, `routes.legs.steps.staticDuration`)
+  do not move the Routes call to a dearer billing SKU (the billing report
+  after call 1).
+- A very long drive's overview line and Routes answer fit the component's
+  and the provider's limits (call 4).
+- The form of Google's transit time text (call 6).
+- The shape of Google's opening periods, the always-open form included
+  (call 6).
+- What Routes answers for an origin and a destination at one place. The
+  component reads a route stated as `"0s"` with no distance as the caller's,
+  and any other route of no length as a changed answer; no call above makes
+  this request.
+
+**What to do with the result.** A check that fails is fixed in the component
+(the route search for calls 1 to 5; the opening-hours and transit-time code
+for call 6) or the tool's description is corrected to what Google does. When
+all six pass, this sub-section, the `TODO.md` entry
+`search-along-route-unconfirmed-against-live-google` and its code comment
+are removed together.
 
 ## 7. The raw `api-request` route
 

@@ -4,6 +4,38 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking for agent prompts: `SearchAlongRoute` searches a route in
+  windows and says where each place is.** A long drive used to be one search
+  over the whole route, and a route whose line was over the polyline size cap
+  was refused. The tool now cuts the route into windows (by default equal
+  windows of at most 150 km, no more than eight), searches each, and follows
+  a window's result pages; a line over the cap is simplified to fit, and only
+  one that does not fit at the coarsest tolerance is refused. New arguments
+  `from`, `to`, `at`, `every` and `span` take positions as a distance or a
+  travel time from the origin (`"300 km"`, `"186 mi"`, `"180 min"`, `"3 h"`).
+  Each place carries `along_km`/`along_mi`, `along_minutes` and
+  `off_route_km`/`off_route_mi`, and places come sorted along the route. The
+  answer gains `windows` (each window's `from`, `to`, `found`, `more`) and,
+  when the stretch was cut short, `continue_from` to re-ask with. It no longer
+  carries `more` or `places_omitted`. `max` now ranges 1–80, default 20
+  (was 1–20, default 10). This behaviour is built from Google's reference
+  and has not yet been checked against live Google; the checks to run are
+  listed in `docs/google-maps-platform.md`.
+- **Changed: one `SearchAlongRoute` call can make up to nine Google calls**
+  (one Routes call and up to eight text searches), where it made two. Each
+  search is billed as a Text Search Enterprise request, and a worst-case call
+  takes nine tokens from the instance's rate bucket.
+- **Changed: a drive's `Directions` no longer carries `warnings`.** Google
+  requires its warnings to be shown only for walking, cycling and two-wheel
+  routes, so `walk`, `bicycle` and `transit` keep them and `drive` neither
+  asks for nor returns them. A drive's toll notice, if Google sent one, goes
+  with them.
+- **Changed: times are 24-hour.** Transit `departs`/`arrives` read `HH:MM`;
+  when Google's text is not a clock time the field is left out and
+  `departs_at`/`departs_timezone` remain. `PlaceDetails` `hours` is built from
+  Google's opening periods: seven lines, Monday first, such as
+  `"Mon 07:00–18:00"`, `"Sun closed"`, or `"00:00–24:00"` for always open.
+
 ## [0.46.0] — 2026-12-14
 
 - **Breaking for container images: containerized agents run the MCP stub with

@@ -11,6 +11,12 @@
 #[cfg(test)]
 mod spec;
 
+// The route geometry is this module's child in the component and the host
+// test alike: the path resolves beside this file whether it is
+// `crate::logic` or the crate root.
+#[path = "line.rs"]
+mod line;
+
 use std::collections::BTreeMap;
 
 use brenn_provider_kit::{
@@ -22,6 +28,7 @@ use brenn_provider_kit::{
 use serde_json::{Value, json};
 
 use crate::spec::Provided;
+use line::{Clock, Line};
 
 /// The most characters a free-text argument may hold. Every body and query
 /// string the wrapper builds from caller text therefore has a known upper size.
@@ -77,8 +84,9 @@ const DAY_PARTS: &str = "day 07:00–19:00, night 19:00–07:00 local";
 
 /// The Routes API's field mask for `Directions`: the route, its legs and their
 /// steps, no polyline, and `fallbackInfo`, which Google sets when it did not
-/// compute the route in the routing mode asked for.
-const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.warnings,routes.distanceMeters,\
+/// compute the route in the routing mode asked for. A route other than a drive
+/// adds `ROUTE_WARNINGS_FIELD`.
+const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.distanceMeters,\
 routes.duration,routes.staticDuration,routes.legs.distanceMeters,routes.legs.duration,\
 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,\
 routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails,fallbackInfo";
@@ -88,7 +96,8 @@ const COMPUTE_ROUTES_PATH: &str = "/directions/v2:computeRoutes";
 /// default.
 const DIRECTIONS_MAX_STEPS: u64 = 200;
 const DIRECTIONS_DEFAULT_MAX_STEPS: u64 = 40;
-/// The most route warnings carried.
+/// The route warnings' mask entry, and the most warnings carried.
+const ROUTE_WARNINGS_FIELD: &str = "routes.warnings";
 const ROUTE_WARNINGS_MAX: usize = 10;
 /// The prefix that makes a waypoint text a Places place id.
 const PLACE_ID_PREFIX: &str = "place_id:";
@@ -104,9 +113,7 @@ const SEARCH_TEXT_PATH: &str = "/v1/places:searchText";
 /// request with no `near`, or `near` as coordinates, starts at the search.
 const PLACES_GEOCODE_STEP: u8 = 1;
 const PLACES_SEARCH_STEP: u8 = 2;
-/// The most places one search answers with (Google's page size range), and
-/// the default.
-const PLACES_MAX: u64 = 20;
+/// PlacesSearch's default `max`; its most is [`PAGE_MAX`].
 const PLACES_DEFAULT_MAX: u64 = 10;
 /// The bias circle's radius in meters: the tool's range, and the default when
 /// `near` is given without one.
@@ -117,7 +124,7 @@ const RADIUS_DEFAULT_METERS: u64 = 5_000;
 /// carry no `places.` prefix.
 const PLACE_DETAILS_FIELD_MASK: &str = "id,displayName,formattedAddress,location,\
 primaryTypeDisplayName,rating,userRatingCount,priceLevel,businessStatus,\
-currentOpeningHours.openNow,regularOpeningHours.weekdayDescriptions,nationalPhoneNumber,\
+currentOpeningHours.openNow,regularOpeningHours.periods,nationalPhoneNumber,\
 internationalPhoneNumber,websiteUri,googleMapsUri";
 /// What `reviews: true` adds to the mask: user-submitted content, billed at
 /// Google's Enterprise + Atmosphere tier and refused on a Demo Key.
@@ -129,25 +136,57 @@ const PLACE_DETAILS_PATH: &str = "/v1/places/";
 /// byte-counted result ceiling.
 const REVIEWS_MAX: usize = 5;
 const REVIEW_TEXT_MAX_BYTES: usize = 600;
-/// The most opening-hours lines carried: one per weekday.
-const WEEKDAYS: usize = 7;
+/// The weekday names of an opening-hours line, Google's day number as the
+/// index (0 is Sunday), and the order the lines are stated in, Monday first.
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAY_ORDER: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
+const MINUTES_PER_DAY: u64 = 24 * 60;
 
 /// SearchAlongRoute's route field mask: the polyline the search follows, the
-/// route's size, and `fallbackInfo`, which Google sets when it did not
-/// compute the route in the routing mode asked for.
-const ALONG_ROUTE_FIELD_MASK: &str =
-    "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration,fallbackInfo";
-/// SearchAlongRoute's steps: the route, then the search along it.
+/// route's size, each step's size, which times the positions along it, and
+/// `fallbackInfo`, which Google sets when it did not compute the route in the
+/// routing mode asked for.
+const ALONG_ROUTE_FIELD_MASK: &str = "routes.polyline.encodedPolyline,routes.distanceMeters,\
+routes.duration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo";
+/// SearchAlongRoute's steps: the route, then each search, one step on from the
+/// last.
 const ALONG_ROUTE_ROUTE_STEP: u8 = 1;
-const ALONG_ROUTE_SEARCH_STEP: u8 = 2;
-/// The longest encoded polyline a search along a route is sent with. It is the
-/// one field of unbounded size the wrapper ever puts into a nested call's
-/// arguments; this leaves room under their 64 KiB cap for the rest of the
-/// search body, whose caller text is capped at [`TEXT_MAX_CHARS`], and for
-/// escaping the polyline's `\` twice at the one-in-64 rate Google's encoding
-/// alphabet gives it. A polyline denser in `\` than that can exceed the args
-/// cap, which the nested call refuses.
-pub const POLYLINE_MAX_BYTES: usize = 48 * 1024;
+const ALONG_ROUTE_FIRST_SEARCH_STEP: u8 = 2;
+const ALONG_SEARCHES_MAX: u8 = 8;
+const ALONG_ROUTE_LAST_STEP: u8 = ALONG_ROUTE_ROUTE_STEP + ALONG_SEARCHES_MAX;
+/// The most places a SearchAlongRoute answer holds, and the default.
+const ALONG_MAX: u64 = 80;
+const ALONG_DEFAULT_MAX: u64 = 20;
+/// The most results Google holds for one text search across its pages, and
+/// the most one page answers with (Google's `pageSize` range is 1 to 20).
+const QUERY_MAX: usize = 60;
+const PAGE_MAX: usize = 20;
+/// The widest window a stretch is cut into by default, and the most windows
+/// one answer searches.
+const WINDOW_M: f64 = 150_000.0;
+const WINDOWS_MAX: usize = 8;
+/// What a stretch's length is taken short by when it is cut into windows: a
+/// window's ends are printed to a tenth of a kilometre or mile, so a window
+/// of [`WINDOW_M`] passed back as printed is still one window.
+const WINDOW_ROUNDING_M: f64 = 200.0;
+/// A window's default width around its centre, and the range of a `span`.
+const SPAN_DEFAULT_M: f64 = 50_000.0;
+const SPAN_MIN_M: f64 = 2_000.0;
+const SPAN_MAX_M: f64 = 150_000.0;
+/// The closest spacing of `every`.
+const EVERY_MIN_M: f64 = 2_000.0;
+const POSITION_KEYS: [&str; 5] = ["from", "to", "at", "every", "span"];
+/// The longest encoded polyline a route is searched along and stored with; a
+/// longer one is simplified to fit. It is the one field of unbounded size the
+/// wrapper ever puts into a nested call's arguments. This leaves room under
+/// their 64 KiB cap for the rest of the search body, whose caller text is
+/// capped at [`TEXT_MAX_CHARS`], and for escaping the polyline's `\` twice at
+/// well over the one-in-64 rate Google's encoding alphabet gives it.
+const LINE_MAX_BYTES: usize = 24 * 1024;
+/// How far simplifying may move a line, in meters: the first tolerance tried,
+/// doubled until the line fits, and the last.
+const SIMPLIFY_MIN_M: f64 = 25.0;
+const SIMPLIFY_MAX_M: f64 = 1600.0;
 
 /// The unit system Google is asked to answer in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,22 +202,6 @@ impl Units {
         match self {
             Units::Metric => "METRIC",
             Units::Imperial => "IMPERIAL",
-        }
-    }
-
-    /// The unit a route's distances are stated in.
-    fn distance_label(self) -> &'static str {
-        match self {
-            Units::Metric => "km",
-            Units::Imperial => "mi",
-        }
-    }
-
-    /// Meters in one [`Units::distance_label`].
-    fn meters_per_distance_unit(self) -> f64 {
-        match self {
-            Units::Metric => 1000.0,
-            Units::Imperial => 1609.344,
         }
     }
 
@@ -809,7 +832,8 @@ impl DirectionsArgs {
 enum RouteRequest {
     /// `Directions`: legs and steps, no polyline.
     Directions,
-    /// SearchAlongRoute: an overview polyline and the route's size.
+    /// SearchAlongRoute: an overview polyline, the route's size and its
+    /// steps' sizes.
     Polyline,
 }
 
@@ -839,13 +863,19 @@ fn compute_routes_call(
     }
     body.insert("computeAlternativeRoutes".to_string(), json!(false));
     let mask = match request {
-        RouteRequest::Directions => DIRECTIONS_FIELD_MASK,
+        // Google requires its warnings shown on walking, bicycling and
+        // two-wheel routes; a transit route has walking legs. It requires
+        // nothing of a drive's, so a drive asks for none.
+        RouteRequest::Directions if route.mode == TravelMode::Drive => {
+            DIRECTIONS_FIELD_MASK.to_string()
+        }
+        RouteRequest::Directions => format!("{ROUTE_WARNINGS_FIELD},{DIRECTIONS_FIELD_MASK}"),
         RouteRequest::Polyline => {
-            // Pinned rather than left to Google's default: an overview line is
-            // what keeps the polyline under `POLYLINE_MAX_BYTES` on any
-            // ordinary route.
+            // Pinned rather than left to Google's default: an overview line
+            // keeps the answer small, and places are located to a tenth of a
+            // unit of distance, which it resolves.
             body.insert("polylineQuality".to_string(), json!("OVERVIEW"));
-            ALONG_ROUTE_FIELD_MASK
+            ALONG_ROUTE_FIELD_MASK.to_string()
         }
     };
     body.insert("units".to_string(), json!(settings.units.google()));
@@ -859,7 +889,7 @@ fn compute_routes_call(
         host: settings.routes_host.clone(),
         path: COMPUTE_ROUTES_PATH.to_string(),
         query: Query::new(),
-        headers: BTreeMap::from([("X-Goog-FieldMask".to_string(), mask.to_string())]),
+        headers: BTreeMap::from([("X-Goog-FieldMask".to_string(), mask)]),
         body: Some(Body::Text(Value::Object(body).to_string())),
         response_attachment: None,
     }
@@ -926,8 +956,8 @@ fn place_details_call(args: &PlaceDetailsArgs, settings: &Settings) -> ApiCall {
     }
 }
 
-/// A Places text search's terms: what to look for, and the most places one
-/// page answers with.
+/// A Places text search's terms: what to look for, and the most places the
+/// tool answers with.
 #[derive(Clone, Debug, PartialEq)]
 struct SearchText {
     query: String,
@@ -935,14 +965,15 @@ struct SearchText {
 }
 
 impl SearchText {
-    fn parse(args: &Args) -> Result<SearchText, String> {
+    /// The terms, with `max` from 1 to `most`, `default` when absent.
+    fn parse(args: &Args, most: u64, default: u64) -> Result<SearchText, String> {
         let Some(query) = text(args, "query")? else {
             return Err("`query` is required".to_string());
         };
-        let max = integer(args, "max", 1, PLACES_MAX)?.unwrap_or(PLACES_DEFAULT_MAX);
+        let max = integer(args, "max", 1, most)?.unwrap_or(default);
         Ok(SearchText {
             query: query.to_string(),
-            max: usize::try_from(max).expect("max is at most 20"),
+            max: usize::try_from(max).expect("max is at most 80"),
         })
     }
 }
@@ -960,16 +991,22 @@ enum SearchScope<'a> {
     Along(&'a str),
 }
 
-/// A Places text search: one page of at most `search.max` places.
+/// A Places text search: one page of at most `page_size` places, the page
+/// `page_token` names when there is one.
 fn search_text_call(
     search: &SearchText,
+    page_size: usize,
+    page_token: Option<&str>,
     open_now: bool,
     scope: SearchScope<'_>,
     settings: &Settings,
 ) -> ApiCall {
     let mut body = Args::new();
     body.insert("textQuery".to_string(), json!(search.query));
-    body.insert("pageSize".to_string(), json!(search.max));
+    body.insert("pageSize".to_string(), json!(page_size));
+    if let Some(token) = page_token {
+        body.insert("pageToken".to_string(), json!(token));
+    }
     if open_now {
         body.insert("openNow".to_string(), json!(true));
     }
@@ -1010,27 +1047,444 @@ fn search_text_call(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PositionUnit {
+    Km,
+    Mi,
+    Min,
+    H,
+}
+
+impl PositionUnit {
+    const ALL: [PositionUnit; 4] = [
+        PositionUnit::Km,
+        PositionUnit::Mi,
+        PositionUnit::Min,
+        PositionUnit::H,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PositionUnit::Km => "km",
+            PositionUnit::Mi => "mi",
+            PositionUnit::Min => "min",
+            PositionUnit::H => "h",
+        }
+    }
+
+    /// Meters, or seconds of travel, in one of this unit.
+    fn size(self) -> f64 {
+        match self {
+            PositionUnit::Km => 1000.0,
+            PositionUnit::Mi => 1609.344,
+            PositionUnit::Min => 60.0,
+            PositionUnit::H => 3600.0,
+        }
+    }
+
+    fn is_time(self) -> bool {
+        matches!(self, PositionUnit::Min | PositionUnit::H)
+    }
+
+    /// The distance unit the instance states distances in.
+    fn of(units: Units) -> PositionUnit {
+        match units {
+            Units::Metric => PositionUnit::Km,
+            Units::Imperial => PositionUnit::Mi,
+        }
+    }
+
+    /// `size` (meters or seconds) in this unit, rounded to `decimals`.
+    fn value(self, size: f64, decimals: i32) -> f64 {
+        let scale = 10f64.powi(decimals);
+        (size / self.size() * scale).round() / scale
+    }
+
+    /// `size` of this unit (meters or seconds) as a position string, to a
+    /// tenth and without a trailing `.0`.
+    fn print(self, size: f64) -> String {
+        self.print_to(size, 1)
+    }
+
+    /// `size` as a position string to `decimals`, without trailing zeros.
+    fn print_to(self, size: f64, decimals: i32) -> String {
+        format!("{} {}", self.value(size, decimals), self.label())
+    }
+}
+
+/// A position argument as given: a distance or a travel time from the origin.
+#[derive(Clone, Debug, PartialEq)]
+struct Given {
+    text: String,
+    value: f64,
+    unit: PositionUnit,
+}
+
+impl Given {
+    /// The position at `args[key]`: up to five digits, up to two decimals,
+    /// an optional space, and `km`, `mi`, `min` or `h`, the grammar the
+    /// tool's schema states as a pattern.
+    fn parse(args: &Args, key: &str) -> Result<Option<Given>, String> {
+        let refused = || {
+            format!(
+                "`{key}` must be a number and a unit, as \"300 km\", \"186 mi\", \"180 min\" or \
+                 \"3 h\"; at most five digits and two decimals"
+            )
+        };
+        match args.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Given::read(text).map(Some).ok_or_else(refused),
+            Some(_) => Err(refused()),
+        }
+    }
+
+    /// `text` as a position, by the grammar of [`Given::parse`].
+    fn read(text: &str) -> Option<Given> {
+        let digits = |from: &str| from.bytes().take_while(u8::is_ascii_digit).count();
+        let whole = digits(text);
+        if whole == 0 || whole > 5 {
+            return None;
+        }
+        let mut number = whole;
+        if let Some(rest) = text[whole..].strip_prefix('.') {
+            let decimals = digits(rest);
+            if decimals == 0 || decimals > 2 {
+                return None;
+            }
+            number += 1 + decimals;
+        }
+        let rest = &text[number..];
+        let label = rest.strip_prefix(' ').unwrap_or(rest);
+        let unit = PositionUnit::ALL
+            .into_iter()
+            .find(|unit| unit.label() == label)?;
+        Some(Given {
+            text: text.to_string(),
+            value: text[..number].parse().ok()?,
+            unit,
+        })
+    }
+
+    /// Meters or seconds, by the unit.
+    fn size(&self) -> f64 {
+        self.value * self.unit.size()
+    }
+}
+
+/// How SearchAlongRoute's stretch is searched.
+#[derive(Clone, Debug, PartialEq)]
+enum Spread {
+    /// The stretch from `from` to `to`, cut into equal windows.
+    Even,
+    /// Windows centred `every` apart along the stretch.
+    Every(Given),
+    /// One window centred at a position.
+    At(Given),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AlongRouteArgs {
     route: RouteEnds,
     search: SearchText,
+    from: Option<Given>,
+    to: Option<Given>,
+    spread: Spread,
+    span: Option<Given>,
 }
 
 impl AlongRouteArgs {
     /// Every argument the tool takes.
-    const KEYS: &[&str] = &["origin", "destination", "query", "mode", "max"];
+    const KEYS: &[&str] = &[
+        "origin",
+        "destination",
+        "query",
+        "mode",
+        "from",
+        "to",
+        "at",
+        "every",
+        "span",
+        "max",
+    ];
 
     fn parse(args: &Value) -> Result<AlongRouteArgs, String> {
         let args = object(args, Self::KEYS)?;
         let route = RouteEnds::parse(args)?;
-        let search = SearchText::parse(args)?;
-        Ok(AlongRouteArgs { route, search })
+        let search = SearchText::parse(args, ALONG_MAX, ALONG_DEFAULT_MAX)?;
+        let [from, to, at, every, span] = POSITION_KEYS.map(|key| Given::parse(args, key));
+        let (from, to, at, every, span) = (from?, to?, at?, every?, span?);
+        let spread = match (at, every) {
+            (Some(at), None) if from.is_none() && to.is_none() => Spread::At(at),
+            (Some(_), _) => {
+                return Err(
+                    "`at` is one window: pass it without `every`, `from` or `to`".to_string(),
+                );
+            }
+            (None, Some(every)) => Spread::Every(every),
+            (None, None) if span.is_some() => {
+                return Err("`span` applies with `at` or `every` only".to_string());
+            }
+            (None, None) => Spread::Even,
+        };
+        Ok(AlongRouteArgs {
+            route,
+            search,
+            from,
+            to,
+            spread,
+            span,
+        })
     }
 }
 
-/// A Places text search along a route's encoded polyline.
-fn along_route_search_call(args: &AlongRouteArgs, polyline: &str, settings: &Settings) -> ApiCall {
-    search_text_call(&args.search, false, SearchScope::Along(polyline), settings)
+/// A part of the route searched as one query: its ends in route meters from
+/// the origin, and the most places it contributes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    from_m: f64,
+    to_m: f64,
+    take: usize,
+}
+
+/// The windows a request searches, in route order, and where a cut-short
+/// `every` series continues.
+#[derive(Clone, Debug, PartialEq)]
+struct Windows {
+    windows: Vec<Window>,
+    continue_from: Option<String>,
+}
+
+/// The windows `args` asks for on the route `clock` times. A position the
+/// route makes meaningless is the caller's, its message stating the route's
+/// length and duration.
+fn windows(args: &AlongRouteArgs, clock: &Clock, units: Units) -> Result<Windows, Failure> {
+    let (total_m, total_s) = clock.total();
+    let distance = PositionUnit::of(units);
+    let stated = |meters: f64| format!("{:.1} {}", meters / distance.size(), distance.label());
+    let refuse = |what: String| Failure {
+        kind: ErrorKind::InvalidArgs,
+        detail: format!(
+            "{what}; the route is {}, {} min",
+            stated(total_m),
+            whole_minutes(total_s)
+        ),
+    };
+    let meters = |given: &Given| {
+        if given.unit.is_time() {
+            clock.metres_at(given.size())
+        } else {
+            given.size()
+        }
+    };
+    let beyond = |given: &Given| {
+        given.size()
+            > if given.unit.is_time() {
+                total_s
+            } else {
+                total_m
+            }
+    };
+    // A width in time is held to the distance bounds at the route's average
+    // pace.
+    let width = |given: &Given| {
+        if given.unit.is_time() {
+            given.size() / total_s * total_m
+        } else {
+            given.size()
+        }
+    };
+    let from_m = match &args.from {
+        Some(from) if beyond(from) => {
+            return Err(refuse(format!(
+                "`from` ({}) is beyond the destination",
+                from.text
+            )));
+        }
+        Some(from) => meters(from),
+        None => 0.0,
+    };
+    let to_m = args
+        .to
+        .as_ref()
+        .map_or(total_m, |to| meters(to).min(total_m));
+    if to_m <= from_m {
+        let named = |given: &Option<Given>, end: &str| {
+            given
+                .as_ref()
+                .map_or(end.to_string(), |given| given.text.clone())
+        };
+        return Err(refuse(format!(
+            "`to` ({}) is not past `from` ({})",
+            named(&args.to, "the destination"),
+            named(&args.from, "the origin")
+        )));
+    }
+    if let Some(span) = &args.span
+        && !(SPAN_MIN_M..=SPAN_MAX_M).contains(&width(span))
+    {
+        return Err(refuse(format!(
+            "`span` ({}) must be from 2 km to 150 km",
+            span.text
+        )));
+    }
+    let count_max = WINDOWS_MAX.min(args.search.max);
+    // A span in time is cut at the pace around its centre, which can be
+    // faster than the average `width` judged it by; the road it covers is
+    // held to the same most.
+    let around = |centre: &Given, span: &Given| {
+        let (lo, hi) = if span.unit.is_time() {
+            let at = if centre.unit.is_time() {
+                centre.size()
+            } else {
+                clock.seconds_at(centre.size())
+            };
+            let half = span.size() / 2.0;
+            let (lo, hi) = (clock.metres_at(at - half), clock.metres_at(at + half));
+            if hi - lo > SPAN_MAX_M {
+                return Err(refuse(format!(
+                    "`span` ({}) covers {} of road from {} to {}, more than 150 km",
+                    span.text,
+                    stated(hi - lo),
+                    stated(lo),
+                    stated(hi)
+                )));
+            }
+            (lo, hi)
+        } else {
+            let at = meters(centre);
+            (at - span.size() / 2.0, at + span.size() / 2.0)
+        };
+        Ok((lo.max(from_m), hi.min(to_m)))
+    };
+    let default_span = |most_m: f64| Given {
+        text: String::new(),
+        value: SPAN_DEFAULT_M.min(most_m) / 1000.0,
+        unit: PositionUnit::Km,
+    };
+    let (ends, continue_from) = match &args.spread {
+        Spread::Even => {
+            let length = to_m - from_m;
+            let count =
+                (((length - WINDOW_ROUNDING_M) / WINDOW_M).ceil().max(1.0) as usize).min(count_max);
+            let at = |n: usize| {
+                if n == count {
+                    to_m
+                } else {
+                    from_m + length * n as f64 / count as f64
+                }
+            };
+            ((0..count).map(|n| (at(n), at(n + 1))).collect(), None)
+        }
+        Spread::At(at) => {
+            if beyond(at) {
+                return Err(refuse(format!(
+                    "`at` ({}) is beyond the destination",
+                    at.text
+                )));
+            }
+            let span = args.span.clone().unwrap_or_else(|| default_span(f64::MAX));
+            (vec![around(at, &span)?], None)
+        }
+        Spread::Every(every) => {
+            if width(every) < EVERY_MIN_M {
+                return Err(refuse(format!(
+                    "`every` ({}) must be at least 2 km",
+                    every.text
+                )));
+            }
+            let span = match &args.span {
+                Some(span) if width(span) > width(every) => {
+                    return Err(refuse(format!(
+                        "`span` ({}) is wider than `every` ({})",
+                        span.text, every.text
+                    )));
+                }
+                Some(span) => span.clone(),
+                None => default_span(width(every)),
+            };
+            // The stretch's ends in `every`'s kind: meters or seconds.
+            let (start, end) = if every.unit.is_time() {
+                (clock.seconds_at(from_m), clock.seconds_at(to_m))
+            } else {
+                (from_m, to_m)
+            };
+            let mut centres = (1..)
+                .map(|k| start + k as f64 * every.size())
+                .take_while(|centre| *centre < end)
+                .take(count_max + 1)
+                .map(|centre| Given {
+                    text: String::new(),
+                    value: centre / every.unit.size(),
+                    unit: every.unit,
+                })
+                .collect::<Vec<_>>();
+            if centres.is_empty() {
+                let stretch = if every.unit.is_time() {
+                    format!("{} min", whole_minutes(end - start))
+                } else {
+                    stated(end - start)
+                };
+                return Err(refuse(format!(
+                    "every ({}) leaves no window: the stretch searched is {stretch}",
+                    every.text
+                )));
+            }
+            // To the grammar's two decimals: a centre is `start + k·every`
+            // from an arbitrary start, and passed back as `from` it is where
+            // the continued series counts from.
+            let continue_from = (centres.len() > count_max).then(|| {
+                centres.truncate(count_max);
+                let last = &centres[count_max - 1];
+                every.unit.print_to(last.size(), 2)
+            });
+            (
+                centres
+                    .iter()
+                    .map(|centre| around(centre, &span))
+                    .collect::<Result<_, _>>()?,
+                continue_from,
+            )
+        }
+    };
+    Ok(Windows {
+        windows: shared(&ends, args.search.max),
+        continue_from,
+    })
+}
+
+/// `max` places shared among windows with `ends`: evenly, the first windows
+/// taking one more where it does not divide, none more than one query holds.
+/// The ends are whole meters, which every step reads back from `derived`
+/// exactly, so a window's every page is cut from the line alike.
+fn shared(ends: &[(f64, f64)], max: usize) -> Vec<Window> {
+    let count = ends.len();
+    ends.iter()
+        .enumerate()
+        .map(|(n, (from_m, to_m))| Window {
+            from_m: from_m.round(),
+            to_m: to_m.round(),
+            take: (max / count + usize::from(n < max % count)).min(QUERY_MAX),
+        })
+        .collect()
+}
+
+/// A Places text search along `polyline`: the page of a window `page_token`
+/// names, at most `page_size` places.
+fn along_route_search_call(
+    args: &AlongRouteArgs,
+    polyline: &str,
+    page_size: usize,
+    page_token: Option<&str>,
+    settings: &Settings,
+) -> ApiCall {
+    search_text_call(
+        &args.search,
+        page_size,
+        page_token,
+        false,
+        SearchScope::Along(polyline),
+        settings,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1049,7 +1503,7 @@ impl PlacesSearchArgs {
 
     fn parse(args: &Value) -> Result<PlacesSearchArgs, String> {
         let args = object(args, Self::KEYS)?;
-        let search = SearchText::parse(args)?;
+        let search = SearchText::parse(args, PAGE_MAX as u64, PLACES_DEFAULT_MAX)?;
         let near = text(args, "near")?
             .map(|near| place_text(near, "near"))
             .transpose()?;
@@ -1081,7 +1535,14 @@ fn places_search_call(
             radius: args.radius,
         },
     };
-    search_text_call(&args.search, args.open_now, scope, settings)
+    search_text_call(
+        &args.search,
+        args.search.max,
+        None,
+        args.open_now,
+        scope,
+        settings,
+    )
 }
 
 /// A Google 4xx/5xx answer as the request's failure. 400 and 404 are the
@@ -1149,10 +1610,9 @@ pub fn advance(state: &InFlight, outcome: Result<Value, NestedError>, settings: 
             stored(state, AlongRouteArgs::parse)
                 .and_then(|args| search_along(&args, &body, settings))
         }
-        (Provided::SearchAlongRoute, ALONG_ROUTE_SEARCH_STEP) => {
+        (Provided::SearchAlongRoute, ALONG_ROUTE_FIRST_SEARCH_STEP..=ALONG_ROUTE_LAST_STEP) => {
             stored(state, AlongRouteArgs::parse)
-                .and_then(|args| compact_along_route(&args, &state.derived, &body))
-                .map(Next::Complete)
+                .and_then(|args| along_route_searched(&args, state, &body, settings))
         }
         (tool, step) => Err(no_such_step(tool, step)),
     };
@@ -1165,9 +1625,10 @@ pub fn advance(state: &InFlight, outcome: Result<Value, NestedError>, settings: 
 
 /// A step's answer that cannot be read whole, cut at the read limit or not
 /// delivered, as the request's failure. SearchAlongRoute's route step holds
-/// nothing but the polyline, two scalars and `fallbackInfo`, so a cut there
-/// is a route too long to search along: the caller's. Every other answer is
-/// `internal`, naming what to narrow where an argument narrows it.
+/// nothing but the polyline, the sizes of the route and its steps, and
+/// `fallbackInfo`, so a cut there is a route too long to search along: the
+/// caller's. Every other answer is `internal`, naming what to narrow where an
+/// argument narrows it.
 fn unreadable(state: &InFlight, why: &Unreadable) -> Failure {
     match (state.tool, state.step) {
         (Provided::SearchAlongRoute, ALONG_ROUTE_ROUTE_STEP) => match why {
@@ -1181,7 +1642,7 @@ fn unreadable(state: &InFlight, why: &Unreadable) -> Failure {
             Unreadable::Refused(_) => why.failure(google::API_NAME, Some(ROUTE_HINT)),
         },
         (Provided::PlacesSearch, PLACES_SEARCH_STEP)
-        | (Provided::SearchAlongRoute, ALONG_ROUTE_SEARCH_STEP) => {
+        | (Provided::SearchAlongRoute, ALONG_ROUTE_FIRST_SEARCH_STEP..=ALONG_ROUTE_LAST_STEP) => {
             why.failure(google::API_NAME, Some(PLACES_HINT))
         }
         (Provided::PlaceDetails, 1) => stored(state, PlaceDetailsArgs::parse).map_or_else(
@@ -1398,6 +1859,86 @@ fn compact_place(place: &Value) -> Args {
     out
 }
 
+/// Google's opening `periods` as seven lines, Monday first, in 24-hour time:
+/// `"Mon 07:00–12:00, 13:00–18:00"`, `"Sun closed"`. A range is stated on the
+/// day it opens; one closing the next day at or before its opening time reads
+/// `"22:00–02:00"` (`"24:00"` at midnight), one closing later prefixes the
+/// closing day (`"Fri 10:00–Sat 12:00"`). Google's always-open form, one period
+/// opening Sunday 00:00 with no close, is `"00:00–24:00"` every day. An absent
+/// `day`, `hour` or `minute` is zero. `None` for an empty list; a period with no
+/// `open`, any other period with no `close`, or a day or time out of range is a
+/// shape error.
+fn opening_hours(periods: &Value) -> Result<Option<Vec<String>>, Failure> {
+    let Value::Array(periods) = periods else {
+        return Err(shape("Places"));
+    };
+    if periods.is_empty() {
+        return Ok(None);
+    }
+    let mut ranges: [Vec<(u64, String)>; 7] = Default::default();
+    for period in periods {
+        let period = record(period, "Places")?;
+        let (open_day, open) = period_point(period.get("open").ok_or_else(|| shape("Places"))?)?;
+        let Some(close) = period.get("close") else {
+            if periods.len() == 1 && open_day == 0 && open == 0 {
+                let always =
+                    (0..7).map(|day| format!("{} 00:00–24:00", WEEKDAY_NAMES[WEEKDAY_ORDER[day]]));
+                return Ok(Some(always.collect()));
+            }
+            return Err(shape("Places"));
+        };
+        let (close_day, close) = period_point(close)?;
+        // Minutes from the opening to the closing, a week when they coincide.
+        let week = 7 * MINUTES_PER_DAY;
+        let start = open_day as u64 * MINUTES_PER_DAY + open;
+        let end = close_day as u64 * MINUTES_PER_DAY + close;
+        let length = (end + week - start - 1) % week + 1;
+        let days_on = (open + length) / MINUTES_PER_DAY;
+        let close_text = match days_on {
+            0 => hh_mm(close),
+            1 if close == 0 => "24:00".to_string(),
+            1 if close <= open => hh_mm(close),
+            _ => format!("{} {}", WEEKDAY_NAMES[close_day], hh_mm(close)),
+        };
+        ranges[open_day].push((open, format!("{}–{close_text}", hh_mm(open))));
+    }
+    let lines = WEEKDAY_ORDER.iter().map(|&day| {
+        let name = WEEKDAY_NAMES[day];
+        let day = &mut ranges[day];
+        if day.is_empty() {
+            return format!("{name} closed");
+        }
+        day.sort_by_key(|(open, _)| *open);
+        let day: Vec<&str> = day.iter().map(|(_, text)| text.as_str()).collect();
+        format!("{name} {}", day.join(", "))
+    });
+    Ok(Some(lines.collect()))
+}
+
+/// One end of an opening period: Google's day (0 is Sunday) and the minute of
+/// that day. Google's JSON omits a zero, so an absent part is zero.
+fn period_point(point: &Value) -> Result<(usize, u64), Failure> {
+    let point = record(point, "Places")?;
+    let part = |key: &str, max: u64| match point.get(key) {
+        None => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n <= max)
+            .ok_or_else(|| shape("Places")),
+    };
+    let day = part("day", 6)?;
+    let minute = part("hour", 23)? * 60 + part("minute", 59)?;
+    Ok((
+        usize::try_from(day).expect("a day number fits usize"),
+        minute,
+    ))
+}
+
+/// A minute of the day as `HH:MM`.
+fn hh_mm(minute: u64) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
 /// A Place Details answer as PlaceDetails' compact result. `summary` and
 /// `reviews` appear only when they were asked for and Google gave them.
 fn compact_place_details(args: &PlaceDetailsArgs, body: &Value) -> Result<Value, Failure> {
@@ -1405,10 +1946,10 @@ fn compact_place_details(args: &PlaceDetailsArgs, body: &Value) -> Result<Value,
         return Err(shape("Places"));
     }
     let mut out = compact_place(body);
-    if let Some(hours) = at(body, &["regularOpeningHours", "weekdayDescriptions"]) {
-        first_items(&mut out, "hours", hours, WEEKDAYS, "Places", |line| {
-            string_item(line, "Places")
-        })?;
+    if let Some(periods) = at(body, &["regularOpeningHours", "periods"])
+        && let Some(hours) = opening_hours(periods)?
+    {
+        out.insert("hours".to_string(), json!(hours));
     }
     copy(&mut out, "phone", body.get("nationalPhoneNumber"));
     copy(
@@ -1455,24 +1996,52 @@ fn compact_place_details(args: &PlaceDetailsArgs, body: &Value) -> Result<Value,
     Ok(Value::Object(out))
 }
 
-/// SearchAlongRoute's search along the route its first step computed. The
-/// route's compact summary rides in `derived` to the answer; the polyline goes
-/// into the search's body and is not stored.
+// TODO(search-along-route-unconfirmed-against-live-google): make the six
+// calls of docs/google-maps-platform.md, section 6, against a real key.
+/// SearchAlongRoute's first search, along the first window of the route its
+/// first step computed. What every search step needs rides in `derived`:
+/// the route's compact summary, its line (at most [`LINE_MAX_BYTES`]) and
+/// clock, by which each result is placed on the route; the windows, as
+/// `[from_m, to_m, take]`; the window being searched, the places Google has
+/// returned for it and the searches made in it; each finished window's
+/// `found` and `more`; the places so far, each as `[along_m, place]`; and
+/// `continue_from` when there is one.
 fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Result<Next, Failure> {
     let route = args.route.first(body)?;
-    let polyline = at(route, &["polyline", "encodedPolyline"])
-        .and_then(Value::as_str)
-        .filter(|polyline| !polyline.is_empty())
-        .ok_or_else(|| shape("Routes"))?;
-    if polyline.len() > POLYLINE_MAX_BYTES {
+    // A route Google states as taking `"0s"` and covering no distance (its
+    // JSON omits a zero) has nothing along it: the caller's two ends, not a
+    // changed answer. A duration or distance merely absent stays a shape error.
+    if route.get("duration").and_then(Value::as_str) == Some("0s")
+        && meters(route.get("distanceMeters"))?.unwrap_or(0.0) == 0.0
+    {
         return Err(Failure {
             kind: ErrorKind::InvalidArgs,
             detail: format!(
-                "route too long to search along ({}-byte polyline)",
-                polyline.len()
+                "the {} route from {} to {} has no length to search along",
+                args.route.mode.name(),
+                args.route.origin,
+                args.route.destination
             ),
         });
     }
+    let polyline = at(route, &["polyline", "encodedPolyline"])
+        .and_then(Value::as_str)
+        .ok_or_else(|| shape("Routes"))?;
+    let points = line::decode(polyline).map_err(|_| shape("Routes"))?;
+    let clock = route_clock(route)?;
+    // A route that takes no time has no position in time to search at.
+    if clock.total().1 <= 0.0 {
+        return Err(shape("Routes"));
+    }
+    let polyline = if polyline.len() > LINE_MAX_BYTES {
+        fitted(&points)?
+    } else {
+        polyline.to_string()
+    };
+    // Read back as every search step reads it, so the windows are cut from
+    // the same line.
+    let line = located_line(&polyline, &clock).map_err(|_| shape("Routes"))?;
+    let resolved = windows(args, &clock, settings.units)?;
     let mut summary = Args::new();
     distance(
         &mut summary,
@@ -1482,31 +2051,386 @@ fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Res
     )?;
     minutes(&mut summary, "duration_minutes", route.get("duration"))?;
     fallback(&mut summary, body)?;
-    Ok(Next::Call {
-        call: Call::api(
-            ALONG_ROUTE_SEARCH_STEP,
-            along_route_search_call(args, polyline, settings),
+    let mut derived = Args::from_iter([
+        ("route".to_string(), Value::Object(summary)),
+        ("line".to_string(), json!(polyline)),
+        ("clock".to_string(), json!(clock.knots())),
+        (
+            "windows".to_string(),
+            json!(
+                resolved
+                    .windows
+                    .iter()
+                    .map(|window| json!([window.from_m, window.to_m, window.take]))
+                    .collect::<Vec<_>>()
+            ),
         ),
-        derived: Args::from_iter([("route".to_string(), Value::Object(summary))]),
+        ("found".to_string(), json!([])),
+        ("more".to_string(), json!([])),
+        ("places".to_string(), json!([])),
+    ]);
+    if let Some(continue_from) = resolved.continue_from {
+        derived.insert("continue_from".to_string(), json!(continue_from));
+    }
+    let cursor = Cursor {
+        window: 0,
+        taken: 0,
+        searches: 0,
+    };
+    let call = window_search(
+        args,
+        &line,
+        &resolved.windows,
+        cursor,
+        None,
+        ALONG_ROUTE_FIRST_SEARCH_STEP,
+        settings,
+    );
+    cursor.store(&mut derived);
+    Ok(Next::Call { call, derived })
+}
+
+/// Where a SearchAlongRoute request is in its windows: the window being
+/// searched, the places Google has returned for it, as returned, and the
+/// searches made in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cursor {
+    window: usize,
+    taken: usize,
+    searches: usize,
+}
+
+impl Cursor {
+    fn store(self, derived: &mut Args) {
+        derived.insert("window".to_string(), json!(self.window));
+        derived.insert("taken".to_string(), json!(self.taken));
+        derived.insert("searches".to_string(), json!(self.searches));
+    }
+
+    fn read(derived: &Args) -> Option<Cursor> {
+        let count = |key: &str| derived.get(key)?.as_u64()?.try_into().ok();
+        Some(Cursor {
+            window: count("window")?,
+            taken: count("taken")?,
+            searches: count("searches")?,
+        })
+    }
+}
+
+/// The search of `cursor`'s window at `step`: its part of the line, and as
+/// many places as the window still takes, up to a page.
+fn window_search(
+    args: &AlongRouteArgs,
+    line: &Line,
+    windows: &[Window],
+    cursor: Cursor,
+    page_token: Option<&str>,
+    step: u8,
+    settings: &Settings,
+) -> Call {
+    let window = windows[cursor.window];
+    let polyline = line::encode(&line.slice(window.from_m, window.to_m));
+    Call::api(
+        step,
+        along_route_search_call(
+            args,
+            &polyline,
+            PAGE_MAX.min(window.take - cursor.taken),
+            page_token,
+            settings,
+        ),
+    )
+}
+
+/// The line `polyline` encodes, on the route `clock` times.
+fn located_line(polyline: &str, clock: &Clock) -> Result<Line, line::Malformed> {
+    Line::new(line::decode(polyline)?, clock.total().0)
+}
+
+/// `points` simplified just enough to encode within [`LINE_MAX_BYTES`]. A line
+/// that does not fit at [`SIMPLIFY_MAX_M`] is the caller's.
+fn fitted(points: &[(f64, f64)]) -> Result<String, Failure> {
+    let weights = line::weigh(points, SIMPLIFY_MIN_M);
+    let mut tolerance = SIMPLIFY_MIN_M;
+    while tolerance <= SIMPLIFY_MAX_M {
+        let kept = weights.iter().filter(|weight| **weight > tolerance).count();
+        // A point encodes to two bytes at least, so a line of more points than
+        // that allows is not worth encoding to find out.
+        if kept * 2 <= LINE_MAX_BYTES {
+            let polyline = line::encode(&line::simplify(points, &weights, tolerance));
+            if polyline.len() <= LINE_MAX_BYTES {
+                return Ok(polyline);
+            }
+        }
+        tolerance *= 2.0;
+    }
+    Err(Failure {
+        kind: ErrorKind::InvalidArgs,
+        detail: "route too long to search along".to_string(),
     })
 }
 
-/// A search along a route as SearchAlongRoute's compact result: the route the
-/// first step computed, then the places and `more`.
-fn compact_along_route(
-    args: &AlongRouteArgs,
-    derived: &Args,
-    body: &Value,
-) -> Result<Value, Failure> {
-    let Some(route @ Value::Object(_)) = derived.get("route") else {
-        return Err(internal(
-            "in-flight row for search-along-route's search carries no route",
-        ));
+/// The clock of a Routes answer's route, from its size and its steps' sizes
+/// across its legs. The route must state both its distance and its duration;
+/// a step that lacks either is passed over.
+fn route_clock(route: &Value) -> Result<Clock, Failure> {
+    let size = |of: &Value, duration: &str| -> Result<Option<(f64, f64)>, Failure> {
+        Ok(meters(of.get("distanceMeters"))?.zip(seconds(of.get(duration))?))
     };
+    let total = size(route, "duration")?.ok_or_else(|| shape("Routes"))?;
+    let mut steps = Vec::new();
+    for leg in routes_list(route, "legs")? {
+        for step in routes_list(record(leg, "Routes")?, "steps")? {
+            steps.extend(size(record(step, "Routes")?, "staticDuration")?);
+        }
+    }
+    Ok(Clock::new(&steps, total))
+}
+
+/// The list at `of[key]` in a Routes answer, empty when absent. Anything but a
+/// list is a shape error.
+fn routes_list<'a>(of: &'a Value, key: &str) -> Result<&'a [Value], Failure> {
+    match of.get(key) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(shape("Routes")),
+    }
+}
+
+/// A place SearchAlongRoute has found: its distance along the route, `None`
+/// when Google gave it no location, and its compact form.
+type Found = (Option<f64>, Value);
+
+/// What follows one search's answer: the next search, or SearchAlongRoute's
+/// answer after the last window. A place is kept once, by its `id`. A window
+/// ends once Google has returned the places it takes, has no further page, or
+/// has been searched as often as its places fill pages.
+fn along_route_searched(
+    args: &AlongRouteArgs,
+    state: &InFlight,
+    body: &Value,
+    settings: &Settings,
+) -> Result<Next, Failure> {
+    let derived = &state.derived;
+    let lacks = |what: &str| {
+        internal(format!(
+            "in-flight row for search-along-route's search carries no {what}"
+        ))
+    };
+    let Some(route @ Value::Object(_)) = derived.get("route") else {
+        return Err(lacks("route"));
+    };
+    let clock = derived
+        .get("clock")
+        .and_then(|knots| serde_json::from_value(knots.clone()).ok())
+        .and_then(|knots| Clock::from_knots(knots).ok())
+        .ok_or_else(|| lacks("clock"))?;
+    let line = derived
+        .get("line")
+        .and_then(Value::as_str)
+        .and_then(|polyline| located_line(polyline, &clock).ok())
+        .ok_or_else(|| lacks("line"))?;
+    let windows = stored_windows(derived).ok_or_else(|| lacks("windows"))?;
+    let cursor = Cursor::read(derived)
+        .filter(|cursor| {
+            windows
+                .get(cursor.window)
+                .is_some_and(|window| cursor.taken < window.take)
+        })
+        .ok_or_else(|| lacks("cursor"))?;
+    let list = |key: &str| -> Option<Vec<Value>> {
+        derived
+            .get(key)?
+            .as_array()
+            .filter(|items| items.len() == cursor.window)
+            .cloned()
+    };
+    let mut found: Vec<usize> = list("found")
+        .and_then(|items| items.iter().map(|n| n.as_u64()?.try_into().ok()).collect())
+        .ok_or_else(|| lacks("found"))?;
+    let mut more: Vec<bool> = list("more")
+        .and_then(|items| items.iter().map(Value::as_bool).collect())
+        .ok_or_else(|| lacks("more"))?;
+    let mut places = stored_places(derived).ok_or_else(|| lacks("places"))?;
+
+    if !body.is_object() {
+        return Err(shape("Places"));
+    }
+    let window = windows[cursor.window];
+    let page = match body.get("places") {
+        None => &[][..],
+        Some(Value::Array(page)) => page,
+        Some(_) => return Err(shape("Places")),
+    };
+    let page = &page[..page.len().min(PAGE_MAX.min(window.take - cursor.taken))];
+    for item in page {
+        let mut place = compact_place(record(item, "Places")?);
+        let along = locate(&mut place, &line, &clock, settings.units);
+        let seen = place
+            .get("id")
+            .is_some_and(|id| places.iter().any(|(_, kept)| kept.get("id") == Some(id)));
+        if !seen {
+            places.push((along, Value::Object(place)));
+        }
+    }
+    let mut token = page_token(body);
+    // The token goes back to Google in the next search's arguments, whose
+    // size is bounded with it at this length.
+    if token.is_some_and(|token| token.chars().count() > PAGE_TOKEN_MAX_CHARS) {
+        return Err(shape("Places"));
+    }
+    let mut cursor = Cursor {
+        window: cursor.window,
+        taken: cursor.taken + page.len(),
+        searches: cursor.searches + 1,
+    };
+    if cursor.taken >= window.take
+        || token.is_none()
+        || cursor.searches >= window.take.div_ceil(PAGE_MAX)
+    {
+        found.push(places.len() - found.iter().sum::<usize>());
+        more.push(token.is_some());
+        cursor = Cursor {
+            window: cursor.window + 1,
+            taken: 0,
+            searches: 0,
+        };
+        token = None;
+    }
+    if cursor.window == windows.len() {
+        return Ok(Next::Complete(along_route_answer(
+            route,
+            derived.get("continue_from"),
+            &windows,
+            &found,
+            &more,
+            places,
+            settings.units,
+        )));
+    }
+    let step = state.step + 1;
+    if step > ALONG_ROUTE_LAST_STEP {
+        return Err(internal(format!(
+            "search-along-route's windows would take more than {ALONG_SEARCHES_MAX} searches"
+        )));
+    }
+    let call = window_search(args, &line, &windows, cursor, token, step, settings);
+    let mut derived = derived.clone();
+    cursor.store(&mut derived);
+    derived.insert("found".to_string(), json!(found));
+    derived.insert("more".to_string(), json!(more));
+    derived.insert(
+        "places".to_string(),
+        Value::Array(
+            places
+                .into_iter()
+                .map(|(along, place)| json!([along, place]))
+                .collect(),
+        ),
+    );
+    Ok(Next::Call { call, derived })
+}
+
+/// The windows in `derived`, each `[from_m, to_m, take]`: at least one, each
+/// taking a place or more.
+fn stored_windows(derived: &Args) -> Option<Vec<Window>> {
+    let windows = derived
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .map(|window| {
+            let [from_m, to_m, take] = window.as_array()?.as_slice() else {
+                return None;
+            };
+            Some(Window {
+                from_m: from_m.as_f64()?,
+                to_m: to_m.as_f64()?,
+                take: take.as_u64()?.try_into().ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!windows.is_empty() && windows.iter().all(|window| window.take > 0)).then_some(windows)
+}
+
+/// The places in `derived`, each `[along_m, place]` with `along_m` null for a
+/// place with no location.
+fn stored_places(derived: &Args) -> Option<Vec<Found>> {
+    derived
+        .get("places")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let [along, place @ Value::Object(_)] = item.as_array()?.as_slice() else {
+                return None;
+            };
+            let along = match along {
+                Value::Null => None,
+                along => Some(along.as_f64()?),
+            };
+            Some((along, place.clone()))
+        })
+        .collect()
+}
+
+/// SearchAlongRoute's answer: the route the first step computed, each window
+/// with its ends as positions in the instance's unit, then the places in the
+/// order the route passes them, those with no location last, and
+/// `continue_from` when a series of windows was cut short.
+fn along_route_answer(
+    route: &Value,
+    continue_from: Option<&Value>,
+    windows: &[Window],
+    found: &[usize],
+    more: &[bool],
+    mut places: Vec<Found>,
+    units: Units,
+) -> Value {
+    let unit = PositionUnit::of(units);
+    places.sort_by(|a, b| {
+        let along = |found: &Found| found.0.unwrap_or(f64::INFINITY);
+        along(a).total_cmp(&along(b))
+    });
+    let windows = windows
+        .iter()
+        .zip(found)
+        .zip(more)
+        .map(|((window, found), more)| {
+            json!({
+                "from": unit.print(window.from_m),
+                "to": unit.print(window.to_m),
+                "found": found,
+                "more": more,
+            })
+        })
+        .collect();
     let mut out = Args::new();
     out.insert("route".to_string(), route.clone());
-    compact_places(&mut out, body, args.search.max)?;
-    Ok(Value::Object(out))
+    out.insert("windows".to_string(), Value::Array(windows));
+    out.insert(
+        "places".to_string(),
+        Value::Array(places.into_iter().map(|(_, place)| place).collect()),
+    );
+    if let Some(continue_from) = continue_from {
+        out.insert("continue_from".to_string(), continue_from.clone());
+    }
+    Value::Object(out)
+}
+
+/// Put `place`'s position on the route into it, from its `lat` and `lng`, and
+/// return its distance along the route in meters. A place with no location
+/// gets no position.
+fn locate(place: &mut Args, line: &Line, clock: &Clock, units: Units) -> Option<f64> {
+    let coordinate = |key: &str| place.get(key).and_then(Value::as_f64);
+    let (along, off) = line.project((coordinate("lat")?, coordinate("lng")?));
+    let unit = PositionUnit::of(units);
+    let label = unit.label();
+    place.insert(format!("along_{label}"), json!(unit.value(along, 1)));
+    place.insert(
+        "along_minutes".to_string(),
+        json!(whole_minutes(clock.seconds_at(along))),
+    );
+    place.insert(format!("off_route_{label}"), json!(unit.value(off, 2)));
+    Some(along)
 }
 
 /// Google's `fallbackInfo` on a Routes answer as `fallback`. Its presence is
@@ -1933,16 +2857,20 @@ fn compact_directions(args: &DirectionsArgs, body: &Value, units: Units) -> Resu
     let mut out = Args::new();
     out.insert("mode".to_string(), json!(args.route.mode.name()));
     copy(&mut out, "summary", route.get("description"));
-    // Google requires its warnings shown (walking and cycling routes are in
-    // beta), so the list is always carried, empty when there are none.
-    first_items(
-        &mut out,
-        "warnings",
-        route.get("warnings").unwrap_or(&none),
-        ROUTE_WARNINGS_MAX,
-        "Routes",
-        |warning| string_item(warning, "Routes"),
-    )?;
+    // A route that is not a drive must have its warnings shown (Google's rule
+    // for walking, bicycling and two-wheel routes; a transit route has
+    // walking legs), so its list is always carried, empty when there are
+    // none. A drive asks for none and carries none.
+    if args.route.mode != TravelMode::Drive {
+        first_items(
+            &mut out,
+            "warnings",
+            route.get("warnings").unwrap_or(&none),
+            ROUTE_WARNINGS_MAX,
+            "Routes",
+            |warning| string_item(warning, "Routes"),
+        )?;
+    }
     distance(&mut out, "distance", route.get("distanceMeters"), units)?;
     minutes(&mut out, "duration_minutes", route.get("duration"))?;
     minutes(
@@ -2026,13 +2954,13 @@ fn compact_step(step: &Value, units: Units) -> Result<Value, Failure> {
             "from",
             at(details, &["stopDetails", "departureStop", "name"]),
         );
-        transit_time(&mut transit, details, "departs", "departureTime");
+        transit_time(&mut transit, details, "departs", "departureTime")?;
         copy(
             &mut transit,
             "to",
             at(details, &["stopDetails", "arrivalStop", "name"]),
         );
-        transit_time(&mut transit, details, "arrives", "arrivalTime");
+        transit_time(&mut transit, details, "arrives", "arrivalTime")?;
         copy(&mut transit, "stops", details.get("stopCount"));
         nest(&mut item, "transit", transit);
     }
@@ -2040,14 +2968,20 @@ fn compact_step(step: &Value, units: Units) -> Result<Value, Failure> {
 }
 
 /// One end of a transit ride, Google's `field` (`departureTime` or
-/// `arrivalTime`), as `<name>` (local wall-clock text), `<name>_timezone` (the
-/// zone that text is in) and `<name>_at` (the RFC 3339 UTC instant).
-fn transit_time(to: &mut Args, details: &Value, name: &str, field: &str) {
-    copy(
-        to,
-        name,
-        at(details, &["localizedValues", field, "time", "text"]),
-    );
+/// `arrivalTime`), as `<name>` (local wall-clock time, 24-hour `HH:MM`),
+/// `<name>_timezone` (the zone that time is in) and `<name>_at` (the RFC 3339
+/// UTC instant). Google's localized text that `clock_24h` cannot read leaves
+/// `<name>` out; a text that is not a string is a shape error.
+fn transit_time(to: &mut Args, details: &Value, name: &str, field: &str) -> Result<(), Failure> {
+    match at(details, &["localizedValues", field, "time", "text"]) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if let Some(time) = clock_24h(text) {
+                to.insert(name.to_string(), json!(time));
+            }
+        }
+        Some(_) => return Err(shape("Routes")),
+    }
     copy(
         to,
         &format!("{name}_timezone"),
@@ -2058,43 +2992,109 @@ fn transit_time(to: &mut Args, details: &Value, name: &str, field: &str) {
         &format!("{name}_at"),
         at(details, &["stopDetails", field]),
     );
+    Ok(())
+}
+
+/// A wall-clock time as 24-hour `HH:MM`: `H:MM` or `HH:MM` as is, or followed
+/// by optional whitespace and an AM/PM marker in any case, with or without
+/// dots (`PM`, `p.m.`), converted. `None` for anything else.
+fn clock_24h(text: &str) -> Option<String> {
+    let (hour, rest) = text.split_once(':')?;
+    if hour.is_empty() || hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let minute = rest.get(..2)?;
+    if !minute.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hour: u32 = hour.parse().expect("one or two ASCII digits");
+    let minute: u32 = minute.parse().expect("two ASCII digits");
+    if minute > 59 {
+        return None;
+    }
+    let marker = rest[2..].trim_start();
+    let hour = if marker.is_empty() {
+        if rest.len() > 2 || hour > 23 {
+            return None;
+        }
+        hour
+    } else {
+        let afternoon = meridiem(marker)?;
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour % 12 + if afternoon { 12 } else { 0 }
+    };
+    Some(hh_mm(u64::from(hour * 60 + minute)))
+}
+
+/// An AM/PM marker in any case, with or without dots: `Some(true)` for PM,
+/// `Some(false)` for AM, `None` for anything else.
+fn meridiem(marker: &str) -> Option<bool> {
+    let lower = marker.to_ascii_lowercase();
+    let rest = lower.strip_suffix('.').unwrap_or(&lower);
+    let rest = rest.strip_suffix('m')?;
+    let rest = rest.strip_suffix('.').unwrap_or(rest);
+    match rest {
+        "a" => Some(false),
+        "p" => Some(true),
+        _ => None,
+    }
+}
+
+/// Google's `distanceMeters`, `None` when absent. Anything but a number from
+/// zero up is a shape error.
+fn meters(value: Option<&Value>) -> Result<Option<f64>, Failure> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    match value.as_f64() {
+        Some(meters) if meters >= 0.0 => Ok(Some(meters)),
+        _ => Err(shape("Routes")),
+    }
 }
 
 /// Google's `distanceMeters` as `{ value, unit }` in `units`, to two decimals.
-/// Absent is omitted; anything but a number is a shape error.
-fn distance(
-    to: &mut Args,
-    name: &str,
-    meters: Option<&Value>,
-    units: Units,
-) -> Result<(), Failure> {
-    let Some(meters) = meters.filter(|value| !value.is_null()) else {
+/// Absent is omitted.
+fn distance(to: &mut Args, name: &str, value: Option<&Value>, units: Units) -> Result<(), Failure> {
+    let Some(meters) = meters(value)? else {
         return Ok(());
     };
-    let meters = meters.as_f64().ok_or_else(|| shape("Routes"))?;
-    let value = (meters / units.meters_per_distance_unit() * 100.0).round() / 100.0;
+    let unit = PositionUnit::of(units);
     to.insert(
         name.to_string(),
-        json!({ "value": value, "unit": units.distance_label() }),
+        json!({ "value": unit.value(meters, 2), "unit": unit.label() }),
     );
     Ok(())
 }
 
-/// A Google `Duration` (`"1234s"`, `"3.5s"`) as whole minutes, rounded up.
-/// Absent is omitted; any other form is a shape error.
-fn minutes(to: &mut Args, name: &str, duration: Option<&Value>) -> Result<(), Failure> {
+/// A Google `Duration` (`"1234s"`, `"3.5s"`) in seconds, `None` when absent.
+/// Any other form is a shape error.
+fn seconds(duration: Option<&Value>) -> Result<Option<f64>, Failure> {
     let Some(duration) = duration.filter(|value| !value.is_null()) else {
-        return Ok(());
+        return Ok(None);
     };
-    let seconds = duration
+    duration
         .as_str()
         .and_then(|text| text.strip_suffix('s'))
         .filter(|text| !text.starts_with(['+', '-']))
         .and_then(decimal)
-        .ok_or_else(|| shape("Routes"))?;
-    // Whole minutes: a route's duration is days at most.
-    let whole = (seconds / 60.0).ceil() as u64;
-    to.insert(name.to_string(), json!(whole));
+        .map(Some)
+        .ok_or_else(|| shape("Routes"))
+}
+
+/// Seconds as whole minutes, rounded up. Interpolating leaves rounding error,
+/// so what is under a millisecond over a minute is not a minute more.
+fn whole_minutes(seconds: f64) -> u64 {
+    // A route's duration is days at most.
+    ((seconds * 1000.0).round() / 60_000.0).ceil() as u64
+}
+
+/// A Google `Duration` as whole minutes, rounded up. Absent is omitted.
+fn minutes(to: &mut Args, name: &str, duration: Option<&Value>) -> Result<(), Failure> {
+    if let Some(seconds) = seconds(duration)? {
+        to.insert(name.to_string(), json!(whole_minutes(seconds)));
+    }
     Ok(())
 }
 
@@ -2104,7 +3104,7 @@ mod tests {
         api_of, failure, google, http, nested, text_body, truncated,
     };
     use brenn_provider_kit::{
-        Bound, ToolBounds, check, hold_probes, hold_required, input_schema, probes,
+        Bound, Probes, ToolBounds, check, hold_probes, hold_required, input_schema, probes,
     };
 
     use super::*;
@@ -2600,7 +3600,13 @@ mod tests {
             (
                 Provided::SearchAlongRoute,
                 route.clone(),
-                ALONG_ROUTE_SEARCH_STEP,
+                ALONG_ROUTE_FIRST_SEARCH_STEP,
+                Some("ask for fewer places with `max`"),
+            ),
+            (
+                Provided::SearchAlongRoute,
+                route.clone(),
+                ALONG_ROUTE_LAST_STEP,
                 Some("ask for fewer places with `max`"),
             ),
         ];
@@ -3380,6 +4386,7 @@ mod tests {
             pairs(&[("X-Goog-FieldMask", DIRECTIONS_FIELD_MASK)])
         );
         assert!(!DIRECTIONS_FIELD_MASK.contains("polyline"));
+        assert!(!DIRECTIONS_FIELD_MASK.contains("warnings"));
         assert_eq!(
             posted(&call),
             json!({
@@ -3391,6 +4398,22 @@ mod tests {
                 "units": "METRIC",
             })
         );
+    }
+
+    #[test]
+    fn directions_ask_for_warnings_on_every_mode_but_drive() {
+        for mode in ["walk", "bicycle", "transit"] {
+            let call =
+                directions(json!({ "origin": "a", "destination": "b", "mode": mode })).unwrap();
+            assert_eq!(
+                call.headers["X-Goog-FieldMask"],
+                format!("routes.warnings,{DIRECTIONS_FIELD_MASK}"),
+                "{mode}"
+            );
+        }
+        let call =
+            directions(json!({ "origin": "a", "destination": "b", "mode": "drive" })).unwrap();
+        assert_eq!(call.headers["X-Goog-FieldMask"], DIRECTIONS_FIELD_MASK);
     }
 
     #[test]
@@ -3602,10 +4625,10 @@ mod tests {
                 &body.to_string(),
                 &settings()
             ),
+            // A warning Google sent anyway is not carried on a drive.
             Next::Complete(json!({
                 "mode": "drive",
                 "summary": "I-280 S",
-                "warnings": ["This route has tolls."],
                 "distance": { "value": 12.35, "unit": "km" },
                 "duration_minutes": 21,
                 "duration_without_traffic_minutes": 19,
@@ -3622,6 +4645,37 @@ mod tests {
                 }],
             }))
         );
+    }
+
+    #[test]
+    fn directions_carry_the_warnings_of_every_mode_but_drive() {
+        let body = json!({ "routes": [{
+            "warnings": ["Walking directions are in beta."],
+            "distanceMeters": 1000,
+            "duration": "600s",
+        }] });
+        for mode in ["walk", "bicycle", "transit"] {
+            let Next::Complete(answer) = directions_answer(
+                json!({ "origin": "a", "destination": "b", "mode": mode }),
+                &body.to_string(),
+                &settings(),
+            ) else {
+                panic!("expected an answer");
+            };
+            assert_eq!(
+                answer["warnings"],
+                json!(["Walking directions are in beta."]),
+                "{mode}"
+            );
+        }
+        let Next::Complete(answer) = directions_answer(
+            json!({ "origin": "a", "destination": "b" }),
+            &body.to_string(),
+            &settings(),
+        ) else {
+            panic!("expected an answer");
+        };
+        assert!(answer.get("warnings").is_none());
     }
 
     #[test]
@@ -3772,6 +4826,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clock_24h_reads_twelve_and_twenty_four_hour_text() {
+        for (text, want) in [
+            ("3:45 PM", Some("15:45")),
+            ("3:45\u{202f}PM", Some("15:45")),
+            ("3:45pm", Some("15:45")),
+            ("12:05 a.m.", Some("00:05")),
+            ("12:05 A.M", Some("00:05")),
+            ("12:00 PM", Some("12:00")),
+            ("11:59 p.m.", Some("23:59")),
+            ("09:30 am", Some("09:30")),
+            ("9:07", Some("09:07")),
+            ("23:40", Some("23:40")),
+            ("00:00", Some("00:00")),
+            ("24:00", None),
+            ("9:60", None),
+            ("13:00 PM", None),
+            ("0:30 AM", None),
+            ("9:7", None),
+            ("9:07 ", None),
+            (" 9:07", None),
+            ("123:00", None),
+            ("9:07 PMx", None),
+            ("9:07 p..m.", None),
+            ("9:07 .pm", None),
+            ("9:07 Uhr", None),
+            ("21h07", None),
+            ("", None),
+        ] {
+            assert_eq!(clock_24h(text).as_deref(), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn directions_state_transit_times_in_24_hour_form() {
+        let ride = |departs: &str, arrives: &str| {
+            json!({ "routes": [{ "legs": [{ "steps": [{ "travelMode": "TRANSIT", "transitDetails": {
+                "stopDetails": {
+                    "departureTime": "2026-10-30T22:29:00Z", "arrivalTime": "2026-10-30T22:49:00Z",
+                },
+                "localizedValues": {
+                    "departureTime": { "time": { "text": departs }, "timeZone": "America/New_York" },
+                    "arrivalTime": { "time": { "text": arrives }, "timeZone": "America/New_York" },
+                },
+            } }] }] }] })
+        };
+        let transit = |body: Value| {
+            let Next::Complete(answer) = directions_answer(
+                json!({ "origin": "a", "destination": "b", "mode": "transit" }),
+                &body.to_string(),
+                &settings(),
+            ) else {
+                panic!("expected an answer");
+            };
+            answer["legs"][0]["steps"][0]["transit"].clone()
+        };
+        assert_eq!(
+            transit(ride("6:29\u{202f}PM", "6:49 PM")),
+            json!({
+                "departs": "18:29", "departs_timezone": "America/New_York",
+                "departs_at": "2026-10-30T22:29:00Z",
+                "arrives": "18:49", "arrives_timezone": "America/New_York",
+                "arrives_at": "2026-10-30T22:49:00Z",
+            })
+        );
+        // Text that is not a clock time is left out; the instant and zone stay.
+        assert_eq!(
+            transit(ride("18 h 29", "6:49 PM")),
+            json!({
+                "departs_timezone": "America/New_York", "departs_at": "2026-10-30T22:29:00Z",
+                "arrives": "18:49", "arrives_timezone": "America/New_York",
+                "arrives_at": "2026-10-30T22:49:00Z",
+            })
+        );
+    }
+
     fn fallback_answer(fallback: Value) -> Next {
         let body = json!({
             "routes": [{ "duration": "1800s", "staticDuration": "1800s" }],
@@ -3905,8 +5035,6 @@ mod tests {
             "[]",
             r#"{ "routes": {} }"#,
             r#"{ "routes": [1] }"#,
-            r#"{ "routes": [{ "warnings": "tolls" }] }"#,
-            r#"{ "routes": [{ "warnings": [1] }] }"#,
             r#"{ "routes": [{ "distanceMeters": "12" }] }"#,
             r#"{ "routes": [{ "duration": 12 }] }"#,
             r#"{ "routes": [{ "duration": "12" }] }"#,
@@ -3921,6 +5049,25 @@ mod tests {
             assert_eq!(
                 directions_answer(
                     json!({ "origin": "a", "destination": "b" }),
+                    body,
+                    &settings()
+                ),
+                Next::Fail(failure(
+                    ErrorKind::Internal,
+                    "unexpected Routes API response shape"
+                )),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{ "routes": [{ "warnings": "beta" }] }"#,
+            r#"{ "routes": [{ "warnings": [1] }] }"#,
+            r#"{ "routes": [{ "legs": [{ "steps": [{ "transitDetails": {
+                "localizedValues": { "departureTime": { "time": { "text": 1029 } } } } }] }] }] }"#,
+        ] {
+            assert_eq!(
+                directions_answer(
+                    json!({ "origin": "a", "destination": "b", "mode": "transit" }),
                     body,
                     &settings()
                 ),
@@ -4371,7 +5518,7 @@ mod tests {
                 "priceLevel",
                 "businessStatus",
                 "currentOpeningHours.openNow",
-                "regularOpeningHours.weekdayDescriptions",
+                "regularOpeningHours.periods",
                 "nationalPhoneNumber",
                 "internationalPhoneNumber",
                 "websiteUri",
@@ -4463,7 +5610,10 @@ mod tests {
             "priceLevel": "PRICE_LEVEL_INEXPENSIVE",
             "businessStatus": "OPERATIONAL",
             "currentOpeningHours": { "openNow": true },
-            "regularOpeningHours": { "openNow": true, "weekdayDescriptions": ["Monday: 7:00 AM – 6:00 PM"] },
+            "regularOpeningHours": { "openNow": true, "periods": [{
+                "open": { "day": 1, "hour": 7, "minute": 0 },
+                "close": { "day": 1, "hour": 18, "minute": 0 },
+            }] },
             "nationalPhoneNumber": "(555) 010-0000",
             "internationalPhoneNumber": "+1 555-010-0000",
             "websiteUri": "https://example.com/",
@@ -4480,7 +5630,10 @@ mod tests {
             "lat": 37.39, "lng": -122.08, "type": "Coffee Shop",
             "rating": 4.6, "rating_count": 312, "price_level": "PRICE_LEVEL_INEXPENSIVE",
             "status": "OPERATIONAL", "open_now": true,
-            "hours": ["Monday: 7:00 AM – 6:00 PM"],
+            "hours": [
+                "Mon 07:00–18:00", "Tue closed", "Wed closed", "Thu closed", "Fri closed",
+                "Sat closed", "Sun closed",
+            ],
             "phone": "(555) 010-0000", "phone_international": "+1 555-010-0000",
             "website": "https://example.com/", "maps_url": "https://maps.google.com/?cid=1",
         });
@@ -4555,8 +5708,8 @@ mod tests {
         for body in [
             json!([]),
             json!({}),
-            json!({ "id": "ChIJ1", "regularOpeningHours": { "weekdayDescriptions": "Mon" } }),
-            json!({ "id": "ChIJ1", "regularOpeningHours": { "weekdayDescriptions": [1] } }),
+            json!({ "id": "ChIJ1", "regularOpeningHours": { "periods": "Mon" } }),
+            json!({ "id": "ChIJ1", "regularOpeningHours": { "periods": [1] } }),
             json!({ "id": "ChIJ1", "reviews": {} }),
             json!({ "id": "ChIJ1", "reviews": [1] }),
         ] {
@@ -4568,6 +5721,134 @@ mod tests {
                 )),
                 "{body}"
             );
+        }
+    }
+
+    /// An opening period from Google's day, hour and minute at each end.
+    fn opening_period(open: [u64; 3], close: [u64; 3]) -> Value {
+        json!({
+            "open": { "day": open[0], "hour": open[1], "minute": open[2] },
+            "close": { "day": close[0], "hour": close[1], "minute": close[2] },
+        })
+    }
+
+    fn hours_of(periods: Value) -> Result<Option<Vec<String>>, Failure> {
+        opening_hours(&periods)
+    }
+
+    #[test]
+    fn opening_hours_state_an_ordinary_week_monday_first() {
+        let weekdays = (1..=5).map(|day| opening_period([day, 7, 0], [day, 18, 30]));
+        let weekend = [
+            opening_period([6, 9, 15], [6, 14, 0]),
+            opening_period([0, 10, 0], [0, 13, 0]),
+        ];
+        let periods: Vec<Value> = weekend.into_iter().chain(weekdays).collect();
+        assert_eq!(
+            hours_of(json!(periods)).unwrap().unwrap(),
+            [
+                "Mon 07:00–18:30",
+                "Tue 07:00–18:30",
+                "Wed 07:00–18:30",
+                "Thu 07:00–18:30",
+                "Fri 07:00–18:30",
+                "Sat 09:15–14:00",
+                "Sun 10:00–13:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_hours_join_a_split_day_in_order_and_state_a_closed_one() {
+        let periods = json!([
+            opening_period([2, 17, 0], [2, 22, 0]),
+            opening_period([2, 11, 30], [2, 14, 0]),
+            opening_period([3, 11, 30], [3, 14, 0]),
+        ]);
+        let hours = hours_of(periods).unwrap().unwrap();
+        assert_eq!(hours[0], "Mon closed");
+        assert_eq!(hours[1], "Tue 11:30–14:00, 17:00–22:00");
+        assert_eq!(hours[2], "Wed 11:30–14:00");
+        assert_eq!(hours[6], "Sun closed");
+    }
+
+    #[test]
+    fn opening_hours_past_midnight_read_on_the_opening_day() {
+        let periods = json!([
+            // Closing the next day before its opening time.
+            opening_period([5, 22, 0], [6, 2, 0]),
+            // Closing at midnight.
+            opening_period([4, 8, 0], [5, 0, 0]),
+            // Saturday into Sunday, across Google's week boundary.
+            opening_period([6, 23, 0], [0, 3, 0]),
+            // Closing the next day after its opening time, and two days on.
+            opening_period([1, 10, 0], [2, 12, 0]),
+            opening_period([2, 20, 0], [4, 6, 0]),
+        ]);
+        let hours = hours_of(periods).unwrap().unwrap();
+        assert_eq!(
+            hours,
+            [
+                "Mon 10:00–Tue 12:00",
+                "Tue 20:00–Thu 06:00",
+                "Wed closed",
+                "Thu 08:00–24:00",
+                "Fri 22:00–02:00",
+                "Sat 23:00–03:00",
+                "Sun closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_hours_state_the_always_open_form_on_every_day() {
+        let always = [
+            "Mon 00:00–24:00",
+            "Tue 00:00–24:00",
+            "Wed 00:00–24:00",
+            "Thu 00:00–24:00",
+            "Fri 00:00–24:00",
+            "Sat 00:00–24:00",
+            "Sun 00:00–24:00",
+        ];
+        assert_eq!(
+            hours_of(json!([{ "open": { "day": 0, "hour": 0, "minute": 0 } }])).unwrap(),
+            Some(always.iter().map(ToString::to_string).collect())
+        );
+        // Google's JSON may omit the zeros.
+        assert_eq!(
+            hours_of(json!([{ "open": {} }])).unwrap(),
+            Some(always.iter().map(ToString::to_string).collect())
+        );
+        // An absent hour or minute is zero.
+        assert_eq!(
+            hours_of(
+                json!([{ "open": { "day": 1, "hour": 7 }, "close": { "day": 1, "hour": 18 } }])
+            )
+            .unwrap()
+            .unwrap()[0],
+            "Mon 07:00–18:00"
+        );
+        assert_eq!(hours_of(json!([])).unwrap(), None);
+    }
+
+    #[test]
+    fn opening_hours_refuse_a_malformed_period() {
+        for periods in [
+            json!({}),
+            json!([1]),
+            json!([{ "close": { "day": 1, "hour": 18 } }]),
+            json!([{ "open": 1, "close": { "day": 1 } }]),
+            json!([{ "open": { "day": 1, "hour": 7 } }]),
+            json!([{ "open": {} }, opening_period([1, 7, 0], [1, 18, 0])]),
+            json!([opening_period([7, 7, 0], [1, 18, 0])]),
+            json!([opening_period([1, 24, 0], [1, 18, 0])]),
+            json!([opening_period([1, 7, 60], [1, 18, 0])]),
+            json!([opening_period([1, 7, 0], [1, 18, 0]), { "open": { "day": -1 }, "close": {} }]),
+            json!([{ "open": { "day": "MONDAY" }, "close": {} }]),
+            json!([{ "open": { "day": 1, "hour": 7.5 }, "close": {} }]),
+        ] {
+            assert_eq!(hours_of(periods.clone()), Err(shape("Places")), "{periods}");
         }
     }
 
@@ -4602,7 +5883,8 @@ mod tests {
             api_of(&call).headers,
             pairs(&[(
                 "X-Goog-FieldMask",
-                "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration,fallbackInfo"
+                "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration,\
+                 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo"
             )])
         );
         assert_eq!(
@@ -4651,15 +5933,56 @@ mod tests {
             ),
             (
                 json!({ "origin": "a", "destination": "b", "query": "q", "max": 0 }),
-                "`max` must be an integer from 1 to 20",
+                "`max` must be an integer from 1 to 80",
             ),
             (
-                json!({ "origin": "a", "destination": "b", "query": "q", "max": 21 }),
-                "`max` must be an integer from 1 to 20",
+                json!({ "origin": "a", "destination": "b", "query": "q", "max": 81 }),
+                "`max` must be an integer from 1 to 80",
             ),
         ];
         for (args, want) in cases {
             assert_eq!(along_route(args.clone()).unwrap_err(), want, "{args}");
+        }
+        let at_alone = "`at` is one window: pass it without `every`, `from` or `to`";
+        for (extra, want) in [
+            (json!({ "at": "5 km", "every": "50 km" }), at_alone),
+            (json!({ "at": "5 km", "from": "1 km" }), at_alone),
+            (json!({ "at": "5 km", "to": "9 km" }), at_alone),
+            (
+                json!({ "span": "5 km" }),
+                "`span` applies with `at` or `every` only",
+            ),
+            (
+                json!({ "span": "5 km", "from": "1 km" }),
+                "`span` applies with `at` or `every` only",
+            ),
+        ] {
+            let mut args = json!({ "origin": "a", "destination": "b", "query": "q" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(along_route(args.clone()).unwrap_err(), want, "{args}");
+        }
+        for (extra, step) in [
+            (
+                json!({ "at": "5 km", "span": "3 km" }),
+                ALONG_ROUTE_ROUTE_STEP,
+            ),
+            (
+                json!({ "every": "50 km", "span": "3 km" }),
+                ALONG_ROUTE_ROUTE_STEP,
+            ),
+            (
+                json!({ "from": "5 km", "to": "3 h", "every": "1 h" }),
+                ALONG_ROUTE_ROUTE_STEP,
+            ),
+            (json!({ "max": 80 }), ALONG_ROUTE_ROUTE_STEP),
+        ] {
+            let mut args = json!({ "origin": "a", "destination": "b", "query": "q" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(along_route(args.clone()).unwrap().step, step, "{args}");
         }
         // Directions' time argument and PlacesSearch's own arguments are not
         // SearchAlongRoute's.
@@ -4684,6 +6007,9 @@ mod tests {
         );
     }
 
+    /// Google's documented example line, two of its points.
+    const LINE: &str = "_p~iF~ps|U_ulLnnqC";
+
     /// A route answer for SearchAlongRoute's first step.
     fn polyline_route(polyline: &str, extra: Value) -> String {
         let mut body = json!({
@@ -4705,13 +6031,13 @@ mod tests {
         let step1 = along_route(args.clone()).unwrap();
         let state = along_state(&args, &step1, Args::new());
         let body = polyline_route(
-            "_p~iF~ps|U_ulLnnqC",
+            LINE,
             json!({ "fallbackInfo": { "routingMode": "FALLBACK_TRAFFIC_UNAWARE", "reason": "SERVER_ERROR" } }),
         );
         let Next::Call { call, derived } = advance(&state, http(200, &body), &settings()) else {
             panic!("expected the search step");
         };
-        assert_eq!(call.step, ALONG_ROUTE_SEARCH_STEP);
+        assert_eq!(call.step, ALONG_ROUTE_FIRST_SEARCH_STEP);
         assert_eq!(api_of(&call).method, "POST");
         assert_eq!(api_of(&call).host, "places.example.com");
         assert_eq!(api_of(&call).path, "/v1/places:searchText");
@@ -4724,7 +6050,7 @@ mod tests {
             json!({
                 "textQuery": "gas",
                 "pageSize": 3,
-                "searchAlongRouteParameters": { "polyline": { "encodedPolyline": "_p~iF~ps|U_ulLnnqC" } },
+                "searchAlongRouteParameters": { "polyline": { "encodedPolyline": LINE } },
             })
         );
         let route = json!({
@@ -4732,10 +6058,25 @@ mod tests {
             "duration_minutes": 50,
             "fallback": { "routing_mode": "FALLBACK_TRAFFIC_UNAWARE", "reason": "SERVER_ERROR" },
         });
-        // The route's summary is what the search's row carries; the polyline is not.
-        assert_eq!(Value::Object(derived.clone()), json!({ "route": route }));
+        assert_eq!(
+            Value::Object(derived.clone()),
+            json!({
+                "route": route,
+                "line": LINE,
+                "clock": [[0.0, 0.0], [80467.0, 3000.0]],
+                "windows": [[0.0, 80467.0, 3]],
+                "window": 0,
+                "taken": 0,
+                "searches": 0,
+                "found": [],
+                "more": [],
+                "places": [],
+            })
+        );
 
-        // Step 1's body reaches the answer only through the stored row.
+        // Step 1's body reaches the answer only through the stored row. A
+        // window of three places is one search, so Google's further page
+        // is left and stated.
         let step2 = InFlight::decode(&state.next(&call, derived, 2_000).encode()).unwrap();
         assert_eq!(step2.call_id(), format!("{}/2", "a".repeat(32)));
         let places = json!({ "places": [place(1)], "nextPageToken": "more" });
@@ -4743,8 +6084,8 @@ mod tests {
             advance(&step2, http(200, &places.to_string()), &settings()),
             Next::Complete(json!({
                 "route": route,
+                "windows": [{ "from": "0 km", "to": "80.5 km", "found": 1, "more": true }],
                 "places": [{ "id": "ChIJ1", "name": "Cafe 1" }],
-                "more": true,
             }))
         );
     }
@@ -4755,7 +6096,7 @@ mod tests {
         let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
         let Next::Call { derived, .. } = advance(
             &state,
-            http(200, &polyline_route("abc", json!({}))),
+            http(200, &polyline_route(LINE, json!({}))),
             &settings(),
         ) else {
             panic!("expected the search step");
@@ -4766,50 +6107,164 @@ mod tests {
         );
     }
 
-    #[test]
-    fn search_along_route_refuses_a_route_too_long_to_search_along() {
-        let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
-        let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
-        // An encoded polyline cycles through its 64-symbol alphabet, ASCII 63
-        // to 126, so one byte in 64 is `\`, which is escaped once in the body
-        // and again in the args.
-        let at_cap: String = (63u8..=126)
-            .cycle()
-            .take(POLYLINE_MAX_BYTES)
-            .map(char::from)
-            .collect();
-        let Next::Call { call, .. } = advance(
+    /// A line of `points` points east along the equator, each 0.01 degrees on
+    /// from the last and `sway(n)` degrees north.
+    fn swaying(points: usize, sway: impl Fn(usize) -> f64) -> String {
+        line::encode(
+            &(0..points)
+                .map(|n| (sway(n), n as f64 * 0.01))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The search SearchAlongRoute issues for a route drawn by `polyline`, as
+    /// [`polyline_route`] sizes it.
+    fn searched_along(args: &Value, polyline: &str) -> Next {
+        let state = along_state(args, &along_route(args.clone()).unwrap(), Args::new());
+        advance(
             &state,
-            http(200, &polyline_route(&at_cap, json!({}))),
+            http(200, &polyline_route(polyline, json!({}))),
             &settings(),
-        ) else {
-            panic!("a polyline at the cap is searched along");
+        )
+    }
+
+    #[test]
+    fn search_along_route_simplifies_a_line_too_long_to_send() {
+        let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
+        // 10 m of sway on each of many points: what the first tolerance drops.
+        let long = swaying(17_000, |n| if n.is_multiple_of(2) { 0.0 } else { 0.0001 });
+        assert!(long.len() > 48 * 1024);
+        let Next::Call { call, derived } = searched_along(&args, &long) else {
+            panic!("a line over the cap is simplified and searched along");
         };
-        // With that polyline and a query whose every byte escapes to the
-        // longest form, the search args stay under the nested call's 64 KiB
-        // args cap.
-        let mut longest = AlongRouteArgs::parse(&args).unwrap();
-        longest.search.query = "\u{1}".repeat(TEXT_MAX_CHARS);
-        let api = along_route_search_call(&longest, &at_cap, &settings());
-        assert!(serde_json::to_vec(&api).unwrap().len() < 64 * 1024);
-        assert!(
+        let sent =
             posted(api_of(&call))["searchAlongRouteParameters"]["polyline"]["encodedPolyline"]
-                == at_cap
-        );
-        let over = format!("{at_cap}a");
+                .as_str()
+                .unwrap()
+                .to_string();
+        assert!(sent.len() <= LINE_MAX_BYTES);
+        assert_eq!(derived["line"], sent.as_str());
+        let (whole, thin) = (line::decode(&long).unwrap(), line::decode(&sent).unwrap());
+        assert_eq!(thin.first(), whole.first());
+        assert_eq!(thin.last(), whole.last());
+    }
+
+    #[test]
+    fn search_along_route_doubles_the_tolerance_until_a_line_fits() {
+        // About 111 m either way on every other point: past the tolerances
+        // 25, 50 and 100.
+        let sway = |n: usize| if n.is_multiple_of(2) { 0.0 } else { 0.001 };
+        let points = line::decode(&swaying(17_000, sway)).unwrap();
+        let weights = line::weigh(&points, SIMPLIFY_MIN_M);
+        let at = |tolerance| line::encode(&line::simplify(&points, &weights, tolerance));
+        assert!(at(100.0).len() > LINE_MAX_BYTES);
+        let fits = at(200.0);
+        assert_eq!(fitted(&points), Ok(fits));
+    }
+
+    #[test]
+    fn search_along_route_refuses_a_line_that_cannot_be_simplified_to_fit() {
+        let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
+        // 11 km of sway: well past the widest tolerance.
+        let wild = swaying(17_000, |n| if n.is_multiple_of(2) { 0.0 } else { 0.1 });
         assert_eq!(
-            advance(
-                &state,
-                http(200, &polyline_route(&over, json!({}))),
-                &settings()
-            ),
+            searched_along(&args, &wild),
             Next::Fail(failure(
                 ErrorKind::InvalidArgs,
-                &format!(
-                    "route too long to search along ({}-byte polyline)",
-                    POLYLINE_MAX_BYTES + 1
-                )
+                "route too long to search along"
             ))
+        );
+    }
+
+    #[test]
+    fn search_along_route_search_fits_the_args_cap_at_the_longest_line() {
+        // An encoded polyline cycles through its 64-symbol alphabet, ASCII 63
+        // to 126, so one byte in 64 is `\`, which is escaped once in the body
+        // and again in the args. The query's every byte escapes to the
+        // longest form, and so does the longest page token taken back.
+        let at_cap: String = (63u8..=126)
+            .cycle()
+            .take(LINE_MAX_BYTES)
+            .map(char::from)
+            .collect();
+        let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
+        let mut longest = AlongRouteArgs::parse(&args).unwrap();
+        longest.search.query = "\u{1}".repeat(TEXT_MAX_CHARS);
+        let token = "\u{1}".repeat(PAGE_TOKEN_MAX_CHARS);
+        let api = along_route_search_call(&longest, &at_cap, PAGE_MAX, Some(&token), &settings());
+        assert!(serde_json::to_vec(&api).unwrap().len() < 64 * 1024);
+    }
+
+    /// SearchAlongRoute's answer when its route is one degree of the equator,
+    /// 120 km long by road, whose first 90 km take an hour and whose last 30
+    /// km take another, and its search answers with `places`.
+    fn along_answer(places: Value, settings: &Settings) -> Value {
+        let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
+        let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
+        let route = json!({ "routes": [{
+            "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 1.0)]) },
+            "distanceMeters": 120_000,
+            "duration": "7200s",
+            "legs": [
+                { "steps": [{ "distanceMeters": 90_000, "staticDuration": "3000s" }] },
+                { "steps": [
+                    { "distanceMeters": 1 },
+                    { "staticDuration": "7s" },
+                    { "distanceMeters": 30_000, "staticDuration": "3000s" },
+                ] },
+            ],
+        }] });
+        let Next::Call { call, derived } = advance(&state, http(200, &route.to_string()), settings)
+        else {
+            panic!("expected the search step");
+        };
+        let search = InFlight::decode(&state.next(&call, derived, 2_000).encode()).unwrap();
+        let Next::Complete(answer) = advance(
+            &search,
+            http(200, &json!({ "places": places }).to_string()),
+            settings,
+        ) else {
+            panic!("expected an answer");
+        };
+        answer
+    }
+
+    fn located(id: &str, lat: f64, lng: f64) -> Value {
+        json!({ "id": id, "location": { "latitude": lat, "longitude": lng } })
+    }
+
+    #[test]
+    fn search_along_route_places_each_result_on_the_route_in_order() {
+        let places = json!([
+            { "id": "nowhere" },
+            located("end", 0.0, 1.1),
+            located("late", -0.01, 0.875),
+            located("start", 0.0, 0.0),
+            located("half", 0.0045, 0.5),
+        ]);
+        let answer = along_answer(places.clone(), &settings());
+        assert_eq!(
+            answer["places"],
+            json!([
+                { "id": "start", "lat": 0.0, "lng": 0.0,
+                  "along_km": 0.0, "along_minutes": 0, "off_route_km": 0.0 },
+                { "id": "half", "lat": 0.0045, "lng": 0.5,
+                  "along_km": 60.0, "along_minutes": 40, "off_route_km": 0.5 },
+                { "id": "late", "lat": -0.01, "lng": 0.875,
+                  "along_km": 105.0, "along_minutes": 90, "off_route_km": 1.11 },
+                { "id": "end", "lat": 0.0, "lng": 1.1,
+                  "along_km": 120.0, "along_minutes": 120, "off_route_km": 11.12 },
+                { "id": "nowhere" },
+            ])
+        );
+        assert_eq!(answer["route"]["duration_minutes"], 120);
+
+        let imperial = Settings::from_lookup(lookup(&with(&[("units", "IMPERIAL")]))).unwrap();
+        let answer = along_answer(places, &imperial);
+        assert_eq!(
+            answer["places"][2],
+            json!({ "id": "late", "lat": -0.01, "lng": 0.875,
+                    "along_mi": 65.2, "along_minutes": 90, "off_route_mi": 0.69 })
         );
     }
 
@@ -4857,6 +6312,10 @@ mod tests {
 
     #[test]
     fn search_along_route_refuses_an_unexpected_route_shape() {
+        let sized = |mut route: Value| {
+            route["polyline"] = json!({ "encodedPolyline": LINE });
+            json!({ "routes": [route] }).to_string()
+        };
         let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
         let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
         for body in [
@@ -4864,11 +6323,24 @@ mod tests {
             r#"{ "routes": [{ "distanceMeters": 1 }] }"#.to_string(),
             r#"{ "routes": [{ "polyline": { "encodedPolyline": "" } }] }"#.to_string(),
             r#"{ "routes": [{ "polyline": { "encodedPolyline": 1 } }] }"#.to_string(),
-            polyline_route("abc", json!({ "fallbackInfo": "x" })),
-            polyline_route(
-                "abc",
-                json!({ "routes": [{ "polyline": { "encodedPolyline": "abc" }, "duration": 5 }] }),
-            ),
+            polyline_route(LINE, json!({ "fallbackInfo": "x" })),
+            // A cut value, one point, and two points in one place.
+            polyline_route("abc", json!({})),
+            polyline_route("_p~iF~ps|U", json!({})),
+            polyline_route("_p~iF~ps|U??", json!({})),
+            sized(json!({ "duration": "5s" })),
+            sized(json!({ "distanceMeters": 5 })),
+            sized(json!({ "distanceMeters": 5, "duration": 5 })),
+            sized(json!({ "distanceMeters": -5, "duration": "5s" })),
+            sized(json!({ "distanceMeters": 0, "duration": "5s" })),
+            sized(json!({ "distanceMeters": 5, "duration": "0s" })),
+            sized(json!({ "distanceMeters": 5, "duration": "5s", "legs": {} })),
+            sized(json!({ "distanceMeters": 5, "duration": "5s", "legs": [1] })),
+            sized(json!({ "distanceMeters": 5, "duration": "5s", "legs": [{ "steps": 1 }] })),
+            sized(json!({
+                "distanceMeters": 5, "duration": "5s",
+                "legs": [{ "steps": [{ "staticDuration": "soon" }] }],
+            })),
         ] {
             assert_eq!(
                 advance(&state, http(200, &body), &settings()),
@@ -4882,21 +6354,111 @@ mod tests {
     }
 
     #[test]
+    fn search_along_a_route_of_no_length_is_the_callers() {
+        let args = json!({ "origin": "a", "destination": "a", "query": "gas" });
+        let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
+        for route in [
+            json!({ "duration": "0s", "polyline": { "encodedPolyline": LINE } }),
+            json!({ "duration": "0s", "distanceMeters": 0 }),
+            json!({ "duration": "0s", "polyline": { "encodedPolyline": "_p~iF~ps|U" } }),
+        ] {
+            let body = json!({ "routes": [route] }).to_string();
+            assert_eq!(
+                advance(&state, http(200, &body), &settings()),
+                Next::Fail(failure(
+                    ErrorKind::InvalidArgs,
+                    "the drive route from a to a has no length to search along"
+                )),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn search_along_route_search_without_its_route_is_internal() {
         let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
         let call = Call::api(
-            ALONG_ROUTE_SEARCH_STEP,
-            along_route_search_call(&AlongRouteArgs::parse(&args).unwrap(), "abc", &settings()),
+            ALONG_ROUTE_FIRST_SEARCH_STEP,
+            along_route_search_call(
+                &AlongRouteArgs::parse(&args).unwrap(),
+                LINE,
+                1,
+                None,
+                &settings(),
+            ),
         );
+        let whole = json!({
+            "route": {}, "line": LINE, "clock": [[0.0, 0.0], [5.0, 5.0]],
+            "windows": [[0.0, 5.0, 2], [1.0, 2.0, 1]],
+            "window": 1, "taken": 0, "searches": 0,
+            "found": [2], "more": [false], "places": [[null, {}], [1.5, {}]],
+        });
+        for (key, broken) in [
+            ("route", Value::Null),
+            ("line", Value::Null),
+            ("line", json!("abc")),
+            ("clock", Value::Null),
+            ("clock", json!([[0.0, 0.0]])),
+            ("windows", Value::Null),
+            ("windows", json!([])),
+            ("windows", json!([[0.0, 5.0, 0], [1.0, 2.0, 1]])),
+            ("windows", json!([[0.0, 5.0], [1.0, 2.0, 1]])),
+            ("cursor", json!({ "window": 2 })),
+            ("cursor", json!({ "taken": 1 })),
+            ("cursor", json!({ "searches": -1 })),
+            ("found", json!([])),
+            ("found", json!([-1])),
+            ("more", json!([1])),
+            ("places", json!([[1.5]])),
+            ("places", json!([["x", {}]])),
+            ("places", json!([[1.5, []]])),
+        ] {
+            let mut derived = whole.as_object().unwrap().clone();
+            match broken {
+                Value::Object(fields) => derived.extend(fields),
+                broken => {
+                    derived.insert(key.to_string(), broken);
+                }
+            }
+            assert_eq!(
+                advance(
+                    &along_state(&args, &call, derived),
+                    http(200, "{}"),
+                    &settings()
+                ),
+                Next::Fail(failure(
+                    ErrorKind::Internal,
+                    &format!("in-flight row for search-along-route's search carries no {key}")
+                ))
+            );
+        }
+        let whole = whole.as_object().unwrap().clone();
+        let Next::Complete(answer) = advance(
+            &along_state(&args, &call, whole.clone()),
+            http(200, "{}"),
+            &settings(),
+        ) else {
+            panic!("the last window's last search answers");
+        };
+        assert_eq!(answer["windows"][1]["found"], 0);
+        // A search past the ninth call is a bug in the windows' sharing.
+        let mut first = whole;
+        first.extend(
+            json!({ "window": 0, "found": [], "more": [] })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let last = Call::api(ALONG_ROUTE_LAST_STEP, api_of(&call).clone());
         assert_eq!(
             advance(
-                &along_state(&args, &call, Args::new()),
+                &along_state(&args, &last, first),
                 http(200, "{}"),
                 &settings()
             ),
             Next::Fail(failure(
                 ErrorKind::Internal,
-                "in-flight row for search-along-route's search carries no route"
+                "search-along-route's windows would take more than 8 searches"
             ))
         );
     }
@@ -4917,6 +6479,833 @@ mod tests {
                  a caller with no acting user may only read"
             ))
         );
+    }
+
+    /// The schema's pattern for a position along a route. [`Given::parse`]
+    /// holds a string to exactly this grammar.
+    const POSITION_PATTERN: &str = r"^[0-9]{1,5}(\.[0-9]{1,2})? ?(km|mi|min|h)$";
+
+    fn position_probes() -> Probes {
+        let strings = |all: &[&str]| all.iter().map(|text| json!(text)).collect::<Vec<_>>();
+        Probes {
+            admitted: strings(&[
+                "300 km",
+                "300km",
+                "0 km",
+                "12.5 mi",
+                "180 min",
+                "3 h",
+                "99999.99 km",
+            ]),
+            refused: strings(&[
+                "300",
+                "km",
+                "",
+                "-5 km",
+                "3.123 km",
+                "300  km",
+                "300 KM",
+                "1e3 km",
+                " 300 km",
+                "100000 km",
+            ])
+            .into_iter()
+            .chain([json!(300)])
+            .collect(),
+        }
+    }
+
+    /// The probes of an argument whose bound is a pattern of this
+    /// component's own, which the kit has none for: every position key's.
+    fn pattern_probes(key: &str) -> Probes {
+        assert!(
+            POSITION_KEYS.contains(&key),
+            "no pattern probes for `{key}`"
+        );
+        position_probes()
+    }
+
+    #[test]
+    fn a_position_is_a_number_and_a_unit() {
+        for (text, value, unit) in [
+            ("300 km", 300.0, PositionUnit::Km),
+            ("300km", 300.0, PositionUnit::Km),
+            ("12.5 mi", 12.5, PositionUnit::Mi),
+            ("180 min", 180.0, PositionUnit::Min),
+            ("3 h", 3.0, PositionUnit::H),
+            ("0.05 h", 0.05, PositionUnit::H),
+            ("99999.99 km", 99_999.99, PositionUnit::Km),
+        ] {
+            let given = Given::read(text).unwrap();
+            assert_eq!((given.value, given.unit), (value, unit), "{text}");
+        }
+        let probes = position_probes();
+        for text in probes.refused.iter().filter_map(Value::as_str) {
+            assert_eq!(Given::read(text), None, "{text}");
+        }
+        assert_eq!(Given::read("3.h"), None);
+        assert_eq!(Given::read("3 hours"), None);
+        assert_eq!(Given::read("3 h "), None);
+        assert_eq!(Given::read("١٢ km"), None);
+        assert_eq!(PositionUnit::Km.print(612_370.0), "612.4 km");
+        assert_eq!(PositionUnit::Km.print(0.0), "0 km");
+        assert_eq!(PositionUnit::Mi.print(612_500.0), "380.6 mi");
+        assert_eq!(PositionUnit::Min.print(14_400.0), "240 min");
+    }
+
+    /// An even route of `km` taking `minutes`.
+    fn even(km: f64, minutes: f64) -> Clock {
+        Clock::new(&[], (km * 1000.0, minutes * 60.0))
+    }
+
+    /// The windows SearchAlongRoute resolves `extra` arguments to on the
+    /// route `clock` times.
+    fn resolved(extra: Value, clock: &Clock, units: Units) -> Result<Windows, Failure> {
+        let mut args = json!({ "origin": "a", "destination": "b", "query": "q" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        windows(&AlongRouteArgs::parse(&args).unwrap(), clock, units)
+    }
+
+    /// The windows as their answer prints them, and the places each takes.
+    fn printed(windows: &Windows, units: Units) -> Vec<(String, String, usize)> {
+        let unit = PositionUnit::of(units);
+        windows
+            .windows
+            .iter()
+            .map(|window| {
+                (
+                    unit.print(window.from_m),
+                    unit.print(window.to_m),
+                    window.take,
+                )
+            })
+            .collect()
+    }
+
+    fn metric(extra: Value, clock: &Clock) -> Vec<(String, String, usize)> {
+        printed(
+            &resolved(extra, clock, Units::Metric).unwrap(),
+            Units::Metric,
+        )
+    }
+
+    fn row(from: &str, to: &str, take: usize) -> (String, String, usize) {
+        (from.to_string(), to.to_string(), take)
+    }
+
+    fn refused(extra: Value, clock: &Clock) -> String {
+        let failure = resolved(extra.clone(), clock, Units::Metric).unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::InvalidArgs, "{extra}");
+        failure.detail
+    }
+
+    #[test]
+    fn a_stretch_is_cut_into_windows_of_at_most_150_km() {
+        let counts = [(60.0, 1), (150.2, 1), (150.3, 2), (600.0, 4), (3000.0, 8)];
+        for (km, count) in counts {
+            let windows = resolved(json!({}), &even(km, km), Units::Metric).unwrap();
+            assert_eq!(windows.windows.len(), count, "{km}");
+            assert_eq!(windows.windows[0].from_m, 0.0);
+            assert_eq!(windows.windows[count - 1].to_m, km * 1000.0);
+            assert_eq!(windows.continue_from, None);
+        }
+        assert_eq!(
+            metric(json!({}), &even(600.0, 360.0)),
+            [
+                row("0 km", "150 km", 5),
+                row("150 km", "300 km", 5),
+                row("300 km", "450 km", 5),
+                row("450 km", "600 km", 5),
+            ]
+        );
+        assert_eq!(
+            metric(
+                json!({ "from": "100 km", "to": "2 h" }),
+                &even(600.0, 360.0)
+            ),
+            [row("100 km", "200 km", 20)]
+        );
+        // Fewer places than windows make fewer, wider windows.
+        assert_eq!(
+            metric(json!({ "max": 3 }), &even(3000.0, 1800.0)),
+            [
+                row("0 km", "1000 km", 1),
+                row("1000 km", "2000 km", 1),
+                row("2000 km", "3000 km", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn max_is_shared_evenly_among_the_windows() {
+        let takes = |extra: Value, clock: &Clock| -> Vec<usize> {
+            metric(extra, clock).into_iter().map(|row| row.2).collect()
+        };
+        assert_eq!(takes(json!({ "max": 20 }), &even(600.0, 360.0)), [5; 4]);
+        assert_eq!(
+            takes(json!({ "max": 10 }), &even(3000.0, 1800.0)),
+            [2, 2, 1, 1, 1, 1, 1, 1]
+        );
+        assert_eq!(takes(json!({ "max": 3 }), &even(3000.0, 1800.0)), [1; 3]);
+        assert_eq!(takes(json!({ "max": 80 }), &even(60.0, 48.0)), [60]);
+    }
+
+    #[test]
+    fn no_window_count_and_max_take_more_than_eight_searches() {
+        for count in 1..=WINDOWS_MAX {
+            for max in count..=80 {
+                let windows = shared(&vec![(0.0, 1.0); count], max);
+                let searches: usize = windows
+                    .iter()
+                    .map(|window| window.take.div_ceil(PAGE_MAX))
+                    .sum();
+                assert!(searches <= usize::from(ALONG_SEARCHES_MAX), "{count} {max}");
+                assert!(windows.iter().all(|window| window.take >= 1));
+            }
+        }
+    }
+
+    #[test]
+    fn at_is_one_window_around_a_distance_or_a_time() {
+        let route = even(600.0, 360.0);
+        for at in ["300 km", "180 min", "3 h"] {
+            assert_eq!(
+                metric(json!({ "at": at }), &route),
+                [row("275 km", "325 km", 20)],
+                "{at}"
+            );
+        }
+        assert_eq!(
+            metric(json!({ "at": "180 min", "span": "1 h" }), &route),
+            [row("250 km", "350 km", 20)]
+        );
+        assert_eq!(
+            metric(json!({ "at": "590 km" }), &route),
+            [row("565 km", "600 km", 20)]
+        );
+        assert_eq!(
+            metric(json!({ "at": "600 km", "span": "2 km" }), &route),
+            [row("599 km", "600 km", 20)]
+        );
+    }
+
+    #[test]
+    fn every_centres_windows_along_the_stretch() {
+        let route = even(600.0, 360.0);
+        assert_eq!(
+            metric(json!({ "every": "100 km", "span": "20 km" }), &route),
+            [
+                row("90 km", "110 km", 4),
+                row("190 km", "210 km", 4),
+                row("290 km", "310 km", 4),
+                row("390 km", "410 km", 4),
+                row("490 km", "510 km", 4),
+            ]
+        );
+        assert_eq!(
+            metric(
+                json!({ "every": "100 km", "from": "50 km", "to": "350 km" }),
+                &route
+            ),
+            [row("125 km", "175 km", 10), row("225 km", "275 km", 10)]
+        );
+        // The default span is never wider than the spacing.
+        assert_eq!(
+            metric(json!({ "every": "2 h", "max": 4 }), &route),
+            [row("175 km", "225 km", 2), row("375 km", "425 km", 2)]
+        );
+        assert_eq!(
+            metric(json!({ "every": "20 km", "to": "50 km" }), &route),
+            [row("10 km", "30 km", 10), row("30 km", "50 km", 10)]
+        );
+        assert_eq!(
+            metric(json!({ "every": "50 km" }), &even(60.0, 48.0)),
+            [row("25 km", "60 km", 20)]
+        );
+    }
+
+    #[test]
+    fn every_beyond_its_windows_says_where_to_continue() {
+        let route = even(600.0, 360.0);
+        let windows = resolved(json!({ "every": "50 km" }), &route, Units::Metric).unwrap();
+        assert_eq!(windows.windows.len(), 8);
+        assert_eq!(windows.windows[7].to_m, 425_000.0);
+        assert_eq!(windows.continue_from.as_deref(), Some("400 km"));
+        let windows = resolved(
+            json!({ "every": "30 min", "max": 5 }),
+            &route,
+            Units::Metric,
+        )
+        .unwrap();
+        assert_eq!(windows.windows.len(), 5);
+        assert_eq!(windows.continue_from.as_deref(), Some("150 min"));
+        // Passed back as `from`, the series goes on from the next centre.
+        assert_eq!(
+            metric(
+                json!({ "every": "50 km", "from": "400 km", "span": "10 km" }),
+                &route
+            )[0],
+            row("445 km", "455 km", 7)
+        );
+        let windows = resolved(json!({ "every": "75 km" }), &route, Units::Metric).unwrap();
+        assert_eq!((windows.windows.len(), windows.continue_from), (7, None));
+    }
+
+    #[test]
+    fn a_continued_series_keeps_its_spacing() {
+        // 1000 km, the first 100 km in 67 min, then 100 km an hour.
+        let route = Clock::new(
+            &[(100_000.0, 4_020.0), (900_000.0, 32_400.0)],
+            (1_000_000.0, 36_420.0),
+        );
+        let whole = resolved(
+            json!({ "every": "1 h", "from": "100 km" }),
+            &route,
+            Units::Metric,
+        )
+        .unwrap();
+        assert_eq!(whole.windows.len(), 8);
+        let cut = resolved(
+            json!({ "every": "1 h", "from": "100 km", "max": 5 }),
+            &route,
+            Units::Metric,
+        )
+        .unwrap();
+        // The fifth centre is 22 020 s.
+        assert_eq!(cut.continue_from.as_deref(), Some("6.12 h"));
+        let next = resolved(
+            json!({ "every": "1 h", "from": "6.12 h" }),
+            &route,
+            Units::Metric,
+        )
+        .unwrap();
+        // Off by at most the printed hundredth of an hour, 18 s at 100 km an
+        // hour.
+        for (got, want) in next.windows.iter().zip(&whole.windows[5..]) {
+            assert!(
+                (got.from_m - want.from_m).abs() <= 500.0,
+                "{got:?} {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_span_in_time_covers_at_most_150_km_of_road() {
+        // 600 km in 6 h, the first 100 km in 2 h, the rest at 125 km an hour.
+        let route = Clock::new(
+            &[(100_000.0, 7_200.0), (500_000.0, 14_400.0)],
+            (600_000.0, 21_600.0),
+        );
+        // At the average pace 90 min is 150 km; at 4 h it is 187.5 km.
+        assert_eq!(
+            refused(json!({ "at": "4 h", "span": "90 min" }), &route),
+            "`span` (90 min) covers 187.5 km of road from 256.2 km to 443.8 km, more than \
+             150 km; the route is 600.0 km, 360 min"
+        );
+        assert_eq!(
+            refused(json!({ "every": "2 h", "span": "90 min" }), &route),
+            "`span` (90 min) covers 187.5 km of road from 256.2 km to 443.8 km, more than \
+             150 km; the route is 600.0 km, 360 min"
+        );
+        assert_eq!(
+            metric(json!({ "at": "4 h", "span": "1 h" }), &route),
+            [row("287.5 km", "412.5 km", 20)]
+        );
+        // Where the road is slow the span covers less.
+        assert_eq!(
+            metric(json!({ "at": "1 h", "span": "90 min" }), &route),
+            [row("12.5 km", "87.5 km", 20)]
+        );
+    }
+
+    #[test]
+    fn a_to_past_the_destination_is_the_destination() {
+        let route = even(600.0, 360.0);
+        for to in ["900 km", "700 mi", "400 min", "612.4 km"] {
+            assert_eq!(
+                metric(json!({ "from": "500 km", "to": to }), &route),
+                [row("500 km", "600 km", 20)],
+                "{to}"
+            );
+        }
+        let imperial = resolved(
+            json!({ "from": "300 mi", "to": "1000 mi" }),
+            &route,
+            Units::Imperial,
+        )
+        .unwrap();
+        assert_eq!(
+            printed(&imperial, Units::Imperial),
+            [row("300 mi", "372.8 mi", 20)]
+        );
+    }
+
+    #[test]
+    fn a_position_the_route_cannot_hold_is_refused_with_the_route() {
+        let route = even(60.0, 48.0);
+        let cases = [
+            (
+                json!({ "at": "61 km" }),
+                "`at` (61 km) is beyond the destination",
+            ),
+            (
+                json!({ "at": "49 min" }),
+                "`at` (49 min) is beyond the destination",
+            ),
+            (
+                json!({ "from": "61 km" }),
+                "`from` (61 km) is beyond the destination",
+            ),
+            (
+                json!({ "from": "10 km", "to": "10 km" }),
+                "`to` (10 km) is not past `from` (10 km)",
+            ),
+            (
+                json!({ "from": "10 km", "to": "5 km" }),
+                "`to` (5 km) is not past `from` (10 km)",
+            ),
+            (
+                json!({ "from": "60 km", "to": "100 km" }),
+                "`to` (100 km) is not past `from` (60 km)",
+            ),
+            (
+                json!({ "from": "48 min" }),
+                "`to` (the destination) is not past `from` (48 min)",
+            ),
+            (
+                json!({ "at": "5 km", "span": "1.99 km" }),
+                "`span` (1.99 km) must be from 2 km to 150 km",
+            ),
+            (
+                json!({ "at": "5 km", "span": "150.01 km" }),
+                "`span` (150.01 km) must be from 2 km to 150 km",
+            ),
+            (
+                json!({ "at": "5 km", "span": "1 min" }),
+                "`span` (1 min) must be from 2 km to 150 km",
+            ),
+            (
+                json!({ "every": "1.5 km" }),
+                "`every` (1.5 km) must be at least 2 km",
+            ),
+            (
+                json!({ "every": "10 km", "span": "11 km" }),
+                "`span` (11 km) is wider than `every` (10 km)",
+            ),
+            (
+                json!({ "every": "100 km" }),
+                "every (100 km) leaves no window: the stretch searched is 60.0 km",
+            ),
+            (
+                json!({ "every": "60 km" }),
+                "every (60 km) leaves no window: the stretch searched is 60.0 km",
+            ),
+        ];
+        for (extra, want) in cases {
+            assert_eq!(
+                refused(extra.clone(), &route),
+                format!("{want}; the route is 60.0 km, 48 min"),
+                "{extra}"
+            );
+        }
+        assert_eq!(
+            refused(json!({ "every": "3 h" }), &even(150.0, 150.0)),
+            "every (3 h) leaves no window: the stretch searched is 150 min; the route is \
+             150.0 km, 150 min"
+        );
+        assert_eq!(
+            refused(
+                json!({ "every": "150 km", "from": "500 km" }),
+                &even(600.0, 360.0)
+            ),
+            "every (150 km) leaves no window: the stretch searched is 100.0 km; the route is \
+             600.0 km, 360 min"
+        );
+        // Two times in one wait are one place.
+        let waits = Clock::new(
+            &[(30_000.0, 1_800.0), (0.0, 600.0), (30_000.0, 1_800.0)],
+            (60_000.0, 4_200.0),
+        );
+        assert_eq!(
+            refused(json!({ "from": "30 min", "to": "35 min" }), &waits),
+            "`to` (35 min) is not past `from` (30 min); the route is 60.0 km, 70 min"
+        );
+        let imperial = resolved(json!({ "every": "100 mi" }), &route, Units::Imperial).unwrap_err();
+        assert_eq!(
+            imperial.detail,
+            "every (100 mi) leaves no window: the stretch searched is 37.3 mi; the route is \
+             37.3 mi, 48 min"
+        );
+    }
+
+    #[test]
+    fn a_short_stretch_is_one_window() {
+        let walk = even(1.5, 20.0);
+        assert_eq!(metric(json!({}), &walk), [row("0 km", "1.5 km", 20)]);
+        assert_eq!(
+            metric(json!({ "from": "0 km", "to": "1.5 km" }), &walk),
+            [row("0 km", "1.5 km", 20)]
+        );
+        assert_eq!(
+            metric(
+                json!({ "from": "1 km", "to": "1.2 km" }),
+                &even(600.0, 360.0)
+            ),
+            [row("1 km", "1.2 km", 20)]
+        );
+        // Too short to show at a tenth: re-asked by the call's own arguments.
+        let short = even(0.04, 1.0);
+        assert_eq!(metric(json!({}), &short), [row("0 km", "0 km", 20)]);
+        assert_eq!(
+            refused(json!({ "from": "0 km", "to": "0 km" }), &short),
+            "`to` (0 km) is not past `from` (0 km); the route is 0.0 km, 1 min"
+        );
+        assert_eq!(
+            metric(json!({ "max": 60 }), &short),
+            [row("0 km", "0 km", 60)]
+        );
+    }
+
+    /// Each window of `windows` passed back as printed resolves to one
+    /// window, on `clock`, between the printed ends with the end clipped to
+    /// the destination. The last window re-asked.
+    fn each_reasks_as_one(windows: &Windows, clock: &Clock, units: Units) -> Window {
+        let at = |text: &str| Given::read(text).unwrap().size();
+        let mut last = None;
+        for (from, to, _) in printed(windows, units) {
+            let again = resolved(json!({ "from": from, "to": to }), clock, units)
+                .unwrap_or_else(|failure| panic!("{from}..{to}: {}", failure.detail));
+            assert_eq!(again.windows.len(), 1, "{from}..{to}");
+            let window = again.windows[0];
+            assert_eq!(window.from_m, at(&from).round(), "{from}..{to}");
+            assert_eq!(
+                window.to_m,
+                at(&to).min(clock.total().0).round(),
+                "{from}..{to}"
+            );
+            last = Some(window);
+        }
+        last.unwrap()
+    }
+
+    #[test]
+    fn a_window_passed_back_as_printed_is_one_window() {
+        for units in [Units::Metric, Units::Imperial] {
+            for meters in [1_200_000.0, 612_370.0, 612_500.0, 149_990.0] {
+                let clock = Clock::new(&[], (meters, meters / 30.0));
+                let windows = resolved(json!({}), &clock, units).unwrap();
+                let last = each_reasks_as_one(&windows, &clock, units);
+                // A printed end past the destination ends at it.
+                if (meters, units) == (612_370.0, Units::Metric)
+                    || (meters, units) == (612_500.0, Units::Imperial)
+                {
+                    assert_eq!(last.to_m, meters, "{meters}");
+                }
+                // Asked again of a route 500 m shorter, the last window's
+                // end is clipped to it.
+                let shorter = Clock::new(&[], (meters - 500.0, meters / 30.0));
+                let last = each_reasks_as_one(
+                    &Windows {
+                        windows: windows.windows[windows.windows.len() - 1..].to_vec(),
+                        continue_from: None,
+                    },
+                    &shorter,
+                    units,
+                );
+                assert_eq!(last.to_m, meters - 500.0, "{meters}");
+            }
+        }
+        let printed_end = |meters: f64, units| {
+            let clock = Clock::new(&[], (meters, 3_600.0));
+            let windows = resolved(json!({}), &clock, units).unwrap();
+            printed(&windows, units).pop().unwrap().1
+        };
+        assert_eq!(printed_end(612_370.0, Units::Metric), "612.4 km");
+        assert_eq!(printed_end(612_500.0, Units::Imperial), "380.6 mi");
+        // A window wider than 150 km is searched more finely when re-asked.
+        let route = even(600.0, 360.0);
+        assert_eq!(
+            metric(
+                json!({ "from": "200 km", "to": "400 km", "max": 60 }),
+                &route
+            ),
+            [row("200 km", "300 km", 30), row("300 km", "400 km", 30)]
+        );
+    }
+
+    /// A route along the equator from 0 to 3 degrees of longitude, 360 km
+    /// by road in four hours: three windows of 120 km by default.
+    fn three_windows() -> String {
+        json!({ "routes": [{
+            "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 1.0), (0.0, 2.0), (0.0, 3.0)]) },
+            "distanceMeters": 360_000,
+            "duration": "14400s",
+        }] })
+        .to_string()
+    }
+
+    /// The text search `call` posts, and the ends of the line it searches.
+    fn searched(call: &Call) -> (Value, (f64, f64), (f64, f64)) {
+        let mut body = posted(api_of(call));
+        let polyline = body["searchAlongRouteParameters"]["polyline"]["encodedPolyline"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        body["searchAlongRouteParameters"] = Value::Null;
+        let points = line::decode(&polyline).unwrap();
+        (body, points[0], points[points.len() - 1])
+    }
+
+    /// Run SearchAlongRoute with `args` on the route `route`, the n-th search
+    /// answered by `pages(n)`: the searches it posts and its answer.
+    fn run_along(args: Value, route: &str, pages: impl Fn(usize) -> Value) -> (Vec<Call>, Value) {
+        let first = along_route(args.clone()).unwrap();
+        let mut state = along_state(&args, &first, Args::new());
+        let mut next = advance(&state, http(200, route), &settings());
+        let mut calls = Vec::new();
+        loop {
+            match next {
+                Next::Call { call, derived } => {
+                    assert_eq!(call.step, state.step + 1);
+                    state = InFlight::decode(&state.next(&call, derived, 2_000).encode()).unwrap();
+                    let page = pages(calls.len());
+                    calls.push(call);
+                    next = advance(&state, http(200, &page.to_string()), &settings());
+                }
+                Next::Complete(answer) => return (calls, answer),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn search_along_route_searches_each_window_and_places_every_result() {
+        let args = json!({ "origin": "a", "destination": "b", "query": "fuel" });
+        let pages = |n: usize| match n {
+            0 => json!({ "places": [located("A", 0.0, 0.5), located("B", 0.01, 0.2)] }),
+            1 => json!({
+                "places": [located("A", 0.0, 0.5), located("C", 0.0, 1.5)],
+                "nextPageToken": "t1",
+            }),
+            2 => json!({ "places": [located("D", 0.0, 2.9), { "id": "E" }] }),
+            _ => panic!("a fourth search"),
+        };
+        let (calls, answer) = run_along(args, &three_windows(), pages);
+        let steps: Vec<u8> = calls.iter().map(|call| call.step).collect();
+        assert_eq!(steps, [2, 3, 4]);
+        let near = |got: (f64, f64), lng: f64| {
+            assert!(
+                got.0.abs() < 1e-9 && (got.1 - lng).abs() < 1e-5,
+                "{got:?} is not {lng}"
+            );
+        };
+        for (call, (from, to, size)) in
+            calls
+                .iter()
+                .zip([(0.0, 1.0, 7), (1.0, 2.0, 7), (2.0, 3.0, 6)])
+        {
+            let (body, start, end) = searched(call);
+            assert_eq!(
+                body,
+                json!({ "textQuery": "fuel", "pageSize": size, "searchAlongRouteParameters": null })
+            );
+            near(start, from);
+            near(end, to);
+        }
+        let ids: Vec<&str> = answer["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|place| place["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["B", "A", "C", "D", "E"]);
+        assert_eq!(answer["places"][0]["along_km"], 24.0);
+        assert_eq!(answer["places"][0]["along_minutes"], 16);
+        assert_eq!(answer["places"][0]["off_route_km"], 1.11);
+        assert_eq!(answer["places"][3]["along_km"], 348.0);
+        assert_eq!(answer["places"][4], json!({ "id": "E" }));
+        assert_eq!(
+            answer["windows"],
+            json!([
+                { "from": "0 km", "to": "120 km", "found": 2, "more": false },
+                { "from": "120 km", "to": "240 km", "found": 1, "more": true },
+                { "from": "240 km", "to": "360 km", "found": 2, "more": false },
+            ])
+        );
+        assert_eq!(answer["route"]["duration_minutes"], 240);
+        assert!(answer.get("continue_from").is_none());
+    }
+
+    #[test]
+    fn search_along_route_states_where_a_cut_series_continues() {
+        let args = json!({
+            "origin": "a", "destination": "b", "query": "fuel", "every": "20 km", "max": 2,
+        });
+        let (calls, answer) = run_along(args, &three_windows(), |_| json!({}));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(answer["continue_from"], "40 km");
+        assert_eq!(
+            answer["windows"],
+            json!([
+                { "from": "10 km", "to": "30 km", "found": 0, "more": false },
+                { "from": "30 km", "to": "50 km", "found": 0, "more": false },
+            ])
+        );
+    }
+
+    /// `count` places with ids from `first`, along the route of
+    /// [`three_windows`].
+    fn page_of(first: usize, count: usize) -> Vec<Value> {
+        (first..first + count)
+            .map(|n| located(&format!("P{n}"), 0.0, 0.01 * n as f64))
+            .collect()
+    }
+
+    #[test]
+    fn search_along_route_follows_a_windows_pages() {
+        let args = json!({
+            "origin": "a", "destination": "b", "query": "fuel", "to": "100 km", "max": 27,
+        });
+        let pages = |n: usize| match n {
+            0 => json!({ "places": page_of(0, 20), "nextPageToken": "t1" }),
+            1 => json!({ "places": page_of(20, 9), "nextPageToken": "t2" }),
+            _ => panic!("a third search"),
+        };
+        let (calls, answer) = run_along(args.clone(), &three_windows(), pages);
+        let (first, second) = (posted(api_of(&calls[0])), posted(api_of(&calls[1])));
+        assert_eq!(first["pageSize"], 20);
+        let mut follow = first.clone();
+        follow["pageSize"] = json!(7);
+        follow["pageToken"] = json!("t1");
+        assert_eq!(second, follow);
+        // The longer page is cut to the size asked for.
+        assert_eq!(answer["places"].as_array().unwrap().len(), 27);
+        assert_eq!(
+            answer["windows"],
+            json!([{ "from": "0 km", "to": "100 km", "found": 27, "more": true }])
+        );
+        let (calls, answer) = run_along(
+            args,
+            &three_windows(),
+            |_| json!({ "places": page_of(0, 5) }),
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(answer["windows"][0]["more"], false);
+    }
+
+    #[test]
+    fn search_along_route_makes_at_most_nine_calls_whatever_google_answers() {
+        // A route of eight windows: Google repeats one page with a token.
+        let long = json!({ "routes": [{
+            "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 27.0)]) },
+            "distanceMeters": 3_000_000,
+            "duration": "108000s",
+        }] })
+        .to_string();
+        let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 80 });
+        let (calls, answer) = run_along(
+            args.clone(),
+            &long,
+            |_| json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
+        );
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[7].step, ALONG_ROUTE_LAST_STEP);
+        let found: Vec<u64> = answer["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|window| window["found"].as_u64().unwrap())
+            .collect();
+        assert_eq!(found, [10, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            answer["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["more"] == true)
+        );
+        // Short pages, each with a token: a window of 60 stops at three.
+        let one = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 60, "to": "100 km" });
+        let (calls, answer) = run_along(
+            one,
+            &three_windows(),
+            |n| json!({ "places": page_of(n * 3, 3), "nextPageToken": format!("t{n}") }),
+        );
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            answer["windows"],
+            json!([{ "from": "0 km", "to": "100 km", "found": 9, "more": true }])
+        );
+        // Short pages across eight windows: one search each.
+        let (calls, _) = run_along(
+            args,
+            &long,
+            |n| json!({ "places": page_of(n * 3, 3), "nextPageToken": "t" }),
+        );
+        assert_eq!(calls.len(), 8);
+    }
+
+    #[test]
+    fn search_along_route_refuses_a_page_token_too_long_to_send_back() {
+        let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 40, "to": "100 km" });
+        let token = "t".repeat(PAGE_TOKEN_MAX_CHARS + 1);
+        let first = along_route(args.clone()).unwrap();
+        let state = along_state(&args, &first, Args::new());
+        let Next::Call { call, derived } =
+            advance(&state, http(200, &three_windows()), &settings())
+        else {
+            panic!("expected the search step");
+        };
+        let search = state.next(&call, derived, 2_000);
+        let page = json!({ "places": page_of(0, 20), "nextPageToken": token });
+        assert_eq!(
+            advance(&search, http(200, &page.to_string()), &settings()),
+            Next::Fail(failure(
+                ErrorKind::Internal,
+                "unexpected Places API response shape"
+            ))
+        );
+        for body in [json!([]), json!({ "places": {} }), json!({ "places": [1] })] {
+            assert_eq!(
+                advance(&search, http(200, &body.to_string()), &settings()),
+                Next::Fail(failure(
+                    ErrorKind::Internal,
+                    "unexpected Places API response shape"
+                )),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_widest_answer_fits_the_result_ceiling() {
+        let wide = |n: usize| {
+            json!({
+                "id": format!("ChIJ{n:0>200}"),
+                "displayName": { "text": "N".repeat(200) },
+                "formattedAddress": "A".repeat(300),
+                "location": { "latitude": 0.0, "longitude": 0.01 * n as f64 },
+                "primaryTypeDisplayName": { "text": "T".repeat(100) },
+                "rating": 4.5, "userRatingCount": 123_456, "priceLevel": "PRICE_LEVEL_VERY_EXPENSIVE",
+                "currentOpeningHours": { "openNow": true }, "businessStatus": "CLOSED_TEMPORARILY",
+            })
+        };
+        let long = json!({ "routes": [{
+            "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 27.0)]) },
+            "distanceMeters": 3_000_000,
+            "duration": "108000s",
+        }] })
+        .to_string();
+        let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 80 });
+        let (_, answer) = run_along(
+            args,
+            &long,
+            |n| json!({ "places": (n * 10..n * 10 + 10).map(wide).collect::<Vec<_>>() }),
+        );
+        assert_eq!(answer["places"].as_array().unwrap().len(), 80);
+        assert!(answer.to_string().len() < COMPACT_RESULT_CEILING);
     }
 
     /// Every argument `tool` takes, with the bound its parser holds it to,
@@ -4974,7 +7363,11 @@ mod tests {
                     format: Some("date-time"),
                 },
                 (Provided::Directions, "max_steps") => integer(DIRECTIONS_MAX_STEPS),
-                (Provided::PlacesSearch | Provided::SearchAlongRoute, "max") => integer(PLACES_MAX),
+                (Provided::PlacesSearch, "max") => integer(PAGE_MAX as u64),
+                (Provided::SearchAlongRoute, "max") => integer(ALONG_MAX),
+                (Provided::SearchAlongRoute, "from" | "to" | "at" | "every" | "span") => {
+                    Bound::Pattern(POSITION_PATTERN.to_string())
+                }
                 (Provided::PlacesSearch, "radius") => integer(RADIUS_MAX_METERS),
                 (Provided::PlacesSearch, "open_now") | (Provided::PlaceDetails, "reviews") => {
                     Bound::Bool
@@ -5025,6 +7418,9 @@ mod tests {
             (Provided::Directions, "arrive_by") => {
                 map.insert("mode".to_string(), json!("transit"));
             }
+            (Provided::SearchAlongRoute, "span") => {
+                map.insert("at".to_string(), json!("10 km"));
+            }
             _ => {}
         }
         args
@@ -5051,8 +7447,7 @@ mod tests {
                 hold_required(name, key, &admitted_args(tool, key), plan_with);
             }
             for (key, bound) in &bounds.properties {
-                let probes = probes(bound)
-                    .unwrap_or_else(|| panic!("`{name}`'s `{key}` has no probes: {bound:?}"));
+                let probes = probes(bound).unwrap_or_else(|| pattern_probes(key));
                 hold_probes(name, key, &probes, &admitted_args(tool, key), plan_with);
             }
         }

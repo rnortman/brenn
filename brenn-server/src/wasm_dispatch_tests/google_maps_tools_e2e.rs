@@ -21,7 +21,7 @@ use brenn_oauth::testutil;
 use brenn_tool_registry::ToolError;
 use serde_json::{Value, json};
 
-use super::provider_rig::CallerSetup;
+use super::provider_rig::{CallerSetup, MARGIN};
 use super::stub_rig::{self, StubProvider, StubRig, assert_could_not_be_issued, pairs};
 
 const MAPS_WASM: &str = concat!(
@@ -118,16 +118,18 @@ fn current_body() -> String {
 /// The rig with every clause and the stub's key provider as
 /// `testutil::key_provider_config` builds it.
 async fn rig() -> StubRig {
-    rig_with(CLAUSES, |_| {}, None).await
+    rig_with(CLAUSES, |_| {}, None, None).await
 }
 
 /// Stand up the rig: the provider's `api-request` grant holds `clauses`,
-/// `key` adjusts the key provider before the registry is built, and `caller`
-/// is the calling component, if any.
+/// `key` adjusts the key provider before the registry is built, `caller` is
+/// the calling component, if any, and `max_body_bytes` the bus cap on a
+/// message body, the default when `None`.
 async fn rig_with(
     clauses: &[(&str, &str)],
     key: impl FnOnce(&mut ApiKeyProviderConfig),
     caller: Option<CallerSetup<'_>>,
+    max_body_bytes: Option<usize>,
 ) -> StubRig {
     let started = stub_rig::start().await;
     let host = started.host.clone();
@@ -145,7 +147,7 @@ async fn rig_with(
             grants: instance.grants.into_iter().collect(),
             blob_limits: None,
             limits: None,
-            max_body_bytes: None,
+            max_body_bytes,
             native: brenn_oauth::tools::registered(
                 Some(&service),
                 brenn_lib::config::ApiKeyTable::new(std::sync::Arc::new(BTreeMap::from([(
@@ -186,7 +188,7 @@ async fn rig_without_clause(path: &str) -> StubRig {
         .copied()
         .filter(|(_, admitted)| *admitted != path)
         .collect();
-    rig_with(&clauses, |_| {}, None).await
+    rig_with(&clauses, |_| {}, None, None).await
 }
 
 /// Weather for a place geocodes the place, then looks up the weather at the
@@ -351,7 +353,7 @@ async fn a_google_error_body_is_the_tools_error() {
 /// compacted: the request is answered `internal`, naming the cut.
 #[tokio::test]
 async fn a_truncated_answer_is_internal() {
-    let r = rig_with(CLAUSES, |key| key.raw.max_response_bytes = 64, None).await;
+    let r = rig_with(CLAUSES, |key| key.raw.max_response_bytes = 64, None, None).await;
     r.answer(GEOCODE_ADDRESS, geocode_body().to_string());
     let call = r.call_for_alice("Geocode", json!({ "address": "Mountain View" }));
     r.requested_id().await;
@@ -465,9 +467,9 @@ async fn a_clause_miss_at_the_second_step_is_internal_could_not_be_issued() {
     assert!(r.runtime.serving(PROVIDER, &id).is_none());
 }
 
-/// The `Directions` field mask, as Google's Routes reference spells its
-/// fields.
-const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.warnings,routes.distanceMeters,\
+/// The `Directions` field mask for a drive, as Google's Routes reference
+/// spells its fields.
+const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.distanceMeters,\
 routes.duration,routes.staticDuration,routes.legs.distanceMeters,routes.legs.duration,\
 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,\
 routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails,fallbackInfo";
@@ -525,7 +527,6 @@ async fn directions_posts_compute_routes_for_a_user() {
         json!({
             "mode": "drive",
             "summary": "Shoreline Blvd",
-            "warnings": [],
             "distance": { "value": 3.2, "unit": "km" },
             "duration_minutes": 9,
             "duration_without_traffic_minutes": 8,
@@ -584,6 +585,7 @@ async fn a_userless_callers_directions_are_denied_with_the_reason() {
             tool: "directions",
             args: json!({ "origin": "37.422,-122.0841", "destination": "Mountain View" }),
         }),
+        None,
     )
     .await;
     let caller = r.caller();
@@ -745,7 +747,7 @@ const PLACE_DETAILS: &str = "/v1/places/ChIJ1";
 /// spells its fields.
 const PLACE_DETAILS_FIELD_MASK: &str = "id,displayName,formattedAddress,location,\
 primaryTypeDisplayName,rating,userRatingCount,priceLevel,businessStatus,\
-currentOpeningHours.openNow,regularOpeningHours.weekdayDescriptions,nationalPhoneNumber,\
+currentOpeningHours.openNow,regularOpeningHours.periods,nationalPhoneNumber,\
 internationalPhoneNumber,websiteUri,googleMapsUri";
 
 /// One place as Place Details answers it, reviews included: the stub answers
@@ -825,13 +827,17 @@ async fn place_details_omits_reviews_unless_asked() {
 }
 
 /// SearchAlongRoute's route field mask.
-const ALONG_ROUTE_FIELD_MASK: &str =
-    "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration,fallbackInfo";
+const ALONG_ROUTE_FIELD_MASK: &str = "routes.polyline.encodedPolyline,routes.distanceMeters,\
+routes.duration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo";
+
+/// A line from 37.40,-122.10 to 37.38,-122.06: the place [`places_body`]
+/// answers with is at its middle.
+const ALONG_ROUTE_LINE: &str = "_ugcF~sfhV~{B_yF";
 
 /// SearchAlongRoute computes the route with a keyed `POST` asking for an
 /// overview polyline, then posts a text search along that polyline, both
 /// stamped with the conversation's user, and answers with the route — Google's
-/// fallback included — and the places.
+/// fallback included — and the places, each with its position on the route.
 #[tokio::test]
 async fn search_along_route_computes_then_searches() {
     let r = rig().await;
@@ -839,9 +845,13 @@ async fn search_along_route_computes_then_searches() {
         COMPUTE_ROUTES,
         serde_json::to_string_pretty(&json!({
             "routes": [{
-                "polyline": { "encodedPolyline": "_p~iF~ps|U_ulLnnqC" },
+                "polyline": { "encodedPolyline": ALONG_ROUTE_LINE },
                 "distanceMeters": 3200,
                 "duration": "540s",
+                "legs": [{ "steps": [
+                    { "distanceMeters": 1600, "staticDuration": "120s" },
+                    { "distanceMeters": 1600, "staticDuration": "240s" },
+                ] }],
             }],
             "fallbackInfo": { "routingMode": "FALLBACK_TRAFFIC_UNAWARE", "reason": "SERVER_ERROR" },
         }))
@@ -888,8 +898,11 @@ async fn search_along_route_computes_then_searches() {
                 "price_level": "PRICE_LEVEL_INEXPENSIVE",
                 "open_now": true,
                 "status": "OPERATIONAL",
+                "along_km": 1.6,
+                "along_minutes": 3,
+                "off_route_km": 0.0,
             }],
-            "more": true,
+            "windows": [{ "from": "0 km", "to": "3.2 km", "found": 1, "more": true }],
         })
     );
 
@@ -936,10 +949,97 @@ async fn search_along_route_computes_then_searches() {
         body,
         json!({
             "textQuery": "coffee",
-            "pageSize": 10,
-            "searchAlongRouteParameters": { "polyline": { "encodedPolyline": "_p~iF~ps|U_ulLnnqC" } },
+            "pageSize": 20,
+            "searchAlongRouteParameters": { "polyline": { "encodedPolyline": ALONG_ROUTE_LINE } },
         })
     );
     drop(stub);
     r.assert_finished(&id);
+}
+
+/// `points`, in units of 1e-5 degrees, as Google's encoded polyline.
+fn polyline(points: impl IntoIterator<Item = (i64, i64)>) -> String {
+    let mut out = String::new();
+    let mut last = (0, 0);
+    for (lat, lng) in points {
+        for delta in [lat - last.0, lng - last.1] {
+            let mut zigzag = (delta << 1) ^ (delta >> 63);
+            while zigzag >= 0x20 {
+                out.push(char::from(63 + (0x20 | (zigzag & 0x1f)) as u8));
+                zigzag >>= 5;
+            }
+            out.push(char::from(63 + zigzag as u8));
+        }
+        last = (lat, lng);
+    }
+    out
+}
+
+/// SearchAlongRoute's work on a route's line fits an activation's fuel with
+/// the margin a component's bounds are held to, on the two lines that cost
+/// it most: a long one too jagged to simplify cheaply, and the one with the
+/// most points that is sent as Google gave it. Each is searched in four
+/// windows, each search a full page of places not yet found to put on it,
+/// so the last search adds its page to the most places a request keeps.
+#[tokio::test]
+async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() {
+    // Every other point swings aside, from about 1.5 km to about 90 m, so no
+    // span of points is ever within the first tolerance of its chord.
+    let jagged = polyline((0..54_000).map(|n| {
+        let swing = 1_400 - 21 * (n % 64);
+        (if n % 2 == 0 { 0 } else { swing }, n * 10)
+    }));
+    assert!((190 * 1024..210 * 1024).contains(&jagged.len()));
+    let dense = polyline((0..12 * 1024).map(|n| (0, n * 15)));
+    assert_eq!(dense.len(), 24 * 1024);
+    let steps: Vec<Value> = (0..600)
+        .map(|_| json!({ "distanceMeters": 1000, "staticDuration": "60s" }))
+        .collect();
+    let page = |search: usize| {
+        let places: Vec<Value> = (0..20)
+            .map(|n| {
+                json!({
+                    "id": format!("ChIJ{search}x{n}"),
+                    "location": { "latitude": 0.01, "longitude": 0.01 * (search * 20 + n) as f64 },
+                })
+            })
+            .collect();
+        json!({ "places": places }).to_string()
+    };
+    for line in [jagged, dense] {
+        let r = rig_with(CLAUSES, |_| {}, None, Some(super::kit_file_e2e::LARGE)).await;
+        r.answer(
+            COMPUTE_ROUTES,
+            json!({ "routes": [{
+                "polyline": { "encodedPolyline": line },
+                "distanceMeters": 600_000,
+                "duration": "36000s",
+                "legs": [{ "steps": steps }],
+            }] })
+            .to_string(),
+        );
+        let call = r.call_for_alice(
+            "SearchAlongRoute",
+            json!({ "origin": "a", "destination": "b", "query": "coffee", "max": 80 }),
+        );
+        r.requested_id().await;
+        r.serve().await;
+        // The route, then four searches.
+        for search in 0..5 {
+            if search > 0 {
+                r.answer(SEARCH_TEXT, page(search - 1));
+            }
+            r.run_nested().await;
+            r.serve_under(Some(MARGIN)).await;
+        }
+        let answer = call.await.unwrap().expect("the component answered");
+        let along: Vec<f64> = answer["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|place| place["along_km"].as_f64().unwrap())
+            .collect();
+        assert_eq!(along.len(), 80);
+        assert!(along.is_sorted(), "{along:?}");
+    }
 }
