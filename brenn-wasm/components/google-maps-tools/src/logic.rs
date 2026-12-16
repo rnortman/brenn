@@ -1996,8 +1996,6 @@ fn compact_place_details(args: &PlaceDetailsArgs, body: &Value) -> Result<Value,
     Ok(Value::Object(out))
 }
 
-// TODO(search-along-route-unconfirmed-against-live-google): make the six
-// calls of docs/google-maps-platform.md, section 6, against a real key.
 /// SearchAlongRoute's first search, along the first window of the route its
 /// first step computed. What every search step needs rides in `derived`:
 /// the route's compact summary, its line (at most [`LINE_MAX_BYTES`]) and

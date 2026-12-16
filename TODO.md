@@ -2554,27 +2554,6 @@ and their scope set as a sixth component beside
 `brenn-wasm/components/google-gmail-*`, on `brenn-google-workspace`, or this
 entry removed because nobody needs them.
 
-## `search-along-route-unconfirmed-against-live-google`
-
-`SearchAlongRoute` searches a route in windows, each a part of the
-route's line sent to Google as its own text search, follows a window's
-further pages, and places every result on the route by its own
-arithmetic. `PlaceDetails` builds `hours` from Google's opening periods,
-and transit `Directions` rewrites Google's time text to 24-hour form.
-All of it is taken from Google's reference and proven against
-hand-written answers; no run has reached Google. Unconfirmed: that a
-search along part of a route returns places around that part, that a
-next-page token is accepted in the request that follows at once, that a
-drive of several thousand kilometres fits the line and answer limits,
-and that the periods and the time text have the forms the component
-reads. Done when the six calls of `docs/google-maps-platform.md`,
-section 6, "Checks not yet run against Google", have been made through a
-deployed brenn with a billing key and pass, or the component or its
-description is corrected to what Google does; that sub-section is
-removed with this entry. The comment sits at `search_along` in
-`brenn-wasm/components/google-maps-tools/src/logic.rs`; the hours and
-transit-time code a failed sixth call would change is in the same file.
-
 ## `security-posture-approval-gate-vs-auto-mode`
 
 `docs/security-posture.md` §7.3 ("The approval gate — the central invariant")
