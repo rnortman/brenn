@@ -291,9 +291,16 @@ is cut into equal windows of at most 150 km, no more than eight. `max` (1 to
 windows. The answer states the route's distance and duration, each window's
 ends, the places it added and whether Google held more for it, and each
 place's `along_km` (or `along_mi`), `along_minutes` and `off_route_km` (or
-`off_route_mi`). One call makes at most nine Google requests: one Routes call
-and eight text searches, a window's further pages included. Each search is
-billed as a text search. A route is refused only when Google states it as
+`off_route_mi`), and on a drive `detour_minutes`, about how many minutes a
+stop there adds, from Google's routing summaries. One call makes at most nine
+Google requests: one Routes call and eight text searches, a window's further
+pages included. Each search is billed as a text search. A window takes one
+search for each 20 places it is given, or part of 20, and fewer when Google
+has no further page, so more windows, or a `max` that gives a window more
+than 20 places, cost more; the tool's description tells the assistant to
+weigh the number of windows. A drive's searches ask for Google's routing
+summaries, which bill them at the Text Search Enterprise + Atmosphere tier.
+A route is refused only when Google states it as
 taking `"0s"` over no distance (two ends at one place), when Google's Routes
 answer is larger than the provider's `max_response_bytes` (section 3), or when
 its line cannot be simplified enough to send.
@@ -323,7 +330,9 @@ grant only the ones the assistant should have. A grant may carry its own
 **What Google bills.** Places fields are billed by tier, and the component's
 field masks decide which. `PlacesSearch` and `SearchAlongRoute` ask for the
 place id (Essentials), name, address, location, type and business status
-(Pro), and rating, rating count, price level and open-now (Enterprise).
+(Pro), and rating, rating count, price level and open-now (Enterprise). On a
+drive, `SearchAlongRoute` also asks for routing summaries, which bill its
+searches at the Enterprise + Atmosphere tier.
 `PlaceDetails` asks for the same plus weekly opening hours, phone numbers,
 website and the Google Maps link (Enterprise); with `reviews: true` it adds
 reviews and the editorial summary, the Enterprise + Atmosphere tier.

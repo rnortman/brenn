@@ -138,6 +138,24 @@ dropped by name in `CHANGELOG.md`; and whatever lets an LLM choose what
 a schedule publishes must price that choice against the choosing
 conversation's send budget.
 
+## `search-along-route-missing-detours`
+
+`SearchAlongRoute` gives a place `detour_minutes` only on a `drive`,
+and only when the place projects inside the window whose search found
+it (`brenn-wasm/components/google-maps-tools/src/logic.rs`,
+`along_route_searched`). Two kinds of place go without one:
+
+- Places found along a `walk` or `bicycle` route. Giving them a figure
+  means sending `routingParameters.travelMode` with the search, so that
+  Google's legs are walking or cycling legs, and finding out whether
+  sending it changes which places Google returns: the one
+  `routingParameters` field tried so far, `origin`, did.
+- A drive's place that projects outside the window that found it.
+  Google measures its two legs from that window's start and to its end,
+  so for such a place they include a turn-around the trip does not
+  make. Giving it a figure needs legs measured from ends that lie
+  either side of the place.
+
 ## `agent-webhook-subscription-third-family`
 
 An agent's static `subscribe` to a `webhook:` endpoint still lowers to its

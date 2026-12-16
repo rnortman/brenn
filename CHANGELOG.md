@@ -14,22 +14,26 @@ All notable changes to Brenn are documented here.
   `from`, `to`, `at`, `every` and `span` take positions as a distance or a
   travel time from the origin (`"300 km"`, `"186 mi"`, `"180 min"`, `"3 h"`).
   Each place carries `along_km`/`along_mi`, `along_minutes` and
-  `off_route_km`/`off_route_mi`, and places come sorted along the route. The
-  answer gains `windows` (each window's `from`, `to`, `found`, `more`) and,
-  when the stretch was cut short, `continue_from` to re-ask with. It no longer
+  `off_route_km`/`off_route_mi`, and places come sorted along the route. On a
+  drive, a place also carries `detour_minutes`: roughly how many minutes
+  stopping there adds to the drive, worked out from Google's no-traffic
+  driving times. It is given only for a place inside the window whose search
+  found it; places on walk, bicycle and transit routes get none. The answer
+  gains `windows` (each window's `from`, `to`, `found`, `more`) and, when the
+  stretch was cut short, `continue_from` to re-ask with. It no longer
   carries `more` or `places_omitted`. `max` now ranges 1–80, default 20
-  (was 1–20, default 10). This behaviour is built from Google's reference
-  and has not yet been checked against live Google; the checks to run are
-  listed in `docs/google-maps-platform.md`.
+  (was 1–20, default 10).
 - **Changed: one `SearchAlongRoute` call can make up to nine Google calls**
   (one Routes call and up to eight text searches), where it made two. Each
-  search is billed as a Text Search Enterprise request, and a worst-case call
-  takes nine tokens from the instance's rate bucket.
-- **Changed: a drive's `Directions` no longer carries `warnings`.** Google
-  requires its warnings to be shown only for walking, cycling and two-wheel
-  routes, so `walk`, `bicycle` and `transit` keep them and `drive` neither
-  asks for nor returns them. A drive's toll notice, if Google sent one, goes
-  with them.
+  search on a drive is billed as a Text Search Enterprise + Atmosphere
+  request, because it asks for the routing summaries the detours come from; on
+  walk, bicycle and transit, as a Text Search Enterprise request. A worst-case
+  call takes nine tokens from the instance's rate bucket.
+- **Changed: a drive's `Directions` leaves out Google's "This route includes a
+  highway." warning.** Every other warning is carried as Google sends it,
+  "This route has tolls." among them. An instance whose `language` is not
+  English, or a rewording by Google, lets the highway line through. `walk`,
+  `bicycle` and `transit` are unchanged.
 - **Changed: times are 24-hour.** Transit `departs`/`arrives` read `HH:MM`;
   when Google's text is not a clock time the field is left out and
   `departs_at`/`departs_timezone` remain. `PlaceDetails` `hours` is built from

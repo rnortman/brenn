@@ -2,6 +2,8 @@
 //! it, and the driving time at a distance. `std` only. Points are
 //! `(latitude, longitude)` in degrees; lengths are metres and times seconds.
 
+use std::cell::OnceCell;
+
 /// The Earth's mean radius.
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
@@ -36,7 +38,8 @@ pub struct Malformed;
 /// valid latitude and longitude.
 pub fn decode(encoded: &str) -> Result<Vec<(f64, f64)>, Malformed> {
     let mut bytes = encoded.bytes();
-    let mut points = Vec::new();
+    // A point encodes to two bytes at least.
+    let mut points = Vec::with_capacity(encoded.len() / 2);
     let (mut lat, mut lng) = (0i64, 0i64);
     while let Some(first) = bytes.next() {
         lat += decode_value(first, &mut bytes)?;
@@ -99,13 +102,65 @@ fn encode_value(out: &mut String, value: i64) {
     }
 }
 
+/// Below this many radians, 6 km of the globe, [`sine`], [`arcsine`] and
+/// [`Latitude::cos`] take the first terms of the series, which are exact to
+/// one part in 10^13. The functions themselves cost too much of an
+/// activation's fuel at every point of a long line.
+const SMALL: f64 = 1e-3;
+
+fn sine(x: f64) -> f64 {
+    if x.abs() < SMALL {
+        x - x * x * x / 6.0
+    } else {
+        x.sin()
+    }
+}
+
+fn arcsine(x: f64) -> f64 {
+    if x.abs() < SMALL {
+        x + x * x * x / 6.0
+    } else {
+        x.asin()
+    }
+}
+
+/// A latitude in radians whose sine and cosine are known, from which a near
+/// one's cosine follows.
+struct Latitude {
+    at: f64,
+    sin: f64,
+    cos: f64,
+}
+
+impl Latitude {
+    fn of(degrees: f64) -> Latitude {
+        let at = degrees.to_radians();
+        let (sin, cos) = at.sin_cos();
+        Latitude { at, sin, cos }
+    }
+
+    /// The cosine of `degrees`. This becomes that latitude when it is far.
+    fn cos(&mut self, degrees: f64) -> f64 {
+        let by = degrees.to_radians() - self.at;
+        if by.abs() >= SMALL {
+            *self = Latitude::of(degrees);
+            return self.cos;
+        }
+        self.cos * (1.0 - by * by / 2.0) - self.sin * sine(by)
+    }
+}
+
 /// The great-circle distance between two points.
 fn haversine(a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (lat_a, lat_b) = (a.0.to_radians(), b.0.to_radians());
-    let half_lat = ((lat_b - lat_a) / 2.0).sin();
-    let half_lng = ((b.1 - a.1).to_radians() / 2.0).sin();
-    let h = half_lat * half_lat + lat_a.cos() * lat_b.cos() * half_lng * half_lng;
-    2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin()
+    haversine_at(a, b, a.0.to_radians().cos() * b.0.to_radians().cos())
+}
+
+/// [`haversine`], given the product of the cosines of the two latitudes.
+fn haversine_at(a: (f64, f64), b: (f64, f64), cosines: f64) -> f64 {
+    let half_lat = sine((b.0 - a.0).to_radians() / 2.0);
+    let half_lng = sine((b.1 - a.1).to_radians() / 2.0);
+    let h = half_lat * half_lat + cosines * half_lng * half_lng;
+    2.0 * EARTH_RADIUS_M * arcsine(h.sqrt().min(1.0))
 }
 
 /// A longitude difference taken the short way round.
@@ -156,6 +211,32 @@ fn nearest(start: (f64, f64), run: (f64, f64)) -> (f64, f64) {
     (fraction, x * x + y * y)
 }
 
+/// The square of the distance from the segment between `start` and `end` of
+/// the one of `points` farthest from it, in metres on a plane. Fuel bounds
+/// it on a long line, so it does per point only what the square alone needs.
+fn farthest(points: &[(f64, f64)], start: (f64, f64), end: (f64, f64)) -> f64 {
+    let run = (end.0 - start.0, end.1 - start.1);
+    let square = run.0 * run.0 + run.1 * run.1;
+    let mut farthest = 0.0;
+    for point in points {
+        let (x, y) = (point.0 - start.0, point.1 - start.1);
+        let ahead = x * run.0 + y * run.1;
+        let away = if ahead <= 0.0 {
+            x * x + y * y
+        } else if ahead >= square {
+            let (x, y) = (point.0 - end.0, point.1 - end.1);
+            x * x + y * y
+        } else {
+            let across = x * run.1 - y * run.0;
+            across * across / square
+        };
+        if away > farthest {
+            farthest = away;
+        }
+    }
+    farthest
+}
+
 /// What each of `points` is worth to the line's shape: the tolerance in metres
 /// up to which [`simplify`] keeps it. The line's ends and every
 /// [`BLOCK_POINTS`]th point are always kept. A point worth no more than
@@ -179,11 +260,7 @@ pub fn weigh(points: &[(f64, f64)], finest_m: f64) -> Vec<f64> {
         // kept only where that one is.
         while let Some((from, to, within)) = spans.pop() {
             let (start, end) = (plane[from], plane[to]);
-            let run = (end.0 - start.0, end.1 - start.1);
-            let farthest = plane[from + 1..to]
-                .iter()
-                .map(|point| nearest((start.0 - point.0, start.1 - point.1), run).1)
-                .fold(0.0, f64::max);
+            let farthest = farthest(&plane[from + 1..to], start, end);
             if farthest > finest_m * finest_m {
                 let worth = farthest.sqrt().min(within);
                 // Splitting at the farthest point, as Douglas–Peucker does,
@@ -266,7 +343,7 @@ pub struct Line {
     /// The line's own length from its start to each point.
     lengths: Vec<f64>,
     /// What each run of [`BLOCK_POINTS`] segments spans, in order.
-    blocks: Vec<Bounds>,
+    blocks: OnceCell<Vec<Bounds>>,
     /// The route's length.
     route_m: f64,
 }
@@ -275,29 +352,39 @@ impl Line {
     /// The line through `points` of a route `route_m` long. A line or a route
     /// of no length is refused.
     pub fn new(points: Vec<(f64, f64)>, route_m: f64) -> Result<Line, Malformed> {
+        let (Some(mut last), true) = (points.first().copied(), route_m > 0.0) else {
+            return Err(Malformed);
+        };
         let mut lengths = Vec::with_capacity(points.len());
         let mut length = 0.0;
-        for (index, point) in points.iter().enumerate() {
-            if index > 0 {
-                length += haversine(points[index - 1], *point);
-            }
+        let mut latitude = Latitude::of(last.0);
+        let mut last_cos = latitude.cos;
+        for point in &points {
+            let cos = latitude.cos(point.0);
+            length += haversine_at(last, *point, last_cos * cos);
             lengths.push(length);
+            (last, last_cos) = (*point, cos);
         }
-        if length > 0.0 && route_m > 0.0 {
-            let last = points.len() - 1;
-            let blocks = (0..last)
-                .step_by(BLOCK_POINTS)
-                .map(|base| Bounds::of(&points[base..=(base + BLOCK_POINTS).min(last)]))
-                .collect();
+        if length > 0.0 {
             Ok(Line {
                 points,
                 lengths,
-                blocks,
+                blocks: OnceCell::new(),
                 route_m,
             })
         } else {
             Err(Malformed)
         }
+    }
+
+    fn blocks(&self) -> &[Bounds] {
+        self.blocks.get_or_init(|| {
+            let last = self.points.len() - 1;
+            (0..last)
+                .step_by(BLOCK_POINTS)
+                .map(|base| Bounds::of(&self.points[base..=(base + BLOCK_POINTS).min(last)]))
+                .collect()
+        })
     }
 
     /// The line's own length.
@@ -327,6 +414,12 @@ impl Line {
         )
     }
 
+    /// The point at `route_m` along the route. A distance outside the route is
+    /// taken at its end.
+    pub fn point(&self, route_m: f64) -> (f64, f64) {
+        self.point_at(self.own_length(route_m))
+    }
+
     /// The line between two route distances from the origin, each end
     /// interpolated and every point between kept. Distances outside the
     /// route are taken at its ends.
@@ -335,9 +428,9 @@ impl Line {
         let first = self.lengths.partition_point(|at| *at <= from);
         let last = self.lengths.partition_point(|at| *at < to).max(first);
         let mut out = Vec::with_capacity(last - first + 2);
-        out.push(self.point_at(from));
+        out.push(self.point(from_m));
         out.extend_from_slice(&self.points[first..last]);
-        out.push(self.point_at(to));
+        out.push(self.point(to_m));
         out
     }
 
@@ -347,7 +440,7 @@ impl Line {
     pub fn project(&self, place: (f64, f64)) -> (f64, f64) {
         let scale = metres_per_degree(place.0);
         let below: Vec<f64> = self
-            .blocks
+            .blocks()
             .iter()
             .map(|bounds| bounds.below(place, scale))
             .collect();
@@ -593,6 +686,62 @@ mod tests {
     }
 
     #[test]
+    fn short_segments_measure_as_the_functions_do() {
+        // Steps of every size either side of where the series take over, on
+        // lines that climb away from the latitude last worked out.
+        for step in [1e-5, 1e-3, 0.02, 0.1, 0.11, 0.12, 0.5] {
+            for start in [-80.0, 0.0, 47.0] {
+                let points: Vec<(f64, f64)> = (0..60)
+                    .map(|n| (start + step * f64::from(n), step * f64::from(n * 7 % 5)))
+                    .collect();
+                let whole: f64 = points
+                    .windows(2)
+                    .map(|pair| {
+                        let [a, b] =
+                            [pair[0], pair[1]].map(|at| (at.0.to_radians(), at.1.to_radians()));
+                        let h = ((b.0 - a.0) / 2.0).sin().powi(2)
+                            + a.0.cos() * b.0.cos() * ((b.1 - a.1) / 2.0).sin().powi(2);
+                        2.0 * EARTH_RADIUS_M * h.sqrt().asin()
+                    })
+                    .sum();
+                let line = Line::new(points, 1.0).unwrap();
+                // The differences of nearby coordinates carry a few parts in
+                // 10^11 of rounding of their own.
+                near(line.length() / whole, 1.0, 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn farthest_is_what_the_nearest_point_of_the_segment_gives() {
+        let points: Vec<(f64, f64)> = (0..200)
+            .map(|n| {
+                (
+                    (f64::from(n) * 0.7).sin() * 9.0,
+                    (f64::from(n) * 1.3).cos() * 9.0,
+                )
+            })
+            .collect();
+        for (start, end) in [
+            ((-3.0, -2.0), (4.0, 1.0)),
+            ((0.0, 5.0), (0.0, -5.0)),
+            ((1.0, 1.0), (1.0, 1.0)),
+        ] {
+            let run = (end.0 - start.0, end.1 - start.1);
+            for point in &points {
+                let (_, square) = nearest((start.0 - point.0, start.1 - point.1), run);
+                near(farthest(&[*point], start, end), square, 1e-9);
+            }
+            let most = points
+                .iter()
+                .map(|point| farthest(&[*point], start, end))
+                .fold(0.0, f64::max);
+            assert_eq!(farthest(&points, start, end), most);
+        }
+        assert_eq!(farthest(&[], (0.0, 0.0), (1.0, 0.0)), 0.0);
+    }
+
+    #[test]
     fn a_line_with_no_length_is_refused() {
         let still = vec![(1.0, 2.0), (1.0, 2.0)];
         assert_eq!(Line::new(still, 5.0).unwrap_err(), Malformed);
@@ -658,6 +807,20 @@ mod tests {
         near(still[0].1, 1.5, 1e-9);
     }
 
+    #[test]
+    fn a_point_is_where_a_slice_would_end() {
+        let points = EXAMPLE_POINTS.to_vec();
+        let line = Line::new(points.clone(), 1_000_000.0).unwrap();
+        assert_eq!(line.point(0.0), points[0]);
+        assert_eq!(line.point(1_000_000.0), points[2]);
+        let slice = line.slice(123_456.0, 654_321.0);
+        assert_eq!(line.point(123_456.0), slice[0]);
+        assert_eq!(line.point(654_321.0), slice[slice.len() - 1]);
+        // A quarter of a route drawn by four degrees of the equator.
+        let line = Line::new(equator(5, 1.0), 8.0 * DEGREE_M).unwrap();
+        near(line.point(2.0 * DEGREE_M).1, 1.0, 1e-9);
+    }
+
     /// A wandering line of many blocks that doubles back on itself, about
     /// `centre` degrees east.
     fn wandering(centre: f64) -> Vec<(f64, f64)> {
@@ -692,7 +855,8 @@ mod tests {
     fn projecting_by_blocks_across_the_antimeridian_finds_what_every_segment_would() {
         let points = wandering(180.0);
         // Blocks wholly on each side of it, and across it.
-        let blocks: Vec<Bounds> = Line::new(points.clone(), 500_000.0).unwrap().blocks;
+        let line = Line::new(points.clone(), 500_000.0).unwrap();
+        let blocks = line.blocks();
         assert!(blocks.iter().any(|block| block.west > 0.0));
         assert!(blocks.iter().any(|block| block.east < 0.0));
         assert!(

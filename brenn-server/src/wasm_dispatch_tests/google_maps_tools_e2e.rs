@@ -467,9 +467,9 @@ async fn a_clause_miss_at_the_second_step_is_internal_could_not_be_issued() {
     assert!(r.runtime.serving(PROVIDER, &id).is_none());
 }
 
-/// The `Directions` field mask for a drive, as Google's Routes reference
-/// spells its fields.
-const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.distanceMeters,\
+/// The `Directions` field mask, as Google's Routes reference spells its
+/// fields.
+const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.warnings,routes.distanceMeters,\
 routes.duration,routes.staticDuration,routes.legs.distanceMeters,routes.legs.duration,\
 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,\
 routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails,fallbackInfo";
@@ -527,6 +527,7 @@ async fn directions_posts_compute_routes_for_a_user() {
         json!({
             "mode": "drive",
             "summary": "Shoreline Blvd",
+            "warnings": [],
             "distance": { "value": 3.2, "unit": "km" },
             "duration_minutes": 9,
             "duration_without_traffic_minutes": 8,
@@ -828,7 +829,8 @@ async fn place_details_omits_reviews_unless_asked() {
 
 /// SearchAlongRoute's route field mask.
 const ALONG_ROUTE_FIELD_MASK: &str = "routes.polyline.encodedPolyline,routes.distanceMeters,\
-routes.duration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo";
+routes.duration,routes.staticDuration,routes.legs.steps.distanceMeters,\
+routes.legs.steps.staticDuration,fallbackInfo";
 
 /// A line from 37.40,-122.10 to 37.38,-122.06: the place [`places_body`]
 /// answers with is at its middle.
@@ -837,7 +839,8 @@ const ALONG_ROUTE_LINE: &str = "_ugcF~sfhV~{B_yF";
 /// SearchAlongRoute computes the route with a keyed `POST` asking for an
 /// overview polyline, then posts a text search along that polyline, both
 /// stamped with the conversation's user, and answers with the route — Google's
-/// fallback included — and the places, each with its position on the route.
+/// fallback included — and the places, each with its position on the route and
+/// the minutes it adds to the drive.
 #[tokio::test]
 async fn search_along_route_computes_then_searches() {
     let r = rig().await;
@@ -848,6 +851,7 @@ async fn search_along_route_computes_then_searches() {
                 "polyline": { "encodedPolyline": ALONG_ROUTE_LINE },
                 "distanceMeters": 3200,
                 "duration": "540s",
+                "staticDuration": "360s",
                 "legs": [{ "steps": [
                     { "distanceMeters": 1600, "staticDuration": "120s" },
                     { "distanceMeters": 1600, "staticDuration": "240s" },
@@ -857,7 +861,12 @@ async fn search_along_route_computes_then_searches() {
         }))
         .unwrap(),
     );
-    r.answer(SEARCH_TEXT, places_body());
+    let mut found: Value = serde_json::from_str(&places_body()).unwrap();
+    found["routingSummaries"] = json!([{ "legs": [
+        { "duration": "200s", "distanceMeters": 1700 },
+        { "duration": "400s", "distanceMeters": 1700 },
+    ] }]);
+    r.answer(SEARCH_TEXT, found.to_string());
     let call = r.call_for_alice(
         "SearchAlongRoute",
         json!({ "origin": "37.422,-122.0841", "destination": "Mountain View", "query": "coffee" }),
@@ -901,6 +910,7 @@ async fn search_along_route_computes_then_searches() {
                 "along_km": 1.6,
                 "along_minutes": 3,
                 "off_route_km": 0.0,
+                "detour_minutes": 4,
             }],
             "windows": [{ "from": "0 km", "to": "3.2 km", "found": 1, "more": true }],
         })
@@ -942,7 +952,7 @@ async fn search_along_route_computes_then_searches() {
     );
     assert_eq!(
         search.headers.get("x-goog-fieldmask").unwrap(),
-        PLACES_SEARCH_FIELD_MASK
+        format!("{PLACES_SEARCH_FIELD_MASK},routingSummaries").as_str()
     );
     let body: Value = serde_json::from_slice(&search.body).expect("a JSON body");
     assert_eq!(
@@ -995,18 +1005,32 @@ async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() 
     let steps: Vec<Value> = (0..600)
         .map(|_| json!({ "distanceMeters": 1000, "staticDuration": "60s" }))
         .collect();
-    let page = |search: usize| {
+    // Places spread along the quarter of a line `degrees` long that a search
+    // covers, clear of its ends, each with the drive through it.
+    let page = |search: usize, degrees: f64| {
         let places: Vec<Value> = (0..20)
             .map(|n| {
+                let along = (search as f64 + 0.1 + 0.04 * n as f64) / 4.0;
                 json!({
                     "id": format!("ChIJ{search}x{n}"),
-                    "location": { "latitude": 0.01, "longitude": 0.01 * (search * 20 + n) as f64 },
+                    "location": { "latitude": 0.01, "longitude": degrees * along },
                 })
             })
             .collect();
-        json!({ "places": places }).to_string()
+        let summaries: Vec<Value> = (0..20)
+            .map(|n| {
+                json!({
+                    "legs": [
+                        { "duration": format!("{}s", 4000 + n), "distanceMeters": 75_000 },
+                        { "duration": "4600s", "distanceMeters": 75_000 },
+                    ],
+                    "directionsUri": "https://maps.example.com/dir",
+                })
+            })
+            .collect();
+        json!({ "places": places, "routingSummaries": summaries }).to_string()
     };
-    for line in [jagged, dense] {
+    for (line, degrees) in [(jagged, 5.4), (dense, 1.8432)] {
         let r = rig_with(CLAUSES, |_| {}, None, Some(super::kit_file_e2e::LARGE)).await;
         r.answer(
             COMPUTE_ROUTES,
@@ -1014,6 +1038,7 @@ async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() 
                 "polyline": { "encodedPolyline": line },
                 "distanceMeters": 600_000,
                 "duration": "36000s",
+                "staticDuration": "30000s",
                 "legs": [{ "steps": steps }],
             }] })
             .to_string(),
@@ -1027,7 +1052,7 @@ async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() 
         // The route, then four searches.
         for search in 0..5 {
             if search > 0 {
-                r.answer(SEARCH_TEXT, page(search - 1));
+                r.answer(SEARCH_TEXT, page(search - 1, degrees));
             }
             r.run_nested().await;
             r.serve_under(Some(MARGIN)).await;
@@ -1041,5 +1066,8 @@ async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() 
             .collect();
         assert_eq!(along.len(), 80);
         assert!(along.is_sorted(), "{along:?}");
+        for place in answer["places"].as_array().unwrap() {
+            assert!(place["detour_minutes"].is_i64(), "{place}");
+        }
     }
 }

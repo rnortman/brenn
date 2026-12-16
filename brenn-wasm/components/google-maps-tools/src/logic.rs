@@ -84,9 +84,8 @@ const DAY_PARTS: &str = "day 07:00–19:00, night 19:00–07:00 local";
 
 /// The Routes API's field mask for `Directions`: the route, its legs and their
 /// steps, no polyline, and `fallbackInfo`, which Google sets when it did not
-/// compute the route in the routing mode asked for. A route other than a drive
-/// adds `ROUTE_WARNINGS_FIELD`.
-const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.distanceMeters,\
+/// compute the route in the routing mode asked for.
+const DIRECTIONS_FIELD_MASK: &str = "routes.description,routes.warnings,routes.distanceMeters,\
 routes.duration,routes.staticDuration,routes.legs.distanceMeters,routes.legs.duration,\
 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.travelMode,\
 routes.legs.steps.navigationInstruction,routes.legs.steps.transitDetails,fallbackInfo";
@@ -96,9 +95,10 @@ const COMPUTE_ROUTES_PATH: &str = "/directions/v2:computeRoutes";
 /// default.
 const DIRECTIONS_MAX_STEPS: u64 = 200;
 const DIRECTIONS_DEFAULT_MAX_STEPS: u64 = 40;
-/// The route warnings' mask entry, and the most warnings carried.
-const ROUTE_WARNINGS_FIELD: &str = "routes.warnings";
+/// The most route warnings carried.
 const ROUTE_WARNINGS_MAX: usize = 10;
+/// The warning a drive's answer leaves out.
+const HIGHWAY_WARNING: &str = "This route includes a highway.";
 /// The prefix that makes a waypoint text a Places place id.
 const PLACE_ID_PREFIX: &str = "place_id:";
 
@@ -107,6 +107,11 @@ const PLACE_ID_PREFIX: &str = "place_id:";
 const PLACES_SEARCH_FIELD_MASK: &str = "places.id,places.displayName,places.formattedAddress,\
 places.location,places.primaryTypeDisplayName,places.rating,places.userRatingCount,\
 places.priceLevel,places.currentOpeningHours.openNow,places.businessStatus,nextPageToken";
+/// What a search along a drive adds to the mask: for each place, the drive
+/// from the searched line's start to it and on to the line's end. Billed at
+/// Google's Enterprise + Atmosphere tier, and refused on a search along no
+/// line.
+const ROUTING_SUMMARIES_FIELD: &str = "routingSummaries";
 /// The Places API path a text search posts to.
 const SEARCH_TEXT_PATH: &str = "/v1/places:searchText";
 /// PlacesSearch's steps: the geocode of a `near` place, then the search. A
@@ -143,11 +148,12 @@ const WEEKDAY_ORDER: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
 const MINUTES_PER_DAY: u64 = 24 * 60;
 
 /// SearchAlongRoute's route field mask: the polyline the search follows, the
-/// route's size, each step's size, which times the positions along it, and
-/// `fallbackInfo`, which Google sets when it did not compute the route in the
-/// routing mode asked for.
+/// route's size with and without traffic, each step's size, which times the
+/// positions along it, and `fallbackInfo`, which Google sets when it did not
+/// compute the route in the routing mode asked for.
 const ALONG_ROUTE_FIELD_MASK: &str = "routes.polyline.encodedPolyline,routes.distanceMeters,\
-routes.duration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo";
+routes.duration,routes.staticDuration,routes.legs.steps.distanceMeters,\
+routes.legs.steps.staticDuration,fallbackInfo";
 /// SearchAlongRoute's steps: the route, then each search, one step on from the
 /// last.
 const ALONG_ROUTE_ROUTE_STEP: u8 = 1;
@@ -863,13 +869,7 @@ fn compute_routes_call(
     }
     body.insert("computeAlternativeRoutes".to_string(), json!(false));
     let mask = match request {
-        // Google requires its warnings shown on walking, bicycling and
-        // two-wheel routes; a transit route has walking legs. It requires
-        // nothing of a drive's, so a drive asks for none.
-        RouteRequest::Directions if route.mode == TravelMode::Drive => {
-            DIRECTIONS_FIELD_MASK.to_string()
-        }
-        RouteRequest::Directions => format!("{ROUTE_WARNINGS_FIELD},{DIRECTIONS_FIELD_MASK}"),
+        RouteRequest::Directions => DIRECTIONS_FIELD_MASK.to_string(),
         RouteRequest::Polyline => {
             // Pinned rather than left to Google's default: an overview line
             // keeps the answer small, and places are located to a tenth of a
@@ -987,8 +987,12 @@ enum SearchScope<'a> {
         lng: f64,
         radius: u64,
     },
-    /// Along a route's encoded polyline.
-    Along(&'a str),
+    /// Along a route's encoded polyline, with the drive through each place
+    /// when `routing_summaries` is set.
+    Along {
+        polyline: &'a str,
+        routing_summaries: bool,
+    },
 }
 
 /// A Places text search: one page of at most `page_size` places, the page
@@ -1010,6 +1014,7 @@ fn search_text_call(
     if open_now {
         body.insert("openNow".to_string(), json!(true));
     }
+    let mut mask = PLACES_SEARCH_FIELD_MASK.to_string();
     match scope {
         SearchScope::Anywhere => {}
         SearchScope::Near { lat, lng, radius } => {
@@ -1021,7 +1026,13 @@ fn search_text_call(
                 } }),
             );
         }
-        SearchScope::Along(polyline) => {
+        SearchScope::Along {
+            polyline,
+            routing_summaries,
+        } => {
+            if routing_summaries {
+                mask = format!("{mask},{ROUTING_SUMMARIES_FIELD}");
+            }
             body.insert(
                 "searchAlongRouteParameters".to_string(),
                 json!({ "polyline": { "encodedPolyline": polyline } }),
@@ -1038,10 +1049,7 @@ fn search_text_call(
         host: settings.places_host.clone(),
         path: SEARCH_TEXT_PATH.to_string(),
         query: Query::new(),
-        headers: BTreeMap::from([(
-            "X-Goog-FieldMask".to_string(),
-            PLACES_SEARCH_FIELD_MASK.to_string(),
-        )]),
+        headers: BTreeMap::from([("X-Goog-FieldMask".to_string(), mask)]),
         body: Some(Body::Text(Value::Object(body).to_string())),
         response_attachment: None,
     }
@@ -1206,6 +1214,15 @@ impl AlongRouteArgs {
         "span",
         "max",
     ];
+
+    /// Whether the places found are given detours. Google's routing summaries
+    /// are car drives, so only a drive's are.
+    // TODO(search-along-route-missing-detours): a walk or bicycle route's
+    // places go without a detour. Google's legs for them would have to be
+    // asked for by travel mode.
+    fn has_detours(&self) -> bool {
+        self.route.mode == TravelMode::Drive
+    }
 
     fn parse(args: &Value) -> Result<AlongRouteArgs, String> {
         let args = object(args, Self::KEYS)?;
@@ -1482,7 +1499,10 @@ fn along_route_search_call(
         page_size,
         page_token,
         false,
-        SearchScope::Along(polyline),
+        SearchScope::Along {
+            polyline,
+            routing_summaries: args.has_detours(),
+        },
         settings,
     )
 }
@@ -1999,11 +2019,12 @@ fn compact_place_details(args: &PlaceDetailsArgs, body: &Value) -> Result<Value,
 /// SearchAlongRoute's first search, along the first window of the route its
 /// first step computed. What every search step needs rides in `derived`:
 /// the route's compact summary, its line (at most [`LINE_MAX_BYTES`]) and
-/// clock, by which each result is placed on the route; the windows, as
-/// `[from_m, to_m, take]`; the window being searched, the places Google has
-/// returned for it and the searches made in it; each finished window's
-/// `found` and `more`; the places so far, each as `[along_m, place]`; and
-/// `continue_from` when there is one.
+/// clock, by which each result is placed on the route; where places are given
+/// detours, `static_s`, the route's seconds without traffic, by which a detour
+/// is measured; the windows, each as [`SearchWindow::store`] writes it; the
+/// window being searched, the places Google has returned for it and the
+/// searches made in it; each finished window's `found` and `more`; the places
+/// so far, each as `[along_m, place]`; and `continue_from` when there is one.
 fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Result<Next, Failure> {
     let route = args.route.first(body)?;
     // A route Google states as taking `"0s"` and covering no distance (its
@@ -2031,15 +2052,28 @@ fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Res
     if clock.total().1 <= 0.0 {
         return Err(shape("Routes"));
     }
-    let polyline = if polyline.len() > LINE_MAX_BYTES {
-        fitted(&points)?
+    // A route that takes no time without traffic would make every detour the
+    // whole drive.
+    let static_s = if args.has_detours() {
+        let static_s = seconds(route.get("staticDuration"), "Routes")?
+            .filter(|static_s| *static_s > 0.0)
+            .ok_or_else(|| shape("Routes"))?;
+        Some(static_s)
     } else {
-        polyline.to_string()
+        None
+    };
+    let (polyline, unthinned) = if polyline.len() > LINE_MAX_BYTES {
+        let thinned = fitted(&points)?;
+        let whole = Line::new(points, clock.total().0).map_err(|_| shape("Routes"))?;
+        (thinned, Some(whole))
+    } else {
+        (polyline.to_string(), None)
     };
     // Read back as every search step reads it, so the windows are cut from
     // the same line.
     let line = located_line(&polyline, &clock).map_err(|_| shape("Routes"))?;
     let resolved = windows(args, &clock, settings.units)?;
+    let windows = with_ends(resolved.windows, unthinned.as_ref().unwrap_or(&line));
     let mut summary = Args::new();
     distance(
         &mut summary,
@@ -2055,18 +2089,15 @@ fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Res
         ("clock".to_string(), json!(clock.knots())),
         (
             "windows".to_string(),
-            json!(
-                resolved
-                    .windows
-                    .iter()
-                    .map(|window| json!([window.from_m, window.to_m, window.take]))
-                    .collect::<Vec<_>>()
-            ),
+            windows.iter().map(SearchWindow::store).collect(),
         ),
         ("found".to_string(), json!([])),
         ("more".to_string(), json!([])),
         ("places".to_string(), json!([])),
     ]);
+    if let Some(static_s) = static_s {
+        derived.insert("static_s".to_string(), json!(static_s));
+    }
     if let Some(continue_from) = resolved.continue_from {
         derived.insert("continue_from".to_string(), json!(continue_from));
     }
@@ -2078,7 +2109,7 @@ fn search_along(args: &AlongRouteArgs, body: &Value, settings: &Settings) -> Res
     let call = window_search(
         args,
         &line,
-        &resolved.windows,
+        &windows,
         cursor,
         None,
         ALONG_ROUTE_FIRST_SEARCH_STEP,
@@ -2115,19 +2146,91 @@ impl Cursor {
     }
 }
 
-/// The search of `cursor`'s window at `step`: its part of the line, and as
-/// many places as the window still takes, up to a page.
+/// A window and the two ends of the line searched for it, each
+/// `(latitude, longitude)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SearchWindow {
+    window: Window,
+    start: (f64, f64),
+    end: (f64, f64),
+}
+
+impl SearchWindow {
+    /// `[from_m, to_m, take, start_lat, start_lng, end_lat, end_lng]`.
+    fn store(&self) -> Value {
+        let SearchWindow { window, start, end } = self;
+        json!([
+            window.from_m,
+            window.to_m,
+            window.take,
+            start.0,
+            start.1,
+            end.0,
+            end.1
+        ])
+    }
+
+    /// The window [`SearchWindow::store`] wrote, which takes a place or more.
+    fn read(stored: &Value) -> Option<SearchWindow> {
+        let [from_m, to_m, take, start_lat, start_lng, end_lat, end_lng] =
+            stored.as_array()?.as_slice()
+        else {
+            return None;
+        };
+        let window = Window {
+            from_m: from_m.as_f64()?,
+            to_m: to_m.as_f64()?,
+            take: take.as_u64()?.try_into().ok()?,
+        };
+        (window.take > 0).then_some(SearchWindow {
+            window,
+            start: (start_lat.as_f64()?, start_lng.as_f64()?),
+            end: (end_lat.as_f64()?, end_lng.as_f64()?),
+        })
+    }
+}
+
+/// `windows`, each with its two ends on `google`, the line as Google sent it.
+/// Google measures a place's drive from and to these points, and an end off
+/// the road, as a thinned line's can be, may snap to another road and put a
+/// turn-around into every drive of the window. They are taken as an encoded
+/// line holds them, so every page of a window posts the same line.
+fn with_ends(windows: Vec<Window>, google: &Line) -> Vec<SearchWindow> {
+    let points: Vec<(f64, f64)> = windows
+        .iter()
+        .flat_map(|window| [google.point(window.from_m), google.point(window.to_m)])
+        .collect();
+    let points = line::decode(&line::encode(&points))
+        .expect("the two ends of one window or more, on the globe");
+    windows
+        .into_iter()
+        .zip(points.chunks_exact(2))
+        .map(|(window, ends)| SearchWindow {
+            window,
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect()
+}
+
+/// The search of `cursor`'s window at `step`: its part of the line between the
+/// window's own ends, and as many places as the window still takes, up to a
+/// page.
 fn window_search(
     args: &AlongRouteArgs,
     line: &Line,
-    windows: &[Window],
+    windows: &[SearchWindow],
     cursor: Cursor,
     page_token: Option<&str>,
     step: u8,
     settings: &Settings,
 ) -> Call {
-    let window = windows[cursor.window];
-    let polyline = line::encode(&line.slice(window.from_m, window.to_m));
+    let SearchWindow { window, start, end } = windows[cursor.window];
+    let mut points = line.slice(window.from_m, window.to_m);
+    let last = points.len() - 1;
+    points[0] = start;
+    points[last] = end;
+    let polyline = line::encode(&points);
     Call::api(
         step,
         along_route_search_call(
@@ -2169,11 +2272,12 @@ fn fitted(points: &[(f64, f64)]) -> Result<String, Failure> {
 }
 
 /// The clock of a Routes answer's route, from its size and its steps' sizes
-/// across its legs. The route must state both its distance and its duration;
-/// a step that lacks either is passed over.
+/// across its legs. Its pace is the steps' times without traffic, scaled to end
+/// at the route's duration. The route must state both its distance and its
+/// duration; a step that lacks either is passed over.
 fn route_clock(route: &Value) -> Result<Clock, Failure> {
     let size = |of: &Value, duration: &str| -> Result<Option<(f64, f64)>, Failure> {
-        Ok(meters(of.get("distanceMeters"))?.zip(seconds(of.get(duration))?))
+        Ok(meters(of.get("distanceMeters"))?.zip(seconds(of.get(duration), "Routes")?))
     };
     let total = size(route, "duration")?.ok_or_else(|| shape("Routes"))?;
     let mut steps = Vec::new();
@@ -2200,9 +2304,11 @@ fn routes_list<'a>(of: &'a Value, key: &str) -> Result<&'a [Value], Failure> {
 type Found = (Option<f64>, Value);
 
 /// What follows one search's answer: the next search, or SearchAlongRoute's
-/// answer after the last window. A place is kept once, by its `id`. A window
-/// ends once Google has returned the places it takes, has no further page, or
-/// has been searched as often as its places fill pages.
+/// answer after the last window. A place is kept once, by its `id`, with the
+/// first detour any of its copies has: a place can lie inside two windows, and
+/// either one's detour is valid. A window ends once Google has returned the
+/// places it takes, has no further page, or has been searched as often as its
+/// places fill pages.
 fn along_route_searched(
     args: &AlongRouteArgs,
     state: &InFlight,
@@ -2223,6 +2329,16 @@ fn along_route_searched(
         .and_then(|knots| serde_json::from_value(knots.clone()).ok())
         .and_then(|knots| Clock::from_knots(knots).ok())
         .ok_or_else(|| lacks("clock"))?;
+    let static_s = if args.has_detours() {
+        let static_s = derived
+            .get("static_s")
+            .and_then(Value::as_f64)
+            .filter(|static_s| *static_s > 0.0)
+            .ok_or_else(|| lacks("static_s"))?;
+        Some(static_s)
+    } else {
+        None
+    };
     let line = derived
         .get("line")
         .and_then(Value::as_str)
@@ -2233,7 +2349,7 @@ fn along_route_searched(
         .filter(|cursor| {
             windows
                 .get(cursor.window)
-                .is_some_and(|window| cursor.taken < window.take)
+                .is_some_and(|searched| cursor.taken < searched.window.take)
         })
         .ok_or_else(|| lacks("cursor"))?;
     let list = |key: &str| -> Option<Vec<Value>> {
@@ -2254,21 +2370,57 @@ fn along_route_searched(
     if !body.is_object() {
         return Err(shape("Places"));
     }
-    let window = windows[cursor.window];
+    let window = windows[cursor.window].window;
     let page = match body.get("places") {
         None => &[][..],
         Some(Value::Array(page)) => page,
         Some(_) => return Err(shape("Places")),
     };
+    let summaries = match static_s {
+        Some(_) => routing_summaries(body, page.len(), cursor.searches > 0)?,
+        None => None,
+    };
+    // The window's seconds without traffic, which [`route_clock`]'s pace makes
+    // proportional to its seconds on the clock.
+    let window_s = static_s.map(|static_s| {
+        (clock.seconds_at(window.to_m) - clock.seconds_at(window.from_m)) * static_s
+            / clock.total().1
+    });
     let page = &page[..page.len().min(PAGE_MAX.min(window.take - cursor.taken))];
-    for item in page {
+    for (i, item) in page.iter().enumerate() {
         let mut place = compact_place(record(item, "Places")?);
         let along = locate(&mut place, &line, &clock, settings.units);
-        let seen = place
-            .get("id")
-            .is_some_and(|id| places.iter().any(|(_, kept)| kept.get("id") == Some(id)));
-        if !seen {
-            places.push((along, Value::Object(place)));
+        let through_s = match summaries {
+            Some(summaries) => drive_through(&summaries[i])?,
+            None => None,
+        };
+        // TODO(search-along-route-missing-detours): a place outside the window
+        // that found it goes without a detour. Google's drive runs from the
+        // window's start to its end, so for a place outside it includes a
+        // turn-around the trip does not make.
+        if let (Some(along), Some(through_s), Some(window_s)) = (along, through_s, window_s)
+            && (window.from_m..=window.to_m).contains(&along)
+        {
+            // Negative where Google's drive is quicker than the route, which
+            // was chosen with traffic.
+            let detour = ((through_s - window_s) / 60.0).round() as i64;
+            place.insert("detour_minutes".to_string(), json!(detour));
+        }
+        let kept = place.get("id").and_then(|id| {
+            places
+                .iter_mut()
+                .map(|(_, kept)| kept)
+                .find(|kept| kept.get("id") == Some(id))
+        });
+        match kept {
+            None => places.push((along, Value::Object(place))),
+            Some(kept) => {
+                if let Some(detour) = place.get("detour_minutes")
+                    && kept.get("detour_minutes").is_none()
+                {
+                    kept["detour_minutes"] = detour.clone();
+                }
+            }
         }
     }
     let mut token = page_token(body);
@@ -2296,6 +2448,7 @@ fn along_route_searched(
         token = None;
     }
     if cursor.window == windows.len() {
+        let windows: Vec<Window> = windows.iter().map(|searched| searched.window).collect();
         return Ok(Next::Complete(along_route_answer(
             route,
             derived.get("continue_from"),
@@ -2329,25 +2482,50 @@ fn along_route_searched(
     Ok(Next::Call { call, derived })
 }
 
-/// The windows in `derived`, each `[from_m, to_m, take]`: at least one, each
-/// taking a place or more.
-fn stored_windows(derived: &Args) -> Option<Vec<Window>> {
+/// The routing summaries of a Places answer holding `places` places, the n-th
+/// place's at index n; `None` when it has none to give. A first page is known
+/// to carry them, so their absence there means the request was not honoured
+/// and is a shape error. What Google does on a `follow_up` page is neither
+/// documented nor observed, and an absence there costs only those places'
+/// detours. A list of another length is a shape error on any page: paired, it
+/// would give a place another place's drive.
+fn routing_summaries(
+    body: &Value,
+    places: usize,
+    follow_up: bool,
+) -> Result<Option<&[Value]>, Failure> {
+    match body.get(ROUTING_SUMMARIES_FIELD) {
+        None if places == 0 || follow_up => Ok(None),
+        Some(Value::Array(summaries)) if summaries.len() == places => Ok(Some(summaries)),
+        _ => Err(shape("Places")),
+    }
+}
+
+/// The seconds a routing summary's two legs take, from the searched line's
+/// start to the place and on to the line's end. `None` when Google could not
+/// route through the place, whose summary is then empty.
+fn drive_through(summary: &Value) -> Result<Option<f64>, Failure> {
+    let Some(legs) = record(summary, "Places")?.get("legs") else {
+        return Ok(None);
+    };
+    let Some([to_place, from_place]) = legs.as_array().map(Vec::as_slice) else {
+        return Err(shape("Places"));
+    };
+    let leg = |leg: &Value| {
+        seconds(record(leg, "Places")?.get("duration"), "Places")?.ok_or_else(|| shape("Places"))
+    };
+    Ok(Some(leg(to_place)? + leg(from_place)?))
+}
+
+/// The windows in `derived`, one at least.
+fn stored_windows(derived: &Args) -> Option<Vec<SearchWindow>> {
     let windows = derived
         .get("windows")?
         .as_array()?
         .iter()
-        .map(|window| {
-            let [from_m, to_m, take] = window.as_array()?.as_slice() else {
-                return None;
-            };
-            Some(Window {
-                from_m: from_m.as_f64()?,
-                to_m: to_m.as_f64()?,
-                take: take.as_u64()?.try_into().ok()?,
-            })
-        })
+        .map(SearchWindow::read)
         .collect::<Option<Vec<_>>>()?;
-    (!windows.is_empty() && windows.iter().all(|window| window.take > 0)).then_some(windows)
+    (!windows.is_empty()).then_some(windows)
 }
 
 /// The places in `derived`, each `[along_m, place]` with `along_m` null for a
@@ -2855,20 +3033,26 @@ fn compact_directions(args: &DirectionsArgs, body: &Value, units: Units) -> Resu
     let mut out = Args::new();
     out.insert("mode".to_string(), json!(args.route.mode.name()));
     copy(&mut out, "summary", route.get("description"));
-    // A route that is not a drive must have its warnings shown (Google's rule
-    // for walking, bicycling and two-wheel routes; a transit route has
-    // walking legs), so its list is always carried, empty when there are
-    // none. A drive asks for none and carries none.
-    if args.route.mode != TravelMode::Drive {
-        first_items(
-            &mut out,
-            "warnings",
-            route.get("warnings").unwrap_or(&none),
-            ROUTE_WARNINGS_MAX,
-            "Routes",
-            |warning| string_item(warning, "Routes"),
-        )?;
+    // Every mode carries Google's warnings, an empty list when there are none.
+    // Google requires them shown on walking, bicycling and two-wheel routes,
+    // and a transit route has walking legs. A drive's carry the toll notice an
+    // agent planning a trip needs; its highway notice tells the agent nothing
+    // and is dropped. Another `language`, or a rewording by Google, lets that
+    // one through, which costs tokens only.
+    let mut warnings = route.get("warnings").unwrap_or(&none).clone();
+    if args.route.mode == TravelMode::Drive
+        && let Value::Array(items) = &mut warnings
+    {
+        items.retain(|item| item != HIGHWAY_WARNING);
     }
+    first_items(
+        &mut out,
+        "warnings",
+        &warnings,
+        ROUTE_WARNINGS_MAX,
+        "Routes",
+        |warning| string_item(warning, "Routes"),
+    )?;
     distance(&mut out, "distance", route.get("distanceMeters"), units)?;
     minutes(&mut out, "duration_minutes", route.get("duration"))?;
     minutes(
@@ -3067,8 +3251,8 @@ fn distance(to: &mut Args, name: &str, value: Option<&Value>, units: Units) -> R
 }
 
 /// A Google `Duration` (`"1234s"`, `"3.5s"`) in seconds, `None` when absent.
-/// Any other form is a shape error.
-fn seconds(duration: Option<&Value>) -> Result<Option<f64>, Failure> {
+/// Any other form is a shape error of `api`.
+fn seconds(duration: Option<&Value>, api: &str) -> Result<Option<f64>, Failure> {
     let Some(duration) = duration.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
@@ -3078,7 +3262,7 @@ fn seconds(duration: Option<&Value>) -> Result<Option<f64>, Failure> {
         .filter(|text| !text.starts_with(['+', '-']))
         .and_then(decimal)
         .map(Some)
-        .ok_or_else(|| shape("Routes"))
+        .ok_or_else(|| shape(api))
 }
 
 /// Seconds as whole minutes, rounded up. Interpolating leaves rounding error,
@@ -3090,7 +3274,7 @@ fn whole_minutes(seconds: f64) -> u64 {
 
 /// A Google `Duration` as whole minutes, rounded up. Absent is omitted.
 fn minutes(to: &mut Args, name: &str, duration: Option<&Value>) -> Result<(), Failure> {
-    if let Some(seconds) = seconds(duration)? {
+    if let Some(seconds) = seconds(duration, "Routes")? {
         to.insert(name.to_string(), json!(whole_minutes(seconds)));
     }
     Ok(())
@@ -4384,7 +4568,7 @@ mod tests {
             pairs(&[("X-Goog-FieldMask", DIRECTIONS_FIELD_MASK)])
         );
         assert!(!DIRECTIONS_FIELD_MASK.contains("polyline"));
-        assert!(!DIRECTIONS_FIELD_MASK.contains("warnings"));
+        assert!(DIRECTIONS_FIELD_MASK.contains("routes.warnings"));
         assert_eq!(
             posted(&call),
             json!({
@@ -4399,19 +4583,15 @@ mod tests {
     }
 
     #[test]
-    fn directions_ask_for_warnings_on_every_mode_but_drive() {
-        for mode in ["walk", "bicycle", "transit"] {
+    fn directions_ask_for_one_mask_on_every_mode() {
+        for mode in ["drive", "walk", "bicycle", "transit"] {
             let call =
                 directions(json!({ "origin": "a", "destination": "b", "mode": mode })).unwrap();
             assert_eq!(
-                call.headers["X-Goog-FieldMask"],
-                format!("routes.warnings,{DIRECTIONS_FIELD_MASK}"),
+                call.headers["X-Goog-FieldMask"], DIRECTIONS_FIELD_MASK,
                 "{mode}"
             );
         }
-        let call =
-            directions(json!({ "origin": "a", "destination": "b", "mode": "drive" })).unwrap();
-        assert_eq!(call.headers["X-Goog-FieldMask"], DIRECTIONS_FIELD_MASK);
     }
 
     #[test]
@@ -4602,7 +4782,7 @@ mod tests {
         let body = json!({
             "routes": [{
                 "description": "I-280 S",
-                "warnings": ["This route has tolls."],
+                "warnings": ["This route has tolls.", "This route includes a highway."],
                 "distanceMeters": 12345,
                 "duration": "1234s",
                 "staticDuration": "1100s",
@@ -4623,10 +4803,10 @@ mod tests {
                 &body.to_string(),
                 &settings()
             ),
-            // A warning Google sent anyway is not carried on a drive.
             Next::Complete(json!({
                 "mode": "drive",
                 "summary": "I-280 S",
+                "warnings": ["This route has tolls."],
                 "distance": { "value": 12.35, "unit": "km" },
                 "duration_minutes": 21,
                 "duration_without_traffic_minutes": 19,
@@ -4645,35 +4825,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn directions_carry_the_warnings_of_every_mode_but_drive() {
-        let body = json!({ "routes": [{
-            "warnings": ["Walking directions are in beta."],
-            "distanceMeters": 1000,
-            "duration": "600s",
-        }] });
-        for mode in ["walk", "bicycle", "transit"] {
-            let Next::Complete(answer) = directions_answer(
-                json!({ "origin": "a", "destination": "b", "mode": mode }),
-                &body.to_string(),
-                &settings(),
-            ) else {
-                panic!("expected an answer");
-            };
-            assert_eq!(
-                answer["warnings"],
-                json!(["Walking directions are in beta."]),
-                "{mode}"
-            );
+    /// The `Directions` answer of a `mode` route to which Google gives
+    /// `warnings`, or none when null.
+    fn warned(mode: &str, warnings: Value) -> Value {
+        let mut route = json!({ "distanceMeters": 1000, "duration": "600s" });
+        if !warnings.is_null() {
+            route["warnings"] = warnings;
         }
         let Next::Complete(answer) = directions_answer(
-            json!({ "origin": "a", "destination": "b" }),
-            &body.to_string(),
+            json!({ "origin": "a", "destination": "b", "mode": mode }),
+            &json!({ "routes": [route] }).to_string(),
             &settings(),
         ) else {
             panic!("expected an answer");
         };
-        assert!(answer.get("warnings").is_none());
+        answer
+    }
+
+    #[test]
+    fn directions_carry_every_warning_of_a_mode_other_than_drive() {
+        let warnings = json!([
+            "Walking directions are in beta.",
+            "This route includes a highway."
+        ]);
+        for mode in ["walk", "bicycle", "transit"] {
+            assert_eq!(
+                warned(mode, warnings.clone())["warnings"],
+                warnings,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn directions_leave_only_the_highway_warning_out_of_a_drive() {
+        let near_misses = json!([
+            "This route includes a highway",
+            "this route includes a highway.",
+            " This route includes a highway.",
+        ]);
+        for (sent, carried) in [
+            (
+                json!([
+                    "This route has tolls.",
+                    "This route includes a highway.",
+                    "Your destination is in a different time zone.",
+                ]),
+                json!([
+                    "This route has tolls.",
+                    "Your destination is in a different time zone.",
+                ]),
+            ),
+            (json!(["This route includes a highway."]), json!([])),
+            (Value::Null, json!([])),
+            (near_misses.clone(), near_misses),
+        ] {
+            assert_eq!(warned("drive", sent.clone())["warnings"], carried, "{sent}");
+        }
+        // The dropped warning takes none of the room, and is not counted.
+        let mut eleven: Vec<String> = (0..ROUTE_WARNINGS_MAX).map(|n| format!("w{n}")).collect();
+        let ten = json!(eleven);
+        eleven.insert(3, HIGHWAY_WARNING.to_string());
+        let answer = warned("drive", json!(eleven));
+        assert_eq!(answer["warnings"], ten);
+        assert!(answer.get("warnings_omitted").is_none());
     }
 
     #[test]
@@ -5043,6 +5258,8 @@ mod tests {
             r#"{ "routes": [{ "legs": [{ "steps": {} }] }] }"#,
             r#"{ "routes": [{ "legs": [{ "steps": [1] }] }] }"#,
             r#"{ "routes": [{ "legs": [{ "steps": [{ "staticDuration": "x" }] }] }] }"#,
+            r#"{ "routes": [{ "warnings": "beta" }] }"#,
+            r#"{ "routes": [{ "warnings": [1] }] }"#,
         ] {
             assert_eq!(
                 directions_answer(
@@ -5866,6 +6083,16 @@ mod tests {
         )
     }
 
+    /// The first search of SearchAlongRoute with `args` on the route `route`,
+    /// and what its row keeps.
+    fn first_search(args: &Value, route: &str) -> (InFlight, Call, Args) {
+        let state = along_state(args, &along_route(args.clone()).unwrap(), Args::new());
+        let Next::Call { call, derived } = advance(&state, http(200, route), &settings()) else {
+            panic!("expected the search step");
+        };
+        (state.next(&call, derived.clone(), 2_000), call, derived)
+    }
+
     #[test]
     fn search_along_route_computes_an_overview_route_first() {
         let call = along_route(json!({
@@ -5882,7 +6109,8 @@ mod tests {
             pairs(&[(
                 "X-Goog-FieldMask",
                 "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration,\
-                 routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,fallbackInfo"
+                 routes.staticDuration,routes.legs.steps.distanceMeters,\
+                 routes.legs.steps.staticDuration,fallbackInfo"
             )])
         );
         assert_eq!(
@@ -6008,6 +6236,30 @@ mod tests {
     /// Google's documented example line, two of its points.
     const LINE: &str = "_p~iF~ps|U_ulLnnqC";
 
+    fn drive_search_mask() -> String {
+        format!("{PLACES_SEARCH_FIELD_MASK},routingSummaries")
+    }
+
+    /// Google's routing summary of a place `to` seconds' drive from the
+    /// searched line's start and `from` seconds' from its end.
+    fn drive(to: u64, from: u64) -> Value {
+        json!({
+            "legs": [
+                { "duration": format!("{to}s"), "distanceMeters": 104_443 },
+                { "duration": format!("{from}s"), "distanceMeters": 46_766 },
+            ],
+            "directionsUri": "https://maps.example.com/dir",
+        })
+    }
+
+    /// The Places answer `page` with a routing summary for each of its
+    /// places, the n-th place's `summary(n)`.
+    fn summarised(mut page: Value, summary: impl Fn(usize) -> Value) -> Value {
+        let count = page["places"].as_array().unwrap().len();
+        page["routingSummaries"] = (0..count).map(summary).collect();
+        page
+    }
+
     /// A route answer for SearchAlongRoute's first step.
     fn polyline_route(polyline: &str, extra: Value) -> String {
         let mut body = json!({
@@ -6015,6 +6267,7 @@ mod tests {
                 "polyline": { "encodedPolyline": polyline },
                 "distanceMeters": 80467,
                 "duration": "3000s",
+                "staticDuration": "2500s",
             }],
         });
         if let Value::Object(extra) = extra {
@@ -6041,7 +6294,7 @@ mod tests {
         assert_eq!(api_of(&call).path, "/v1/places:searchText");
         assert_eq!(
             api_of(&call).headers,
-            pairs(&[("X-Goog-FieldMask", PLACES_SEARCH_FIELD_MASK)])
+            pairs(&[("X-Goog-FieldMask", &drive_search_mask())])
         );
         assert_eq!(
             posted(api_of(&call)),
@@ -6062,7 +6315,8 @@ mod tests {
                 "route": route,
                 "line": LINE,
                 "clock": [[0.0, 0.0], [80467.0, 3000.0]],
-                "windows": [[0.0, 80467.0, 3]],
+                "static_s": 2500.0,
+                "windows": [[0.0, 80467.0, 3, 38.5, -120.2, 40.7, -120.95]],
                 "window": 0,
                 "taken": 0,
                 "searches": 0,
@@ -6077,7 +6331,9 @@ mod tests {
         // is left and stated.
         let step2 = InFlight::decode(&state.next(&call, derived, 2_000).encode()).unwrap();
         assert_eq!(step2.call_id(), format!("{}/2", "a".repeat(32)));
-        let places = json!({ "places": [place(1)], "nextPageToken": "more" });
+        let places = json!({
+            "places": [place(1)], "routingSummaries": [{}], "nextPageToken": "more",
+        });
         assert_eq!(
             advance(&step2, http(200, &places.to_string()), &settings()),
             Next::Complete(json!({
@@ -6091,14 +6347,7 @@ mod tests {
     #[test]
     fn search_along_route_without_a_fallback_states_none() {
         let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
-        let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
-        let Next::Call { derived, .. } = advance(
-            &state,
-            http(200, &polyline_route(LINE, json!({}))),
-            &settings(),
-        ) else {
-            panic!("expected the search step");
-        };
+        let (_, _, derived) = first_search(&args, &polyline_route(LINE, json!({})));
         assert_eq!(
             derived["route"],
             json!({ "distance": { "value": 80.47, "unit": "km" }, "duration_minutes": 50 })
@@ -6195,7 +6444,8 @@ mod tests {
 
     /// SearchAlongRoute's answer when its route is one degree of the equator,
     /// 120 km long by road, whose first 90 km take an hour and whose last 30
-    /// km take another, and its search answers with `places`.
+    /// km take another, 6000 seconds in all without traffic, and its search
+    /// answers with `places`, the n-th adding n + 1 minutes to the drive.
     fn along_answer(places: Value, settings: &Settings) -> Value {
         let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
         let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
@@ -6203,6 +6453,7 @@ mod tests {
             "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 1.0)]) },
             "distanceMeters": 120_000,
             "duration": "7200s",
+            "staticDuration": "6000s",
             "legs": [
                 { "steps": [{ "distanceMeters": 90_000, "staticDuration": "3000s" }] },
                 { "steps": [
@@ -6219,7 +6470,13 @@ mod tests {
         let search = InFlight::decode(&state.next(&call, derived, 2_000).encode()).unwrap();
         let Next::Complete(answer) = advance(
             &search,
-            http(200, &json!({ "places": places }).to_string()),
+            http(
+                200,
+                &summarised(json!({ "places": places }), |n| {
+                    drive(3000, 3060 + 60 * n as u64)
+                })
+                .to_string(),
+            ),
             settings,
         ) else {
             panic!("expected an answer");
@@ -6245,13 +6502,17 @@ mod tests {
             answer["places"],
             json!([
                 { "id": "start", "lat": 0.0, "lng": 0.0,
-                  "along_km": 0.0, "along_minutes": 0, "off_route_km": 0.0 },
+                  "along_km": 0.0, "along_minutes": 0, "off_route_km": 0.0,
+                  "detour_minutes": 4 },
                 { "id": "half", "lat": 0.0045, "lng": 0.5,
-                  "along_km": 60.0, "along_minutes": 40, "off_route_km": 0.5 },
+                  "along_km": 60.0, "along_minutes": 40, "off_route_km": 0.5,
+                  "detour_minutes": 5 },
                 { "id": "late", "lat": -0.01, "lng": 0.875,
-                  "along_km": 105.0, "along_minutes": 90, "off_route_km": 1.11 },
+                  "along_km": 105.0, "along_minutes": 90, "off_route_km": 1.11,
+                  "detour_minutes": 3 },
                 { "id": "end", "lat": 0.0, "lng": 1.1,
-                  "along_km": 120.0, "along_minutes": 120, "off_route_km": 11.12 },
+                  "along_km": 120.0, "along_minutes": 120, "off_route_km": 11.12,
+                  "detour_minutes": 2 },
                 { "id": "nowhere" },
             ])
         );
@@ -6262,7 +6523,8 @@ mod tests {
         assert_eq!(
             answer["places"][2],
             json!({ "id": "late", "lat": -0.01, "lng": 0.875,
-                    "along_mi": 65.2, "along_minutes": 90, "off_route_mi": 0.69 })
+                    "along_mi": 65.2, "along_minutes": 90, "off_route_mi": 0.69,
+                    "detour_minutes": 3 })
         );
     }
 
@@ -6310,12 +6572,21 @@ mod tests {
 
     #[test]
     fn search_along_route_refuses_an_unexpected_route_shape() {
-        let sized = |mut route: Value| {
+        let drawn = |mut route: Value| {
             route["polyline"] = json!({ "encodedPolyline": LINE });
             json!({ "routes": [route] }).to_string()
         };
+        let sized = |mut route: Value| {
+            route["staticDuration"] = json!("5s");
+            drawn(route)
+        };
         let args = json!({ "origin": "a", "destination": "b", "query": "gas" });
         let state = along_state(&args, &along_route(args.clone()).unwrap(), Args::new());
+        let whole = sized(json!({ "distanceMeters": 5, "duration": "5s" }));
+        assert!(matches!(
+            advance(&state, http(200, &whole), &settings()),
+            Next::Call { .. }
+        ));
         for body in [
             "[]".to_string(),
             r#"{ "routes": [{ "distanceMeters": 1 }] }"#.to_string(),
@@ -6339,6 +6610,8 @@ mod tests {
                 "distanceMeters": 5, "duration": "5s",
                 "legs": [{ "steps": [{ "staticDuration": "soon" }] }],
             })),
+            drawn(json!({ "distanceMeters": 5, "duration": "5s" })),
+            drawn(json!({ "distanceMeters": 5, "duration": "5s", "staticDuration": "0s" })),
         ] {
             assert_eq!(
                 advance(&state, http(200, &body), &settings()),
@@ -6387,7 +6660,9 @@ mod tests {
         );
         let whole = json!({
             "route": {}, "line": LINE, "clock": [[0.0, 0.0], [5.0, 5.0]],
-            "windows": [[0.0, 5.0, 2], [1.0, 2.0, 1]],
+            "static_s": 4.0,
+            "windows": [[0.0, 5.0, 2, 38.5, -120.2, 40.7, -120.95],
+                        [1.0, 2.0, 1, 38.9, -120.3, 39.4, -120.5]],
             "window": 1, "taken": 0, "searches": 0,
             "found": [2], "more": [false], "places": [[null, {}], [1.5, {}]],
         });
@@ -6399,8 +6674,23 @@ mod tests {
             ("clock", json!([[0.0, 0.0]])),
             ("windows", Value::Null),
             ("windows", json!([])),
-            ("windows", json!([[0.0, 5.0, 0], [1.0, 2.0, 1]])),
-            ("windows", json!([[0.0, 5.0], [1.0, 2.0, 1]])),
+            ("static_s", Value::Null),
+            ("static_s", json!(0.0)),
+            (
+                "windows",
+                json!([
+                    [0.0, 5.0, 0, 38.5, -120.2, 40.7, -120.95],
+                    [1.0, 2.0, 1, 38.9, -120.3, 39.4, -120.5],
+                ]),
+            ),
+            (
+                "windows",
+                json!([
+                    [0.0, 5.0, 38.5, -120.2, 40.7, -120.95],
+                    [1.0, 2.0, 1, 38.9, -120.3, 39.4, -120.5],
+                ]),
+            ),
+            ("windows", json!([[0.0, 5.0, 2], [1.0, 2.0, 1]])),
             ("cursor", json!({ "window": 2 })),
             ("cursor", json!({ "taken": 1 })),
             ("cursor", json!({ "searches": -1 })),
@@ -7034,12 +7324,14 @@ mod tests {
     }
 
     /// A route along the equator from 0 to 3 degrees of longitude, 360 km
-    /// by road in four hours: three windows of 120 km by default.
+    /// by road in four hours: three windows of 120 km by default, each 4000
+    /// seconds without traffic.
     fn three_windows() -> String {
         json!({ "routes": [{
             "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 1.0), (0.0, 2.0), (0.0, 3.0)]) },
             "distanceMeters": 360_000,
             "duration": "14400s",
+            "staticDuration": "12000s",
         }] })
         .to_string()
     }
@@ -7078,17 +7370,35 @@ mod tests {
         }
     }
 
+    fn detours(answer: &Value) -> Vec<(&str, Option<i64>)> {
+        answer["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|place| {
+                let detour = place.get("detour_minutes");
+                (
+                    place["id"].as_str().unwrap(),
+                    detour.map(|detour| detour.as_i64().expect("whole minutes")),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn search_along_route_searches_each_window_and_places_every_result() {
         let args = json!({ "origin": "a", "destination": "b", "query": "fuel" });
-        let pages = |n: usize| match n {
-            0 => json!({ "places": [located("A", 0.0, 0.5), located("B", 0.01, 0.2)] }),
-            1 => json!({
-                "places": [located("A", 0.0, 0.5), located("C", 0.0, 1.5)],
-                "nextPageToken": "t1",
-            }),
-            2 => json!({ "places": [located("D", 0.0, 2.9), { "id": "E" }] }),
-            _ => panic!("a fourth search"),
+        let pages = |n: usize| {
+            let page = match n {
+                0 => json!({ "places": [located("A", 0.0, 0.5), located("B", 0.01, 0.2)] }),
+                1 => json!({
+                    "places": [located("A", 0.0, 0.5), located("C", 0.0, 1.5)],
+                    "nextPageToken": "t1",
+                }),
+                2 => json!({ "places": [located("D", 0.0, 2.9), { "id": "E" }] }),
+                _ => panic!("a fourth search"),
+            };
+            summarised(page, |_| drive(2000, 2300))
         };
         let (calls, answer) = run_along(args, &three_windows(), pages);
         let steps: Vec<u8> = calls.iter().map(|call| call.step).collect();
@@ -7119,6 +7429,16 @@ mod tests {
             .map(|place| place["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["B", "A", "C", "D", "E"]);
+        assert_eq!(
+            detours(&answer),
+            [
+                ("B", Some(5)),
+                ("A", Some(5)),
+                ("C", Some(5)),
+                ("D", Some(5)),
+                ("E", None)
+            ]
+        );
         assert_eq!(answer["places"][0]["along_km"], 24.0);
         assert_eq!(answer["places"][0]["along_minutes"], 16);
         assert_eq!(answer["places"][0]["off_route_km"], 1.11);
@@ -7167,8 +7487,14 @@ mod tests {
             "origin": "a", "destination": "b", "query": "fuel", "to": "100 km", "max": 27,
         });
         let pages = |n: usize| match n {
-            0 => json!({ "places": page_of(0, 20), "nextPageToken": "t1" }),
-            1 => json!({ "places": page_of(20, 9), "nextPageToken": "t2" }),
+            0 => summarised(
+                json!({ "places": page_of(0, 20), "nextPageToken": "t1" }),
+                |_| json!({}),
+            ),
+            1 => summarised(
+                json!({ "places": page_of(20, 9), "nextPageToken": "t2" }),
+                |_| json!({}),
+            ),
             _ => panic!("a third search"),
         };
         let (calls, answer) = run_along(args.clone(), &three_windows(), pages);
@@ -7178,17 +7504,21 @@ mod tests {
         follow["pageSize"] = json!(7);
         follow["pageToken"] = json!("t1");
         assert_eq!(second, follow);
+        for call in &calls {
+            assert_eq!(
+                api_of(call).headers["X-Goog-FieldMask"],
+                drive_search_mask()
+            );
+        }
         // The longer page is cut to the size asked for.
         assert_eq!(answer["places"].as_array().unwrap().len(), 27);
         assert_eq!(
             answer["windows"],
             json!([{ "from": "0 km", "to": "100 km", "found": 27, "more": true }])
         );
-        let (calls, answer) = run_along(
-            args,
-            &three_windows(),
-            |_| json!({ "places": page_of(0, 5) }),
-        );
+        let (calls, answer) = run_along(args, &three_windows(), |_| {
+            summarised(json!({ "places": page_of(0, 5) }), |_| json!({}))
+        });
         assert_eq!(calls.len(), 1);
         assert_eq!(answer["windows"][0]["more"], false);
     }
@@ -7200,14 +7530,16 @@ mod tests {
             "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 27.0)]) },
             "distanceMeters": 3_000_000,
             "duration": "108000s",
+            "staticDuration": "90000s",
         }] })
         .to_string();
         let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 80 });
-        let (calls, answer) = run_along(
-            args.clone(),
-            &long,
-            |_| json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
-        );
+        let (calls, answer) = run_along(args.clone(), &long, |_| {
+            summarised(
+                json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
+                |_| json!({}),
+            )
+        });
         assert_eq!(calls.len(), 8);
         assert_eq!(calls[7].step, ALONG_ROUTE_LAST_STEP);
         let found: Vec<u64> = answer["windows"]
@@ -7226,22 +7558,24 @@ mod tests {
         );
         // Short pages, each with a token: a window of 60 stops at three.
         let one = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 60, "to": "100 km" });
-        let (calls, answer) = run_along(
-            one,
-            &three_windows(),
-            |n| json!({ "places": page_of(n * 3, 3), "nextPageToken": format!("t{n}") }),
-        );
+        let (calls, answer) = run_along(one, &three_windows(), |n| {
+            summarised(
+                json!({ "places": page_of(n * 3, 3), "nextPageToken": format!("t{n}") }),
+                |_| json!({}),
+            )
+        });
         assert_eq!(calls.len(), 3);
         assert_eq!(
             answer["windows"],
             json!([{ "from": "0 km", "to": "100 km", "found": 9, "more": true }])
         );
         // Short pages across eight windows: one search each.
-        let (calls, _) = run_along(
-            args,
-            &long,
-            |n| json!({ "places": page_of(n * 3, 3), "nextPageToken": "t" }),
-        );
+        let (calls, _) = run_along(args, &long, |n| {
+            summarised(
+                json!({ "places": page_of(n * 3, 3), "nextPageToken": "t" }),
+                |_| json!({}),
+            )
+        });
         assert_eq!(calls.len(), 8);
     }
 
@@ -7249,15 +7583,11 @@ mod tests {
     fn search_along_route_refuses_a_page_token_too_long_to_send_back() {
         let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 40, "to": "100 km" });
         let token = "t".repeat(PAGE_TOKEN_MAX_CHARS + 1);
-        let first = along_route(args.clone()).unwrap();
-        let state = along_state(&args, &first, Args::new());
-        let Next::Call { call, derived } =
-            advance(&state, http(200, &three_windows()), &settings())
-        else {
-            panic!("expected the search step");
-        };
-        let search = state.next(&call, derived, 2_000);
-        let page = json!({ "places": page_of(0, 20), "nextPageToken": token });
+        let (search, _, _) = first_search(&args, &three_windows());
+        let page = summarised(
+            json!({ "places": page_of(0, 20), "nextPageToken": token }),
+            |_| json!({}),
+        );
         assert_eq!(
             advance(&search, http(200, &page.to_string()), &settings()),
             Next::Fail(failure(
@@ -7265,7 +7595,11 @@ mod tests {
                 "unexpected Places API response shape"
             ))
         );
-        for body in [json!([]), json!({ "places": {} }), json!({ "places": [1] })] {
+        for body in [
+            json!([]),
+            json!({ "places": {} }),
+            json!({ "places": [1], "routingSummaries": [{}] }),
+        ] {
             assert_eq!(
                 advance(&search, http(200, &body.to_string()), &settings()),
                 Next::Fail(failure(
@@ -7278,13 +7612,321 @@ mod tests {
     }
 
     #[test]
+    fn only_a_search_along_a_drive_asks_for_routing_summaries() {
+        for (mode, want) in [
+            ("drive", drive_search_mask()),
+            ("walk", PLACES_SEARCH_FIELD_MASK.to_string()),
+            ("bicycle", PLACES_SEARCH_FIELD_MASK.to_string()),
+            ("transit", PLACES_SEARCH_FIELD_MASK.to_string()),
+        ] {
+            let args = json!({ "origin": "a", "destination": "b", "query": "q", "mode": mode });
+            let args = AlongRouteArgs::parse(&args).unwrap();
+            for token in [None, Some("t")] {
+                let call = along_route_search_call(&args, LINE, 20, token, &settings());
+                assert_eq!(call.headers["X-Goog-FieldMask"], want, "{mode} {token:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drive_keeps_its_time_without_traffic() {
+        let route = json!({ "routes": [{
+            "polyline": { "encodedPolyline": LINE },
+            "distanceMeters": 100_000,
+            "duration": "14400s",
+            "staticDuration": "12000s",
+            "legs": [{ "steps": [
+                { "distanceMeters": 75_000, "staticDuration": "3000s" },
+                { "distanceMeters": 25_000, "staticDuration": "9000s" },
+            ] }],
+        }] })
+        .to_string();
+        let mut args = json!({ "origin": "a", "destination": "b", "query": "q" });
+        let (_, _, derived) = first_search(&args, &route);
+        assert_eq!(
+            derived["clock"],
+            json!([[0.0, 0.0], [75_000.0, 3600.0], [100_000.0, 14_400.0]])
+        );
+        assert_eq!(derived["static_s"], json!(12_000.0));
+        let mut route: Value = serde_json::from_str(&route).unwrap();
+        for with_static in [true, false] {
+            if !with_static {
+                route["routes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("staticDuration");
+            }
+            for mode in ["walk", "bicycle", "transit"] {
+                args["mode"] = json!(mode);
+                let (_, _, derived) = first_search(&args, &route.to_string());
+                assert!(!derived.contains_key("static_s"), "{mode} {with_static}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_thinned_routes_windows_end_on_googles_line() {
+        // A kilometre of road between points, every odd one 10 m aside, which
+        // the first tolerance drops.
+        let long = swaying(17_000, |n| if n.is_multiple_of(2) { 0.0 } else { 0.0001 });
+        let length = 16_999_000.0;
+        let route = json!({ "routes": [{
+            "polyline": { "encodedPolyline": long },
+            "distanceMeters": length,
+            "duration": "900000s",
+            "staticDuration": "800000s",
+        }] })
+        .to_string();
+        let args = json!({
+            "origin": "a", "destination": "b", "query": "q", "from": "10001 km", "to": "10101 km",
+        });
+        let (_, call, derived) = first_search(&args, &route);
+        let sent =
+            posted(api_of(&call))["searchAlongRouteParameters"]["polyline"]["encodedPolyline"]
+                .as_str()
+                .map(|polyline| line::decode(polyline).unwrap())
+                .unwrap();
+        let held = |points: &[(f64, f64)]| line::decode(&line::encode(points)).unwrap();
+        let google = Line::new(line::decode(&long).unwrap(), length).unwrap();
+        let ends = held(&[google.point(10_001_000.0), google.point(10_101_000.0)]);
+        assert_eq!([sent[0], sent[sent.len() - 1]], ends[..]);
+        let stored = line::decode(derived["line"].as_str().unwrap()).unwrap();
+        let stored = held(
+            &Line::new(stored, length)
+                .unwrap()
+                .slice(10_001_000.0, 10_101_000.0),
+        );
+        for (end, thinned) in ends.iter().zip([stored[0], stored[stored.len() - 1]]) {
+            assert!((end.0 - 0.0001).abs() < 1e-9, "{end:?}");
+            assert!(thinned.0.abs() < 1e-9, "{thinned:?}");
+        }
+        assert_eq!(sent[1..sent.len() - 1], stored[1..stored.len() - 1]);
+    }
+
+    /// SearchAlongRoute's arguments for [`three_windows`], with `extra`.
+    fn fuel(extra: Value) -> Value {
+        let mut args = json!({ "origin": "a", "destination": "b", "query": "fuel" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    }
+
+    fn page_with(places: &[(Value, Value)]) -> Value {
+        let (places, summaries): (Vec<_>, Vec<_>) = places.iter().cloned().unzip();
+        json!({ "places": places, "routingSummaries": summaries })
+    }
+
+    #[test]
+    fn a_detour_is_the_drive_through_a_place_less_the_window() {
+        // Against the window's 4000 seconds without traffic; with traffic it
+        // takes 4800.
+        let first = page_with(&[
+            (located("half", 0.0, 0.1), drive(2000, 2330)),
+            (located("under", 0.0, 0.2), drive(2000, 2329)),
+            (located("none", 0.0, 0.3), drive(0, 4000)),
+            (located("quicker", 0.0, 0.4), drive(1900, 1800)),
+            (
+                located("fraction", 0.0, 0.5),
+                json!({ "legs": [{ "duration": "2000.5s" }, { "duration": "2060.5s" }] }),
+            ),
+        ]);
+        let (_, answer) = run_along(fuel(json!({})), &three_windows(), |n| match n {
+            0 => first.clone(),
+            _ => json!({}),
+        });
+        assert_eq!(
+            detours(&answer),
+            [
+                ("half", Some(6)),
+                ("under", Some(5)),
+                ("none", Some(0)),
+                ("quicker", Some(-5)),
+                ("fraction", Some(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_place_whose_detour_is_unknown_has_none() {
+        // The second window runs from 1 to 2 degrees.
+        let second = page_with(&[
+            (located("unrouted", 0.0, 1.5), json!({})),
+            (json!({ "id": "nowhere" }), drive(2000, 2300)),
+            (located("before", 0.0, 0.9), drive(2000, 2300)),
+            (located("past", 0.0, 2.1), drive(2000, 2300)),
+        ]);
+        let (_, answer) = run_along(fuel(json!({})), &three_windows(), |n| match n {
+            1 => second.clone(),
+            _ => json!({}),
+        });
+        assert_eq!(
+            detours(&answer),
+            [
+                ("before", None),
+                ("unrouted", None),
+                ("past", None),
+                ("nowhere", None),
+            ]
+        );
+        assert_eq!(
+            answer["places"][1],
+            json!({ "id": "unrouted", "lat": 0.0, "lng": 1.5,
+                    "along_km": 180.0, "along_minutes": 120, "off_route_km": 0.0 })
+        );
+        // Google's drives say nothing of a walk, whatever it sends.
+        let walk = page_with(&[(located("on foot", 0.0, 0.5), drive(2000, 2300))]);
+        let args = fuel(json!({ "mode": "walk", "to": "100 km" }));
+        let (_, answer) = run_along(args, &three_windows(), |_| walk.clone());
+        assert_eq!(detours(&answer), [("on foot", None)]);
+    }
+
+    #[test]
+    fn a_follow_up_page_without_summaries_gives_no_detours() {
+        // 100 km take 3333 seconds without traffic.
+        let args = fuel(json!({ "to": "100 km", "max": 27 }));
+        let (calls, answer) = run_along(args, &three_windows(), |n| match n {
+            0 => summarised(
+                json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
+                |_| drive(1000, 2453),
+            ),
+            _ => json!({ "places": page_of(20, 7) }),
+        });
+        assert_eq!(calls.len(), 2);
+        let got: Vec<Option<i64>> = detours(&answer).into_iter().map(|(_, got)| got).collect();
+        assert_eq!(got, [[Some(2); 20].as_slice(), &[None; 7]].concat());
+    }
+
+    #[test]
+    fn a_follow_up_page_with_summaries_gives_detours() {
+        // 100 km take 3333 seconds without traffic; the second page is cut to
+        // the window's last 7 places.
+        let args = fuel(json!({ "to": "100 km", "max": 27 }));
+        let (calls, answer) = run_along(args, &three_windows(), |n| match n {
+            0 => summarised(
+                json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
+                |_| drive(1000, 2453),
+            ),
+            _ => summarised(json!({ "places": page_of(20, 9) }), |n| {
+                drive(1000, 2453 + 60 * n as u64)
+            }),
+        });
+        assert_eq!(calls.len(), 2);
+        let got: Vec<Option<i64>> = detours(&answer).into_iter().map(|(_, got)| got).collect();
+        let follow_up: Vec<Option<i64>> = (2..9).map(Some).collect();
+        assert_eq!(got, [[Some(2); 20].as_slice(), &follow_up].concat());
+    }
+
+    #[test]
+    fn summaries_pair_with_a_page_cut_to_the_windows_share() {
+        let args = fuel(json!({ "to": "120 km", "max": 3 }));
+        let (_, answer) = run_along(args, &three_windows(), |_| {
+            summarised(json!({ "places": page_of(0, 5) }), |n| {
+                drive(2000, 2000 + 60 * n as u64)
+            })
+        });
+        assert_eq!(
+            detours(&answer),
+            [("P0", Some(0)), ("P1", Some(1)), ("P2", Some(2))]
+        );
+    }
+
+    #[test]
+    fn a_place_found_twice_keeps_its_first_detour() {
+        // Found from outside the first window, then from inside the second.
+        let beyond = |from: u64| page_with(&[(located("twice", 0.0, 1.5), drive(2000, from))]);
+        let pages = [beyond(2240), beyond(2360), json!({})];
+        let (_, answer) = run_along(fuel(json!({})), &three_windows(), |n| pages[n].clone());
+        assert_eq!(detours(&answer), [("twice", Some(6))]);
+
+        // 180 km in the first hour and 180 in the next three: 40 minutes
+        // around 60 km and around 120 km are 0-120 km and 60-180 km, each
+        // 2000 seconds without traffic. The place is at 90 km.
+        let mut route: Value = serde_json::from_str(&three_windows()).unwrap();
+        route["routes"][0]["legs"] = json!([{ "steps": [
+            { "distanceMeters": 180_000, "staticDuration": "3000s" },
+            { "distanceMeters": 180_000, "staticDuration": "9000s" },
+        ] }]);
+        let args = fuel(json!({ "every": "60 km", "span": "40 min", "max": 2 }));
+        let within = |from: u64| page_with(&[(located("twice", 0.0, 0.75), drive(1000, from))]);
+        for (pages, detour) in [
+            ([within(1180), within(1300)], 3),
+            ([json!({}), within(1300)], 5),
+        ] {
+            let (_, answer) = run_along(args.clone(), &route.to_string(), |n| pages[n].clone());
+            assert_eq!(answer["windows"][0]["to"], "120 km");
+            assert_eq!(answer["windows"][1]["from"], "60 km");
+            assert_eq!(detours(&answer), [("twice", Some(detour))]);
+        }
+    }
+
+    #[test]
+    fn search_along_route_refuses_unexpected_routing_summaries() {
+        let args = fuel(json!({ "to": "100 km", "max": 40 }));
+        let (first, _, _) = first_search(&args, &three_windows());
+        let page = summarised(
+            json!({ "places": page_of(0, 20), "nextPageToken": "t" }),
+            |_| json!({}),
+        );
+        let Next::Call { call, derived } =
+            advance(&first, http(200, &page.to_string()), &settings())
+        else {
+            panic!("expected the follow-up page's search");
+        };
+        let follow_up = first.next(&call, derived, 3_000);
+        let refused = |state: &InFlight, body: Value| {
+            assert_eq!(
+                advance(state, http(200, &body.to_string()), &settings()),
+                Next::Fail(failure(
+                    ErrorKind::Internal,
+                    "unexpected Places API response shape"
+                )),
+                "{body}"
+            );
+        };
+        refused(&first, json!({ "places": page_of(0, 1) }));
+        let leg = json!({ "duration": "60s" });
+        for summaries in [
+            Value::Null,
+            json!({}),
+            json!([]),
+            json!([{}, {}]),
+            json!([1]),
+            json!([{ "legs": null }]),
+            json!([{ "legs": [leg] }]),
+            json!([{ "legs": [leg, leg, leg] }]),
+            json!([{ "legs": [leg, 1] }]),
+            json!([{ "legs": [leg, {}] }]),
+            json!([{ "legs": [{ "duration": "soon" }, leg] }]),
+        ] {
+            for state in [&first, &follow_up] {
+                refused(
+                    state,
+                    json!({ "places": page_of(20, 1), "routingSummaries": summaries }),
+                );
+            }
+        }
+        for body in [json!({}), json!({ "places": [], "routingSummaries": [] })] {
+            let Next::Complete(answer) = advance(&first, http(200, &body.to_string()), &settings())
+            else {
+                panic!("a window with no places is complete: {body}");
+            };
+            assert_eq!(answer["windows"][0]["found"], 0);
+        }
+    }
+
+    #[test]
     fn the_widest_answer_fits_the_result_ceiling() {
         let wide = |n: usize| {
             json!({
                 "id": format!("ChIJ{n:0>200}"),
                 "displayName": { "text": "N".repeat(200) },
                 "formattedAddress": "A".repeat(300),
-                "location": { "latitude": 0.0, "longitude": 0.01 * n as f64 },
+                // Ten to each of the route's eight windows, inside it.
+                "location": {
+                    "latitude": 0.0,
+                    "longitude": 3.375 * (n / 10) as f64 + 0.1 + 0.01 * (n % 10) as f64,
+                },
                 "primaryTypeDisplayName": { "text": "T".repeat(100) },
                 "rating": 4.5, "userRatingCount": 123_456, "priceLevel": "PRICE_LEVEL_VERY_EXPENSIVE",
                 "currentOpeningHours": { "openNow": true }, "businessStatus": "CLOSED_TEMPORARILY",
@@ -7294,15 +7936,19 @@ mod tests {
             "polyline": { "encodedPolyline": line::encode(&[(0.0, 0.0), (0.0, 27.0)]) },
             "distanceMeters": 3_000_000,
             "duration": "108000s",
+            "staticDuration": "90000s",
         }] })
         .to_string();
         let args = json!({ "origin": "a", "destination": "b", "query": "fuel", "max": 80 });
-        let (_, answer) = run_along(
-            args,
-            &long,
-            |n| json!({ "places": (n * 10..n * 10 + 10).map(wide).collect::<Vec<_>>() }),
-        );
-        assert_eq!(answer["places"].as_array().unwrap().len(), 80);
+        let (_, answer) = run_along(args, &long, |n| {
+            summarised(
+                json!({ "places": (n * 10..n * 10 + 10).map(wide).collect::<Vec<_>>() }),
+                |_| drive(6000, 12_000),
+            )
+        });
+        let detours = detours(&answer);
+        assert_eq!(detours.len(), 80);
+        assert!(detours.iter().all(|(_, detour)| detour.is_some()));
         assert!(answer.to_string().len() < COMPACT_RESULT_CEILING);
     }
 
