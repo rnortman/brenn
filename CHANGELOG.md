@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.47.0] — 2026-12-18
+
 - **Fixed: one panic no longer stops message delivery while the server stays
   up.** After a panic reading `tried to clone a span (…) that already
   closed`, the server kept running and kept accepting and storing publishes,
