@@ -9,6 +9,8 @@ exports_files([
     "Cargo.toml",
     "Cargo.lock",
     "cargo-bazel-lock.json",
+    # Read by the clippy aspect through the `clippy.toml` label flag in .bazelrc.
+    "clippy.toml",
     "rust-toolchain.toml",
     "MODULE.bazel",
     # Run by //tools/scrub:scrub_hook_floor_test.

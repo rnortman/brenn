@@ -723,6 +723,13 @@ impl AlertDispatcher {
 pub(crate) static SEND_PANIC_MAIL_SYNC_CALL_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Test-only record of the body of every `send_panic_mail_sync` call, kept
+/// under the same discipline as `SEND_PANIC_MAIL_SYNC_CALL_COUNT`, so a hook
+/// test can read the mail body a hook built.
+#[cfg(test)]
+pub(crate) static SEND_PANIC_MAIL_SYNC_BODIES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Synchronous, blocking mail send for panic hooks.
 ///
 /// Called from a panic hook (sync context) after the tokio runtime may have
@@ -751,6 +758,10 @@ pub(crate) fn send_panic_mail_sync(
     #[cfg(test)]
     {
         SEND_PANIC_MAIL_SYNC_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SEND_PANIC_MAIL_SYNC_BODIES
+            .lock()
+            .unwrap()
+            .push(body.to_string());
         return;
     }
     #[allow(unreachable_code)]

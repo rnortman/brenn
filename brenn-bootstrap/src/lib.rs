@@ -1269,7 +1269,7 @@ pub async fn run_server(
         // Spawn background tasks. Returned JoinHandles are intentionally
         // dropped — these tasks are process-lifetime and never joined.
         // Lifetime-task death is ACCEPTED, not supervised: any panic is logged +
-        // Critical-alerted by the global panic hook (brenn-lib/src/obs/panic_hook.rs);
+        // Critical-alerted by the global panic hook (brenn-obs/src/panic_hook.rs);
         // alert + manual restart is the decided mitigation. Do NOT add per-task
         // supervision. See TODO.md `task-death-supervision` (tombstone). Same applies
         // to the session/ingress/gc lifetime spawns below.

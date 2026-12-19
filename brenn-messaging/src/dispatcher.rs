@@ -135,13 +135,21 @@ pub async fn dispatch_row(
 ///
 /// `kick` is the single `Arc<Notify>` that signals new-row availability.
 /// All publish / edit / release callers notify it via `messenger.dispatch_kick()`.
+///
+/// The loop runs with no span, and so do its fan-out and supervisor tasks.
 pub fn spawn_dispatcher_task(
     db: Db,
     router: Arc<dyn WakeRouter>,
     kick: Arc<Notify>,
     messenger: Arc<Messenger>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(dispatcher_loop(db, router, kick, messenger))
+    tokio::spawn(dispatcher_loop(
+        db,
+        router,
+        kick,
+        messenger,
+        tracing::Span::none(),
+    ))
 }
 
 /// [`spawn_dispatcher_task`] with the loop instrumented by the caller's span,
@@ -154,14 +162,20 @@ pub fn spawn_dispatcher_task_in_current_span(
     kick: Arc<Notify>,
     messenger: Arc<Messenger>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(dispatcher_loop(db, router, kick, messenger).instrument(tracing::Span::current()))
+    let span = tracing::Span::current();
+    tokio::spawn(dispatcher_loop(db, router, kick, messenger, span.clone()).instrument(span))
 }
 
+/// `span` is the span the loop's fan-out and supervisor tasks are instrumented
+/// with. It is passed in, never read from the thread: `Span::current()` reads
+/// the worker's span stack, where a task that entered a span and yielded
+/// without exiting it leaves that span behind.
 async fn dispatcher_loop(
     db: Db,
     router: Arc<dyn WakeRouter>,
     kick: Arc<Notify>,
     messenger: Arc<Messenger>,
+    span: tracing::Span,
 ) {
     // In-flight dedup set: subscriber keys currently being processed by a spawned
     // per-bridge fan-out task. Keyed by subscriber string (not push_id) because
@@ -383,16 +397,17 @@ async fn dispatcher_loop(
                         db::mark_pending_pushes_delivered(&conn, &delivered_ids);
                     }
                 }
-                .instrument(tracing::Span::current()),
+                .instrument(span.clone()),
             );
 
             // Supervisor task: awaits the fan-out JoinHandle and cleans up regardless
             // of whether the task completed normally or panicked.
             //
             // On panic: remove subscriber from in_flight so the rows are not permanently
-            // stuck (errhandling-1 fix). The global panic hook (obs/panic_hook.rs) already
-            // fires a Critical alert with location info when the fan-out task panics on its
-            // Tokio worker thread; this log adds subscriber-specific context.
+            // stuck. The global panic hook
+            // (brenn-obs/src/panic_hook.rs) already fires a Critical alert with location
+            // info when the fan-out task panics on its Tokio worker thread; this log adds
+            // subscriber-specific context.
             //
             // On normal completion: remove subscriber from in_flight. That is the
             // whole of it — nothing here paces a wake, so a completed fan-out
@@ -437,7 +452,7 @@ async fn dispatcher_loop(
                         }
                     }
                 }
-                .instrument(tracing::Span::current()),
+                .instrument(span.clone()),
             );
         }
     }

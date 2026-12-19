@@ -402,6 +402,24 @@ at boot with the text an agent's subscription gets, the check is one piece
 of code for all of them, and `docs/config-dsl.md` states the rule once for
 every subscriber.
 
+## `correctness-await-guard-lint-misses-wrapped-guards`
+
+The `await-holding-invalid-types` entries in `clippy.toml` reject a
+`tracing::span::Entered` or `EnteredSpan` held across an `.await` only when
+the held local's own type is the guard. Clippy's
+`await_holding_invalid_type` compares the top-level type of each value saved
+across the await and never looks inside generic arguments, tuple elements or
+struct fields, so `cond.then(|| span.enter())`, `(span.entered(), x)` or a
+struct holding a guard passes `make check` while leaving the same stale entry
+on the worker's span stack. The candidate fix is a `disallowed-methods` ban on
+`tracing::Span::enter` and `tracing::Span::entered` (the workspace has no
+first-party call to either; `.instrument(span)` and `span.in_scope(...)`
+cover the uses), which is a wider rule than rejecting a guard held across an
+`.await`: it forbids sound synchronous uses too, and it must be checked
+against the `span.enter()` that `tracing_test::traced_test` generates in
+test code, where an `#[allow]` is not an acceptable answer. Done when the
+gate rejects a wrapped guard held across an `.await`.
+
 ## `correctness-built-bodies-share-activation-write-cap-and-fail-instead-of-queue`
 
 `BUILD_BUDGET` bounds how many bodies the provider kit builds in one
@@ -3788,8 +3806,9 @@ reach the affected WS connections.)
 **⛔ DECIDED — WON'T DO. DO NOT DELETE THIS REMINDER. DO NOT RESURFACE THIS. ⛔**
 
 Covers ALL process-lifetime background tasks with intentionally-dropped
-`JoinHandle`s: `bus_gc_loop`, `spawn_deliver_after_task`, `spawn_deadline_task`,
-`session_cleanup_loop`, `ingress_cleanup_loop` (all in `brenn-bootstrap/src/shutdown.rs`).
+`JoinHandle`s: `bus_gc_loop`, `session_cleanup_loop`, `ingress_cleanup_loop` (all
+in `brenn-bootstrap/src/shutdown.rs`), and `dispatcher_loop`
+(`brenn-messaging/src/dispatcher.rs`).
 
 Reviewers and burndowns keep rediscovering that these tasks "die silently" on panic
 and proposing a supervisory wrapper. They are wrong about "silently," and the

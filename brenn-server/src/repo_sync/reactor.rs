@@ -150,8 +150,8 @@ async fn run_cycle_for_remote(
 
             // Per-clone `repo_sync::pull` span. Fields:
             // `outcome` is recorded below after `pull_clone` returns;
-            // `prev_head` / `new_head` / `commit_count` are recorded from
-            // inside `detect_and_notify_advance` via `Span::current()`.
+            // `prev_head` / `new_head` / `commit_count` are recorded by
+            // `detect_and_notify_advance` on the span handed to it.
             let pull_span = info_span!(
                 "repo_sync::pull",
                 slug = %info.slug,
@@ -160,72 +160,84 @@ async fn run_cycle_for_remote(
                 prev_head = tracing::field::Empty,
                 new_head = tracing::field::Empty,
             );
-            let _pull_enter = pull_span.enter();
 
-            let outcome = pull_clone(&info.host_path).await;
-            pull_span.record("outcome", pull_outcome_label(&outcome));
-            match &outcome {
-                PullOutcome::UpToDate => {
-                    up_to_date += 1;
-                    reset_failure_trackers(ctx, slug);
+            // The per-clone work runs under `.instrument(pull_span)`, which
+            // enters the span for each poll and exits it before the task
+            // yields, so the span never stays on a worker's span stack across
+            // a suspension.
+            async {
+                let outcome = pull_clone(&info.host_path).await;
+                pull_span.record("outcome", pull_outcome_label(&outcome));
+                match &outcome {
+                    PullOutcome::UpToDate => {
+                        up_to_date += 1;
+                        reset_failure_trackers(ctx, slug);
+                    }
+                    PullOutcome::Advanced { .. } => {
+                        // Counted via advance-detection below.
+                        reset_failure_trackers(ctx, slug);
+                    }
+                    PullOutcome::TransientError(detail) => {
+                        transient_errors += 1;
+                        warn!(
+                            slug = %slug,
+                            detail = %sanitize_log_line(&truncate_detail(detail, 512)),
+                            "repo_sync::pull transient error",
+                        );
+                        handle_transient_error(ctx, info, detail);
+                    }
+                    PullOutcome::AuthError { reason, detail } => {
+                        auth_errors += 1;
+                        warn!(
+                            slug = %slug,
+                            reason = %sanitize_log_line(reason),
+                            detail = %sanitize_log_line(&truncate_detail(detail, 512)),
+                            "repo_sync::pull auth error",
+                        );
+                        handle_auth_error(ctx, info, reason, detail);
+                    }
+                    PullOutcome::Conflict { reason, detail } => {
+                        conflicts += 1;
+                        reset_failure_trackers(ctx, slug);
+                        pending.extend(handle_conflict(ctx, info, reason, detail).await);
+                    }
                 }
-                PullOutcome::Advanced { .. } => {
-                    // Counted via advance-detection below.
-                    reset_failure_trackers(ctx, slug);
-                }
-                PullOutcome::TransientError(detail) => {
-                    transient_errors += 1;
-                    warn!(
-                        slug = %slug,
-                        detail = %sanitize_log_line(&truncate_detail(detail, 512)),
-                        "repo_sync::pull transient error",
-                    );
-                    handle_transient_error(ctx, info, detail);
-                }
-                PullOutcome::AuthError { reason, detail } => {
-                    auth_errors += 1;
-                    warn!(
-                        slug = %slug,
-                        reason = %sanitize_log_line(reason),
-                        detail = %sanitize_log_line(&truncate_detail(detail, 512)),
-                        "repo_sync::pull auth error",
-                    );
-                    handle_auth_error(ctx, info, reason, detail);
-                }
-                PullOutcome::Conflict { reason, detail } => {
-                    conflicts += 1;
-                    reset_failure_trackers(ctx, slug);
-                    pending.extend(handle_conflict(ctx, info, reason, detail).await);
+
+                // Advance-detection runs after every pull outcome — even
+                // `TransientError`, since HEAD may have moved locally while
+                // the fetch leg failed (operator committed on disk while the
+                // network was down). `detect_and_notify_advance` records
+                // `prev_head`, `new_head`, and `commit_count` onto
+                // `pull_span`.
+                let (advance_outcome, work) = detect_and_notify_advance(
+                    ctx,
+                    info,
+                    acting_conversation_id,
+                    &outcome,
+                    &pull_span,
+                )
+                .await;
+                pending.extend(work);
+                match advance_outcome {
+                    AdvanceOutcome::Unchanged => {}
+                    AdvanceOutcome::Seeded => seeded += 1,
+                    AdvanceOutcome::Notified => pulled += 1,
+                    AdvanceOutcome::HeadReadFailed(err) => {
+                        // rev-parse HEAD failing after pull_clone ran is
+                        // abnormal but not fatal — log and move on. The
+                        // `Conflict` branch above already reports the same
+                        // shape via handle_conflict if this was what caused
+                        // the pull to fail.
+                        warn!(
+                            slug = %slug,
+                            error = %err,
+                            "repo_sync: advance-detection rev-parse failed — skipping",
+                        );
+                    }
                 }
             }
-
-            // Advance-detection runs after every pull outcome — even
-            // `TransientError`, since HEAD may have moved locally while
-            // the fetch leg failed (operator committed on disk while the
-            // network was down). `detect_and_notify_advance` records
-            // `prev_head`, `new_head`, and `commit_count` onto the active
-            // `pull_span` via `Span::current()`.
-            let (advance_outcome, work) =
-                detect_and_notify_advance(ctx, info, acting_conversation_id, &outcome).await;
-            pending.extend(work);
-            match advance_outcome {
-                AdvanceOutcome::Unchanged => {}
-                AdvanceOutcome::Seeded => seeded += 1,
-                AdvanceOutcome::Notified => pulled += 1,
-                AdvanceOutcome::HeadReadFailed(err) => {
-                    // rev-parse HEAD failing after pull_clone ran is
-                    // abnormal but not fatal — log and move on. The
-                    // `Conflict` branch above already reports the same
-                    // shape via handle_conflict if this was what caused
-                    // the pull to fail.
-                    warn!(
-                        slug = %slug,
-                        error = %err,
-                        "repo_sync: advance-detection rev-parse failed — skipping",
-                    );
-                }
-            }
-            drop(_pull_enter);
+            .instrument(pull_span.clone())
+            .await;
         }
 
         // Capture elapsed under-lock before releasing.
@@ -488,17 +500,17 @@ enum AdvanceOutcome {
 /// read-then-conditionally-write; the git/log + notification fan-out runs
 /// outside the lock. With the per-remote Mutex in the caller, this means
 /// at most one cycle at a time touches a given slug's entry.
+///
+/// `pull_span` is the per-clone `repo_sync::pull` span opened in
+/// `run_cycle_for_remote`; `new_head`, `prev_head`, and `commit_count` are
+/// recorded on it as they become known.
 async fn detect_and_notify_advance(
     ctx: &RepoSyncCtx,
     info: &CloneInfo,
     acting_conversation_id: Option<i64>,
     pull_outcome: &PullOutcome,
+    pull_span: &tracing::Span,
 ) -> (AdvanceOutcome, Vec<PendingInject>) {
-    // The current span is the per-clone `repo_sync::pull` span opened in
-    // `run_cycle_for_remote`. We record `new_head`, `prev_head`, and
-    // `commit_count` as they become known.
-    let pull_span = tracing::Span::current();
-
     let current_head = match rev_parse(&info.host_path, "HEAD").await {
         Ok(sha) => sha,
         Err(e) => return (AdvanceOutcome::HeadReadFailed(e), Vec::new()),
@@ -890,91 +902,96 @@ async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &
         pending_count = tracing::field::Empty,
         outcome = tracing::field::Empty,
     );
-    let _enter = span.enter();
+    // The body runs under `.instrument(span)`, which enters the span for
+    // each poll and exits it before the task yields, so the span never stays
+    // on a worker's span stack across a suspension.
+    async {
+        // Fetch pending repo_sync rows (the just-committed one plus any
+        // stragglers from earlier cycles that failed to inject). The rows
+        // are already persisted — we did NOT just enqueue here.
+        // Load from the unified ingress store via load_pending_ingress_for_drain,
+        // filtering to repo_sync:* ingress events.
+        // `Event.id` is the push_id — used for marking delivered.
+        let repo_sync_pending: Vec<brenn_messaging::IngressEvent> = {
+            let conn = ctx.db.lock().await;
+            let subscriber = brenn_lib::messaging::ParticipantId::for_conversation(conversation_id);
+            brenn_messaging_store::db::load_pending_ingress_for_drain(&conn, &subscriber)
+                .into_iter()
+                .map(|(_push_id, ev)| ev)
+                .filter(|ev| brenn_messaging::is_repo_sync_source(&ev.source))
+                .collect()
+        };
+        span.record("pending_count", repo_sync_pending.len());
 
-    // Fetch pending repo_sync rows (the just-committed one plus any
-    // stragglers from earlier cycles that failed to inject). The rows
-    // are already persisted — we did NOT just enqueue here.
-    // Load from the unified ingress store via load_pending_ingress_for_drain,
-    // filtering to repo_sync:* ingress events.
-    // `Event.id` is the push_id — used for marking delivered.
-    let repo_sync_pending: Vec<brenn_messaging::IngressEvent> = {
-        let conn = ctx.db.lock().await;
-        let subscriber = brenn_lib::messaging::ParticipantId::for_conversation(conversation_id);
-        brenn_messaging_store::db::load_pending_ingress_for_drain(&conn, &subscriber)
-            .into_iter()
-            .map(|(_push_id, ev)| ev)
-            .filter(|ev| brenn_messaging::is_repo_sync_source(&ev.source))
-            .collect()
-    };
-    span.record("pending_count", repo_sync_pending.len());
+        // Step 2: if a bridge is alive, collapse and inject. Rows marked
+        // delivered only on successful send (at-least-once).
+        let bridge_alive = ctx.active_bridges.get(conversation_id).await;
+        span.record("bridge_alive", bridge_alive.is_some());
+        let Some(bridge) = bridge_alive else {
+            span.record("outcome", "queued_no_bridge");
+            return;
+        };
 
-    // Step 2: if a bridge is alive, collapse and inject. Rows marked
-    // delivered only on successful send (at-least-once).
-    let bridge_alive = ctx.active_bridges.get(conversation_id).await;
-    span.record("bridge_alive", bridge_alive.is_some());
-    let Some(bridge) = bridge_alive else {
-        span.record("outcome", "queued_no_bridge");
-        return;
-    };
-
-    if repo_sync_pending.is_empty() {
-        // A concurrent fan-out from another cycle already fetched and
-        // delivered the row(s) for this conversation. This is routine
-        // post-refactor: the per-remote lock is released before fan-out,
-        // so a second cycle can commit rows and deliver them before this
-        // cycle's fan-out reaches this consumer.
-        span.record("outcome", "no_pending_rows_concurrent_collapse");
-        return;
-    }
-
-    let collapsed = brenn_messaging::collapse_repo_sync(repo_sync_pending);
-    // Render using render_event_drain, which produces both the LLM-facing text
-    // (from format_event_batch) and the pre-rendered HTML card. This gives the
-    // live repo_sync inject the same wire shape as the drain path.
-    let rendered = match brenn_render::system_message::render_event_drain(&collapsed.events) {
-        Some(r) => r,
-        None => {
-            // Same routine concurrent-collapse scenario as above: the
-            // collapsed events set is empty because another cycle's inject
-            // already delivered them.
-            span.record("outcome", "empty_batch_concurrent_collapse");
+        if repo_sync_pending.is_empty() {
+            // A concurrent fan-out from another cycle already fetched and
+            // delivered the row(s) for this conversation. This is routine:
+            // the per-remote lock is released before fan-out,
+            // so a second cycle can commit rows and deliver them before this
+            // cycle's fan-out reaches this consumer.
+            span.record("outcome", "no_pending_rows_concurrent_collapse");
             return;
         }
-    };
 
-    match bridge.send_system_message(rendered, None).await {
-        Ok(()) => {
-            // Mark the synthesized summary's subsumed originals delivered,
-            // plus any non-synthesized events the collapser passed through
-            // (malformed rows). Dedupe because a malformed row can appear
-            // in both sets. mark_pending_pushes_delivered is idempotent.
-            // Event.id == push_id in the unified ingress store (set by row_to_drain_push).
-            let mut ids: std::collections::HashSet<i64> = collapsed
-                .events
-                .iter()
-                .filter(|e| e.id != brenn_messaging::SYNTHETIC_EVENT_ID)
-                .map(|e| e.id)
-                .collect();
-            ids.extend(collapsed.original_repo_sync_ids);
-            let ids: Vec<i64> = ids.into_iter().collect();
-            let marked = ids.len();
-            let conn = ctx.db.lock().await;
-            brenn_messaging_store::db::mark_pending_pushes_delivered(&conn, &ids);
-            // Release the DB lock before emitting tracing output so the
-            // mutex isn't held across macro/formatter work.
-            drop(conn);
-            span.record("outcome", "injected");
-            info!(marked, "repo_sync delivered and marked");
-        }
-        Err(e) => {
-            span.record("outcome", "inject_failed");
-            warn!(
-                error = %e,
-                "repo_sync live inject failed — rows stay queued for drain or next cycle"
-            );
+        let collapsed = brenn_messaging::collapse_repo_sync(repo_sync_pending);
+        // Render using render_event_drain, which produces both the LLM-facing text
+        // (from format_event_batch) and the pre-rendered HTML card. This gives the
+        // live repo_sync inject the same wire shape as the drain path.
+        let rendered = match brenn_render::system_message::render_event_drain(&collapsed.events) {
+            Some(r) => r,
+            None => {
+                // Same routine concurrent-collapse scenario as above: the
+                // collapsed events set is empty because another cycle's inject
+                // already delivered them.
+                span.record("outcome", "empty_batch_concurrent_collapse");
+                return;
+            }
+        };
+
+        match bridge.send_system_message(rendered, None).await {
+            Ok(()) => {
+                // Mark the synthesized summary's subsumed originals delivered,
+                // plus any non-synthesized events the collapser passed through
+                // (malformed rows). Dedupe because a malformed row can appear
+                // in both sets. mark_pending_pushes_delivered is idempotent.
+                // Event.id == push_id in the unified ingress store (set by row_to_drain_push).
+                let mut ids: std::collections::HashSet<i64> = collapsed
+                    .events
+                    .iter()
+                    .filter(|e| e.id != brenn_messaging::SYNTHETIC_EVENT_ID)
+                    .map(|e| e.id)
+                    .collect();
+                ids.extend(collapsed.original_repo_sync_ids);
+                let ids: Vec<i64> = ids.into_iter().collect();
+                let marked = ids.len();
+                let conn = ctx.db.lock().await;
+                brenn_messaging_store::db::mark_pending_pushes_delivered(&conn, &ids);
+                // Release the DB lock before emitting tracing output so the
+                // mutex isn't held across macro/formatter work.
+                drop(conn);
+                span.record("outcome", "injected");
+                info!(marked, "repo_sync delivered and marked");
+            }
+            Err(e) => {
+                span.record("outcome", "inject_failed");
+                warn!(
+                    error = %e,
+                    "repo_sync live inject failed — rows stay queued for drain or next cycle"
+                );
+            }
         }
     }
+    .instrument(span.clone())
+    .await;
 }
 
 /// Resolve consumer conversations: every conversation whose `app_slug` is
@@ -2701,5 +2718,196 @@ mod tests {
         })
         .to_string();
         assert_eq!(produced, reference);
+    }
+
+    // -----------------------------------------------------------------------
+    // Span hygiene: no repo_sync span is the thread's current span while the
+    // work that opened it is suspended, and the pull span keeps its fields.
+    // -----------------------------------------------------------------------
+
+    /// Run `work` joined with a probe future in the same task. Each time the
+    /// probe is polled while `work` has started and not finished — so while
+    /// `work` is suspended — it reads `Span::current()` and then calls
+    /// `on_probe` with the count of such polls so far. Returns that count and
+    /// the names of the spans the probe saw.
+    async fn probe_current_span(
+        work: impl Future<Output = ()>,
+        mut on_probe: impl FnMut(usize),
+    ) -> (usize, Vec<&'static str>) {
+        use std::cell::Cell;
+        let started = Cell::new(false);
+        let done = Cell::new(false);
+        let mut polls = 0usize;
+        let mut seen = Vec::new();
+        let work = async {
+            started.set(true);
+            work.await;
+            done.set(true);
+        };
+        let probe = async {
+            while !done.get() {
+                if started.get() {
+                    polls += 1;
+                    if let Some(meta) = tracing::Span::current().metadata() {
+                        seen.push(meta.name());
+                    }
+                    on_probe(polls);
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::join!(work, probe);
+        (polls, seen)
+    }
+
+    #[tokio::test]
+    async fn pull_span_is_not_current_while_cycle_is_suspended() {
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let (_remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let (ctx, remote_url) = build_ctx(db, clone.path().to_path_buf(), "src-x", &["appa"]);
+
+        let (polls, seen) = probe_current_span(
+            run_cycle_for_remote(&ctx, &remote_url, "poll", None),
+            |_| {},
+        )
+        .await;
+
+        assert!(
+            polls > 0,
+            "the probe never ran while the cycle was suspended"
+        );
+        assert!(
+            seen.is_empty(),
+            "{} of {polls} probe polls found a span current while the cycle was suspended, \
+             first {:?}",
+            seen.len(),
+            seen.first(),
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_span_is_not_current_while_inject_is_suspended() {
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let (_remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let conv_id = mk_conv(&db, "appa").await;
+        let (ctx, _remote_url) =
+            build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+
+        // Holding the DB lock suspends `maybe_inject_pending` at its first DB
+        // access; the probe releases it after seeing the suspension twice.
+        let mut db_guard = Some(db.lock().await);
+        let (polls, seen) = probe_current_span(
+            maybe_inject_pending(&ctx, conv_id, brenn_messaging::REPO_SYNC_SOURCE_PULLED),
+            |n| {
+                if n == 2 {
+                    db_guard.take();
+                }
+            },
+        )
+        .await;
+
+        assert!(db_guard.is_none(), "the probe never released the DB lock");
+        assert!(polls >= 2, "the probe ran {polls} times while suspended");
+        assert!(
+            seen.is_empty(),
+            "{} of {polls} probe polls found a span current while the inject was suspended, \
+             first {:?}",
+            seen.len(),
+            seen.first(),
+        );
+    }
+
+    /// Collects the fields recorded on every `repo_sync::pull` span, one map
+    /// per span, pushed to `closed` when the span closes.
+    #[derive(Clone, Default)]
+    struct PullSpanFields(Arc<std::sync::Mutex<PullSpanState>>);
+
+    #[derive(Default)]
+    struct PullSpanState {
+        open: HashMap<tracing::span::Id, HashMap<String, String>>,
+        closed: Vec<HashMap<String, String>>,
+    }
+
+    struct FieldVisitor<'a>(&'a mut HashMap<String, String>);
+
+    impl tracing::field::Visit for FieldVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PullSpanFields {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() != "repo_sync::pull" {
+                return;
+            }
+            let mut fields = HashMap::new();
+            attrs.record(&mut FieldVisitor(&mut fields));
+            self.0.lock().unwrap().open.insert(id.clone(), fields);
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(fields) = self.0.lock().unwrap().open.get_mut(id) {
+                values.record(&mut FieldVisitor(fields));
+            }
+        }
+
+        fn on_close(&self, id: tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            let mut state = self.0.lock().unwrap();
+            if let Some(fields) = state.open.remove(&id) {
+                state.closed.push(fields);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_span_records_advance_fields() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let fields = PullSpanFields::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(fields.clone()));
+        let (remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let _conv_id = mk_conv(&db, "appa").await;
+        let (ctx, remote_url) =
+            build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+
+        // Cycle 1 seeds; cycle 2 fast-forwards over one sibling commit.
+        let seeded_head = head(clone.path());
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+        let sibling_sha = push_sibling_commit(remote.path(), "external commit");
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+
+        let state = fields.0.lock().unwrap();
+        let advanced: Vec<&HashMap<String, String>> = state
+            .closed
+            .iter()
+            .filter(|f| f.get("outcome").map(String::as_str) == Some("advanced"))
+            .collect();
+        assert_eq!(advanced.len(), 1, "pull spans: {:?}", state.closed);
+        let span_fields = advanced[0];
+        assert_eq!(span_fields.get("prev_head"), Some(&seeded_head));
+        assert_eq!(span_fields.get("new_head"), Some(&sibling_sha));
+        assert_eq!(
+            span_fields.get("commit_count").map(String::as_str),
+            Some("1")
+        );
     }
 }

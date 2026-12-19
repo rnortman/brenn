@@ -22,6 +22,44 @@ fn extract_panic_info(info: &std::panic::PanicHookInfo<'_>) -> (String, String) 
     (location, message)
 }
 
+/// The panic message as the `PANIC` log event carries it: line breaks are
+/// escaped, so the event and the fields the formatter writes after the
+/// message (`location`, `backtrace`) stay on one log line. Multi-line messages
+/// are common: every `assert_eq!` and `assert_ne!` message has `left:` and
+/// `right:` lines. The alert bodies carry the message unescaped.
+fn panic_log_message(message: &str) -> String {
+    message.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+/// Advice appended to every panic alert body. Every claim in it is
+/// conditional on something the operator can check, because the hook cannot
+/// know what the panic ended: a panic in an HTTP request is answered with a
+/// 500 and leaves nothing dead, while a panic in a long-running task leaves
+/// the process up without that task.
+pub(crate) const PANIC_ADVICE: &str = "A panic does not always stop brenn. If the process is \
+still up and has not restarted since this panic, it is running without whatever panicked. If \
+that was a long-running task (a background loop, a consumer), the work it did has stopped; \
+restarting brenn brings it back. Restart brenn unless the backtrace shows the panic was in a \
+single request or other short-lived work.";
+
+/// Last line of the asynchronous alert body, which carries no backtrace.
+pub(crate) const PANIC_BACKTRACE_IN_LOG: &str =
+    "The backtrace is in the PANIC line of the diagnostic log.";
+
+/// Body of the synchronous panic mail: the panic, the advice, the backtrace.
+/// Both hooks build their mail body here, so the two bodies are identical for
+/// the same inputs.
+pub(crate) fn panic_mail_body(message: &str, location: &str, backtrace: &str) -> String {
+    format!("{message} at {location}\n\n{PANIC_ADVICE}\n\nBacktrace:\n{backtrace}")
+}
+
+/// Body of the asynchronous panic alert. Its backends include short phone
+/// notifications, so it points at the log line for the backtrace instead of
+/// carrying it.
+pub(crate) fn panic_alert_body(message: &str, location: &str) -> String {
+    format!("{message} at {location}\n\n{PANIC_ADVICE}\n\n{PANIC_BACKTRACE_IN_LOG}")
+}
+
 /// Set when `install_panic_hook` runs. The pending hook reads this flag to
 /// suppress its own send once the full hook has been installed, preventing a
 /// double mail send on any panic that occurs after startup completes.
@@ -67,21 +105,33 @@ pub fn install_pending_panic_hook(config: &ObsConfig) {
         // chains into this pending hook, so we must not double-send.
         if !FULL_HOOK_INSTALLED.load(Ordering::Relaxed) {
             let (location, message) = extract_panic_info(info);
+            let backtrace = std::backtrace::Backtrace::force_capture();
 
             // best-effort; tracing may not be initialized yet — no-ops if so.
-            tracing::error!(panic = true, location = %location, "PANIC (pre-init): {message}");
+            // The escaped message and the backtrace's Debug form keep the
+            // whole event on the PANIC line; the mail gets the multi-line
+            // message and the multi-line Display form of the backtrace.
+            let log_message = panic_log_message(&message);
+            tracing::error!(
+                panic = true,
+                location = %location,
+                backtrace = ?backtrace,
+                "PANIC (pre-init): {log_message}"
+            );
+            let backtrace = backtrace.to_string();
 
             send_panic_mail_sync(
                 &cfg,
                 &context,
                 AlertSeverity::Critical,
                 "Brenn PANIC",
-                &format!("{message} at {location}"),
+                &panic_mail_body(&message, &location, &backtrace),
             );
         }
 
-        // Unconditional: always forward so the panic still surfaces and the
-        // process still aborts — regardless of whether we sent mail.
+        // Unconditional: always forward, whether or not mail was sent. The
+        // default hook prints the panic to stderr and returns; the panic then
+        // unwinds the panicking thread or task.
         default_hook(info);
     }));
 }
@@ -95,12 +145,19 @@ pub fn install_panic_hook(alert_dispatcher: AlertDispatcher) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let (location, message) = extract_panic_info(info);
+        let backtrace = std::backtrace::Backtrace::force_capture();
 
+        // The escaped message and the backtrace's Debug form keep the whole
+        // event on the PANIC line; the mail gets the multi-line message and
+        // the multi-line Display form of the backtrace.
+        let log_message = panic_log_message(&message);
         tracing::error!(
             panic = true,
             location = %location,
-            "PANIC: {message}"
+            backtrace = ?backtrace,
+            "PANIC: {log_message}"
         );
+        let backtrace = backtrace.to_string();
 
         // Send synchronously via std::process::Command so the alert completes
         // before the process exits. The tokio runtime may be tearing down by
@@ -110,7 +167,7 @@ pub fn install_panic_hook(alert_dispatcher: AlertDispatcher) {
         alert_dispatcher.send_panic_alert_sync(
             AlertSeverity::Critical,
             "Brenn PANIC",
-            &format!("{message} at {location}"),
+            &panic_mail_body(&message, &location, &backtrace),
         );
 
         // Also queue into the async channel as a best-effort fallback (e.g. if
@@ -119,7 +176,7 @@ pub fn install_panic_hook(alert_dispatcher: AlertDispatcher) {
         alert_dispatcher.try_alert(
             AlertSeverity::Critical,
             "Brenn PANIC".to_string(),
-            format!("{message} at {location}"),
+            panic_alert_body(&message, &location),
         );
 
         default_hook(info);
@@ -132,9 +189,10 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
 
     use super::{
-        FULL_HOOK_INSTALLED, build_alert_context, install_panic_hook, install_pending_panic_hook,
+        FULL_HOOK_INSTALLED, PANIC_ADVICE, PANIC_BACKTRACE_IN_LOG, build_alert_context,
+        install_panic_hook, install_pending_panic_hook, panic_mail_body,
     };
-    use crate::alerting::SEND_PANIC_MAIL_SYNC_CALL_COUNT;
+    use crate::alerting::{SEND_PANIC_MAIL_SYNC_BODIES, SEND_PANIC_MAIL_SYNC_CALL_COUNT};
     use crate::config::{AlertBackend, AlertConfig, ObsConfig, RateLimitConfig};
 
     // Shared mutex serializing all tests that touch the global panic hook.
@@ -208,7 +266,7 @@ mod tests {
     }
 
     // Restore the panic hook to a no-op so each test cleans up after itself.
-    // The real default (print to stderr + abort) must never re-arm mid-suite.
+    // The real default (print to stderr) must never re-arm mid-suite.
     // TODO(errhandling-panic-hook-tests-silence-other-tests-panic-messages): restore the prior hook instead.
     fn restore_default_hook() {
         std::panic::set_hook(Box::new(|_| {}));
@@ -433,5 +491,212 @@ mod tests {
         );
 
         restore_default_hook();
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 6: the full hook's PANIC line carries a backtrace
+    // -----------------------------------------------------------------------
+
+    /// Fields of every event dispatched while the subscriber it is layered on
+    /// is the default, one map per event.
+    #[derive(Clone, Default)]
+    struct EventFields(std::sync::Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>);
+
+    struct FieldVisitor<'a>(&'a mut std::collections::HashMap<String, String>);
+
+    impl tracing::field::Visit for FieldVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventFields {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = std::collections::HashMap::new();
+            event.record(&mut FieldVisitor(&mut fields));
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+
+    /// Raise `message` as a panic with `EventFields` as the default subscriber
+    /// and return the fields of every event dispatched meanwhile.
+    fn panic_collecting_events(
+        message: &'static str,
+    ) -> Vec<std::collections::HashMap<String, String>> {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let events = EventFields::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::panic_any(message);
+            }));
+        });
+        let events = events.0.lock().unwrap();
+        events.clone()
+    }
+
+    /// Assert that the event whose message is `expected_message` carries a
+    /// non-empty `backtrace` field and that none of its fields holds a line
+    /// break, so the plain-text formatter writes the whole event, backtrace
+    /// included, on the one line that starts with the `PANIC` message.
+    fn assert_one_line_panic_event(
+        events: &[std::collections::HashMap<String, String>],
+        expected_message: &str,
+    ) {
+        let panic_line = events
+            .iter()
+            .find(|f| f.get("message").is_some_and(|m| m == expected_message))
+            .unwrap_or_else(|| panic!("no {expected_message:?} event among {events:?}"));
+        let backtrace = panic_line
+            .get("backtrace")
+            .unwrap_or_else(|| panic!("PANIC line has no backtrace field: {panic_line:?}"));
+        assert!(
+            !backtrace.trim().is_empty(),
+            "PANIC line's backtrace field is empty"
+        );
+        for (name, value) in panic_line {
+            assert!(
+                !value.contains('\n') && !value.contains('\r'),
+                "PANIC line's {name} field spans several log lines: {value:?}"
+            );
+        }
+    }
+
+    /// A panic message with line breaks, shaped like an `assert_eq!` message.
+    const MULTI_LINE_PANIC: &str = "test-backtrace-panic\n  left: 1\r\n right: 2";
+
+    #[tokio::test]
+    async fn full_hook_logs_backtrace() {
+        use crate::alerting::noop_alert_dispatcher;
+
+        let _guard = hook_mutex().lock().unwrap();
+        FULL_HOOK_INSTALLED.store(false, Ordering::SeqCst);
+        SEND_PANIC_MAIL_SYNC_CALL_COUNT.store(0, Ordering::SeqCst);
+
+        let (dispatcher, _handle) = noop_alert_dispatcher();
+        install_panic_hook(dispatcher);
+
+        let events = panic_collecting_events(MULTI_LINE_PANIC);
+
+        restore_default_hook();
+
+        assert_one_line_panic_event(
+            &events,
+            r"PANIC: test-backtrace-panic\n  left: 1\r\n right: 2",
+        );
+    }
+
+    #[test]
+    fn pending_hook_logs_backtrace_and_mails_it() {
+        let _guard = hook_mutex().lock().unwrap();
+        FULL_HOOK_INSTALLED.store(false, Ordering::SeqCst);
+        SEND_PANIC_MAIL_SYNC_CALL_COUNT.store(0, Ordering::SeqCst);
+        SEND_PANIC_MAIL_SYNC_BODIES.lock().unwrap().clear();
+
+        install_pending_panic_hook(&mail_obs_config());
+
+        let events = panic_collecting_events(MULTI_LINE_PANIC);
+
+        restore_default_hook();
+
+        assert_one_line_panic_event(
+            &events,
+            r"PANIC (pre-init): test-backtrace-panic\n  left: 1\r\n right: 2",
+        );
+
+        let bodies = SEND_PANIC_MAIL_SYNC_BODIES.lock().unwrap();
+        let body = bodies
+            .iter()
+            .find(|b| b.starts_with(&format!("{MULTI_LINE_PANIC} at ")))
+            .unwrap_or_else(|| panic!("no mail for the test panic among {bodies:?}"));
+        let (_, backtrace) = body
+            .split_once("\nBacktrace:\n")
+            .unwrap_or_else(|| panic!("mail body has no backtrace section: {body:?}"));
+        assert!(
+            !backtrace.trim().is_empty(),
+            "mail body's backtrace is empty: {body:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 7: the alert bodies carry the advice and say where the backtrace is
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn full_hook_alert_body_carries_advice_and_points_at_log() {
+        use crate::alerting::make_capturing_alerter;
+
+        let guard = hook_mutex().lock().unwrap();
+        FULL_HOOK_INSTALLED.store(false, Ordering::SeqCst);
+        SEND_PANIC_MAIL_SYNC_CALL_COUNT.store(0, Ordering::SeqCst);
+
+        let (dispatcher, captured, handle) = make_capturing_alerter();
+        install_panic_hook(dispatcher);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("test-alert-body-panic");
+        }));
+
+        // Replacing the hook drops the dispatcher it owns, the only one left,
+        // which closes the alert channel and lets the drainer finish.
+        restore_default_hook();
+        drop(guard);
+        handle.await.unwrap();
+
+        let captured = captured.lock().unwrap();
+        let body = captured
+            .iter()
+            .map(|(_title, body)| body)
+            .find(|body| body.contains("test-alert-body-panic at "))
+            .unwrap_or_else(|| panic!("no alert for the test panic among {captured:?}"));
+        let message_at = body.find("test-alert-body-panic at ").unwrap();
+        let location_at = body
+            .find("brenn-obs/src/panic_hook.rs:")
+            .unwrap_or_else(|| panic!("alert body names no location: {body:?}"));
+        let advice_at = body
+            .find(PANIC_ADVICE)
+            .unwrap_or_else(|| panic!("alert body has no advice: {body:?}"));
+        assert!(
+            message_at < location_at && location_at < advice_at,
+            "{body:?}"
+        );
+        assert!(
+            body.ends_with(&format!("{PANIC_ADVICE}\n\n{PANIC_BACKTRACE_IN_LOG}")),
+            "alert body must end with the advice and the log pointer: {body:?}"
+        );
+        assert!(
+            !body.contains("Backtrace:"),
+            "alert body must not carry the backtrace: {body:?}"
+        );
+
+        // The synchronous mail body, which both hooks build with this function.
+        let mail = panic_mail_body("mail-message", "mail.rs:1:2", "frame-a\nframe-b");
+        let positions: Vec<usize> = [
+            "mail-message",
+            "mail.rs:1:2",
+            PANIC_ADVICE,
+            "\nBacktrace:\n",
+            "frame-a\nframe-b",
+        ]
+        .iter()
+        .map(|part| {
+            mail.find(part)
+                .unwrap_or_else(|| panic!("mail body lacks {part:?}: {mail:?}"))
+        })
+        .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "mail body parts out of order: {mail:?}"
+        );
+        assert!(mail.ends_with("frame-a\nframe-b"), "{mail:?}");
     }
 }

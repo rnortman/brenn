@@ -823,8 +823,8 @@ mod tests {
 
     /// Silent connections are answered `invalid_request` at the read deadline
     /// and give their permits back, so they cannot hold the socket `busy`.
-    #[tracing_test::traced_test]
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn silent_connections_time_out_and_free_their_permits() {
         let root = tempfile::tempdir().unwrap();
         let (bridge, _e, _b, _a) = test_bridge().await;

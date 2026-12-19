@@ -1,0 +1,8 @@
+# `await_holding_invalid_type` matches a value held across an `.await` only by
+# its own type: a span guard inside an `Option`, a tuple or a struct is not
+# flagged.
+# TODO(correctness-await-guard-lint-misses-wrapped-guards): close that gap.
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "a span guard held across .await leaves the span on the worker's stack; wrap the future in .instrument(span) instead" },
+    { path = "tracing::span::EnteredSpan", reason = "a span guard held across .await leaves the span on the worker's stack; wrap the future in .instrument(span) instead" },
+]

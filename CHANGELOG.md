@@ -4,6 +4,30 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Fixed: one panic no longer stops message delivery while the server stays
+  up.** After a panic reading `tried to clone a span (…) that already
+  closed`, the server kept running and kept accepting and storing publishes,
+  but activated no consumer, released no `deliver_after` message and woke no
+  subscriber until it was restarted. Repo sync held a tracing span guard
+  across an `.await`, which left the span on a worker thread for other tasks
+  to pick up, and the bus dispatcher read the thread's current span; both are
+  fixed. For contributors: `make check` now rejects a span guard held across
+  an `.await`.
+- **Changed: panic alerts say when to restart and carry a backtrace.** The
+  `PANIC` line in the diagnostic log has a `backtrace` field. The "Brenn
+  PANIC" mail now says that a panic does not always stop the server, and
+  advises a restart unless the backtrace shows the panic was in a single
+  request or other short-lived work; the backtrace follows. An alert sent
+  through the configured alerting backend carries the same advice and points
+  at the `PANIC` line for the backtrace.
+- The WASM host's runtime moves from `wasmtime` 48.0.11 to 48.0.12 (with
+  `cranelift` 0.135.12 and `pulley` 48.0.12), which carries the fixes for
+  RUSTSEC-2026-0691, -0692 and -0693: a nested Wasm entry on an async fiber
+  that got a fresh stack limit, letting a guest abort the host; Winch's
+  `table.copy`, `table.fill` and `table.init` desynchronising the native
+  stack pointer, which could let a guest corrupt host memory; and GC on
+  another thread missing Wasm stack roots and corrupting the GC heap, leading
+  to a host panic.
 - **Breaking for agent prompts: `SearchAlongRoute` searches a route in
   windows and says where each place is.** A long drive used to be one search
   over the whole route, and a route whose line was over the polyline size cap
