@@ -268,10 +268,10 @@ window                  [ 6 ][ 7 ][ 8 ]   retain_depth = 3</pre>
 <p><strong>A guest publishes by port name, never by channel address.</strong> The operator's bindings decide where a port goes, and a publish outside the output ACL comes back as a typed <code>not-permitted</code>.</p>
 <p><strong>Each activation is a fresh instance.</strong> Linear memory lives for one activation. State is kept by publishing it to a retained port — the <code>retain_depth=1</code> idea from the bus section, showing up again.</p>
 <p><strong>Resource limits are real wasmtime limits</strong> on a backend-placed component: fuel per activation, a wall-clock deadline per activation, a memory cap that traps on over-growth, plus per-activation quotas on log, alert and tool calls.</p>
-<details><summary>The constants, as of commit 2a286d46</summary>
+<details><summary>The limits</summary>
 <aside>
 <ul>
-<li>Fuel: the larger of 50,000,000 and 10,000,000 per delivered envelope.</li>
+<li>Fuel: the larger of 50,000,000 and 10,000,000 per envelope in the activation's windows, plus 256 per byte of new message body and, with <code>blobs</code>, per byte of attachment; a tool provider's pending requests count too. These are the standard figures: a class may declare that it needs more, and the operator grants it per instance.</li>
 <li>Deadline: 300 epoch ticks of 100 ms (30 s).</li>
 <li>Memory: 16 MiB; tables capped at 65,536 elements.</li>
 <li>Per activation: 256 log calls, 4 alert calls, 64 fast tool calls.</li>

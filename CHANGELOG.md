@@ -4,6 +4,41 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Breaking config: a `GoogleMapsTools` instance must add
+  `fuel = { per_body_byte = 640 };`.** Fuel is the budget of instructions a
+  WebAssembly component may spend each time it is run, and searching along a
+  route needs more of it than the standard. Without the line, `config-check`,
+  boot and reload refuse the configuration and print the line to write. Add it
+  in the same change as the upgrade: an older Brenn refuses it as an unknown
+  key.
+- **A component can declare that it needs more fuel than the standard, and the
+  operator grants it.** The budget used to be fixed for every component. A
+  component's class may now write `fuel = { … }` with any of four figures: a
+  `minimum`, and rates `per_envelope` (each message in view), `per_body_byte`
+  and `per_attachment_byte`. The operator writes the same line on the
+  instance; granting less than the class declares is refused, granting more is
+  allowed. A figure means "at least this", so one below the standard counts as
+  the standard. More fuel buys neither memory nor time: the 16 MiB and
+  30-second limits stay. Nothing changes for a component whose class declares
+  no fuel (`docs/config-dsl.md`, *Fuel*).
+  - **For operators:** packaged and mounted configuration cannot raise its own
+    fuel. An instance there gets more than the standard only if you allow it,
+    with a `fuel` line on the assembly's stamp or on the principal it is under
+    (`docs/config-dsl.md`, *Principals*). The log line of a component's load
+    now shows its four figures, and the message of a run that ran out of fuel
+    says how much it was granted.
+  - **For component authors:** a bundle that declares `fuel` needs this release
+    of Brenn or later (`docs/component-packages.md`, *Declaring fuel*).
+  - **For Rust callers of `brenn-wasm`:** `ProcessorLoadSpec` gains `fuel`,
+    which `minimal()` sets to the standard, and `processor_fuel` takes the
+    figures as its first argument. `PROCESSOR_MAX_BODY_FUEL` and
+    `PROCESSOR_MAX_ATTACHMENT_FUEL` are gone; the caps are now on bytes.
+- **Changed: when a backend component crashes, the message gives the cause
+  before the backtrace**, in the log, the alert, the stored failure record and
+  the error given to callers of a tool it provides. The backtrace used to come
+  first, and a long one could cut the cause off
+  (`docs/component-packages.md`, *Reading a crash message*).
+
 ## [0.47.0] — 2026-12-18
 
 - **Fixed: one panic no longer stops message delivery while the server stays

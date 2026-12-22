@@ -1251,33 +1251,44 @@ by reference (`docs/message-bus.md` §2.1.2a).
   failure is logged at `error` with its I/O error, so a guest retrying in a
   loop writes one line, not one per call.
   CPU grows with what an activation is handed and, for a provider, with what
-  the host holds for it. Beside the envelope-count fuel, every instance gets
-  256 fuel per byte of body on the messages delivered *new* to the activation
-  (`PROCESSOR_FUEL_PER_BODY_BYTE`); an instance that provides tools also gets
-  256 per byte of the body of each request the host holds pending for it; the
-  two together are capped at 4,294,967,296 (`PROCESSOR_MAX_BODY_FUEL`). An
-  instance granted `blobs` also gets 256 fuel per byte of attachment on the
-  messages delivered new and on the requests the host holds pending for it,
-  capped at 17,179,869,184 (`PROCESSOR_FUEL_PER_ATTACHMENT_BYTE`,
-  `PROCESSOR_MAX_ATTACHMENT_FUEL`). Window context adds nothing to either, and
-  an instance without `blobs` gets no attachment fuel. The grant is computed
-  before the guest runs, and nothing the guest does changes it.
+  the host holds for it. An instance's fuel is computed from four figures: a
+  floor, a rate per envelope, a rate per byte of body and, for an instance
+  granted `blobs`, a rate per byte of attachment. The bytes are those of the
+  messages delivered *new* to the activation and, for an instance that provides
+  tools, those of each request the host holds pending for it. At most 16 MiB of
+  body and 64 MiB of attachment count, whatever the figures. Window context adds
+  no bytes, and an instance without `blobs` gets no attachment fuel. The grant
+  is computed before the guest runs, and nothing the guest does changes it.
 
-  **The worst case one activation can be granted** is 10,000,000 for each
+  **Who may raise a figure.** The standard is 50,000,000, 10,000,000 an
+  envelope, 256 a byte and 256 a byte (`FuelFigures::STANDARD`), and it is what
+  an instance gets when nothing is written. Only the operator's text raises it:
+  the instance's own `fuel` line where the operator wrote the instance, and the
+  `fuel` line of the ceiling where a package's or a mount's author did
+  (`docs/config-dsl.md`, *Fuel* and *Principals*). A class's `fuel` is a
+  request and grants nothing. No figure has an upper limit, because the
+  operator is the one who writes it. An instance's four figures are on the
+  `info` line that logs its load.
+
+  **The worst case one activation can be granted** is `per_envelope` for each
   envelope of its windows — at most 1,000 a port, and the number of ports is
-  the deployment's, with no ceiling — plus the two caps, 21,474,836,480
-  together. Neither cap depends on `[messaging] max_body_bytes`, which has no
-  ceiling, or on how many requests a provider holds. A provider may be granted
-  for its pending requests on every activation, used or not: for their bodies
-  up to the body cap and, granted `blobs`, for their attachments up to the
-  attachment cap, for as long as the host holds each request — at most its
-  240 s. A provider that spins therefore burns a larger grant on each
-  activation while it holds requests. The 30 s epoch deadline is unchanged and
-  is the wall-clock bound whatever the fuel.
+  the deployment's, with no ceiling — or `minimum` if that is larger, plus each
+  byte rate times its cap. At the standard the two byte terms are at most
+  256 × 16 MiB = 4,294,967,296 and 256 × 64 MiB = 17,179,869,184,
+  21,474,836,480 together. Neither cap depends on
+  `[messaging] max_body_bytes`, which has no ceiling, or on how many requests a
+  provider holds. A provider may be granted for its pending requests
+  on every activation, used or not: for their bodies up to the body cap and,
+  granted `blobs`, for their attachments up to the attachment cap, for as long
+  as the host holds each request — at most its 240 s. A provider that spins
+  therefore burns a larger grant on each activation while it holds requests. The
+  30 s epoch deadline is the same for every instance and is the wall-clock bound
+  whatever the fuel, so what a high figure costs is a spinning component running
+  up to that deadline.
 
   The body rate pays for a request's bytes as text. A request whose arguments
-  are dense JSON — a long array of small values, an object of many keys —
-  costs more to parse than the rate grants and many times its bytes in guest
+  are dense JSON — a long array of small values, an object of many keys — costs
+  more to parse than the standard rate grants and many times its bytes in guest
   memory, so an activation handed enough of them traps, on fuel or on memory,
   and the host then fails every request delivered new to that activation, not
   only the dense ones. What reaches a provider is bounded by the host's
@@ -1485,7 +1496,8 @@ internally-originated.
   external input — is a finding. (If a given guest world cannot yet be bounded, it
   must be restricted to operator-trusted, in-tree guests only; accepting an
   out-of-tree guest into an unbounded world is a finding.) A backend
-  processor's CPU bound is fuel, scaled by the envelopes an activation is
+  processor's CPU bound is fuel, by figures only the operator's text can raise
+  for an instance, scaled by the envelopes an activation is
   handed, by the bytes of body on its new messages and on a provider's
   pending requests up to a fixed cap and, for an instance granted `blobs`, by
   the bytes of attachment on its new messages and its pending requests up to
@@ -2335,6 +2347,10 @@ bind-mount set. Nothing the author can reach widens any of them.
   declares must fit under the ceiling. Declaring a channel confers nothing: an
   address the ceiling reaches on neither plane is refused at the declaration, so
   the author cannot mint a namespace the operator did not write.
+- **Fuel.** No instance the fragment declares is granted more fuel than the
+  ceiling's `fuel` line allows, figure by figure, and a ceiling without one
+  allows the standard. The cap is per instance: the number of instances is the
+  author's.
 - **Namespace.** Handles never cross an authority root. The fragment cannot name
   the deployment's entities, only its addresses, and only where the ceiling
   reaches them.

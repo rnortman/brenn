@@ -474,37 +474,38 @@ does not change what they assert. The comment is at the test lock.
 A provider's guest parses every new request of an activation into an owned
 `serde_json::Value` before it handles any, and arguments that are dense JSON
 take many times their bytes as a tree. Measured on the
-`processor-kit-file-test` fixture under production limits, with
-`[messaging] max_body_bytes` at 393,216: two requests of that size whose
-arguments are an array of `0`s trap in the guest's allocator, whatever the
-fuel; four trap where the arguments are an array of empty arrays or an
-object of distinct three-character keys. Parsing them costs about 212, 163
-and 654 fuel a byte, the last measured close to the memory limit and not
-separated from the allocator's growth, against the 256 a byte a request's
-body brings (`PROCESSOR_FUEL_PER_BODY_BYTE`), which was sized on string
-arguments. At the default request size the shortfall is fuel and not
-memory: two 65,536-byte requests whose arguments are an object of keys need
-about 73.6M between them, so three or more new in one activation outrun the
-grant. A trapped activation fails every request delivered new to it, so one
-caller's request fails its neighbours'. The host checks a conversation's
-arguments against the tool's schema one level deep, top-level keys and
-types, and a component caller's against nothing but a 64 KiB size cap, so
-dense JSON reaches a guest inside a property its tool declares as an array
-or object or leaves untyped, up to the bus cap, and in any shape from a
-component, up to 64 KiB. A schema's `maxItems` or `maxLength` is enforced by
-the kit in `plan`, after the parse, and by the host not at all. Decide where
-the bound belongs: the host refusing a request by its arguments' element
-count or nesting before it is published; the host checking a declared
-array's or object's contents and limits; the guest parsing a request when
-the kit reaches it and not all at once, or without building a tree for
-arguments its tool will refuse; or the weight of a parsed request counted
-into `wasm-window-byte-cap`'s arithmetic and left to the operator. Done = a
+`processor-kit-file-test` fixture under production limits, with `[messaging]
+max_body_bytes` at 393,216: two requests of that size whose arguments are an
+array of `0`s trap in the guest's allocator, whatever the fuel; four trap where
+the arguments are an array of empty arrays or an object of distinct
+three-character keys. Parsing them costs about 212, 163 and 654 fuel a byte,
+the last measured close to the memory limit and not separated from the
+allocator's growth, against the 256 a byte a request's body brings at the
+standard rate (`PROCESSOR_FUEL_PER_BODY_BYTE`), which was sized on string
+arguments. At the default request size the shortfall is fuel and not memory:
+two 65,536-byte requests whose arguments are an object of keys need about 73.6M
+between them, so three or more new in one activation outrun the standard grant.
+A class that declares a higher `per_body_byte` covers that shortfall; at larger
+sizes it is memory, which no figure buys. A trapped activation fails every
+request delivered new to it, so one caller's request fails its neighbours'. The
+host checks a conversation's arguments against the tool's schema one level
+deep, top-level keys and types, and a component caller's against nothing but a
+64 KiB size cap, so dense JSON reaches a guest inside a property its tool
+declares as an array or object or leaves untyped, up to the bus cap, and in any
+shape from a component, up to 64 KiB. A schema's `maxItems` or `maxLength` is
+enforced by the kit in `plan`, after the parse, and by the host not at all.
+Decide where the bound belongs: the host refusing a request by its arguments'
+element count or nesting before it is published; the host checking a declared
+array's or object's contents and limits; the guest parsing a request when the
+kit reaches it and not all at once, or without building a tree for arguments
+its tool will refuse; or the weight of a parsed request counted into
+`wasm-window-byte-cap`'s arithmetic and left to the operator. Done = a
 real-host test in which a provider handed a full window of the densest
-arguments the host delivers to it, at a bus cap of 393,216, answers or
-refuses each without trapping, or a recorded decision beside
-`parse_request` that the bound is the component's and the operator's, with
-the figures in `docs/component-packages.md`. The comment is at
-`parse_request` in `brenn-wasm/components/guest/src/lib.rs`.
+arguments the host delivers to it, at a bus cap of 393,216, answers or refuses
+each without trapping, or a recorded decision beside `parse_request` that the
+bound is the component's and the operator's, with the figures in
+`docs/component-packages.md`. The comment is at `parse_request` in
+`brenn-wasm/components/guest/src/lib.rs`.
 
 ## `efficiency-explicit-ack-queue-unbounded-and-scanned-under-shared-lock`
 
@@ -718,10 +719,11 @@ call in `brenn-wasm/components/google-gmail-compose/src/logic.rs`.
 
 ## `guest-memory-and-fuel-fixed-constants`
 
-Guest memory is 16 MiB (`PROCESSOR_MAX_MEMORY_BYTES`), a constant by a
-decision recorded beside the fuel constants and in `docs/config-dsl.md`.
+Guest memory is 16 MiB (`PROCESSOR_MAX_MEMORY_BYTES`), a constant of the host.
+A class can declare more fuel than the standard and an instance grant it, but
+nothing buys a guest more memory.
 `GmailBody`, which holds Gmail's answer whole and parses it in the guest, now
-meets memory before fuel: the attachment rate is 256 fuel a byte
+meets memory before fuel: the standard attachment rate is 256 fuel a byte
 (`PROCESSOR_FUEL_PER_ATTACHMENT_BYTE`), raised from 128 once in-guest parses
 were measured, its costliest test shape in fuel, an answer of many
 one-character HTML parts, spends about 125 fuel per answer byte, and its

@@ -1095,6 +1095,7 @@ pub(crate) fn resolve_wasm_consumers(
             config,
             policy,
             activation_pacing,
+            fuel: consumer.fuel,
             mqtt_sinks,
         });
     }

@@ -398,9 +398,9 @@ pub struct SurfaceExt {
 /// `new p1: Protobar { in messages <- messages_p1; }`, or with an argument
 /// list instead of a body. One form for components, agents and assemblies.
 ///
-/// On an assembly stamp the body is the ceiling — `grants` and `acl` lines
-/// capping what the arrangement may hold — and `under` names the principal the
-/// stamp holds no more than.
+/// On an assembly stamp the body is the ceiling, capping what the arrangement
+/// may hold: the keys `CEILING_KEYS` in `resolve.rs` lists, and `acl`
+/// statements. `under` names the principal the stamp holds no more than.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NewStmt {
@@ -1330,17 +1330,19 @@ vocabulary! {
     ///
     /// `requires` and `optional` are the grant words the component's author
     /// says it needs and the ones it can use without: the spec side of what an
-    /// instance's `grants` list states. Every key here is a projection, so this
-    /// body is one type in both phases: where the artifact lives is a
+    /// instance's `grants` list states. Where the artifact lives is a
     /// deployment fact of one instance, written in the instance body, so the
-    /// class carries no value at all.
+    /// class does not state it.
     ///
     /// `requires` is `opt` in the vocabulary and required by the resolver,
     /// which is what lets the refusal say why an empty list is written out.
-    struct ComponentClassAttrs; {
+    struct ComponentClassAttrs<V> {
         req abi: Word,
         opt requires: WordList,
         opt optional: WordList,
+        /// The fuel an instance must be granted at least: a table of the
+        /// figures `brenn_envelope::fuel::FuelFigure` names.
+        opt fuel: V,
     }
 }
 

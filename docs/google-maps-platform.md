@@ -204,6 +204,7 @@ channel at "brenn:tool-results/maps" {
 
 new maps: GoogleMapsTools {
   grants = [log, store, config, tools, provides];
+  fuel = { per_body_byte = 640 };
   store_path = "/var/lib/brenn/google-maps-tools.db";
   tool api-request {
     allow { provider = "google-maps"; method = "GET";  host = "weather.googleapis.com"; path = "/v1/currentConditions:lookup"; }
@@ -257,6 +258,12 @@ raised. The family default of 16 is too small for any class whose Σ is above
 answer leaving its request to be answered `internal` after the 240-second
 ceiling. `push_depth = 1` is the inert channel rung, and
 `noise = alarm` makes a drop here an alert.
+
+**The fuel.** `SearchAlongRoute` works through every point of the route's
+line, which costs more instructions a byte of Google's answer than the
+standard grant pays for, so the class declares `per_body_byte = 640` and an
+instance that grants less is refused by `config-check`, with the line to
+write. `fuel` is described in `docs/config-dsl.md`, *Fuel*.
 
 **The clauses.** The instance holds nine clauses, one per endpoint, and
 nothing wider. Only the details path takes `*`, for its one variable segment,

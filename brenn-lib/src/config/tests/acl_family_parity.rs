@@ -227,6 +227,7 @@ fn a_consumers_config_holds_exactly_its_families() {
         config,
         activation_burst,
         activation_min_period_ms,
+        fuel,
         mqtt_outputs,
         tool_grants,
     });
@@ -255,6 +256,7 @@ fn a_consumers_config_holds_exactly_its_families() {
             "config",
             "activation_burst",
             "activation_min_period_ms",
+            "fuel",
             "mqtt_outputs",
             "tool_grants",
         ],

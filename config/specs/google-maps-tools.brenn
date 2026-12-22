@@ -34,9 +34,15 @@
 /// `max_response_bytes` to fit the default cap, at the cost of long transit
 /// routes, reviews-bearing places and possibly 24-hour forecasts. An answer
 /// over the bus cap never reaches this component as Google's answer.
+///
+/// `search-along-route` measures and simplifies the route's line, which costs
+/// more fuel a byte of Google's answer than the standard 256: the instance
+/// writes `fuel = { per_body_byte = 640 };`. The figure holds two of the
+/// costliest routes measured, about 230 KB each, in one activation.
 component GoogleMapsTools {
   abi = processor;
   requires = [log, store, config, tools, provides];
+  fuel = { per_body_byte = 640 };
   in tool-results;
   in tool-requests;
   provide weather {

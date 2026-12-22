@@ -249,7 +249,7 @@ assembly Pod(slug: String) {
 new alice: Pod(slug = \"alice\") { chrome = false; }
 "
         ),
-        "a stamp's body is its ceiling: `grants`, `surfaces` and `acl` lines, which cap \
+        "a stamp's body is its ceiling: `grants`, `surfaces`, `fuel` and `acl` lines, which cap \
          what the arrangement may hold; per-instance values are assembly parameters"
     );
 }
@@ -1575,7 +1575,7 @@ fn a_stamp_body_holds_no_binding() {
         refusal(&format!(
             "{PACKAGED_PAGE}\nchannel feed at \"ephemeral:feed\";\n\nnew demo: DemoPage(slug = \"demo\") {{\n    in messages <- feed;\n}}\n"
         )),
-        "a stamp's body is its ceiling: `grants`, `surfaces` and `acl` lines, which cap \
+        "a stamp's body is its ceiling: `grants`, `surfaces`, `fuel` and `acl` lines, which cap \
          what the arrangement may hold; per-instance values are assembly parameters"
     );
 }
@@ -1586,7 +1586,7 @@ fn a_stamp_body_holds_no_sub_block() {
         refusal(&format!(
             "{PACKAGED_PAGE}\nnew demo: DemoPage(slug = \"demo\") {{\n    tool git-repo-pull {{}}\n}}\n"
         )),
-        "a stamp's body is its ceiling: `grants`, `surfaces` and `acl` lines, which cap \
+        "a stamp's body is its ceiling: `grants`, `surfaces`, `fuel` and `acl` lines, which cap \
          what the arrangement may hold; per-instance values are assembly parameters"
     );
 }

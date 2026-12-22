@@ -20,6 +20,7 @@ use brenn_oauth::testutil;
 use brenn_oauth::tools::BlobStoreSlot;
 use brenn_tool_registry::testutil::{clause, grant};
 use brenn_tool_registry::{HeldAttachments, RegisteredTool, ToolError, ToolOutput};
+use brenn_wasm::FuelFigures;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
@@ -65,6 +66,8 @@ pub(super) struct StubProvider<'a> {
     pub config: HashMap<String, String>,
     /// The component's grants, as its instance holds them.
     pub grants: BTreeSet<ComponentGrant>,
+    /// The fuel figures the instance is granted.
+    pub fuel: FuelFigures,
     /// The blob store's limits when the grants hold `blobs`;
     /// [`production_blob_limits`] when `None`.
     pub blob_limits: Option<BlobLimits>,
@@ -207,6 +210,7 @@ impl StubRig {
                 config: setup.config,
                 store_path: Some(&store_path),
                 grants: setup.grants,
+                fuel: setup.fuel,
                 ..ProcessorLoadSpec::minimal(Path::new(setup.wasm), setup.slug)
             },
             caller: setup.caller,
@@ -303,9 +307,9 @@ impl StubRig {
     }
 
     /// The production grant of the activation the provider is owed next, by
-    /// the host's fuel rule over every envelope it is handed, the new bodies
-    /// and the pending requests' not handed new, and the attachments of both,
-    /// as for a component granted `blobs`.
+    /// the host's fuel rule, at the instance's figures, over every envelope it
+    /// is handed, the new bodies and the pending requests' not handed new, and
+    /// the attachments of both, as for a component granted `blobs`.
     pub async fn production_grant(&self) -> u64 {
         let ports = self.owed_windows().await;
         let envelopes: usize = ports.iter().map(|port| port.entries.len()).sum();
@@ -335,6 +339,7 @@ impl StubRig {
             .map(|blob| blob.size)
             .sum::<u64>();
         brenn_wasm::processor_fuel(
+            self.provider.component.fuel(),
             envelopes,
             body_bytes,
             pending.body_bytes,

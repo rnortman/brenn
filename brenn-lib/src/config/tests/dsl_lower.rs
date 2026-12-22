@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use brenn_dsl::diag::{Diagnostic, render_all};
 use brenn_dsl::{processor_needs, surface_any};
+use brenn_envelope::fuel::FuelFigures;
 use brenn_surface_schema::LogLevel;
 
 use crate::access::raw::{AppAclRaw, ChannelMatcherRaw, MqttMatcherRaw, WebhookMatcherRaw};
@@ -3901,6 +3902,7 @@ new router: Router {
     store_size_limit = "64MiB";
     activation_burst = 4;
     activation_min_period_ms = 250;
+    fuel = { minimum = 5, per_body_byte = 640 };
     config = { mode = "fanout", depth = 3, verbose = true };
 
     acl subscribe [
@@ -4117,6 +4119,11 @@ new router: Router {
                 ])),
                 activation_burst: Some(4),
                 activation_min_period_ms: Some(250),
+                // `minimum` is written below the standard, so it is the standard.
+                fuel: FuelFigures {
+                    per_body_byte: 640,
+                    ..FuelFigures::STANDARD
+                },
                 ..consumer_declaring("router", &["acks", "digest", "outbound", "tick"])
             }],
             ..Default::default()

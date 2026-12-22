@@ -46,6 +46,7 @@ def dsl_test(name):
             normal_dev = True,
         ) + [
             ":brenn-dsl",
+            "//brenn-envelope",
             "@fltk//crates/fltk-cst-core:no_python",
             "@fltk//crates/fltk-serde-core:no_python",
         ],

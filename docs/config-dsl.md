@@ -1514,6 +1514,68 @@ assembly StandardChrome(slug: String, layout: Channel) {
 - `requires` and `optional` are the capability lists. A class states every
   capability it reaches through a WIT import in `requires`; only a word with no
   interface behind it may be optional. See *Authority* below.
+- `fuel` (optional) is the fuel an activation needs where the standard is not
+  enough. See *Fuel*, next.
+
+#### Fuel
+
+Fuel is the instruction budget of one activation of a backend component. It is
+set before the guest runs:
+
+```
+max(minimum, per_envelope × the envelopes of the activation's windows)
+  + per_body_byte       × bytes of body          (up to 16 MiB)
+  + per_attachment_byte × bytes of attachment    (up to 64 MiB; `blobs` only)
+```
+
+The bytes are those of the activation's new messages and, for a provider, of
+the requests the host holds pending for it. The four figures belong to the
+instance:
+
+| Key | Standard | What it pays for |
+|---|---:|---|
+| `minimum` | 50000000 | any activation, before bytes are added |
+| `per_envelope` | 10000000 | each envelope in the activation's windows |
+| `per_body_byte` | 256 | each byte of body |
+| `per_attachment_byte` | 256 | each byte of attachment |
+
+A class whose work costs more **declares** what it needs, and the instance
+**grants** it, in the same table:
+
+```
+component RouteTools {
+  abi = processor;
+  requires = [log];
+  fuel = { per_body_byte = 640 };
+}
+
+new routes: RouteTools {
+  grants = [log];
+  fuel = { per_body_byte = 640 };
+}
+```
+
+- A table holds any of the four keys, each an integer of at least 1. An
+  unknown key, a repeated one and an empty table are refused. Digits take no
+  separators.
+- **A written figure means "at least this".** What counts is the larger of the
+  figure and the host's standard, and a figure not written is the standard. So
+  a later release that raises a standard refuses no document that compiled, and
+  `fuel` cannot give a component less than the standard: a lower figure is
+  accepted and grants the standard.
+- **An instance that grants less than its class declares is refused** when the
+  document compiles, with the line to write. It may grant more, or grant fuel
+  to a class that declares none: more fuel gives a component no new capability.
+- `per_attachment_byte` is refused on a class that does not list `blobs` in
+  `requires`, and on an instance not granted `blobs`.
+- `fuel` is not a key of a component placed on a surface: a browser meters no
+  fuel. A class that declares fuel may still be placed on one, and nothing is
+  asked of the instance there.
+- Text that is not the operator's cannot grant itself fuel: an instance in a
+  packaged assembly or a mounted document is held to its ceiling's `fuel` line
+  (*Principals*).
+- More fuel is not more memory, and not more time. A guest has 16 MiB and an
+  activation 30 seconds whatever its figures.
 
 #### Provided tools: the `provide` statement
 
@@ -1589,24 +1651,18 @@ component GmailTools {
   requests and alerts, every time the window fills. Nothing at load refuses
   such a window.
 
-  A guest's fuel for one activation is set before it runs:
-  max(50,000,000, 10,000,000 × the envelopes of its windows), plus 256 a byte
-  of body on its new messages and, for a provider, on the requests the host
-  holds pending for it, up to 4,294,967,296, plus, for an instance granted
-  `blobs`, 256 a byte of attachment on its new messages and its pending
-  requests, up to 17,179,869,184. None of it is a setting, and neither is
-  guest memory. A guest cannot learn a limit at run time, so a component's
-  bounds are compiled in against these figures: a setting raised would lift
-  no bound, and one lowered would put a shipped component under its measured
-  bound, where it traps. And a deployment already sets the bus cap and the
-  window depths with no ceiling, so a settable rate would be an unbounded
-  factor on the worst case. Raising `max_body_bytes` raises what a guest must
-  parse and, with it, the fuel it is granted — for its new messages and, for
-  a provider, for the requests it holds pending — up to the body cap. A
-  request weighs more in the guest than on the bus, since its arguments are
-  parsed into a tree, several times their bytes where they are dense JSON, so
-  a raised `max_body_bytes` lowers the number of such requests one activation
-  can hold.
+  A provider's fuel follows the bytes of the requests it is handed and of those
+  the host holds pending for it, at the instance's `per_body_byte` (*Fuel*,
+  above). The figures are per instance; guest memory and the byte caps are
+  constants of the host. A guest cannot learn a limit at run time, so a
+  component's bounds are compiled in against the figures its class declares and
+  the standard ones for the rest, and no instance runs on less. Raising
+  `max_body_bytes` raises what a guest must parse and, with it, the fuel it is
+  granted — for its new messages and, for a provider, for the requests it holds
+  pending — up to the body cap. A request weighs more in the guest than on the
+  bus, since its arguments are parsed into a tree, several times their bytes
+  where they are dense JSON, so a raised `max_body_bytes` lowers the number of
+  such requests one activation can hold.
 - `auto_approve` (default `true`) is whether a call skips the approval prompt.
 - `accepts_attachments` (default `false`) is whether a call may hand the tool
   attachments — blobs named by reference (`docs/component-packages.md`, "Blobs
@@ -2518,9 +2574,11 @@ new page: Page(slug = "demo") under ui { grants = [dom]; }              // less 
 
 `under <name>` names the principal the stamp is under; a body narrows what it
 hands down. A body with `under` and nothing to narrow is refused — `under ui;`
-is how a stamp says "exactly `ui`" — and so is a body that narrows nothing.
-Anything in a stamp's body other than `grants` and `acl` is refused too:
-per-instance values are assembly parameters, and a stamp's body is its ceiling.
+is how a stamp says "exactly `ui`" — and so is a `grants`, `surfaces` or `acl`
+line that narrows nothing. A `fuel` line may equal the inherited one. Anything
+in a stamp's body other than `grants`, `surfaces`, `fuel` and `acl` is refused
+too: per-instance values are assembly parameters, and a stamp's body is its
+ceiling.
 
 A `Principal` parameter is the only way an assembly body can name a principal,
 the way an `Agent` parameter is the only way it can name an agent, and it is
@@ -2824,6 +2882,9 @@ what it needs; an instance states what it is given; both directions are checked:
 - every granted word must appear in `requires ∪ optional` — a grant the class
   never asked for is refused, because the spec is the vocabulary.
 
+A class's `fuel` is held to the first direction only: an instance must grant at
+least what is declared, and may grant more (*Fuel*, above).
+
 `requires` is written by every class: a component that needs nothing writes
 `requires = [];`. **Only a word with no interface behind it may be optional.** A
 component reaches a capability through a WIT import, and the host links that
@@ -2864,12 +2925,12 @@ principal ui_readonly under ui { grants = [dom, log, page-dom, ports]; }
 principal household under ui { acl publish [prefix "brenn:house.cmd."]; }
 ```
 
-The body is `grants`, `surfaces` and `acl` lines and nothing else, and the words come from
-every grant vocabulary at once: `page-dom` beside `ephemeral_subscribe`, and the
-one spelling the two vocabularies share, `alert`, covering both a component's
-alert capability and a surface's alert attach right. Both words consent to the
-same consequence — this arrangement may page the operator — so a deployment
-spells that consent once.
+The body is `grants`, `surfaces`, `fuel` and `acl` lines and nothing else, and
+the words come from every grant vocabulary at once: `page-dom` beside
+`ephemeral_subscribe`, and the one spelling the two vocabularies share,
+`alert`, covering both a component's alert capability and a surface's alert
+attach right. Both words consent to the same consequence — this arrangement may
+page the operator — so a deployment spells that consent once.
 
 **`surfaces` is the third axis: where an arrangement may place components.**
 
@@ -2892,6 +2953,29 @@ it, and a block whose slug the effective ceiling does not hold is refused at the
 block head. A stamp with no `surfaces` — the default — places on no page. The
 deployment's own top-level text has no ceiling and is not checked; an assembly
 stamped `under p` is, as its channels and consumers already are.
+
+**`fuel` is the fourth axis: how much fuel an instance may be granted.**
+
+```
+new demo: DemoLoop(source = feed) { grants = [ports]; fuel = { minimum = 200000000 }; }
+principal assistant_automations { grants = [ports, log]; fuel = { per_body_byte = 640 }; }
+```
+
+It caps, figure by figure, what any one instance under it is granted, in the
+table and with the "at least this" reading of *Fuel* above. It is a cap on each
+instance, not a pool they share, and a figure not written is capped at the
+standard. An instance over it is refused with the line to write. A written line
+replaces the inherited axis whole and may not exceed it on any figure. It
+differs from the other axes in three ways:
+
+- `fuel = {};` is legal in a ceiling, and caps every figure at the standard. It
+  is how a child takes away fuel its parent holds.
+- A line equal to the inherited one is accepted. The line the refusal asks for
+  is often the one already on a nested stamp inside the author's bundle, which
+  the deployer cannot edit.
+- A figure is dead when no instance under the ceiling writes its key, and an
+  empty table when none writes `fuel` at all. The value plays no part, so a
+  figure the standard has overtaken stays legal.
 
 **`under` delegates, and delegation only narrows.** One relation, *attenuation*,
 holds the whole chain together: a principal declared under another holds no more
@@ -2921,13 +3005,14 @@ in a ceiling: a confined channel reaches the one component that binds it and is
 authorized by the host that serves it.
 
 **Consent text that consents to nothing is refused**, so what a reader sees is
-true. A written axis identical to the one it replaces narrows nothing. A ceiling
-word no instance in the stamp's subtree holds caps nothing, and so does
+true. A written `grants`, `surfaces` or `acl` axis identical to the one it
+replaces narrows nothing; an identical `fuel` line is accepted, as above. A
+ceiling word no instance in the stamp's subtree holds caps nothing, and so does
 `grants = [];` over an arrangement that holds no capability. A `surfaces` entry
 no contribution under the holder lands on is dead on the same terms. An `acl`
-line in a family the arrangement reaches nowhere beyond its own and its handed channels
-caps nothing either. Each is dead config and each is refused where it is
-written.
+line in a family the arrangement reaches nowhere beyond its own and its handed
+channels caps nothing either, nor does a `fuel` figure no instance writes. Each
+is dead config and each is refused where it is written.
 
 A `principal` is held to the same two tests, but over the **union** of every
 stamp under it — its own, and those under the principals declared under it.
@@ -3026,13 +3111,14 @@ the declaration. The practical shape is an operator who writes
 author who builds inside that namespace.
 
 **Default knobs under a ceiling.** A fragment channel runs on the host's
-defaults. This rule compares no depth values, so any finite count passes it, but
-the channel may not write `unbounded`, `send_rate` or `sink`: those opt the
+defaults. This rule compares no depth values, so any finite count passes it,
+but the channel may not write `unbounded`, `send_rate` or `sink`: those opt the
 channel out of the reaper, raise the host's publish budget or write the
-operator's archive, and a ceiling delegates addresses, not the host's
-resources. The rule reads only what a mount's config declares; the operator's
-root document is untouched by it. `noise` and `wake_min` describe the
-channel's own shape, so they remain the author's.
+operator's archive, and a ceiling delegates addresses, not the host's resources
+— fuel excepted, which it delegates only by a `fuel` line. The rule reads only
+what a mount's config declares; the operator's root document is untouched by
+it. `noise` and `wake_min` describe the channel's own shape, so they remain the
+author's.
 
 **Principals inside a fragment.** A fragment slices its own authority for what
 it stamps: `principal q { … }` is under the mount's ceiling, `principal r under
@@ -3046,12 +3132,12 @@ consent text that consents to nothing is refused, and a principal nothing is
 under is dead.
 
 The ceiling is the one exemption. Its words cap text the author has not written
-yet, so a principal with a mount under it keeps its `grants` and `acl` lines
-even when the fragment is empty. Liveness is not exempted: a ceiling `principal`
-with no mount and no stamp under it delegates nothing and is refused as dead
-config. So a ceiling and the `mount … under` line that claims it arrive in one
-reload and leave in one, and a document read without its mounts refuses every
-ceiling the root declares — correctly, for what was read.
+yet, so a principal with a mount under it keeps its `grants`, `fuel` and `acl`
+lines even when the fragment is empty. Liveness is not exempted: a ceiling
+`principal` with no mount and no stamp under it delegates nothing and is
+refused as dead config. So a ceiling and the `mount … under` line that claims
+it arrive in one reload and leave in one, and a document read without its
+mounts refuses every ceiling the root declares — correctly, for what was read.
 
 **Across authority roots, the address is the contract.** An **authority root**
 is one text tree under one authority: the deployment tree, or one mount's

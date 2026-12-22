@@ -1438,8 +1438,8 @@ Four limits are the component's to design for:
   sum, over the inboxes that receive attachment answers, of the inbox's depth
   × `max_blob_bytes` (`docs/config-dsl.md`, "The OAuth tools").
 - **A request's bytes bring fuel while the host holds it.** A request's body,
-  at 256 fuel a byte (`PROCESSOR_FUEL_PER_BODY_BYTE`), and, for a component
-  granted `blobs`, its attachments, at 256 a byte, bring fuel to the
+  at the instance's `per_body_byte`, and, for a component granted `blobs`, its
+  attachments, at its `per_attachment_byte`, bring fuel to the
   activation that delivers the request and to every later activation of the
   provider while the host holds the request pending; an answer's bytes bring
   fuel to the activation that delivers it. The kit builds a body only for a
@@ -1448,29 +1448,33 @@ Four limits are the component's to design for:
   for by its request's bytes wherever it happens, and so is the settle of a
   pending request, whose in-flight row holds the arguments whole. A component
   therefore sizes a build and a settle by what they cost a byte against the
-  rates at the margin, not by a sum of steps on the host's 50M floor. The
+  rates at the margin, not by a sum of steps on the floor. Both rates are 256
+  unless the class declares more (`docs/config-dsl.md`, *Fuel*). The standard
   body rate was sized on the kit's arriving and draining activations, for
   the byte-carrying contract every kit component is on, and on arguments
-  that are strings; a component whose passes over a request's bytes cost more
-  a byte than the rate covers measures its bound against it.
+  that are strings. A component whose work costs more a byte than that
+  declares a higher rate in its class, and its bounds are measured on what it
+  declares (*Declaring fuel*, below). Bounding the input is the answer where
+  guest memory or the 30 s deadline is the limit, which no figure moves.
 
   A tool that declares an array or object argument admits requests that cost
-  more a byte to parse than the rate grants — about 212 fuel a byte for an
-  array of `0`s, 163 for an array of empty arrays, 654 for an object of
-  distinct three-character keys — and that take several times their bytes in
-  guest memory once parsed, every new request of an activation being parsed
-  before any is handled. No bound a component declares holds before that
-  parse: the host checks a conversation's call for its top-level keys and
-  their JSON types and reads no size keyword (`maxItems`, `maxLength`), it
-  checks a component's call for nothing but the 64 KiB arguments cap, and the
-  kit's own bound runs in `plan`, after every new request has been parsed. A
-  declared bound still limits what the component itself then works through,
-  and is declared as before. The parse is bounded only by the deployment's
-  `[messaging] max_body_bytes`, which has no ceiling, for a conversation's
-  call, and by 64 KiB for a component's; so such a component measures its
-  fuel and its memory with dense arguments at the bus cap its guide tells a
-  deployment to set, the default where it names none, and says in that guide
-  that a higher cap is outside what it measured
+  more a byte to parse than the standard rate pays for with a margin — about
+  212 fuel a byte for an array of `0`s, 163 for an array of empty arrays, 654
+  for an object of distinct three-character keys — and that take several times
+  their bytes in guest memory once parsed, every new request of an activation
+  being parsed before any is handled. No bound a component declares holds
+  before that parse: the host checks a conversation's call for its top-level
+  keys and their JSON types and reads no size keyword (`maxItems`,
+  `maxLength`), it checks a component's call for nothing but the 64 KiB
+  arguments cap, and the kit's own bound runs in `plan`, after every new
+  request has been parsed. A declared bound still limits what the component
+  itself then works through, and is declared as before. The parse is bounded
+  only by the deployment's `[messaging] max_body_bytes`, which has no ceiling,
+  for a conversation's call, and by 64 KiB for a component's. A declared
+  `per_body_byte` pays for the parse; no figure buys the memory it takes. So
+  such a component measures its fuel and its memory with dense arguments at the
+  bus cap its guide tells a deployment to set, the default where it names none,
+  and says in that guide that a higher cap is outside what it measured
   (`dense-request-arguments-outgrow-guest` in `TODO.md`).
 
   What the rule leaves on the floor, the envelope term alone: a late
@@ -2136,6 +2140,56 @@ looser one.
 The bundle carries no `VERSION` and no tarball rule. Those are the deploying
 side's: a release pipeline builds the tree from a pinned ref, adds its own
 installer and a `VERSION`, and tars it, the way brenn's own tarball is built.
+
+## Declaring fuel
+
+A backend component gets the standard fuel (`docs/config-dsl.md`, *Fuel*)
+unless its class declares more. An author whose component needs more:
+
+1. **Finds which figure is short.** Work that grows with a message's body is
+   `per_body_byte`, with its attachments `per_attachment_byte`, with the number
+   of messages `per_envelope`. A fixed cost is `minimum`.
+2. **Measures the costliest activation on the real host**, below. That is the
+   costliest input, and as many at once as an activation can be handed: a
+   provider's `max_concurrency` answers can arrive together.
+   `ProcessorComponent::handle_with_fuel_share`, an entry for tests, runs an
+   activation on a share of its grant. brenn's own components are held to
+   19/28, about 68%, which leaves room for inputs the test did not think of.
+3. **Declares the figure** in the class, and says in the class comment what
+   needs it. The instance must then write it, and a deployment that does not is
+   refused with the line. A packaged assembly that instantiates the class
+   writes the `fuel` line itself, and the deployer consents on the stamp's
+   ceiling.
+
+A test does not read the declaration by itself: a load spec starts on the
+standard figures, so a backend test sets `ProcessorLoadSpec.fuel` to what the
+class declares.
+
+An activation that runs out of fuel traps, and the trap names the grant after
+the cause: `wasm trap: all fuel consumed by WebAssembly (granted 108844928)`
+(*Reading a crash message*, below).
+
+**`fuel` needs a host that knows it.** A brenn older than the release that
+added the attribute refuses a class that declares it, as it does any unknown
+key, so such a bundle states the brenn release it needs. Raising a declared
+figure in a later bundle refuses the deployment's next `config-check` until
+the operator writes the new one.
+
+## Reading a crash message
+
+When a backend processor component crashes, the dispatcher logs the trap and
+alerts on it. The trap text gives the cause before any guest backtrace,
+whatever the cause, and the backtrace is cut short when it is long. When fuel
+ran out, the grant comes after the cause; no other trap names a grant.
+
+Two causes do not explain themselves:
+
+- `wasm trap: interrupt` is the 30-second limit on an activation.
+- ``wasm trap: wasm `unreachable` instruction executed`` is usually a panic in
+  the guest. The panic's own text does not reach the host.
+
+A replay component's crash is different: it is a panic with its own message, in
+which the cause comes after the backtrace.
 
 ## Testing a component against the hosts
 

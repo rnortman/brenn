@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use brenn_activation::{ProcessorActivation, ProcessorPortWindow};
 use brenn_wasm::{
-    ComponentGrant, PROCESSOR_FUEL_MINIMUM, PROCESSOR_FUEL_PER_ENVELOPE, PROCESSOR_MAX_INSTANCES,
-    PROCESSOR_MAX_MEMORIES, PROCESSOR_MAX_MEMORY_BYTES, PROCESSOR_MAX_TABLE_ELEMENTS,
-    PROCESSOR_MAX_TABLES, ProcessorComponent, ProcessorLoadSpec, ProcessorOutcome,
-    ProcessorUrgency,
+    ComponentGrant, FuelFigures, PROCESSOR_FUEL_MINIMUM, PROCESSOR_FUEL_PER_ENVELOPE,
+    PROCESSOR_MAX_INSTANCES, PROCESSOR_MAX_MEMORIES, PROCESSOR_MAX_MEMORY_BYTES,
+    PROCESSOR_MAX_TABLE_ELEMENTS, PROCESSOR_MAX_TABLES, ProcessorComponent, ProcessorLoadSpec,
+    ProcessorOutcome, ProcessorUrgency, processor_fuel,
 };
 use tracing_test::traced_test;
 
@@ -372,10 +372,9 @@ fn handle_webhook_undeclared_port_traps_the_activation() {
     match comp.handle(common::host_activation(activation)) {
         ProcessorOutcome::Trap(diagnostic) => {
             assert!(
-                diagnostic.contains("demo")
-                    && diagnostic.contains("out")
+                diagnostic.starts_with("processor demo: named port \"out\"")
                     && diagnostic.contains("not declared"),
-                "the trap diagnostic must be attributable, got {diagnostic:?}"
+                "the trap diagnostic must start with what the component did, got {diagnostic:?}"
             );
         }
         other => panic!("expected a trap for an undeclared port, got {other:?}"),
@@ -480,16 +479,23 @@ fn handle_oversized_payload_returns_processing_failed() {
 
 // ── Trap path ─────────────────────────────────────────────────────────────────
 
+/// How wasmtime's rendering of a guest backtrace starts.
+const BACKTRACE_HEADER: &str = "error while executing at wasm backtrace:";
+
 #[test]
 fn handle_sentinel_body_traps_not_panics() {
     // The demo component traps on body == "__trap__".
-    // Verifies that ProcessorComponent::handle returns Trap (not panic).
     let comp = load_demo_with_out();
     let activation = single_port_activation("in", vec![envelope_json("brenn:test", "__trap__")], 0);
-    assert!(matches!(
-        comp.handle(common::host_activation(activation)),
-        ProcessorOutcome::Trap(_)
-    ));
+    match comp.handle(common::host_activation(activation)) {
+        ProcessorOutcome::Trap(msg) => assert!(
+            msg.starts_with(&format!(
+                "wasm trap: wasm `unreachable` instruction executed: {BACKTRACE_HEADER}"
+            )),
+            "a guest panic's message must start with its cause; got: {msg}"
+        ),
+        other => panic!("expected Trap from a guest panic, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1091,11 +1097,6 @@ fn host_invariant_violation_new_from_exceeds_len_returns_labeled_error() {
 // ── Fuel / memory exhaustion ──────────────────────────────────────────────────
 
 /// A fuel-exhausting guest produces `ProcessorOutcome::Trap` — host does not stall.
-///
-/// The message assert ("all fuel consumed") also verifies that the `{e:#}` anyhow
-/// alternate-format is intact for the Err arm in `invoke`: if this were reverted to
-/// `e.to_string()` the root cause would be dropped and the message would start with
-/// "error while executing at wasm backtrace:" without the fuel phrase, failing here.
 #[test]
 fn fuel_exhausting_guest_traps_not_panics() {
     let comp = load_exhaust();
@@ -1110,6 +1111,56 @@ fn fuel_exhausting_guest_traps_not_panics() {
         }
         other => panic!("fuel-exhausting guest must produce Trap, got {other:?}"),
     }
+}
+
+#[test]
+fn a_raised_minimum_completes_an_activation_the_standard_grant_traps() {
+    let raised = FuelFigures {
+        minimum: 1_000_000_000,
+        ..FuelFigures::STANDARD
+    };
+    let activation = || {
+        let envelope = envelope_json("brenn:test", "spins=20000000;");
+        common::host_activation(single_port_activation("in", vec![envelope], 0))
+    };
+    let run = |fuel: FuelFigures| {
+        let comp = ProcessorComponent::load(ProcessorLoadSpec {
+            input_amplification_mt: common::amp_in(),
+            fuel,
+            ..ProcessorLoadSpec::minimal(&component_path("brenn_processor_exhaust"), "exhaust")
+        });
+        assert_eq!(*comp.fuel(), fuel);
+        comp.handle(activation())
+    };
+
+    let body_bytes = activation().ports[0].envelopes[0].body.len() as u64;
+    let granted = processor_fuel(&FuelFigures::STANDARD, 1, body_bytes, 0, None);
+    match run(FuelFigures::STANDARD) {
+        ProcessorOutcome::Trap(msg) => assert!(
+            msg.starts_with(&format!(
+                "wasm trap: all fuel consumed by WebAssembly (granted {granted}): "
+            )),
+            "the trap message must start with its cause and the grant; got: {msg}"
+        ),
+        other => panic!("the standard grant must trap, got {other:?}"),
+    }
+    let outcome = run(raised);
+    assert!(
+        matches!(outcome, ProcessorOutcome::Ok { .. }),
+        "the raised grant must complete; got {outcome:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "fuel figures [\"per_body_byte\"] are below the standard")]
+fn a_figure_below_the_standard_is_refused_at_load() {
+    ProcessorComponent::load(ProcessorLoadSpec {
+        fuel: FuelFigures {
+            per_body_byte: 255,
+            ..FuelFigures::STANDARD
+        },
+        ..ProcessorLoadSpec::minimal(&component_path("brenn_processor_exhaust"), "exhaust")
+    });
 }
 
 /// The fuel budget for a full-size window does not spuriously trap the demo.
@@ -1180,23 +1231,9 @@ fn exhaust_component_ok_on_pure_context_window() {
 
 /// A guest that attempts to grow past the 16 MiB memory cap traps deterministically.
 ///
-/// The fixture (`processor-mem-exhaust`) uses `Vec::try_reserve_exact` — a safe,
-/// fallible allocator call — in 1 MiB chunks. With `trap_on_grow_failure = true` the
-/// host raises a trap inside `memory.grow` before `try_reserve_exact` can return `Err`,
-/// so the graceful-guest arm in the fixture is unreachable and the outcome is
-/// `ProcessorOutcome::Trap`. The message assert pins the grow-failure root cause
-/// specifically (not fuel/epoch), proving it is the limiter that fired.
-///
-/// Fuel cannot trip first: the cap is crossed after ~17 iterations of simple
-/// allocator work (1 MiB chunk × 17 ≈ 17 MiB > 16 MiB cap), which costs far
-/// fewer than `PROCESSOR_FUEL_MINIMUM` (50 M) instructions. If `PROCESSOR_FUEL_MINIMUM`
-/// were ever lowered below the cost of ~17 chunk iterations, the fuel limiter could
-/// trip first and the message assert ("forcing trap when growing memory") would fail,
-/// making the regression visible rather than silent.
-///
-/// Regression gate: reverting `trap_on_grow_failure` to `false` causes the fixture's
-/// `try_reserve_exact` to return `Err` and the fixture to return `Ok(())`, making this
-/// test fail.
+/// The fixture must allocate fallibly and return `Ok` when an allocation fails,
+/// so a host that refused the growth without trapping fails this test. It must also
+/// cross the cap on less than `PROCESSOR_FUEL_MINIMUM`, so that fuel does not trip first.
 #[test]
 fn memory_cap_excess_traps_deterministically() {
     let comp = load_mem_exhaust();
@@ -1208,12 +1245,17 @@ fn memory_cap_excess_traps_deterministically() {
     let outcome = comp.handle(common::host_activation(activation));
     match &outcome {
         ProcessorOutcome::Trap(msg) => {
-            // Assert the exact phrase `StoreLimits::memory_growing` raises, not just a
-            // substring, so a {e:#}→e.to_string() revert would cause this to fail
-            // (the backtrace outermost context does not repeat the root-cause phrase).
             assert!(
-                msg.contains("forcing trap when growing memory"),
-                "trap message must contain the limiter root-cause phrase; got: {msg}"
+                msg.starts_with("forcing trap when growing memory to "),
+                "trap message must start with the limiter's phrase; got: {msg}"
+            );
+            assert!(
+                msg.contains(BACKTRACE_HEADER),
+                "trap message must carry the guest's backtrace; got: {msg}"
+            );
+            assert!(
+                !msg.contains("granted"),
+                "only a fuel trap names a grant; got: {msg}"
             );
         }
         other => panic!("expected ProcessorOutcome::Trap from memory cap excess, got {other:?}"),
@@ -1515,6 +1557,25 @@ fn table_growth_within_the_cap_does_not_trap() {
     );
 }
 
+/// An out-of-bounds access has two causes in wasmtime's error, the faulting
+/// address and the trap, and the message starts with both.
+#[test]
+fn an_out_of_bounds_load_names_the_address_and_the_trap_first() {
+    let wat_src = wat_processor_component("(drop (i32.load (i32.const 65536)))");
+    let outcome = run_wat_processor("wat-out-of-bounds", &wat_src);
+    let ProcessorOutcome::Trap(msg) = outcome else {
+        panic!("expected Trap from an out-of-bounds load, got {outcome:?}");
+    };
+    let (cause, _) = msg
+        .split_once(BACKTRACE_HEADER)
+        .unwrap_or_else(|| panic!("trap message must carry the guest's backtrace; got: {msg}"));
+    assert!(
+        cause.starts_with("memory fault at wasm address ")
+            && cause.ends_with(": wasm trap: out of bounds memory access: "),
+        "both causes must come before the backtrace; got: {msg}"
+    );
+}
+
 /// A component whose core instantiations exceed `PROCESSOR_MAX_INSTANCES` fails
 /// inside `processor_pre.instantiate` and surfaces as `ProcessorOutcome::Trap`.
 ///
@@ -1674,22 +1735,24 @@ fn quota_exceeded_count_cap_returns_err() {
 /// even with generous fuel. The test uses `handle_with_limits` with a 1-tick
 /// deadline; the per-component epoch ticker thread fires within ≈ 100 ms and
 /// trips the deadline.
-///
-/// This exercises the epoch interrupt path.
 #[test]
 fn epoch_deadline_spins_guest_traps() {
     let comp = load_exhaust();
-    // Epoch deadline of 1 tick: the ticker thread (100 ms interval) will increment
-    // the epoch within the test window, causing the spinning guest to trap.
-    // Fuel is set very high so the fuel cap does NOT trip first.
     let activation = single_port_activation("in", vec![envelope_json("brenn:test", "spin")], 0);
     let outcome = comp.handle_with_limits(
         common::host_activation(activation),
         1,            // epoch_deadline: 1 tick — trips fast
         u64::MAX / 2, // fuel: effectively unlimited
     );
+    let ProcessorOutcome::Trap(msg) = outcome else {
+        panic!("spinning guest must trap on epoch deadline, got {outcome:?}");
+    };
     assert!(
-        matches!(outcome, ProcessorOutcome::Trap(_)),
-        "spinning guest must trap on epoch deadline, got {outcome:?}"
+        msg.starts_with(&format!("wasm trap: interrupt: {BACKTRACE_HEADER}")),
+        "the message must start with the epoch deadline as its cause; got: {msg}"
+    );
+    assert!(
+        !msg.contains("granted"),
+        "only a fuel trap names a grant; got: {msg}"
     );
 }

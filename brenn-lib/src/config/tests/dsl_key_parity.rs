@@ -118,6 +118,7 @@ fn consumer_keys_account_for_every_field() {
         config,
         activation_burst,
         activation_min_period_ms,
+        fuel,
         mqtt_outputs,
         tool_grants,
     });

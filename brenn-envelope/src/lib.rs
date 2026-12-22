@@ -5,11 +5,12 @@
 //! address vocabulary all three of its consumer classes state in common: the
 //! host, the WASM guests, and the `.brenn` configuration front end, which is
 //! neither. [`grants`] holds the component capability vocabulary those same
-//! three read, plus the surface kernel; [`channel_model`] holds the shape of a
-//! channel block, which the front end and the boot builders both decide. It is
-//! intentionally kept free of host-only
-//! dependencies (tokio, sqlite, etc.) so that guest components may depend on it
-//! directly when compiled to `wasm32-unknown-unknown`.
+//! three read, plus the surface kernel; [`fuel`] holds the figures a component's
+//! fuel is computed from; [`channel_model`] holds the shape of a channel block,
+//! which the front end and the boot builders both decide. It is intentionally
+//! kept free of host-only dependencies (tokio, sqlite, etc.) so that guest
+//! components may depend on it directly when compiled to
+//! `wasm32-unknown-unknown`.
 //!
 //! Everything in [`addressing`] is target-independent: pure `&str`, `Uuid` and
 //! `bool` work with no I/O, no clock and no host handle. That is the property
@@ -33,6 +34,7 @@ pub mod body;
 pub mod channel_model;
 pub mod chat;
 pub mod delivery;
+pub mod fuel;
 pub mod grants;
 pub mod mqtt_connection;
 pub mod port_parameters;

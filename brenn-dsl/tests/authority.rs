@@ -4352,7 +4352,7 @@ fn a_body_item_that_is_not_authority_is_refused() {
                 reach: "",
             },
         ])),
-        "a principal is authority and nothing else: `grants`, `surfaces` and `acl` lines"
+        "a principal is authority and nothing else: `grants`, `surfaces`, `fuel` and `acl` lines"
     );
 }
 

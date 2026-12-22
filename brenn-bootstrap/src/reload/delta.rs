@@ -1533,6 +1533,9 @@ mod tests {
             ("the activation pacing", |c| {
                 c.activation_burst = Some(9);
             }),
+            ("a fuel figure", |c| {
+                c.fuel.per_body_byte += 1;
+            }),
             ("an input port's push depth", |c| {
                 c.subscriptions[0].push_depth = Some(Depth::Bounded(3));
             }),

@@ -53,6 +53,7 @@ use brenn_envelope::channel_model::{
     ChannelBlockRole, ChannelDepthKey, TUNING_DURABILITY_IGNORED, depth_required, sink_admitted,
     standing_admitted,
 };
+use brenn_envelope::fuel::{FuelFigure, FuelFigures};
 use brenn_envelope::grants::{
     AppCapability, AttachGrant, ComponentGrant, ComponentHost, EntityKind, Plane, bindable_schemes,
 };
@@ -67,8 +68,8 @@ use crate::model::{Attr, Word};
 use crate::resolved::scheme::{config_identified, spellable_quoted_list, split_spellable};
 use crate::resolved::{
     ChanId, ClassRef, HandlePath, LinkId, MatcherKind, PortDir, RAcl, RAgent, RBinding, RChanRef,
-    RChannel, RMatcher, RMatcherVal, RPort, RProvidedTool, RStamp, RSurface, RTail, RToolGrant,
-    RTuning, RVal, RValue, RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
+    RChannel, RFuel, RMatcher, RMatcherVal, RPort, RProvidedTool, RStamp, RSurface, RTail,
+    RToolGrant, RTuning, RVal, RValue, RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
 };
 
 /// Derive a resolved document.
@@ -1120,6 +1121,10 @@ struct Subject<'a> {
     /// What its class declares it needs, for a component instance; `None` for
     /// every other entity, none of which instantiates a spec.
     spec: Option<&'a ClassRef>,
+    /// The fuel it is granted, for a consumer that writes a `fuel` line; `None`
+    /// for every other entity, which either is granted the standard or meters
+    /// none.
+    fuel: Option<&'a RFuel>,
     /// The `tool` statements it holds. A component's are coupled to its `tools`
     /// word; an agent's are its whole tool authority, coupled to nothing.
     tools: &'a [RToolGrant],
@@ -1182,6 +1187,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
         free_send: None,
         words: Some(&entity.attrs.grants.value.words),
         spec: None,
+        fuel: None,
         tools: &[],
         host: None,
     });
@@ -1202,6 +1208,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
                 free_send: free_send(&instance.bindings),
                 words: instance.grants.as_ref().map(|list| list.words.as_slice()),
                 spec: Some(&instance.class),
+                fuel: None,
                 tools: &instance.tools,
                 host: Some(host),
             })
@@ -1217,6 +1224,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
         free_send: free_send(&entity.bindings),
         words: entity.grants.as_ref().map(|list| list.words.as_slice()),
         spec: Some(&entity.class),
+        fuel: entity.fuel.as_ref(),
         tools: &entity.tools,
         host: None,
     });
@@ -1235,6 +1243,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
             .as_ref()
             .map(|attr| attr.value.words.as_slice()),
         spec: None,
+        fuel: None,
         tools: &entity.tools,
         host: None,
     });
@@ -1251,6 +1260,7 @@ fn subjects(config: &ResolvedConfig) -> Vec<Subject<'_>> {
         free_send: None,
         words: Some(&entity.attrs.grants.value.words),
         spec: None,
+        fuel: None,
         tools: &[],
         host: None,
     });
@@ -1457,6 +1467,7 @@ fn derive_authorities(
                 stamp: subject.stamp,
                 label: subject.label.clone(),
                 words: grants.words,
+                fuel: subject.fuel.cloned(),
                 entries: held.entries.iter().cloned().chain(bound).collect(),
             });
         }
@@ -1597,6 +1608,7 @@ struct Conferral {
     label: String,
     /// Its grant words, in the ceiling's spelling.
     words: Vec<Spanned<String>>,
+    fuel: Option<RFuel>,
     /// Its reach, with where each entry came from: its lists, and the publish
     /// reach its `out` bindings to `mqtt:` stand for, which no list holds.
     entries: Vec<(Family, DEntry, Origin)>,
@@ -3405,6 +3417,8 @@ struct Authority {
     /// neither a word a component holds nor reach over a channel, and a ceiling
     /// that says nothing about it caps it at nothing.
     surfaces: BTreeMap<String, Span>,
+    /// The most fuel any one instance may be granted; `None` is the standard.
+    fuel: Option<RFuel>,
     reach: Vec<(Family, DEntry)>,
 }
 
@@ -3431,7 +3445,8 @@ impl Authority {
             .map(|(_, entry)| entry)
     }
 
-    /// Every word and entry of this authority that `parent` does not cover.
+    /// Every word, figure and entry of this authority that `parent` does not
+    /// cover.
     ///
     /// The attenuation relation itself: `self ⊑ parent` exactly when this is
     /// empty. Reach is compared within a family — an entry says nothing about a
@@ -3447,6 +3462,19 @@ impl Authority {
             if !parent.surfaces.contains_key(slug) {
                 excess.push(Excess::Surface(slug.clone(), span.clone()));
             }
+        }
+        let cap = RFuel::effective(parent.fuel.as_ref());
+        for figure in cap.short_of(RFuel::effective(self.fuel.as_ref())) {
+            let written = self
+                .fuel
+                .as_ref()
+                .and_then(|fuel| fuel.figures.get(&figure))
+                .unwrap_or_else(|| unreachable!("a figure above the standard is a written one"));
+            excess.push(Excess::Fuel(
+                figure,
+                *written.value(),
+                written.span().clone(),
+            ));
         }
         for (family, entry) in &self.reach {
             if !parent.family(*family).any(|held| entry.subsumed_by(held)) {
@@ -3465,6 +3493,7 @@ impl Authority {
 enum Excess {
     Word(String, Span),
     Surface(String, Span),
+    Fuel(FuelFigure, u64, Span),
     Reach(String, Span),
 }
 
@@ -3474,6 +3503,9 @@ impl Excess {
         match self {
             Excess::Word(word, _) => format!("`{word}` is not a word"),
             Excess::Surface(slug, _) => format!("`{slug}` is not a surface"),
+            Excess::Fuel(figure, value, _) => {
+                format!("`{} = {value}` is more fuel than", figure.key())
+            }
             Excess::Reach(name, _) => format!("`{name}` is not reach"),
         }
     }
@@ -3483,6 +3515,7 @@ impl Excess {
         match self {
             Excess::Word(word, _) => format!("the word `{word}`"),
             Excess::Surface(slug, _) => format!("placement on surface `{slug}`"),
+            Excess::Fuel(figure, value, _) => format!("the fuel `{} = {value}`", figure.key()),
             Excess::Reach(name, _) => format!("reach over `{name}`"),
         }
     }
@@ -3490,7 +3523,10 @@ impl Excess {
     /// Where it was written.
     fn span(&self) -> &Span {
         match self {
-            Excess::Word(_, span) | Excess::Surface(_, span) | Excess::Reach(_, span) => span,
+            Excess::Word(_, span)
+            | Excess::Surface(_, span)
+            | Excess::Fuel(_, _, span)
+            | Excess::Reach(_, span) => span,
         }
     }
 }
@@ -3508,17 +3544,18 @@ static CEILING_WORDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
-/// A ceiling body: the `grants` line, the `surfaces` line and the `acl` lines
-/// it writes.
+/// A ceiling body, as written.
 struct Body<'a> {
     grants: Option<&'a RWordList>,
     surfaces: Option<&'a [Spanned<String>]>,
+    fuel: Option<&'a RFuel>,
     acls: &'a [RAcl],
 }
 
 /// What a ceiling body writes, resolved.
 struct Written {
-    /// The two axes as an authority of their own: only what the body wrote.
+    /// The axes as an authority of their own: only what the body wrote. A `fuel`
+    /// line was written exactly when `axes.fuel` is some.
     axes: Authority,
     /// Whether a `grants` line was written at all — which is what says the words
     /// axis is replaced rather than inherited. An empty list is a statement.
@@ -3540,7 +3577,10 @@ struct Written {
 impl Written {
     /// Whether the body wrote no axis at all.
     fn empty(&self) -> bool {
-        !self.wrote_words && !self.wrote_surfaces && self.families.is_empty()
+        !self.wrote_words
+            && !self.wrote_surfaces
+            && self.axes.fuel.is_none()
+            && self.families.is_empty()
     }
 
     /// The entries this body wrote in one family.
@@ -3549,7 +3589,7 @@ impl Written {
     }
 }
 
-/// One ceiling body's two axes, resolved, with what is illegal in a ceiling
+/// One ceiling body's axes, resolved, with what is illegal in a ceiling
 /// refused.
 ///
 /// `text` is who wrote the body: a stamp body in packaged text reads a
@@ -3562,7 +3602,10 @@ fn written_authority(
     errors: &mut Vec<Diagnostic>,
 ) -> Written {
     let mut written = Written {
-        axes: Authority::default(),
+        axes: Authority {
+            fuel: body.fuel.cloned(),
+            ..Authority::default()
+        },
         wrote_words: false,
         wrote_surfaces: false,
         families: Vec::new(),
@@ -3778,6 +3821,7 @@ fn compute_ceilings(
             Body {
                 grants: principal.grants.as_ref(),
                 surfaces: principal.surfaces.as_deref(),
+                fuel: principal.fuel.as_ref(),
                 acls: &principal.acls,
             },
             &Text::Deployment,
@@ -3862,31 +3906,30 @@ fn check_ceilings(
 
 /// One exact-keyed ceiling axis's dead-config rule.
 ///
-/// A `grants` line and a `surfaces` line are the same question over two maps of
-/// exact keys — does anything under this ceiling ask for what the line names —
-/// so both are checked by one walk with the sentences handed in, in both the
-/// principal's direction and the stamp's. An `acl` line is not: what it caps is
-/// judged by subsumption over the reach an arrangement declares, which is a
-/// different comparison and stays written out where it is asked.
-struct DeadAxis<'a> {
+/// A `grants` line, a `surfaces` line and a `fuel` line are the same question
+/// over maps of exact keys — does anything under this ceiling ask for what the
+/// line names — in both the principal's direction and the stamp's. An `acl` line
+/// is not: what it caps is judged by subsumption over the reach an arrangement
+/// declares.
+struct DeadAxis<'a, K> {
     /// Whether the ceiling wrote the line at all. A ceiling that wrote none
     /// states nothing about the axis and has nothing here that could be dead.
     wrote_line: bool,
     /// What the line named, and where each entry is written.
-    keys: &'a BTreeMap<String, Span>,
+    keys: &'a BTreeMap<K, Span>,
     /// Where the line itself is: the site of a whole line that caps nothing.
     line: &'a Span,
     /// Whether the arrangement asks for anything at all on this axis.
     conferred_any: bool,
     /// Whether the arrangement asks for this one entry.
-    conferred: &'a dyn Fn(&str) -> bool,
+    conferred: &'a dyn Fn(&K) -> bool,
     /// What an empty line that caps nothing is refused with.
     line_refusal: String,
     /// What one entry that caps nothing is refused with.
-    entry_refusal: &'a dyn Fn(&str) -> String,
+    entry_refusal: &'a dyn Fn(&K) -> String,
 }
 
-fn check_dead_axis(axis: DeadAxis<'_>, errors: &mut Vec<Diagnostic>) {
+fn check_dead_axis<K>(axis: DeadAxis<'_, K>, errors: &mut Vec<Diagnostic>) {
     // An arrangement that asks for nothing on this axis is stamped with no line
     // at all; the empty list is text that caps nothing, and it reads as though
     // the deployment had something in mind.
@@ -3901,6 +3944,18 @@ fn check_dead_axis(axis: DeadAxis<'_>, errors: &mut Vec<Diagnostic>) {
     }
 }
 
+/// A written `fuel` line's figures, each with where it is written, as
+/// [`DeadAxis`] reads them.
+fn fuel_keys(written: &Written) -> BTreeMap<FuelFigure, Span> {
+    written
+        .axes
+        .fuel
+        .iter()
+        .flat_map(|fuel| &fuel.figures)
+        .map(|(figure, value)| (*figure, value.span().clone()))
+        .collect()
+}
+
 /// That every `principal` delegates its authority to something, and that every
 /// word and line it writes is authority some arrangement under it holds.
 ///
@@ -3908,7 +3963,8 @@ fn check_dead_axis(axis: DeadAxis<'_>, errors: &mut Vec<Diagnostic>) {
 /// reason it is not a copy of [`check_dead_ceiling`]: a principal is reusable,
 /// so it is judged by the union of everything under it. A principal that roots
 /// several stamps holds a word legitimately when any one of them needs it, and
-/// the word is dead only when none does.
+/// the word is dead only when none does. What a principal with a mount under it
+/// writes is never dead.
 fn check_dead_principals(
     config: &ResolvedConfig,
     confers: &HashMap<StampId, Confers>,
@@ -4027,6 +4083,32 @@ fn check_dead_principals(
             },
             errors,
         );
+        check_dead_axis(
+            DeadAxis {
+                wrote_line: written.axes.fuel.is_some(),
+                keys: &fuel_keys(written),
+                line: written
+                    .axes
+                    .fuel
+                    .as_ref()
+                    .map_or(&principal.span, |fuel| &fuel.span),
+                conferred_any: held.iter().any(|(confers, _)| !confers.fuel.is_empty()),
+                conferred: &|&figure| held.iter().any(|(confers, _)| confers.writes_fuel(figure)),
+                line_refusal: format!(
+                    "no instance under `{label}` writes `fuel`, so this `fuel` line caps \
+                     nothing; a principal whose instances run on the standard writes no \
+                     `fuel` line"
+                ),
+                entry_refusal: &|figure| {
+                    format!(
+                        "`{}` caps nothing — no instance under `{label}` writes it; a \
+                         ceiling figure nothing reaches is dead config",
+                        figure.key()
+                    )
+                },
+            },
+            errors,
+        );
         for (family, plane) in &written.families {
             if held
                 .iter()
@@ -4112,9 +4194,9 @@ struct Delegation {
 
 /// One body's authority, built from what it inherits and what it writes.
 ///
-/// Replacement, not intersection: on the words axis a `grants` line replaces the
-/// inherited words, and on the reach axis an `acl` line replaces the inherited
-/// entries of the family it resolves to. What the reader sees is what the
+/// Replacement, not intersection: a `grants`, `surfaces` or `fuel` line replaces
+/// the whole inherited axis, and on the reach axis an `acl` line replaces the
+/// inherited entries of the family it resolves to. What the reader sees is what the
 /// holder holds, and the compiler proves it fits rather than computing
 /// something the text does not show.
 ///
@@ -4147,6 +4229,7 @@ fn attenuate(
         true => written.axes.surfaces.clone(),
         false => inherited.surfaces.clone(),
     };
+    let fuel = written.axes.fuel.clone().or_else(|| inherited.fuel.clone());
     let mut reach = written.axes.reach.clone();
     for (family, entry) in &inherited.reach {
         if written.families.iter().any(|(held, _)| held == family) {
@@ -4158,6 +4241,7 @@ fn attenuate(
         Authority {
             words,
             surfaces,
+            fuel,
             reach,
         },
         refused,
@@ -4172,6 +4256,10 @@ fn attenuate(
 /// config. A body under the operator writes its whole authority, so there is
 /// nothing there to narrow and neither half applies — which is why the caller
 /// has no delegation to pass in that case.
+///
+/// The `fuel` axis takes the first half only. A refusal of an excess gives the
+/// deployer the figure to write, so a line of theirs often equals the one on a
+/// nested stamp inside a bundle, which they cannot edit.
 ///
 /// Answers whether it refused anything, which is what tells a caller that this
 /// body's own text has already been reported on: the dead-config rules about
@@ -4461,6 +4549,7 @@ fn stamp_ceilings(
             Body {
                 grants: stamp.grants.as_ref(),
                 surfaces: stamp.surfaces.as_deref(),
+                fuel: stamp.fuel.as_ref(),
                 acls: &stamp.acls,
             },
             &text,
@@ -4555,7 +4644,15 @@ fn check_stamps(
         let mut effective = ceilings.stamps[index].clone();
         effective.reach.extend(default.iter().cloned());
         let held = confers.get(&StampId(index)).unwrap_or(&nothing);
-        check_fit(config, stamp, held, &effective, &ceilings.delegated, errors);
+        check_fit(
+            config,
+            StampId(index),
+            held,
+            confers,
+            &effective,
+            ceilings,
+            errors,
+        );
         if stamp.is_mount() {
             check_mount_channels(config, stamp, StampId(index), &effective, errors);
         }
@@ -4760,6 +4857,32 @@ fn check_dead_ceiling(
         },
         errors,
     );
+    check_dead_axis(
+        DeadAxis {
+            wrote_line: written.axes.fuel.is_some(),
+            keys: &fuel_keys(written),
+            line: written
+                .axes
+                .fuel
+                .as_ref()
+                .map_or(&stamp.span, |fuel| &fuel.span),
+            conferred_any: !confers.fuel.is_empty(),
+            conferred: &|&figure| confers.writes_fuel(figure),
+            line_refusal: format!(
+                "no instance stamped by {stamped} writes `fuel`, so this `fuel` line caps \
+                 nothing; the stamp of an arrangement that runs on the standard writes no \
+                 `fuel` line{owner}"
+            ),
+            entry_refusal: &|figure| {
+                format!(
+                    "`{}` caps nothing — no instance stamped by {stamped} writes it; a \
+                     ceiling figure nothing reaches is dead config{owner}",
+                    figure.key()
+                )
+            },
+        },
+        errors,
+    );
     for (family, plane) in &written.families {
         // What the line has to cap: reach the arrangement asked for in this
         // family that the stamp's default reach does not already answer. A line
@@ -4813,10 +4936,20 @@ struct Confers {
     /// each block is a separate act of placement and each is separately
     /// removable.
     surfaces: BTreeMap<String, Vec<Span>>,
+    /// Each consumer that writes a `fuel` table, with the table.
+    fuel: Vec<(String, RFuel)>,
     /// Each reach entry the arrangement itself wrote — its own `acl` statements,
     /// what its bindings derive, and what a `grant` inside it hands out — with
     /// the entity the entry is about.
     reach: Vec<(Family, DEntry, String)>,
+}
+
+impl Confers {
+    fn writes_fuel(&self, figure: FuelFigure) -> bool {
+        self.fuel
+            .iter()
+            .any(|(_, fuel)| fuel.figures.contains_key(&figure))
+    }
 }
 
 /// What every recorded stamp confers, keyed by stamp.
@@ -4844,6 +4977,9 @@ fn confers(config: &ResolvedConfig, conferred: &Conferred) -> HashMap<StampId, C
                     .entry(word.value().clone())
                     .or_default()
                     .push((entity.label.clone(), word.span().clone()));
+            }
+            if let Some(fuel) = &entity.fuel {
+                held.fuel.push((entity.label.clone(), fuel.clone()));
             }
             for (family, entry, origin) in &entity.entries {
                 if matches!(origin, Origin::Grant(_)) || family.confined() {
@@ -4983,14 +5119,20 @@ fn stamped_label(stamp: &RStamp) -> String {
 /// and fixing one fixes all; a reach entry is reported at the statement in the
 /// author's file that produced it, which is the only place a reader can see
 /// what the arrangement asked for.
+///
+/// `confers` is this stamp's; `every` is every stamp's, which a suggested `fuel`
+/// line is sized to.
 fn check_fit(
     config: &ResolvedConfig,
-    stamp: &RStamp,
+    id: StampId,
     confers: &Confers,
+    every: &HashMap<StampId, Confers>,
     effective: &Authority,
-    delegated: &Delegated,
+    ceilings: &Ceilings,
     errors: &mut Vec<Diagnostic>,
 ) {
+    let stamp = &config.stamps[id.0];
+    let delegated = &ceilings.delegated;
     let stamped = stamped_label(stamp);
     // Whose file a refusal here belongs to. A stamp written in packaged text is
     // an author narrowing a nested arrangement, so an arrangement that exceeds
@@ -5046,6 +5188,38 @@ fn check_fit(
                 .push(("stamped here".to_string(), stamp.span.clone()));
             errors.push(refusal);
         }
+    }
+    let cap = RFuel::effective(effective.fuel.as_ref());
+    for (holder, fuel) in &confers.fuel {
+        let granted = RFuel::effective(Some(fuel));
+        let over: Vec<String> = cap
+            .short_of(granted)
+            .map(|figure| {
+                format!(
+                    "`{}` is {} here and capped at {}",
+                    figure.key(),
+                    granted.get(figure),
+                    cap.get(figure)
+                )
+            })
+            .collect();
+        if over.is_empty() {
+            continue;
+        }
+        let mut refusal = Diagnostic::at(
+            format!(
+                "stamping {stamped} grants `{holder}` more fuel than the ceiling on the stamp \
+                 `{}` allows: {}; {}{owner}",
+                stamp.handle.dotted(),
+                over.join(", "),
+                fuel_suggestion(id, config, every, ceilings)
+            ),
+            stamp.span.clone(),
+        );
+        refusal
+            .related
+            .push((format!("`{holder}` is granted it here"), fuel.span.clone()));
+        errors.push(refusal);
     }
     for (family, entry, holder) in &confers.reach {
         if effective
@@ -5190,6 +5364,105 @@ fn surface_suggestion(slug: &str, all: &[String], stamp: &RStamp, delegated: &De
              that one does not place on it either"
         ),
         (None, None) => format!("write it — `surfaces = [{}];`", all.join(", ")),
+    }
+}
+
+/// The `fuel` line that states the figures `value` answers for.
+fn fuel_line(value: impl Fn(FuelFigure) -> Option<u64>) -> String {
+    let figures: Vec<String> = FuelFigure::ALL
+        .into_iter()
+        .filter_map(|figure| Some(format!("{} = {}", figure.key(), value(figure)?)))
+        .collect();
+    format!("fuel = {{ {} }};", figures.join(", "))
+}
+
+/// What a `fuel` line has to state for everything stamped by `roots` to compile
+/// under it: on each figure the most of `held`, of what an instance there
+/// grants itself, and of what a ceiling there states.
+///
+/// A `fuel` line replaces the whole axis and bounds every ceiling inside it, so
+/// a line sized to one instance can refuse another, or a nested stamp's line. A
+/// figure the dead-config rules would refuse is left at the standard.
+fn fuel_to_hold(
+    roots: &[StampId],
+    held: FuelFigures,
+    config: &ResolvedConfig,
+    every: &HashMap<StampId, Confers>,
+    ceilings: &Ceilings,
+) -> FuelFigures {
+    let larger = |left: FuelFigures, right: FuelFigures| {
+        FuelFigures::effective(|figure| Some(left.get(figure).max(right.get(figure))))
+    };
+    let conferred: Vec<&Confers> = roots.iter().filter_map(|id| every.get(id)).collect();
+    let granted = conferred
+        .iter()
+        .flat_map(|confers| &confers.fuel)
+        .map(|(_, fuel)| RFuel::effective(Some(fuel)));
+    let capped = (0..config.stamps.len())
+        .filter(|&index| {
+            ancestry(config, Some(StampId(index)))
+                .iter()
+                .any(|id| roots.contains(id))
+        })
+        .map(|index| RFuel::effective(ceilings.stamps[index].fuel.as_ref()));
+    let most = granted.chain(capped).fold(held, larger);
+    // Nothing a principal over a mount writes is dead (`check_dead_principals`),
+    // and the mount may be relying on any figure the principal holds.
+    let over_mount = roots.iter().any(|id| config.stamps[id.0].is_mount());
+    FuelFigures::effective(|figure| {
+        let live = over_mount || conferred.iter().any(|confers| confers.writes_fuel(figure));
+        live.then(|| most.get(figure))
+    })
+}
+
+/// Where the fuel a ceiling lacks can be written, and the line to write. The
+/// cases are those of [`word_suggestion`], for the same reason.
+fn fuel_suggestion(
+    id: StampId,
+    config: &ResolvedConfig,
+    every: &HashMap<StampId, Confers>,
+    ceilings: &Ceilings,
+) -> String {
+    let to_hold = |roots: &[StampId], held| fuel_to_hold(roots, held, config, every, ceilings);
+    let line = |figures: FuelFigures| {
+        fuel_line(|figure| {
+            Some(figures.get(figure)).filter(|&value| value > FuelFigures::STANDARD.get(figure))
+        })
+    };
+    let stamp = &config.stamps[id.0];
+    let delegated = &ceilings.delegated;
+    let needed = to_hold(&[id], FuelFigures::STANDARD);
+    let here = line(needed);
+    match (stamp.under.as_ref().map(HandlePath::dotted), stamp.parent) {
+        (Some(under), _) => {
+            let held = |label: &str| RFuel::effective(delegated.authority(label).fuel.as_ref());
+            if held(&under).short_of(needed).next().is_none() {
+                return format!(
+                    "write `{here}` in this stamp's ceiling — `{under}` holds that much, and \
+                     this stamp's body hands down less"
+                );
+            }
+            let above = to_hold(&delegated_stamps(config, delegated, &under), held(&under));
+            let line = line(above);
+            let missing: Vec<String> = delegated
+                .chain(&under)
+                .into_iter()
+                .filter(|label| held(label).short_of(above).next().is_some())
+                .collect();
+            match missing.is_empty() {
+                true => format!("write `{line}` in `{under}`"),
+                false => format!(
+                    "write `{line}` in `{under}`, and raise the principals it is under to at \
+                     least that: {}",
+                    quoted_list(&missing)
+                ),
+            }
+        }
+        (None, Some(_)) => format!(
+            "write `{here}` in this ceiling, and raise the enclosing stamp's to at least that \
+             if it holds less"
+        ),
+        (None, None) => format!("write it — `{here}`"),
     }
 }
 
@@ -5657,6 +5930,11 @@ fn derive_grants(
     {
         check_spec_fit(subject, spec, &rights, errors);
     }
+    if let Some(spec) = subject.spec
+        && kind == EntityKind::Component(ComponentHost::TopLevel)
+    {
+        check_fuel_fit(subject, spec, &rights, errors);
+    }
     if matches!(kind, EntityKind::Component(_)) && subject.words.is_some() {
         check_tool_coupling(subject, &rights, errors);
     }
@@ -5777,6 +6055,77 @@ fn check_spec_fit(
             spec.name.span().clone(),
         ));
     }
+}
+
+/// A consumer's fuel against the need its class declares.
+///
+/// One direction only: more fuel than the class declares, or fuel for a class
+/// that declares none, gives a component no new capability.
+fn check_fuel_fit(
+    subject: &Subject<'_>,
+    spec: &ClassRef,
+    rights: &[Right<'_>],
+    errors: &mut Vec<Diagnostic>,
+) {
+    let what = subject.kind.label();
+    let label = &subject.label;
+    let class = spec.name.value();
+    let written = |figure| {
+        let fuel = subject.fuel?;
+        fuel.figures.get(&figure)
+    };
+    // An instance whose class requires the word and that lacks it is refused by
+    // `check_spec_fit` for the word itself.
+    let blobs = ComponentGrant::Blobs;
+    if let Some(figure) = written(FuelFigure::PerAttachmentByte)
+        && !spec.requires.iter().any(|word| *word.value() == blobs)
+        && !rights.iter().any(
+            |right| matches!(right, Right::Capability(Capability::Grant(grant), _) if *grant == blobs),
+        )
+    {
+        errors.push(Diagnostic::at(
+            format!(
+                "{what} `{label}` grants `{}` and not `{}`: only an instance that may read \
+                 attachments is given fuel for them",
+                FuelFigure::PerAttachmentByte.key(),
+                blobs.word()
+            ),
+            figure.span().clone(),
+        ));
+    }
+    let Some(declared) = &spec.fuel else {
+        return;
+    };
+    let needed = RFuel::effective(Some(declared));
+    let granted = RFuel::effective(subject.fuel);
+    let short: Vec<FuelFigure> = granted.short_of(needed).collect();
+    if short.is_empty() {
+        return;
+    }
+    let shortfalls: Vec<String> = short
+        .iter()
+        .map(|&figure| {
+            format!(
+                "`{}` is {} here and {} is needed",
+                figure.key(),
+                granted.get(figure),
+                needed.get(figure)
+            )
+        })
+        .collect();
+    let line = fuel_line(|figure| match short.contains(&figure) {
+        true => Some(needed.get(figure)),
+        false => written(figure).map(|value| *value.value()),
+    });
+    errors.push(two_site(
+        format!(
+            "{what} `{label}` does not grant the fuel `{class}` needs: {}; write `{line}`",
+            shortfalls.join(", ")
+        ),
+        subject.span.clone(),
+        "needed here",
+        declared.span.clone(),
+    ));
 }
 
 /// That every right reaches a list and every list is reached by a right.
@@ -6090,6 +6439,7 @@ fn same_class_facts(left: &ClassRef, right: &ClassRef) -> bool {
         abi: left_abi,
         requires: left_requires,
         optional: left_optional,
+        fuel: left_fuel,
         ports: left_ports,
         spec_sha256: _,
         package: _,
@@ -6100,6 +6450,7 @@ fn same_class_facts(left: &ClassRef, right: &ClassRef) -> bool {
         abi: right_abi,
         requires: right_requires,
         optional: right_optional,
+        fuel: right_fuel,
         ports: right_ports,
         spec_sha256: _,
         package: _,
@@ -6109,6 +6460,7 @@ fn same_class_facts(left: &ClassRef, right: &ClassRef) -> bool {
         && left_abi.value() == right_abi.value()
         && same_words(left_requires, right_requires)
         && same_words(left_optional, right_optional)
+        && RFuel::effective(left_fuel.as_ref()) == RFuel::effective(right_fuel.as_ref())
         && left_ports.len() == right_ports.len()
         && left_ports
             .iter()

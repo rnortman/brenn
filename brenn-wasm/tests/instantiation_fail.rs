@@ -17,10 +17,6 @@
 //     tested via `handle_with_memory_limit` — a test-only helper that overrides
 //     the store's memory_size limit to 1 byte, causing the fixture's initial
 //     memory allocation to fail during `processor_pre.instantiate`.
-//   - Because constructing correctly-typed WAT that also exceeds resource
-//     limits requires matching the full WIT component-model type structure
-//     (including package imports), the resource-limit case is covered as a
-//     load-time panic test rather than an instantiation test.
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -108,36 +104,10 @@ fn wit_type_mismatch_panics_at_load() {
 
 /// A real fixture component loaded with a 1-byte store memory cap traps at
 /// `processor_pre.instantiate` (before guest code runs), returning
-/// `ProcessorOutcome::Trap("instantiation failed: …")`.
-///
-/// Strategy: use `handle_with_memory_limit(1)` on `brenn_processor_demo`.
-/// `StoreLimits::memory_growing` is called during core-module instantiation
-/// when wasmtime allocates the module's initial linear memory (`current = 0`,
-/// `desired = initial_pages × 65536`). With `memory_size = 1` the limit fires
-/// immediately and (via `trap_on_grow_failure = true`) raises a trap inside
-/// `processor_pre.instantiate`, which `invoke` catches and returns as
-/// `ProcessorOutcome::Trap("instantiation failed: {e:#}")`.
-///
-/// This test pins:
-///   1. The `ProcessorOutcome::Trap` variant (not Ok or Err).
-///   2. The `"instantiation failed: "` prefix (guards the format string in lib.rs).
-///   3. A non-empty cause chain (guards `{e:#}` vs `{e}` — a `{e}` revert
-///      would still include the outermost context message so we check that the
-///      cause chain separator ": " appears after the prefix, which anyhow's
-///      `{:#}` produces but a bare `Display` may not for multi-cause chains).
-///
-/// Regression gate: changing `format!("instantiation failed: {e:#}")` to
-/// `format!("instantiation failed: {e}")` will drop cause-chain entries from
-/// `e` in multi-cause anyhow errors, causing on-call diagnosis of resource-
-/// limit traps to lose root-cause context. The assertion on the prefix pins
-/// both the string and the format specifier.
+/// `ProcessorOutcome::Trap("instantiation failed: <cause>: <full error>")`.
 #[test]
 fn instantiation_fail_trap_arm_fires_on_memory_limit() {
-    // Load a real, correctly-typed fixture component. The demo component imports
-    // only `types` and `ports`; loading with no grants triggers a grant-check
-    // panic for the ports import, so we load with just enough config to pass.
-    // Actually, brenn_processor_demo imports ports — no_grants will panic at load.
-    // Use the `exhaust` fixture instead: it imports only `types` (no capability grants).
+    // The `exhaust` fixture imports only `types`, so it loads without grants.
     let component_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/components/brenn_processor_exhaust.wasm");
     let comp = ProcessorComponent::load(ProcessorLoadSpec {
@@ -147,9 +117,6 @@ fn instantiation_fail_trap_arm_fires_on_memory_limit() {
         ..ProcessorLoadSpec::minimal(&component_path, "exhaust-memlimit-test")
     });
 
-    // Drive with a 1-byte memory cap — the fixture's initial memory allocation
-    // (first call to memory_growing: current=0, desired=65536 or more) exceeds
-    // the limit immediately. The trap fires inside processor_pre.instantiate.
     let activation = ProcessorActivation {
         ports: vec![],
         deferred: vec![],
@@ -161,14 +128,8 @@ fn instantiation_fail_trap_arm_fires_on_memory_limit() {
     match &outcome {
         ProcessorOutcome::Trap(msg) => {
             assert!(
-                msg.starts_with("instantiation failed: "),
-                "trap message must start with \"instantiation failed: \"; got: {msg}"
-            );
-            // Non-empty cause detail must follow the prefix (guards {e:#} vs {e}).
-            let detail = msg.trim_start_matches("instantiation failed: ");
-            assert!(
-                !detail.is_empty(),
-                "trap message must have a non-empty cause after the prefix; got: {msg}"
+                msg.starts_with("instantiation failed: forcing trap when growing memory to "),
+                "trap message must start with the failed stage and its cause; got: {msg}"
             );
         }
         other => {

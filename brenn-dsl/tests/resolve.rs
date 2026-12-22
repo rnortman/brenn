@@ -2891,7 +2891,7 @@ fn a_consumer_stating_where_its_artifact_lives_names_the_legal_set() {
             "}\n",
         )),
         "`component_path` is not a key of a consumer; expected one of \
-         slug, grants, store_path, store_size_limit, activation_burst, \
+         slug, grants, fuel, store_path, store_size_limit, activation_burst, \
          activation_min_period_ms, config"
     );
 }

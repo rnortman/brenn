@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use brenn_envelope::fuel::{FuelFigure, FuelFigures};
 use brenn_envelope::grants::ComponentGrant;
 use fltk_cst_core::Span;
 use fltk_serde_core::Spanned;
@@ -209,6 +210,26 @@ pub fn str_value<'a>(value: &'a RVal, what: &str) -> Result<&'a str, crate::diag
             format!("{what} is a string; this is {}", other.kind()),
             value.span().clone(),
         )),
+    }
+}
+
+/// A `fuel` table, as a class, a consumer, a principal or a stamp writes it.
+///
+/// The figures are the written ones. What they amount to is
+/// [`RFuel::effective`]'s answer, and every comparison of two tables is over
+/// that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RFuel {
+    pub figures: BTreeMap<FuelFigure, Spanned<u64>>,
+    /// Where the table is written.
+    pub span: Span,
+}
+
+impl RFuel {
+    /// What a table amounts to, or what no table does: the standard on every
+    /// figure not written.
+    pub fn effective(table: Option<&RFuel>) -> FuelFigures {
+        FuelFigures::effective(|figure| Some(*table?.figures.get(&figure)?.value()))
     }
 }
 
@@ -569,6 +590,8 @@ pub struct RConsumer {
     /// projected rather than resolved, and it rides beside the other keys
     /// rather than among them.
     pub grants: Option<RWordList>,
+    /// The fuel the operator grants, or `None` for the standard.
+    pub fuel: Option<RFuel>,
     pub attrs: Vec<(String, RVal)>,
     pub acls: Vec<RAcl>,
     pub bindings: Vec<RBinding>,
@@ -623,6 +646,10 @@ pub struct ClassRef {
     pub requires: Vec<Spanned<ComponentGrant>>,
     /// The capabilities it can use and runs without. Disjoint from `requires`.
     pub optional: Vec<Spanned<ComponentGrant>>,
+    /// The least fuel a consumer of this class may be granted, or `None` where
+    /// the standard is enough. A surface meters no fuel, so nothing is asked of
+    /// a placed instance.
+    pub fuel: Option<RFuel>,
     pub ports: Vec<RPort>,
     /// Lowercase hex SHA-256 of the file this class was declared in — the
     /// identity a deployment's spec copy is bound to the shipped artifact by.
@@ -996,10 +1023,10 @@ pub struct RRemote {
 
 /// A bare principal: a declared bundle of authority with no running body.
 ///
-/// Three axes, each written or inherited: the `grants` words, the surfaces its
-/// `surfaces` line names, and the reach its `acl` lines state. What it comes
-/// to, and that it holds no more than the principal it is under, is
-/// derivation's — this side carries the text.
+/// Four axes, each written or inherited: the `grants` words, the surfaces its
+/// `surfaces` line names, the `fuel` any one instance may be granted, and the
+/// reach its `acl` lines state. What it comes to, and that it holds no more than
+/// the principal it is under, is derivation's — this side carries the text.
 #[derive(Debug, PartialEq)]
 pub struct RPrincipal {
     pub handle: HandlePath,
@@ -1019,6 +1046,10 @@ pub struct RPrincipal {
     /// The surfaces it may place components on, or `None` where it writes no
     /// `surfaces` line and inherits the axis. Each entry is a slug.
     pub surfaces: Option<Vec<Spanned<String>>>,
+    /// The most fuel one instance under it may be granted, or `None` where it
+    /// writes no `fuel` line and inherits the axis. An empty table is the
+    /// standard on every figure.
+    pub fuel: Option<RFuel>,
     pub acls: Vec<RAcl>,
     /// Where the name is written: what a refusal about the whole principal
     /// cites.
@@ -1085,6 +1116,8 @@ pub struct RStamp {
     /// The surfaces the ceiling writes, or `None` where it writes no
     /// `surfaces` line and inherits the axis.
     pub surfaces: Option<Vec<Spanned<String>>>,
+    /// The fuel the ceiling writes, read as [`RPrincipal::fuel`] is.
+    pub fuel: Option<RFuel>,
     pub acls: Vec<RAcl>,
     /// Channels handed in as `Channel` arguments — reach the deployer consented
     /// to by naming them.
@@ -1316,6 +1349,7 @@ mod tests {
             abi: Spanned::new(Abi::Processor, Span::unknown()),
             requires: Vec::new(),
             optional: Vec::new(),
+            fuel: None,
             ports,
             spec_sha256: "00".into(),
             package: None,

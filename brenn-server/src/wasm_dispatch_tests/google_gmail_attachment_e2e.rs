@@ -328,14 +328,14 @@ async fn eight_levels_deep_is_named_and_fetched_and_nine_is_not() {
     assert_eq!(r.seen().len(), seen + 1, "only the part tree was read");
 }
 
-/// The attachment fuel cap does not bite below one blob of the default
-/// largest size, so the encoded answer `GmailAttachment` decodes, which that
-/// size bounds, gets the full rate.
+/// The cap on the attachment bytes that count for fuel is no lower than one
+/// blob of the default largest size, so the encoded answer `GmailAttachment`
+/// decodes, which that size bounds, gets the full rate.
 #[test]
 fn one_default_largest_blob_gets_the_full_attachment_fuel_rate() {
     assert!(
-        production_blob_limits().max_blob_bytes * brenn_wasm::PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
-            <= brenn_wasm::PROCESSOR_MAX_ATTACHMENT_FUEL
+        production_blob_limits().max_blob_bytes
+            <= brenn_wasm::PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION
     );
 }
 

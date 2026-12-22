@@ -43,7 +43,7 @@ use brenn_dsl::model::{
 };
 use brenn_dsl::resolve::SURFACE_CHROME_KEY;
 use brenn_dsl::resolved::{
-    HandlePath, MatcherKind, RAgent, RAttachmentTarget, RChanRef, RComponentInst, RConsumer,
+    HandlePath, MatcherKind, RAgent, RAttachmentTarget, RChanRef, RComponentInst, RConsumer, RFuel,
     RHooks, RMatcherVal, RMcp, RNamed, RRemote, RRepoMount, RSection, RSubscribe, RSurface, RTail,
     RToolGrant, RVal, RValue, RWebhook, RWebhookBlock, ResolvedConfig as DslResolved, scheme,
 };
@@ -3487,6 +3487,7 @@ fn consumer(
         config: body.config("config", errors),
         activation_burst: body.int("activation_burst", errors),
         activation_min_period_ms: body.int("activation_min_period_ms", errors),
+        fuel: RFuel::effective(instance.fuel.as_ref()),
         mqtt_outputs: mqtt_outputs(&authority.acl.mqtt_publish),
         tool_grants: tool_grants(&instance.tools),
     };

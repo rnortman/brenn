@@ -11,6 +11,7 @@ use brenn_lib::config::BrennConfig;
 use brenn_lib::messaging::SubscriberEntryKind;
 use brenn_lib::messaging::config::Depth;
 use brenn_tool_registry::RegisteredTool;
+use brenn_wasm::FuelFigures;
 
 use super::driver::tests::{BootFixture, Tree, boot_with, install_package_from, staged_module};
 
@@ -29,6 +30,8 @@ pub(super) struct ProviderClassBoot<'a> {
     pub tools: &'a [(&'a str, &'a str)],
     /// The result inbox's depth, as the document's tuning block sets it.
     pub result_depth: u64,
+    /// The fuel figures the loaded component runs on.
+    pub fuel: FuelFigures,
 }
 
 /// Boot `class`'s document over the native tools `native` builds from its
@@ -36,7 +39,7 @@ pub(super) struct ProviderClassBoot<'a> {
 /// each is a provided tool in the registry and on the agent's written list;
 /// the request inbox is as deep as the class's summed `max_concurrency`; the
 /// result inbox takes the tuning block's depth, with the instance as its one
-/// subscriber.
+/// subscriber; the running component carries the fuel figures `class` states.
 pub(super) async fn assert_provider_class_boots(
     class: ProviderClassBoot<'_>,
     native: impl FnOnce(&BrennConfig) -> Vec<RegisteredTool>,
@@ -88,6 +91,11 @@ pub(super) async fn assert_provider_class_boots(
             .descriptor();
         assert_eq!(descriptor.mcp_name, format!("mcp__brenn__{mcp_name}"));
     }
+
+    assert_eq!(
+        *booted.driver.registry()[class.slug].component.fuel(),
+        class.fuel
+    );
 
     let apps = booted.messenger.app_table().load();
     let agent = &apps[class.agent];

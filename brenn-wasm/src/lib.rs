@@ -55,6 +55,7 @@ use brenn_envelope::{
 /// [`ProvidesHost`] and [`ProcessorPublish`] seams.
 pub use brenn_messaging_store::blob::{BlobHold, HeldAttachments};
 
+pub use brenn_envelope::fuel::{FuelFigure, FuelFigures};
 /// The grant vocabulary, re-exported: what a load spec grants, what this host
 /// links and what an operator writes are one set of words, and a caller
 /// building a `ProcessorLoadSpec` names them without reaching past this crate.
@@ -1233,23 +1234,22 @@ const PROCESSOR_EPOCH_TICK_MS: u64 = 100;
 /// Epoch deadline ticks per activation (300 × 100 ms ≈ 30 s wall).
 const PROCESSOR_EPOCH_DEADLINE_TICKS: u64 = 300;
 
-// The floor, the rates, the caps and guest memory are constants of the host,
-// not settings. A guest cannot learn a limit at run time, so a component's
-// bounds are compiled in against these figures: a setting raised would lift no
-// bound, and one lowered would put a shipped component under its measured
-// bound, where it traps. A deployment already sets the bus cap and the window
-// depths without a ceiling, so a settable rate would be an unbounded factor on
-// the worst case. What lifts a bound is fuel in proportion to input, which the
-// body and attachment terms give.
+// The floor and the three rates are figures of one instance
+// (`ProcessorLoadSpec::fuel`), set by whoever configures the host. The
+// constants below are the standard figures, and no instance runs on less: a
+// guest cannot learn a limit at run time, so a component's bounds are compiled
+// in against the figures it was measured on. The byte caps and guest memory
+// are constants of the host. The epoch deadline bounds an activation's running
+// time whatever its figures.
 
-/// Per-invocation resource bound constants for `ProcessorComponent`.
+/// Fuel per envelope in an activation's windows.
 ///
-/// Fuel: at 10M instructions per envelope entry and a default window of 32
+/// At 10M instructions per envelope entry and a default window of 32
 /// entries this gives 320M instructions — comfortably above any reasonable
 /// stateless JSON-processing loop, well below a CPU-spin blowup.
-pub const PROCESSOR_FUEL_PER_ENVELOPE: u64 = 10_000_000;
+pub const PROCESSOR_FUEL_PER_ENVELOPE: u64 = FuelFigures::STANDARD.per_envelope;
 /// Minimum fuel even for an empty window (startup/invocation overhead).
-pub const PROCESSOR_FUEL_MINIMUM: u64 = 50_000_000;
+pub const PROCESSOR_FUEL_MINIMUM: u64 = FuelFigures::STANDARD.minimum;
 /// Fuel added per byte of attachment on the new messages of an activation of
 /// a component granted `blobs`.
 ///
@@ -1266,12 +1266,7 @@ pub const PROCESSOR_FUEL_MINIMUM: u64 = 50_000_000;
 /// A parse costlier than 173.7 a byte is covered only while the floor makes
 /// up the difference, so a component that parses an attachment measures its
 /// bound against the grant. Forwarding a blob costs no fuel.
-pub const PROCESSOR_FUEL_PER_ATTACHMENT_BYTE: u64 = 256;
-/// The most fuel attachment bytes add to one activation: the rate times the
-/// activation's blob write bound, so the most an activation gains is bounded
-/// whatever arrives. The epoch deadline stays the wall-clock bound.
-pub const PROCESSOR_MAX_ATTACHMENT_FUEL: u64 =
-    PROCESSOR_FUEL_PER_ATTACHMENT_BYTE * PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION;
+pub const PROCESSOR_FUEL_PER_ATTACHMENT_BYTE: u64 = FuelFigures::STANDARD.per_attachment_byte;
 /// Fuel added per byte of body (`MessageBody::len()`) on the new messages of
 /// an activation, for every component whatever its grants, and per byte of
 /// the body of each request the host holds pending for a providing component
@@ -1297,17 +1292,13 @@ pub const PROCESSOR_MAX_ATTACHMENT_FUEL: u64 =
 /// dense JSON cost more to parse: about 212 fuel a byte for an array of `0`s,
 /// 163 for an array of empty arrays and 654 for an object of distinct
 /// three-character keys, the last measured two requests an activation, close
-/// to the guest's memory limit, and so an upper figure. The rate claims no
-/// margin for such arguments, which reach a guest inside an array, object or
-/// untyped property a tool declares, or from a component caller
+/// to the guest's memory limit, and so an upper figure. The standard rate
+/// claims no margin for such arguments, which reach a guest inside an array,
+/// object or untyped property a tool declares, or from a component caller. A
+/// class whose tools take them can declare a higher rate, which pays for the
+/// parse and not for the memory it takes
 /// (`dense-request-arguments-outgrow-guest` in `TODO.md`).
-pub const PROCESSOR_FUEL_PER_BODY_BYTE: u64 = 256;
-/// The most fuel body bytes add to one activation, new and pending together:
-/// the rate times the most body bytes a guest's memory can hold, so the most
-/// an activation gains is one figure whatever a deployment sets for the bus
-/// cap, the window depths, the ports or the requests a provider holds.
-pub const PROCESSOR_MAX_BODY_FUEL: u64 =
-    PROCESSOR_FUEL_PER_BODY_BYTE * PROCESSOR_MAX_MEMORY_BYTES as u64;
+pub const PROCESSOR_FUEL_PER_BODY_BYTE: u64 = FuelFigures::STANDARD.per_body_byte;
 
 /// The new envelopes of `window` as the fuel rule weighs them. A window whose
 /// `new_from` passes its length is the guest's to refuse as a host invariant
@@ -1358,15 +1349,16 @@ fn new_request_bodies(activation: &HostActivation) -> Vec<&MessageBody> {
         .collect()
 }
 
-/// The fuel `activation` runs on, asking `provides`, when the component has
-/// that seam, for the load of its pending requests.
+/// The fuel `activation` runs on by `figures`, asking `provides`, when the
+/// component has that seam, for the load of its pending requests.
 fn seam_fuel(
+    figures: &FuelFigures,
     activation: &HostActivation,
     blobs_granted: bool,
     provides: Option<&dyn ProvidesHost>,
 ) -> u64 {
     let pending = provides.map(|host| host.pending_load(&new_request_bodies(activation)));
-    activation_fuel(activation, blobs_granted, pending.as_ref())
+    activation_fuel(figures, activation, blobs_granted, pending.as_ref())
 }
 
 /// `numerator / denominator` of `fuel`, rounded down, `u64::MAX` where the
@@ -1381,10 +1373,12 @@ fn fuel_share(fuel: u64, numerator: u64, denominator: u64) -> u64 {
     u64::try_from(share).unwrap_or(u64::MAX)
 }
 
-/// The fuel `activation` runs on: [`processor_fuel`] over its envelope count,
-/// its new bodies, the `pending` load a providing component's host reports
-/// and, when `blobs_granted`, the attachment bytes new and pending.
+/// The fuel `activation` runs on: [`processor_fuel`] by `figures` over its
+/// envelope count, its new bodies, the `pending` load a providing component's
+/// host reports and, when `blobs_granted`, the attachment bytes new and
+/// pending.
 fn activation_fuel(
+    figures: &FuelFigures,
     activation: &HostActivation,
     blobs_granted: bool,
     pending: Option<&PendingLoad>,
@@ -1392,6 +1386,7 @@ fn activation_fuel(
     let total_envelopes: usize = activation.ports.iter().map(|pw| pw.envelopes.len()).sum();
     let pending_attachments = pending.map_or(&[][..], |load| load.attachments.as_slice());
     processor_fuel(
+        figures,
         total_envelopes,
         new_body_bytes(activation),
         pending.map_or(0, |load| load.body_bytes),
@@ -1399,35 +1394,42 @@ fn activation_fuel(
     )
 }
 
-/// An activation's fuel:
+/// An activation's fuel by an instance's `figures`:
 ///
 /// ```text
-/// max(PROCESSOR_FUEL_MINIMUM, PROCESSOR_FUEL_PER_ENVELOPE × total_envelopes)
-///   + min((new_body_bytes + pending_body_bytes) × PROCESSOR_FUEL_PER_BODY_BYTE,
-///         PROCESSOR_MAX_BODY_FUEL)
-///   + min(attachment_bytes × PROCESSOR_FUEL_PER_ATTACHMENT_BYTE,
-///         PROCESSOR_MAX_ATTACHMENT_FUEL)        (granted `blobs` only)
+/// max(minimum, per_envelope × total_envelopes)
+///   + per_body_byte × min(new_body_bytes + pending_body_bytes,
+///                         PROCESSOR_MAX_MEMORY_BYTES)
+///   + per_attachment_byte × min(attachment_bytes,
+///                               PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION)
+///                                               (granted `blobs` only)
 /// ```
 ///
 /// `attachment_bytes` is `None` for a component without the grant, which
-/// gains nothing whatever its messages carry. Every product and sum
-/// saturates: no cap bounds the number of ports.
+/// gains nothing whatever its messages carry. The caps bound what bytes add
+/// at any rate: body bytes, new and pending together, count up to the most a
+/// guest's memory can hold, whatever a deployment sets for the bus cap, the
+/// window depths, the ports or the requests a provider holds, and attachment
+/// bytes up to the activation's blob write bound. Every product and sum
+/// saturates: no cap bounds the number of ports, nor a figure.
 pub fn processor_fuel(
+    figures: &FuelFigures,
     total_envelopes: usize,
     new_body_bytes: u64,
     pending_body_bytes: u64,
     attachment_bytes: Option<u64>,
 ) -> u64 {
-    let envelopes = PROCESSOR_FUEL_MINIMUM
-        .max(PROCESSOR_FUEL_PER_ENVELOPE.saturating_mul(total_envelopes as u64));
+    let envelopes = figures
+        .minimum
+        .max(figures.per_envelope.saturating_mul(total_envelopes as u64));
     let bodies = new_body_bytes
         .saturating_add(pending_body_bytes)
-        .saturating_mul(PROCESSOR_FUEL_PER_BODY_BYTE)
-        .min(PROCESSOR_MAX_BODY_FUEL);
+        .min(PROCESSOR_MAX_MEMORY_BYTES as u64)
+        .saturating_mul(figures.per_body_byte);
     let attachments = attachment_bytes.map_or(0, |bytes| {
         bytes
-            .saturating_mul(PROCESSOR_FUEL_PER_ATTACHMENT_BYTE)
-            .min(PROCESSOR_MAX_ATTACHMENT_FUEL)
+            .min(PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION)
+            .saturating_mul(figures.per_attachment_byte)
     });
     envelopes.saturating_add(bodies).saturating_add(attachments)
 }
@@ -2064,6 +2066,7 @@ pub type OutputAclFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Per-invocation store data for the `processor` world.
 struct ProcessorData {
     resource_table: ResourceTable,
+    granted_fuel: u64,
     limits: StoreLimits,
     /// `None` when the component does not have the `Store` grant.
     /// Unreachable via the store host impls when unlinked; `.expect` there is the
@@ -5090,6 +5093,9 @@ pub struct ProcessorLoadSpec<'a> {
     /// Host seam for the `blobs` interface. `Some` iff the component has the
     /// `Blobs` grant; asserted at load, as `tool_host` is.
     pub blob_host: Option<BlobHostFn>,
+    /// The figures each activation's fuel is computed from. None may be below
+    /// [`FuelFigures::STANDARD`]; asserted at load.
+    pub fuel: FuelFigures,
 }
 
 impl<'a> ProcessorLoadSpec<'a> {
@@ -5098,7 +5104,8 @@ impl<'a> ProcessorLoadSpec<'a> {
     ///
     /// Every default is the deny-by-default answer — no grants, no peer caller,
     /// no MQTT, no tools, no store, an allow-all output ACL over an empty port
-    /// table (which wires nothing) and an alerter that drops.
+    /// table (which wires nothing) and an alerter that drops. The fuel figures are
+    /// the standard ones.
     ///
     /// Not a `Default` impl: a component has no meaningful path or slug, and a
     /// `..Default::default()` that silently supplied "" for both would turn a
@@ -5135,6 +5142,7 @@ impl<'a> ProcessorLoadSpec<'a> {
             calls: HashMap::new(),
             sync_caller: None,
             blob_host: None,
+            fuel: FuelFigures::STANDARD,
         }
     }
 }
@@ -5256,6 +5264,7 @@ pub struct ProcessorComponent {
     /// `None` when the component lacks the `Blobs` grant (the `blobs`
     /// interface is then unlinked and its host fns unreachable).
     blob_host: Option<BlobHostFn>,
+    fuel: FuelFigures,
 }
 
 /// The store resource limiter every processor activation runs under.
@@ -5330,6 +5339,41 @@ fn assert_seam_iff_grant(
         if has_seam { "Some" } else { "None" },
         if granted { "granted" } else { "not granted" },
     );
+}
+
+/// Panic unless every figure of a load spec's fuel is at least the standard.
+///
+/// A figure written lower counts as the standard, so a lower one here is a
+/// caller that did not apply [`FuelFigures::effective`].
+fn assert_fuel_at_least_standard(slug: &str, fuel: FuelFigures) {
+    let below: Vec<&str> = fuel
+        .short_of(FuelFigures::STANDARD)
+        .map(FuelFigure::key)
+        .collect();
+    assert!(
+        below.is_empty(),
+        "component {slug}: fuel figures {below:?} are below the standard: {fuel:?}",
+    );
+}
+
+/// The message of a trap or failed instantiation in `store`.
+///
+/// The cause comes first, then the full error, so that the cause survives
+/// truncation of a long backtrace. When the fuel ran out, the grant, which is
+/// computed per activation, follows the cause.
+fn trap_message(store: &Store<ProcessorData>, error: &wasmtime::Error) -> String {
+    // The backtrace, when there is one, is the outermost layer.
+    let backtrace = usize::from(error.is::<wasmtime::WasmBacktrace>());
+    let cause: Vec<String> = error
+        .chain()
+        .skip(backtrace)
+        .map(|layer| layer.to_string())
+        .collect();
+    let grant = match error.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::OutOfFuel) => format!(" (granted {})", store.data().granted_fuel),
+        _ => String::new(),
+    };
+    format!("{}{grant}: {error:#}", cause.join(": "))
 }
 
 impl ProcessorComponent {
@@ -5412,6 +5456,8 @@ impl ProcessorComponent {
             &spec.grants,
             ComponentGrant::Blobs,
         );
+
+        assert_fuel_at_least_standard(spec.slug, spec.fuel);
 
         let component = Component::from_file(&engine, spec.component_path).unwrap_or_else(|e| {
             panic!(
@@ -5577,7 +5623,13 @@ impl ProcessorComponent {
             sync_caller: spec.sync_caller,
             ports_granted,
             blob_host: spec.blob_host,
+            fuel: spec.fuel,
         }
+    }
+
+    /// The figures each activation's fuel is computed from.
+    pub fn fuel(&self) -> &FuelFigures {
+        &self.fuel
     }
 
     /// The component contract the artifact was detected to be built against.
@@ -5662,6 +5714,7 @@ impl ProcessorComponent {
             &self.engine,
             ProcessorData {
                 resource_table: ResourceTable::new(),
+                granted_fuel: fuel,
                 limits,
                 kv_store: self.kv_store(),
                 output_ports: Arc::clone(&self.output_ports),
@@ -5775,6 +5828,7 @@ impl ProcessorComponent {
     /// reports what its pending requests weigh.
     fn fuel_for(&self, activation: &HostActivation) -> u64 {
         seam_fuel(
+            &self.fuel,
             activation,
             self.blob_host.is_some(),
             self.provides_host.as_deref(),
@@ -5919,7 +5973,12 @@ impl ProcessorComponent {
             // so its seeded budget (carry-clamp + fill + input grant) is forfeited and
             // the prior carry is retained untouched. This is the conservative direction
             // — a component that cannot even instantiate must not accumulate budget.
-            Err(e) => return ProcessorOutcome::Trap(format!("instantiation failed: {e:#}")),
+            Err(e) => {
+                return ProcessorOutcome::Trap(format!(
+                    "instantiation failed: {}",
+                    trap_message(&store, &e)
+                ));
+            }
         };
         let max_body_bytes = store.data().gate.max_body_bytes();
         let outcome = match received {
@@ -5948,7 +6007,7 @@ impl ProcessorComponent {
                 }
             },
             Ok(Err(re)) => ProcessorOutcome::Err(re),
-            Err(e) => ProcessorOutcome::Trap(format!("{e:#}")),
+            Err(e) => ProcessorOutcome::Trap(trap_message(&store, &e)),
         };
         // Correctness: on a guest trap the WIT `drop` destructor never runs (no guest
         // execution after trap), so a leaked store transaction is not rolled back via the
@@ -6347,6 +6406,7 @@ mod processor_store_host_tests {
         let kv = KvStore::open(db.path(), DEFAULT_MAX_PAGE_COUNT);
         let data = ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: Some(Arc::clone(&kv)),
             output_ports: Arc::new(HashMap::new()),
@@ -6412,6 +6472,7 @@ mod processor_store_host_tests {
             .collect();
         ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             declared_out_ports: Arc::new(declared),
@@ -7836,6 +7897,7 @@ mod processor_store_host_tests {
     fn make_mqtt_data(admission: MqttAdmission) -> ProcessorData {
         let mut data = ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
@@ -8563,6 +8625,7 @@ mod processor_store_host_tests {
     pub(crate) fn make_tool_data(host: ToolHostFn) -> ProcessorData {
         ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
@@ -9349,6 +9412,7 @@ mod processor_store_host_tests {
         budgets.insert(SinkKey::Port("b".to_string()), TEST_GENEROUS_MT);
         let mut data = ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             declared_out_ports: Arc::new(ports.keys().cloned().collect()),
@@ -9770,6 +9834,8 @@ mod activation_fuel_tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
+    const STANDARD: FuelFigures = FuelFigures::STANDARD;
+
     /// The fuel each one-byte fixture body adds.
     const ONE_BODY: u64 = PROCESSOR_FUEL_PER_BODY_BYTE;
 
@@ -9861,36 +9927,36 @@ mod activation_fuel_tests {
 
     #[test]
     fn a_component_granted_blobs_gains_fuel_per_new_attachment_byte() {
-        let base = processor_fuel(3, 0, 0, None);
+        let base = processor_fuel(&STANDARD, 3, 0, 0, None);
         assert_eq!(base, PROCESSOR_FUEL_MINIMUM);
-        assert_eq!(processor_fuel(3, 0, 0, Some(0)), base);
+        assert_eq!(processor_fuel(&STANDARD, 3, 0, 0, Some(0)), base);
         assert_eq!(
-            processor_fuel(3, 0, 0, Some(1_000_000)),
+            processor_fuel(&STANDARD, 3, 0, 0, Some(1_000_000)),
             base + 1_000_000 * PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
         );
         // The envelope rule above its floor is kept and added to.
         assert_eq!(
-            processor_fuel(10, 0, 0, Some(1)),
+            processor_fuel(&STANDARD, 10, 0, 0, Some(1)),
             10 * PROCESSOR_FUEL_PER_ENVELOPE + PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
         );
     }
 
     #[test]
     fn attachment_fuel_is_capped() {
-        let base = processor_fuel(1, 0, 0, None);
-        assert_eq!(PROCESSOR_MAX_ATTACHMENT_FUEL, 17_179_869_184);
-        let at_cap = PROCESSOR_MAX_ATTACHMENT_FUEL / PROCESSOR_FUEL_PER_ATTACHMENT_BYTE;
+        let base = processor_fuel(&STANDARD, 1, 0, 0, None);
+        let at_cap = PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION;
+        let most = 17_179_869_184;
         assert_eq!(
-            processor_fuel(1, 0, 0, Some(at_cap)),
-            base + PROCESSOR_MAX_ATTACHMENT_FUEL
+            processor_fuel(&STANDARD, 1, 0, 0, Some(at_cap)),
+            base + most
         );
         assert_eq!(
-            processor_fuel(1, 0, 0, Some(at_cap + 1)),
-            base + PROCESSOR_MAX_ATTACHMENT_FUEL
+            processor_fuel(&STANDARD, 1, 0, 0, Some(at_cap + 1)),
+            base + most
         );
         assert_eq!(
-            processor_fuel(1, 0, 0, Some(u64::MAX)),
-            base + PROCESSOR_MAX_ATTACHMENT_FUEL
+            processor_fuel(&STANDARD, 1, 0, 0, Some(u64::MAX)),
+            base + most
         );
     }
 
@@ -9902,16 +9968,16 @@ mod activation_fuel_tests {
             1,
         )]);
         assert_eq!(
-            activation_fuel(&a, false, None),
+            activation_fuel(&STANDARD, &a, false, None),
             PROCESSOR_FUEL_MINIMUM + ONE_BODY
         );
         assert_eq!(
-            activation_fuel(&a, true, None),
+            activation_fuel(&STANDARD, &a, true, None),
             PROCESSOR_FUEL_MINIMUM + ONE_BODY + 1_000_000 * PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
         );
         let context_only = activation(vec![(vec![carrying("c", &[4_000_000])], 1)]);
         assert_eq!(
-            activation_fuel(&context_only, true, None),
+            activation_fuel(&STANDARD, &context_only, true, None),
             PROCESSOR_FUEL_MINIMUM
         );
     }
@@ -9937,55 +10003,43 @@ mod activation_fuel_tests {
         assert_eq!(new_body_bytes(&a), 300 + 2 + 3);
         // Six envelopes put the envelope term above its floor.
         let expected = 6 * PROCESSOR_FUEL_PER_ENVELOPE + 305 * PROCESSOR_FUEL_PER_BODY_BYTE;
-        assert_eq!(activation_fuel(&a, false, None), expected);
-        assert_eq!(activation_fuel(&a, true, None), expected);
+        assert_eq!(activation_fuel(&STANDARD, &a, false, None), expected);
+        assert_eq!(activation_fuel(&STANDARD, &a, true, None), expected);
     }
 
     #[test]
     fn a_window_whose_new_from_passes_its_length_weighs_nothing_new() {
         let a = activation(vec![(vec![carrying("only", &[1_000])], 2)]);
         assert_eq!(new_body_bytes(&a), 0);
-        assert_eq!(activation_fuel(&a, true, None), PROCESSOR_FUEL_MINIMUM);
+        assert_eq!(
+            activation_fuel(&STANDARD, &a, true, None),
+            PROCESSOR_FUEL_MINIMUM
+        );
         assert!(new_request_bodies(&a).is_empty());
     }
 
     #[test]
-    fn the_body_rate_and_its_cap_are_the_stated_figures() {
-        assert_eq!(PROCESSOR_FUEL_PER_BODY_BYTE, 256);
-        assert_eq!(PROCESSOR_MAX_BODY_FUEL, 4_294_967_296);
-        assert_eq!(
-            PROCESSOR_MAX_BODY_FUEL,
-            PROCESSOR_FUEL_PER_BODY_BYTE * 16 * 1024 * 1024
-        );
-    }
-
-    #[test]
     fn body_fuel_is_capped_over_new_and_pending_together_and_saturates() {
-        let base = processor_fuel(1, 0, 0, None);
-        let at_cap = PROCESSOR_MAX_BODY_FUEL / PROCESSOR_FUEL_PER_BODY_BYTE;
+        let base = processor_fuel(&STANDARD, 1, 0, 0, None);
+        let at_cap = PROCESSOR_MAX_MEMORY_BYTES as u64;
+        let most = 4_294_967_296;
+        assert_eq!(processor_fuel(&STANDARD, 1, at_cap, 0, None), base + most);
         assert_eq!(
-            processor_fuel(1, at_cap, 0, None),
-            base + PROCESSOR_MAX_BODY_FUEL
+            processor_fuel(&STANDARD, 1, at_cap - 10, 10, None),
+            base + most
+        );
+        assert_eq!(processor_fuel(&STANDARD, 1, at_cap, 1, None), base + most);
+        assert_eq!(
+            processor_fuel(&STANDARD, 1, 0, at_cap + 1, None),
+            base + most
         );
         assert_eq!(
-            processor_fuel(1, at_cap - 10, 10, None),
-            base + PROCESSOR_MAX_BODY_FUEL
-        );
-        assert_eq!(
-            processor_fuel(1, at_cap, 1, None),
-            base + PROCESSOR_MAX_BODY_FUEL
-        );
-        assert_eq!(
-            processor_fuel(1, 0, at_cap + 1, None),
-            base + PROCESSOR_MAX_BODY_FUEL
-        );
-        assert_eq!(
-            processor_fuel(1, u64::MAX, u64::MAX, None),
-            base + PROCESSOR_MAX_BODY_FUEL
+            processor_fuel(&STANDARD, 1, u64::MAX, u64::MAX, None),
+            base + most
         );
         // Every term at its cap, and an envelope count no product can hold.
         assert_eq!(
-            processor_fuel(usize::MAX, u64::MAX, u64::MAX, Some(u64::MAX)),
+            processor_fuel(&STANDARD, usize::MAX, u64::MAX, u64::MAX, Some(u64::MAX)),
             u64::MAX
         );
     }
@@ -9995,11 +10049,17 @@ mod activation_fuel_tests {
         let a = activation(vec![(vec![carrying("n", &[])], 0)]);
         let pending = load(1_000, Vec::new());
         let expected = PROCESSOR_FUEL_MINIMUM + ONE_BODY + 1_000 * PROCESSOR_FUEL_PER_BODY_BYTE;
-        assert_eq!(activation_fuel(&a, false, Some(&pending)), expected);
-        assert_eq!(activation_fuel(&a, true, Some(&pending)), expected);
+        assert_eq!(
+            activation_fuel(&STANDARD, &a, false, Some(&pending)),
+            expected
+        );
+        assert_eq!(
+            activation_fuel(&STANDARD, &a, true, Some(&pending)),
+            expected
+        );
         // Without the `provides` seam there is no load and nothing is granted.
         assert_eq!(
-            activation_fuel(&a, false, None),
+            activation_fuel(&STANDARD, &a, false, None),
             PROCESSOR_FUEL_MINIMUM + ONE_BODY
         );
     }
@@ -10041,23 +10101,23 @@ mod activation_fuel_tests {
             210 + 100 + 32_000
         );
         assert_eq!(
-            activation_fuel(&a, true, Some(&pending)),
+            activation_fuel(&STANDARD, &a, true, Some(&pending)),
             PROCESSOR_FUEL_MINIMUM + ONE_BODY + 32_310 * PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
         );
         assert_eq!(
-            activation_fuel(&a, false, Some(&pending)),
+            activation_fuel(&STANDARD, &a, false, Some(&pending)),
             PROCESSOR_FUEL_MINIMUM + ONE_BODY
         );
     }
 
     #[test]
     fn pending_and_new_attachments_together_stop_at_the_cap() {
-        let at_cap = PROCESSOR_MAX_ATTACHMENT_FUEL / PROCESSOR_FUEL_PER_ATTACHMENT_BYTE;
+        let at_cap = PROCESSOR_MAX_BLOB_BYTES_WRITTEN_PER_ACTIVATION;
         let a = activation(vec![(vec![carrying("n", &[at_cap / 2])], 0)]);
         let pending = load(0, vec![blob("p", at_cap / 2 + 1), blob("q", u64::MAX)]);
         assert_eq!(
-            activation_fuel(&a, true, Some(&pending)),
-            PROCESSOR_FUEL_MINIMUM + ONE_BODY + PROCESSOR_MAX_ATTACHMENT_FUEL
+            activation_fuel(&STANDARD, &a, true, Some(&pending)),
+            PROCESSOR_FUEL_MINIMUM + ONE_BODY + at_cap * PROCESSOR_FUEL_PER_ATTACHMENT_BYTE
         );
     }
 
@@ -10131,10 +10191,10 @@ mod activation_fuel_tests {
         // Five envelopes leave the envelope term at its floor. The new bodies
         // are "request-1", "request-2", "result" and "message", 31 bytes.
         let without_seam = PROCESSOR_FUEL_MINIMUM + 31 * PROCESSOR_FUEL_PER_BODY_BYTE;
-        assert_eq!(seam_fuel(&a, false, None), without_seam);
+        assert_eq!(seam_fuel(&STANDARD, &a, false, None), without_seam);
         assert!(seam.asked.lock().unwrap().is_empty());
         assert_eq!(
-            seam_fuel(&a, false, Some(&seam)),
+            seam_fuel(&STANDARD, &a, false, Some(&seam)),
             without_seam + 7 * PROCESSOR_FUEL_PER_BODY_BYTE,
             "the seam's pending body bytes reach the grant"
         );
@@ -10158,6 +10218,76 @@ mod activation_fuel_tests {
     #[should_panic(expected = "nonzero denominator")]
     fn a_fuel_share_over_zero_panics() {
         fuel_share(1, 1, 0);
+    }
+
+    #[test]
+    fn each_raised_figure_changes_only_its_own_term() {
+        // One envelope leaves the envelope term at the floor; ten pass it.
+        let grant = |figures: &FuelFigures, envelopes| {
+            processor_fuel(figures, envelopes, 1_000, 500, Some(2_000))
+        };
+        let floor = grant(&STANDARD, 1);
+        let enveloped = grant(&STANDARD, 10);
+        assert_eq!(floor, 50_000_000 + 1_500 * 256 + 2_000 * 256);
+        assert_eq!(enveloped, 100_000_000 + 1_500 * 256 + 2_000 * 256);
+
+        let minimum = FuelFigures {
+            minimum: 80_000_000,
+            ..STANDARD
+        };
+        assert_eq!(grant(&minimum, 1), floor + 30_000_000);
+        assert_eq!(grant(&minimum, 10), enveloped);
+
+        let per_envelope = FuelFigures {
+            per_envelope: 12_000_000,
+            ..STANDARD
+        };
+        assert_eq!(grant(&per_envelope, 1), floor);
+        assert_eq!(grant(&per_envelope, 10), enveloped + 20_000_000);
+
+        let per_body_byte = FuelFigures {
+            per_body_byte: 640,
+            ..STANDARD
+        };
+        assert_eq!(grant(&per_body_byte, 1), floor + 1_500 * 384);
+
+        let per_attachment_byte = FuelFigures {
+            per_attachment_byte: 640,
+            ..STANDARD
+        };
+        assert_eq!(grant(&per_attachment_byte, 1), floor + 2_000 * 384);
+        assert_eq!(
+            processor_fuel(&per_attachment_byte, 1, 0, 0, None),
+            PROCESSOR_FUEL_MINIMUM,
+            "a component without `blobs` gains nothing by the rate"
+        );
+    }
+
+    #[test]
+    fn the_byte_caps_hold_at_a_raised_rate_and_a_huge_figure_saturates() {
+        let raised = FuelFigures {
+            per_body_byte: 1_000,
+            per_attachment_byte: 2_000,
+            ..STANDARD
+        };
+        let body_cap = 16 * 1024 * 1024;
+        let attachment_cap = 64 * 1024 * 1024;
+        let at_caps = 50_000_000 + body_cap * 1_000 + attachment_cap * 2_000;
+        assert_eq!(
+            processor_fuel(&raised, 1, body_cap, 0, Some(attachment_cap)),
+            at_caps
+        );
+        assert_eq!(
+            processor_fuel(&raised, 1, body_cap, 1, Some(attachment_cap + 1)),
+            at_caps
+        );
+        let huge = FuelFigures {
+            minimum: u64::MAX,
+            per_envelope: u64::MAX,
+            per_body_byte: u64::MAX,
+            per_attachment_byte: u64::MAX,
+        };
+        assert_eq!(processor_fuel(&huge, 2, 2, 0, Some(2)), u64::MAX);
     }
 }
 
@@ -10277,6 +10407,7 @@ mod processor_calls_host_tests {
         let declared: BTreeSet<String> = [WIRED.to_string(), UNBOUND.to_string()].into();
         let data = ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: None,
             output_ports: Arc::new(HashMap::new()),
@@ -10676,6 +10807,7 @@ mod processor_config_host_tests {
             .collect();
         let data = ProcessorData {
             resource_table: ResourceTable::new(),
+            granted_fuel: 0,
             limits: StoreLimitsBuilder::new().build(),
             kv_store: Some(Arc::clone(&kv)),
             output_ports: Arc::new(HashMap::new()),

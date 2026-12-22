@@ -610,6 +610,7 @@ pub(crate) fn load_consumer(
             calls,
             sync_caller,
             blob_host,
+            fuel: consumer.fuel,
         },
     );
     assert_contract_carries_bound_channels(consumer, component.contract());
@@ -624,6 +625,10 @@ pub(crate) fn load_consumer(
         spec_sha256 = verified.spec_sha256.as_deref(),
         store_path_present,
         store_path = consumer.store_path.as_deref().map(|p| p.display().to_string()),
+        fuel_minimum = consumer.fuel.minimum,
+        fuel_per_envelope = consumer.fuel.per_envelope,
+        fuel_per_body_byte = consumer.fuel.per_body_byte,
+        fuel_per_attachment_byte = consumer.fuel.per_attachment_byte,
         "WASM processor component loaded"
     );
     LoadedConsumer {
@@ -924,6 +929,7 @@ mod tests {
                 calls: Default::default(),
                 sync_caller: None,
                 blob_host: None,
+                fuel: brenn_wasm::FuelFigures::STANDARD,
             }
         }
 
@@ -1150,6 +1156,7 @@ mod tests {
                 burst: 1,
                 min_period: std::time::Duration::from_millis(1),
             },
+            fuel: brenn_wasm::FuelFigures::STANDARD,
             mqtt_sinks: std::collections::HashMap::new(),
             calls: vec![],
             provides: vec![],

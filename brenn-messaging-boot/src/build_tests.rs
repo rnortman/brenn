@@ -1164,25 +1164,7 @@ async fn build_messaging_panics_on_static_wasm_sub_without_covering_policy() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "deadwasm".to_string(),
         package: "deadwasm".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
         subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(format!("brenn:{address}")),
             port: "in".to_string(),
@@ -1193,14 +1175,7 @@ async fn build_messaging_panics_on_static_wasm_sub_without_covering_policy() {
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1237,37 +1212,12 @@ async fn build_messaging_panics_on_wasm_mqtt_matcher_undeclared_client() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "undeclared".to_string(),
         package: "undeclared".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
         grants: vec![ComponentGrant::Mqtt],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttMatcherRaw {
             client: "home".to_string(),
             topic_filter: "#".to_string(),
         }],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
-        subscriptions: vec![],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1311,37 +1261,12 @@ async fn build_messaging_panics_on_wasm_mqtt_publish_acl_without_mqtt_grant() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "aclless".to_string(),
         package: "aclless".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
         grants: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
         mqtt_publish_acl: vec![MqttMatcherRaw {
             client: "home".to_string(),
             topic_filter: "#".to_string(),
         }],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
-        subscriptions: vec![],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1385,27 +1310,9 @@ async fn build_messaging_panics_on_static_wasm_sub_channel_outside_subscribe_acl
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "scoped-wasm".to_string(),
         package: "scoped-wasm".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
         // Non-empty ⇒ MessagingSubscribe grant is derived, but the matcher names
         // a different channel, so allows_channel_access("brenn:secret-channel") is false.
         subscribe_acl: vec![ChannelMatcherRaw::Exact("allowed-channel".to_string())],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(format!("brenn:{subscribed}")),
             port: "in".to_string(),
@@ -1416,14 +1323,7 @@ async fn build_messaging_panics_on_static_wasm_sub_channel_outside_subscribe_acl
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1461,25 +1361,7 @@ async fn build_messaging_accepts_static_wasm_sub_with_covering_subscribe_acl() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "covered-wasm".to_string(),
         package: "covered-wasm".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
         subscribe_acl: vec![ChannelMatcherRaw::Exact(subscribed.to_string())],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(format!("brenn:{subscribed}")),
             port: "in".to_string(),
@@ -1490,14 +1372,7 @@ async fn build_messaging_accepts_static_wasm_sub_with_covering_subscribe_acl() {
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1543,37 +1418,11 @@ async fn build_messaging_panics_on_wasm_mqtt_subscribe_matcher_undeclared_client
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "undeclared-sub".to_string(),
         package: "undeclared-sub".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttMatcherRaw {
             client: "home".to_string(),
             topic_filter: "sensors/#".to_string(),
         }],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
-        subscriptions: vec![],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1610,29 +1459,14 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "consume-demo-alice".to_string(),
         package: "processor-demo".to_string(),
-        spec_sha256: String::new(),
         declared_out_ports: vec!["out".to_string()],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
         grants: vec![ComponentGrant::Ports],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
         publish_acl: vec![brenn_lib::access::raw::ChannelMatcherRaw::Exact(
             "wasm-demo-out".to_string(),
         )],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
         webhook_acl: vec![brenn_lib::access::raw::WebhookMatcherRaw {
             endpoint: endpoint_slug.to_string(),
         }],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(format!("webhook:{endpoint_slug}")),
             port: "in".to_string(),
@@ -1652,13 +1486,9 @@ async fn build_messaging_accepts_wasm_webhook_sub_prod_block_shape() {
             non_text: false,
             mqtt: Default::default(),
         }],
-        io_ports: vec![],
-        config: None,
         activation_burst: Some(60),
         activation_min_period_ms: Some(1000),
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1705,26 +1535,8 @@ async fn build_messaging_panics_on_wasm_webhook_sub_without_covering_acl() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "consume-demo-alice".to_string(),
         package: "processor-demo".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
         // Empty webhook_acl ⇒ no Webhook grant ⇒ allows_webhook_delivery is false.
         webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(format!("webhook:{endpoint_slug}")),
             port: "in".to_string(),
@@ -1735,14 +1547,7 @@ async fn build_messaging_panics_on_wasm_webhook_sub_without_covering_acl() {
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1782,28 +1587,10 @@ async fn build_messaging_accepts_wasm_mqtt_sub_with_covering_acl() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "consume-mqtt".to_string(),
         package: "consume-mqtt".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
         mqtt_subscribe_acl: vec![MqttMatcherRaw {
             client: "home".to_string(),
             topic_filter: "sensors/temp".to_string(),
         }],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(address.to_string()),
             port: "in".to_string(),
@@ -1814,14 +1601,7 @@ async fn build_messaging_accepts_wasm_mqtt_sub_with_covering_acl() {
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());
@@ -1877,26 +1657,8 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
     config.wasm_consumers = vec![WasmConsumerConfigRaw {
         slug: "consume-mqtt".to_string(),
         package: "consume-mqtt".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
         // Empty mqtt_subscribe_acl ⇒ no MqttSubscribe grant ⇒ delivery denied.
         mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        store_path: None,
-        store_size_limit: None,
         subscriptions: vec![WasmConsumerSubscriptionRaw {
             channel: Some(address.to_string()),
             port: "in".to_string(),
@@ -1907,14 +1669,7 @@ async fn build_messaging_panics_on_wasm_mqtt_sub_without_covering_acl() {
             amplification: None,
             non_text: false,
         }],
-        outputs: vec![],
-        io_ports: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
+        ..minimal_wasm_consumer()
     }];
 
     let apps: Arc<IndexMap<String, AppConfig>> = Arc::new(IM::new());

@@ -63,7 +63,7 @@ const CLAUSES: &[(&str, &str)] = &[
 ];
 
 /// One instance of the component's class, lowered from its packaged
-/// specification: its `provide` statements and its grants.
+/// specification: its `provide` statements, its grants and its fuel.
 fn lowered() -> WasmConsumerConfigRaw {
     let spec =
         std::fs::read_to_string(MAPS_SPEC).unwrap_or_else(|e| panic!("read {MAPS_SPEC}: {e}"));
@@ -71,6 +71,7 @@ fn lowered() -> WasmConsumerConfigRaw {
         r#"{PACKAGED}{spec}{PACKAGED}
 new {PROVIDER}: GoogleMapsTools {{
     grants = [log, store, config, tools, provides];
+    fuel = {{ per_body_byte = 640 }};
     store_path = "/var/lib/brenn/maps.db";
     tool api-request {{}}
 }}
@@ -145,6 +146,7 @@ async fn rig_with(
             wasm: MAPS_WASM,
             decls: instance.provides,
             grants: instance.grants.into_iter().collect(),
+            fuel: instance.fuel,
             blob_limits: None,
             limits: None,
             max_body_bytes,
@@ -991,29 +993,40 @@ fn polyline(points: impl IntoIterator<Item = (i64, i64)>) -> String {
 /// most points that is sent as Google gave it. Each is searched in four
 /// windows, each search a full page of places not yet found to put on it,
 /// so the last search adds its page to the most places a request keeps.
+///
+/// Each line is searched by one request, and by as many as the class's
+/// `max_concurrency` for the tool, whose answers arrive in one activation.
 #[tokio::test]
 async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() {
+    // A cosine costs more above 45 degrees, so the line that costs most in the
+    // route step lies there.
+    const NORTH: i64 = 47;
     // Every other point swings aside, from about 1.5 km to about 90 m, so no
     // span of points is ever within the first tolerance of its chord.
     let jagged = polyline((0..54_000).map(|n| {
         let swing = 1_400 - 21 * (n % 64);
-        (if n % 2 == 0 { 0 } else { swing }, n * 10)
+        (NORTH * 100_000 + if n % 2 == 0 { 0 } else { swing }, n * 10)
     }));
     assert!((190 * 1024..210 * 1024).contains(&jagged.len()));
+    // The searches cost most on this line, and at the equator.
     let dense = polyline((0..12 * 1024).map(|n| (0, n * 15)));
     assert_eq!(dense.len(), 24 * 1024);
     let steps: Vec<Value> = (0..600)
         .map(|_| json!({ "distanceMeters": 1000, "staticDuration": "60s" }))
         .collect();
-    // Places spread along the quarter of a line `degrees` long that a search
-    // covers, clear of its ends, each with the drive through it.
-    let page = |search: usize, degrees: f64| {
+    // Places spread along the quarter of a line `degrees` long at latitude
+    // `north` that a search covers, clear of its ends, each with the drive
+    // through it.
+    let page = |search: usize, north: i64, degrees: f64| {
         let places: Vec<Value> = (0..20)
             .map(|n| {
                 let along = (search as f64 + 0.1 + 0.04 * n as f64) / 4.0;
                 json!({
                     "id": format!("ChIJ{search}x{n}"),
-                    "location": { "latitude": 0.01, "longitude": degrees * along },
+                    "location": {
+                        "latitude": north as f64 + 0.01,
+                        "longitude": degrees * along,
+                    },
                 })
             })
             .collect();
@@ -1030,44 +1043,65 @@ async fn search_along_route_places_results_on_the_costliest_lines_within_fuel() 
             .collect();
         json!({ "places": places, "routingSummaries": summaries }).to_string()
     };
-    for (line, degrees) in [(jagged, 5.4), (dense, 1.8432)] {
-        let r = rig_with(CLAUSES, |_| {}, None, Some(super::kit_file_e2e::LARGE)).await;
-        r.answer(
-            COMPUTE_ROUTES,
-            json!({ "routes": [{
-                "polyline": { "encodedPolyline": line },
-                "distanceMeters": 600_000,
-                "duration": "36000s",
-                "staticDuration": "30000s",
-                "legs": [{ "steps": steps }],
-            }] })
-            .to_string(),
-        );
-        let call = r.call_for_alice(
-            "SearchAlongRoute",
-            json!({ "origin": "a", "destination": "b", "query": "coffee", "max": 80 }),
-        );
-        r.requested_id().await;
-        r.serve().await;
-        // The route, then four searches.
-        for search in 0..5 {
-            if search > 0 {
-                r.answer(SEARCH_TEXT, page(search - 1, degrees));
-            }
-            r.run_nested().await;
+    let most = lowered()
+        .provides
+        .iter()
+        .find(|tool| tool.mcp_name == "SearchAlongRoute")
+        .expect("the class provides the tool")
+        .max_concurrency as usize;
+    for (line, north, degrees) in [(jagged, NORTH, 5.4), (dense, 0, 1.8432)] {
+        for requests in [1, most] {
+            let r = rig_with(CLAUSES, |_| {}, None, Some(super::kit_file_e2e::LARGE)).await;
+            r.answer(
+                COMPUTE_ROUTES,
+                json!({ "routes": [{
+                    "polyline": { "encodedPolyline": line },
+                    "distanceMeters": 600_000,
+                    "duration": "36000s",
+                    "staticDuration": "30000s",
+                    "legs": [{ "steps": steps }],
+                }] })
+                .to_string(),
+            );
+            let calls: Vec<_> = (0..requests)
+                .map(|_| {
+                    r.call_for_alice(
+                        "SearchAlongRoute",
+                        json!({ "origin": "a", "destination": "b", "query": "coffee", "max": 80 }),
+                    )
+                })
+                .collect();
+            r.owed(&r.provider_sub, requests).await;
             r.serve_under(Some(MARGIN)).await;
-        }
-        let answer = call.await.unwrap().expect("the component answered");
-        let along: Vec<f64> = answer["places"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|place| place["along_km"].as_f64().unwrap())
-            .collect();
-        assert_eq!(along.len(), 80);
-        assert!(along.is_sorted(), "{along:?}");
-        for place in answer["places"].as_array().unwrap() {
-            assert!(place["detour_minutes"].is_i64(), "{place}");
+            // The route, then four searches.
+            for search in 0..5 {
+                if search > 0 {
+                    r.answer(SEARCH_TEXT, page(search - 1, north, degrees));
+                }
+                r.run_nested_calls(requests).await;
+                let answers: usize = r
+                    .owed_windows()
+                    .await
+                    .iter()
+                    .filter(|port| port.port == "tool-results")
+                    .map(|port| port.entries.len() - port.new_from)
+                    .sum();
+                assert_eq!(answers, requests, "one activation is handed every answer");
+                r.serve_under(Some(MARGIN)).await;
+            }
+            for call in calls {
+                let answer = call.await.unwrap().expect("the component answered");
+                let places = answer["places"].as_array().unwrap();
+                let along: Vec<f64> = places
+                    .iter()
+                    .map(|place| place["along_km"].as_f64().unwrap())
+                    .collect();
+                assert_eq!(along.len(), 80);
+                assert!(along.is_sorted(), "{along:?}");
+                for place in places {
+                    assert!(place["detour_minutes"].is_i64(), "{place}");
+                }
+            }
         }
     }
 }

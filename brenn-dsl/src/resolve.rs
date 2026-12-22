@@ -22,6 +22,7 @@ use brenn_envelope::addressing::{
     PROVIDER_CONCURRENCY_REFUSAL, TOOL_REQUEST_INPUT_PORT, TOOL_RESULT_INPUT_PORT,
     is_unreserved_name,
 };
+use brenn_envelope::fuel::FuelFigure;
 use brenn_envelope::grants::ComponentGrant;
 use brenn_envelope::port_parameters::MAX_PORT_PARAMETERS;
 use brenn_envelope::tool_schema::{
@@ -29,7 +30,7 @@ use brenn_envelope::tool_schema::{
     declares_attachments_argument,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -55,10 +56,10 @@ use crate::resolved::scheme::{spellable_list, split_spellable};
 use crate::resolved::{
     Abi, ChanId, ClassRef, HandlePath, LinkId, MatcherKind, McpId, PortDir, RAcl, RAgent,
     RAttachmentTarget, RBinding, RCall, RChanRef, RChannel, RComponentInst, RConsumer,
-    RContribution, RGrant, RHooks, RLink, RMatcher, RMatcherVal, RMcp, RMount, RNamed, RPin, RPort,
-    RPrincipal, RProvidedTool, RRateLimit, RRemote, RRepoMount, RSection, RStamp, RSubscribe,
-    RSurface, RSurfaceExt, RTail, RToolGrant, RTuning, RVal, RValue, RWebhook, RWebhookBlock,
-    RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
+    RContribution, RFuel, RGrant, RHooks, RLink, RMatcher, RMatcherVal, RMcp, RMount, RNamed, RPin,
+    RPort, RPrincipal, RProvidedTool, RRateLimit, RRemote, RRepoMount, RSection, RStamp,
+    RSubscribe, RSurface, RSurfaceExt, RTail, RToolGrant, RTuning, RVal, RValue, RWebhook,
+    RWebhookBlock, RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
 };
 use crate::roots::{RootList, RootSource, scan_roots};
 use crate::source::SourceFile;
@@ -2891,6 +2892,7 @@ fn mount_sites(
             wrote_body: false,
             grants: None,
             surfaces: None,
+            fuel: None,
             acls: Vec::new(),
             handed: Vec::new(),
             span: root.span.clone(),
@@ -3847,10 +3849,8 @@ fn emit_grant(stmt: GrantStmt, scope: &Scope<'_>) -> Result<RGrant, Diagnostic> 
 }
 
 // A ceiling is written in two statements — a `principal` body and a stamp's own
-// body — and both read the same two keys. That is by design and not a
-// coincidence: a stamp's body narrows the principal it is `under`, so the two
-// have to spell one axis one way or an operator would move a line between them
-// and change what it means. One constant per axis is what holds them together.
+// body — and both must read the same keys: a stamp's body narrows the principal
+// it is `under`, so a line moved between the two has to keep its meaning.
 
 /// The key a ceiling names capability words with.
 const CEILING_GRANTS_KEY: &str = "grants";
@@ -3858,13 +3858,18 @@ const CEILING_GRANTS_KEY: &str = "grants";
 /// The key a ceiling names the surfaces it may place components on with.
 const CEILING_SURFACES_KEY: &str = "surfaces";
 
+/// The key a ceiling caps an instance's fuel with.
+const CEILING_FUEL_KEY: &str = "fuel";
+
+/// Every key a ceiling body admits.
+const CEILING_KEYS: [&str; 3] = [CEILING_GRANTS_KEY, CEILING_SURFACES_KEY, CEILING_FUEL_KEY];
+
 /// What a principal's body is refused with when it says anything else.
 ///
-/// One sentence rather than an unknown-key listing: the legal set is two keys
-/// and a statement, and what a reader needs is what a principal *is*, not that
-/// they mistyped `grants`.
+/// One sentence rather than an unknown-key listing: what a reader needs is what
+/// a principal *is*, not that they mistyped `grants`.
 const PRINCIPAL_BODY_REFUSAL: &str =
-    "a principal is authority and nothing else: `grants`, `surfaces` and `acl` lines";
+    "a principal is authority and nothing else: `grants`, `surfaces`, `fuel` and `acl` lines";
 
 /// The `surfaces` list of a ceiling body, as the slugs it names.
 ///
@@ -3904,6 +3909,77 @@ fn slug_list(
     }
 }
 
+/// A `fuel` table, on a class, a consumer or a ceiling: figures by key, each an
+/// integer of at least one. An empty one is legal in a ceiling, where it caps
+/// every figure at the standard.
+///
+/// Every refusal the table can hold is reported before it is refused whole.
+fn fuel_table(
+    value: &Spanned<Value>,
+    scope: &Scope<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<RFuel> {
+    let resolved = match resolve_value(value, scope) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            errors.push(error);
+            return None;
+        }
+    };
+    let RValue::Table(entries) = resolved.value() else {
+        errors.push(Diagnostic::at(
+            format!(
+                "`fuel` is a table of figures; this is {}",
+                resolved.value().kind()
+            ),
+            value.span().clone(),
+        ));
+        return None;
+    };
+    let mut figures = BTreeMap::new();
+    let mut refused = false;
+    for (key, entry) in entries {
+        let refusal = match (FuelFigure::from_key(key), entry.value()) {
+            (None, _) => format!(
+                "`{key}` is not a fuel figure; expected one of {}",
+                FuelFigure::ALL.map(FuelFigure::key).join(", ")
+            ),
+            (Some(figure), RValue::Int(count)) => match u64::try_from(*count) {
+                Ok(count) if count >= 1 => {
+                    figures.insert(figure, Spanned::new(count, entry.span().clone()));
+                    continue;
+                }
+                _ => format!("`{key}` is a count of at least one; this one is {count}"),
+            },
+            (Some(_), other) => format!("`{key}` is an integer; this is {}", other.kind()),
+        };
+        errors.push(Diagnostic::at(refusal, entry.span().clone()));
+        refused = true;
+    }
+    (!refused).then(|| RFuel {
+        figures,
+        span: value.span().clone(),
+    })
+}
+
+/// The `fuel` table of a class or a consumer, where an empty one says nothing.
+fn stated_fuel(
+    value: &Spanned<Value>,
+    scope: &Scope<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<RFuel> {
+    let table = fuel_table(value, scope, errors)?;
+    if table.figures.is_empty() {
+        errors.push(Diagnostic::at(
+            "this `fuel` states no figure; the standard is what a component gets with no \
+             `fuel` line at all",
+            table.span,
+        ));
+        return None;
+    }
+    Some(table)
+}
+
 /// `principal ui under site { grants = [dom]; acl publish [prefix "brenn:x."]; }`.
 ///
 /// The body is read here and compared against the parent's authority in
@@ -3920,7 +3996,7 @@ fn emit_principal(
     let span = def.name.span().clone();
     let mut refused = Refused::default();
     for (key, value) in def.attrs.entries() {
-        if key != CEILING_GRANTS_KEY && key != CEILING_SURFACES_KEY {
+        if !CEILING_KEYS.contains(&key.as_str()) {
             errors.push(Diagnostic::at(PRINCIPAL_BODY_REFUSAL, value.span().clone()));
             refused.drop_part();
         }
@@ -3939,6 +4015,16 @@ fn emit_principal(
     let surfaces = match def.attrs.get(CEILING_SURFACES_KEY) {
         Some(value) => match slug_list(value, scope, errors) {
             Some(slugs) => Some(slugs),
+            None => {
+                refused.drop_part();
+                None
+            }
+        },
+        None => None,
+    };
+    let fuel = match def.attrs.get(CEILING_FUEL_KEY) {
+        Some(value) => match fuel_table(value, scope, errors) {
+            Some(fuel) => Some(fuel),
             None => {
                 refused.drop_part();
                 None
@@ -3973,6 +4059,7 @@ fn emit_principal(
         origin: None,
         grants,
         surfaces,
+        fuel,
         acls,
         span,
         doc: def.doc,
@@ -4447,6 +4534,9 @@ const COMPONENT_GRANTS: &str = "grants";
 /// The key of a consumer body that states its wire identity.
 const CONSUMER_SLUG: &str = "slug";
 
+/// The key of a consumer body that grants it fuel.
+const CONSUMER_FUEL: &str = "fuel";
+
 /// The keys a top-level component instance admits.
 ///
 /// The consumer's scalar fields, minus what statements carry: its ports are
@@ -4458,9 +4548,10 @@ const CONSUMER_SLUG: &str = "slug";
 ///
 /// Public for the same reason as [`SURFACE_COMPONENT_KEYS`]: the parity gate
 /// over `WasmConsumerConfigRaw` reads it.
-pub const CONSUMER_KEYS: [&str; 7] = [
+pub const CONSUMER_KEYS: [&str; 8] = [
     CONSUMER_SLUG,
     COMPONENT_GRANTS,
+    CONSUMER_FUEL,
     "store_path",
     "store_size_limit",
     "activation_burst",
@@ -4602,16 +4693,46 @@ fn class_ref(
     check_unbound_ports(&ports, errors);
     let provides = class_provides(class, scope, errors);
     check_provides_coupling(class, &needs.requires, &provides, errors);
+    let fuel = class_fuel(class, &needs, scope, errors);
     Some(ClassRef {
         name: class.name.clone(),
         abi,
         requires: needs.requires,
         optional: needs.optional,
+        fuel,
         ports,
         spec_sha256: spec_sha256.clone(),
         package: package.clone(),
         provides,
     })
+}
+
+/// The fuel a class declares it needs, or none with any refusal recorded.
+fn class_fuel(
+    class: &ComponentClass,
+    needs: &ClassGrants,
+    scope: &Scope<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<RFuel> {
+    let fuel = stated_fuel(&class.attrs.fuel.as_ref()?.value, scope, errors)?;
+    if let Some(figure) = fuel.figures.get(&FuelFigure::PerAttachmentByte)
+        && !needs
+            .requires
+            .iter()
+            .any(|word| *word.value() == ComponentGrant::Blobs)
+    {
+        errors.push(Diagnostic::at(
+            format!(
+                "`{}` declares `{}` and does not list `{}` in `requires`: only an instance \
+                 granted it is given fuel for attachments",
+                class.name.value(),
+                FuelFigure::PerAttachmentByte.key(),
+                ComponentGrant::Blobs.word(),
+            ),
+            figure.span().clone(),
+        ));
+    }
+    Some(fuel)
 }
 
 /// The parameters `decl` declares, or none with the refusal recorded.
@@ -5432,12 +5553,12 @@ impl Placement {
         }
     }
 
-    /// The keys of that set that are token contexts: projected out of the body
-    /// before the value walk, and so skipped by it.
+    /// The keys of that set with a reader of their own — the token contexts and
+    /// `fuel` — which the value walk skips.
     fn projected_keys(self) -> &'static [&'static str] {
         match self {
             Placement::Surface => &[SURFACE_PARKED_DEPTH, COMPONENT_GRANTS],
-            Placement::TopLevel => &[COMPONENT_GRANTS],
+            Placement::TopLevel => &[COMPONENT_GRANTS, CONSUMER_FUEL],
         }
     }
 
@@ -5644,6 +5765,11 @@ fn emit_consumer(
     };
     let handle = scope.handle(inst.handle.clone());
     let grants = instance_grants(inst.body.as_ref(), errors);
+    let fuel = inst
+        .body
+        .as_ref()
+        .and_then(|body| body.value().attrs.get(CONSUMER_FUEL))
+        .and_then(|value| stated_fuel(value, scope, errors));
     let at = inst.handle.span().clone();
     let ResolvedBody {
         attrs,
@@ -5684,6 +5810,7 @@ fn emit_consumer(
         slug,
         class,
         grants,
+        fuel,
         attrs,
         acls,
         bindings,
@@ -5992,8 +6119,9 @@ fn instance_attrs(
     let mut refused = Refused::default();
     let mut resolved = Vec::new();
     for (key, value) in attrs.entries() {
-        // The token contexts were projected before this walk: resolving one as
-        // a value would read its bare words as names.
+        // Read before this walk: resolving a token context as a value would
+        // read its bare words as names, and a refused `fuel` would be reported
+        // twice.
         if place.projected_keys().contains(&key.as_str()) {
             continue;
         }
@@ -7694,8 +7822,8 @@ type AssemblyTable = TemplateTable<AssemblyDef>;
 // ── the stamp: what a `new` against an assembly consents to ─────────────────
 
 /// What a stamp's body is refused with when it says anything else.
-const STAMP_BODY_REFUSAL: &str = "a stamp's body is its ceiling: `grants`, `surfaces` and \
-     `acl` lines, which cap what the arrangement may hold; per-instance values are assembly \
+const STAMP_BODY_REFUSAL: &str = "a stamp's body is its ceiling: `grants`, `surfaces`, `fuel` \
+     and `acl` lines, which cap what the arrangement may hold; per-instance values are assembly \
      parameters";
 
 /// What `under` on anything but an assembly stamp is refused with.
@@ -7773,10 +7901,11 @@ fn stamp_record(
     let mut acls = Vec::new();
     let mut grants = None;
     let mut surfaces = None;
+    let mut fuel = None;
     if let Some(body) = &inst.body {
         let body = body.value();
         for (key, value) in body.attrs.entries() {
-            if key != CEILING_GRANTS_KEY && key != CEILING_SURFACES_KEY {
+            if !CEILING_KEYS.contains(&key.as_str()) {
                 errors.push(two_site(
                     STAMP_BODY_REFUSAL,
                     value.span().clone(),
@@ -7817,6 +7946,12 @@ fn stamp_record(
         if let Some(value) = body.attrs.get(CEILING_SURFACES_KEY) {
             match slug_list(value, scope, errors) {
                 Some(slugs) => surfaces = Some(slugs),
+                None => refused = true,
+            }
+        }
+        if let Some(value) = body.attrs.get(CEILING_FUEL_KEY) {
+            match fuel_table(value, scope, errors) {
+                Some(table) => fuel = Some(table),
                 None => refused = true,
             }
         }
@@ -7871,6 +8006,7 @@ fn stamp_record(
         wrote_body: inst.body.is_some(),
         grants,
         surfaces,
+        fuel,
         acls,
         handed,
         span: inst.handle.span().clone(),

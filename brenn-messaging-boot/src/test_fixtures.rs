@@ -184,41 +184,9 @@ pub fn surface_io_port_raw(
 
 /// A minimal `[[wasm_consumer]]` with empty grants, no store, and no
 /// subscriptions/outputs — trips none of `resolve_wasm_consumers`'
-/// validation panics. The single base `WasmConsumerConfigRaw` literal in
-/// this module; other minimal-consumer fixtures build on it via struct update.
+/// validation panics.
 pub fn minimal_wasm_consumer() -> WasmConsumerConfigRaw {
-    WasmConsumerConfigRaw {
-        slug: "probe".to_string(),
-        package: "probe".to_string(),
-        spec_sha256: String::new(),
-        declared_out_ports: vec![],
-        port_parameters: Default::default(),
-        mqtt_typed_ports: Default::default(),
-        sync_ports: vec![],
-        call_ports: vec![],
-        provides: vec![],
-        grants: vec![],
-        store_path: None,
-        store_size_limit: None,
-        subscriptions: vec![],
-        outputs: vec![],
-        io_ports: vec![],
-        subscribe_acl: vec![],
-        ephemeral_subscribe_acl: vec![],
-        publish_acl: vec![],
-        ephemeral_publish_acl: vec![],
-        local_subscribe_acl: vec![],
-        local_publish_acl: vec![],
-        mqtt_publish_acl: vec![],
-        mqtt_subscribe_acl: vec![],
-        webhook_acl: vec![],
-        config: None,
-        activation_burst: None,
-        activation_min_period_ms: None,
-        mqtt_outputs: vec![],
-        tool_grants: vec![],
-        calls: vec![],
-    }
+    WasmConsumerConfigRaw::minimal("probe", "probe", &[])
 }
 
 /// The one `[[channel]]` block every document that activates messaging owes the

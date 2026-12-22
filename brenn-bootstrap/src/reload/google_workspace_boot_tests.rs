@@ -302,6 +302,7 @@ async fn assert_class_boots(class: &Class) {
             agent: ASSISTANT,
             tools: class.tools,
             result_depth: class.result_depth,
+            fuel: brenn_wasm::FuelFigures::STANDARD,
         },
         |config| {
             let apps = resolve_fixture_apps(config, &tree.runtime_dir());

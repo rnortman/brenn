@@ -349,6 +349,7 @@ pub(super) async fn rig_built(
             wasm: class.wasm,
             decls: instance.provides,
             grants: instance.grants.into_iter().collect(),
+            fuel: instance.fuel,
             blob_limits,
             native: brenn_oauth::tools::registered(
                 Some(&service),

@@ -2368,6 +2368,28 @@ fn a_pacing_only_difference_is_a_difference() {
     assert_ne!(before[0], after[0]);
 }
 
+#[test]
+fn the_fuel_figures_reach_the_resolved_consumer_and_are_compared() {
+    use brenn_envelope::fuel::FuelFigures;
+    let (dir, chan_addr) = make_brenn_dir("brenn:compare-fuel");
+    let plain = minimal_wasm_consumer_raw("compare", "/tmp/a.wasm", &chan_addr);
+    let figures = FuelFigures {
+        minimum: 60_000_000,
+        per_envelope: 11_000_000,
+        per_body_byte: 640,
+        per_attachment_byte: 300,
+    };
+    let raised = WasmConsumerConfigRaw {
+        fuel: figures,
+        ..plain.clone()
+    };
+    let before = resolve(&[plain], &dir);
+    let after = resolve(&[raised], &dir);
+    assert_eq!(before[0].fuel, FuelFigures::STANDARD);
+    assert_eq!(after[0].fuel, figures);
+    assert_ne!(before[0], after[0]);
+}
+
 /// An input port's resolved depth is part of the value.
 #[test]
 fn an_input_depth_only_difference_is_a_difference() {

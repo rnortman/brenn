@@ -3,12 +3,15 @@
 //!
 //! The document declares the component's class as its packaged specification
 //! states it, word for word, installed with the component's own artifact; one
-//! instance of it with the key provider, the `api-request` clauses, the
-//! `config` map and the result-inbox tuning block an operator writes; and a
-//! containerized agent granted every tool the class provides. The registry is
-//! built over the document's key providers as `run_server` builds it.
+//! instance of it with the fuel the class needs, the key provider, the
+//! `api-request` clauses, the `config` map and the result-inbox tuning block an
+//! operator writes; and a containerized agent granted every tool the class
+//! provides. The registry is built over the document's key providers as
+//! `run_server` builds it.
 
-use brenn_lib::config::PACKAGED;
+use brenn_lib::config::{PACKAGED, check_config};
+use brenn_wasm::FuelFigures;
+use tracing_test::traced_test;
 
 use super::driver::tests::{Tree, key_file};
 use super::provider_class_boot::{ProviderClassBoot, assert_provider_class_boots};
@@ -80,6 +83,7 @@ channel at "brenn:tool-results/{MAPS}" {{
 
 new {MAPS}: GoogleMapsTools {{
     grants = [log, store, config, tools, provides];
+    fuel = {{ per_body_byte = 640 }};
     store_path = "{store}";
     tool api-request {{
         allow {{ provider = "google-maps"; method = "GET";  host = "weather.googleapis.com"; path = "/v1/currentConditions:lookup"; }}
@@ -141,6 +145,10 @@ async fn boot_edited(extra: &str, edit: impl FnOnce(String) -> String) {
             agent: ASSISTANT,
             tools: TOOLS,
             result_depth: 64,
+            fuel: FuelFigures {
+                per_body_byte: 640,
+                ..FuelFigures::STANDARD
+            },
         },
         // `api-request` over the document's key providers is the boot
         // fixture's own registration.
@@ -155,10 +163,42 @@ async fn boot_edited(extra: &str, edit: impl FnOnce(String) -> String) {
 /// The packaged class boots over the document's key providers: each tool is a
 /// provided tool in the registry and on the agent's written list, the request
 /// inbox is as deep as the class's summed concurrency, and the result inbox
-/// takes the tuning block's depth.
+/// takes the tuning block's depth. The load line states the instance's figures.
 #[tokio::test(flavor = "multi_thread")]
+#[traced_test]
 async fn google_maps_tools_boots_into_an_agents_tool_list() {
     boot("").await;
+    assert!(logs_contain(
+        "fuel_minimum=50000000 fuel_per_envelope=10000000 fuel_per_body_byte=640 \
+         fuel_per_attachment_byte=256"
+    ));
+}
+
+#[test]
+fn an_instance_without_the_classes_fuel_is_refused_with_the_line_to_write() {
+    let host = tempfile::tempdir().expect("a host directory");
+    let key_file = key_file(host.path().join("maps-api-key"), "K3Y-deployment-secret\n");
+    let store = host.path().join("google-maps-tools.db");
+    let granted = document(host.path(), &key_file, &store, "");
+    let line = "    grants = [log, store, config, tools, provides];\n    \
+                fuel = { per_body_byte = 640 };\n";
+    assert_eq!(granted.matches(line).count(), 1);
+    let without = granted.replacen(
+        line,
+        "    grants = [log, store, config, tools, provides];\n",
+        1,
+    );
+
+    let Err(report) = check_config(&Tree::holding(&without).inputs()) else {
+        panic!("the document compiled without the grant");
+    };
+    assert!(
+        report.contains(
+            "consumer `maps` does not grant the fuel `GoogleMapsTools` needs: `per_body_byte` is \
+             256 here and 640 is needed; write `fuel = { per_body_byte = 640 };`"
+        ),
+        "{report}"
+    );
 }
 
 /// A component's calls carry no acting user, so boot refuses the instance a

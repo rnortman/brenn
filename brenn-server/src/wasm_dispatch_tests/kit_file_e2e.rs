@@ -14,7 +14,7 @@ use brenn_messaging_store::blob::{BlobHold, BlobUsage};
 use brenn_messaging_store::testutils::seal_bytes;
 use brenn_oauth::testutil::ApiSeen;
 use brenn_tool_registry::{HeldAttachments, ToolError, ToolOutput};
-use brenn_wasm::{PROCESSOR_FUEL_MINIMUM, processor_fuel};
+use brenn_wasm::{FuelFigures, PROCESSOR_FUEL_MINIMUM, processor_fuel};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -569,7 +569,7 @@ async fn a_queued_build_whose_caller_left_is_dropped_unbuilt() {
 async fn envelope_term(r: &StubRig) -> u64 {
     let ports = r.owed_windows().await;
     let envelopes: usize = ports.iter().map(|port| port.entries.len()).sum();
-    processor_fuel(envelopes, 0, 0, None)
+    processor_fuel(&FuelFigures::STANDARD, envelopes, 0, 0, None)
 }
 
 /// Each call was failed by its provider's activation trapping.

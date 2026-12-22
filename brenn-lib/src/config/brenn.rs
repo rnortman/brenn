@@ -325,6 +325,7 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
             config: _,
             activation_burst: _,
             activation_min_period_ms: _,
+            fuel: _,
             mqtt_outputs: _,
             tool_grants: _,
         } = consumer;

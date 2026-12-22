@@ -22,6 +22,7 @@ pub use brenn_envelope::channel_model::ChannelBlockRole;
 use brenn_envelope::channel_model::{
     ChannelDepthKey, TUNING_DURABILITY_IGNORED, depth_required, sink_admitted, standing_admitted,
 };
+use brenn_envelope::fuel::FuelFigures;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -724,6 +725,9 @@ pub struct WasmConsumerConfigRaw {
     /// time when `< 1` (a zero interval would panic in `TokenBucket::new`; we
     /// reject it at the config layer where the message names the slug).
     pub activation_min_period_ms: Option<u64>,
+    /// The figures each activation's fuel is computed from: effective values,
+    /// none below [`FuelFigures::STANDARD`].
+    pub fuel: FuelFigures,
     /// Per-MQTT-client egress budget overrides (`[[wasm_consumer.mqtt_output]]`).
     /// One sink exists per `mqtt_publish_acl`-allowed client regardless of these
     /// blocks; a block only overrides that sink's budget knobs. A block naming a
@@ -823,6 +827,7 @@ impl WasmConsumerConfigRaw {
             config: None,
             activation_burst: None,
             activation_min_period_ms: None,
+            fuel: FuelFigures::STANDARD,
             mqtt_outputs: vec![],
             tool_grants: vec![],
         }
@@ -1841,6 +1846,9 @@ pub struct ResolvedWasmConsumer {
     /// Per-component activation pacing (defaults applied). Always present; the
     /// off-loop dispatch task builds its `TokenBucket` from this.
     pub activation_pacing: ActivationPacing,
+    /// The figures each activation's fuel is computed from: effective values,
+    /// none below [`FuelFigures::STANDARD`].
+    pub fuel: FuelFigures,
     /// Resolved MQTT egress sink budgets, keyed by `[[mqtt_client]]` slug. One entry
     /// per client the component's `mqtt_publish_acl` allows; empty when the consumer
     /// has no MQTT publish ACL. `[[wasm_consumer.mqtt_output]]` blocks override the
