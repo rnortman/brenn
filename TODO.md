@@ -302,11 +302,13 @@ The comment sits at `event_write_query` in
 
 `CalendarCreate` and `CalendarUpdate` send the event as a blob body the
 component builds, so the 64 KiB arguments cap no longer bounds an event's
-fields. Its description is bounded at 8,000 characters, which fuel sets under
-the host's fixed guest limits and not Google. Measured on the real host
-under production limits, every other field at its widest, least completing
-grant by bisection to 50,000 fuel, as shares of the production grant at the
-bound for the window new (a create, an update and a delete in one
+fields. Its description is bounded at 8,000 characters, the component's own
+cap and not Google's. What a longer one costs is fuel. The class declares no
+`fuel`, so its instances run on the standard figures unless the operator
+grants more, and the shares below are of the standard grant. Measured on the
+real host under production limits, every other field at its widest, least
+completing grant by bisection to 50,000 fuel, as shares of the production
+grant at the bound for the window new (a create, an update and a delete in one
 activation), the window settling, five late answers to ended updates, the
 window new over five ended updates' rows, and the window new beside five
 late answers: U+0001 0.172, 0.204, 0.137, 0.263, 0.196; `"` 0.174, 0.210,
@@ -321,11 +323,14 @@ activation until its answer comes or 420 s pass. The margin absorbs, in that
 order of contents, 22, 25, 25, 24, 52 and 57 more over the window new; 49,
 61, 61, 60, 112 and 130 beside the late answers; and 15, 22, 22, 22, 41 and
 50 over one small create, the least room, because a small request's bytes
-bring nothing above the grant's 50M floor (U+0001: 8.4M of a 50.1M grant).
-`kit-sweep-decodes-expired-backlog-rows-unbudgeted` is what would bound it. 8,000 is a cap chosen by the owner's proxy and not a
-measured ceiling: nothing above it was measured. Raising it takes the same
-measurement at the raised bound, and the unpaid pass over ended requests'
-rows bounded first. Its attendees stay at 8,000 bytes together and its
+bring nothing above the standard 50M `minimum` (U+0001: 8.4M of a 50.1M
+grant). `kit-sweep-decodes-expired-backlog-rows-unbudgeted` is what would
+bound it. 8,000 is a cap chosen by the owner's proxy and not a measured
+ceiling: nothing above it was measured. Raising it takes the same measurement
+at the raised bound, and the unpaid pass over ended requests' rows bounded
+first. If the raised bound does not fit the margin on the standard figures,
+the class can declare a higher `per_body_byte` or `minimum`, which every
+instance must then grant. Its attendees stay at 8,000 bytes together and its
 recurrence at five lines of 500 characters, figures first derived from the
 arguments cap and kept unmeasured: what they cost at higher caps was last
 measured before a request's body bytes brought fuel and while a late answer
@@ -684,8 +689,20 @@ MQTT router. The panic was the rig's
 bounded wait giving up, `provider_rig.rs`, "… was never owed 1 rows", followed
 by blob-file unlink panics during teardown. The full panic text was not kept:
 which subscriber the wait was for, and the text of the teardown panics, are
-not known. The rerun, with nothing changed, passed in full. The cause is not
-established. What the source shows: the wait (`owed`) polls up to 1000 times
+not known. The rerun, with nothing changed, passed in full.
+
+A second test failed the same way on 2026-12-21, in a pre-commit run on top of
+`f0bfcea6` of a change to one doc comment and this file:
+`a_draft_past_its_file_bounds_is_refused_before_any_call`, in the same file.
+The wait was for the component: `provider_rig.rs:511`,
+`ParticipantId("wasm:gmail-compose") was never owed 1 rows`. Then a
+`tokio-rt-worker` thread panicked in `brenn-messaging-store`, at
+`src/blob/durable.rs:358` ("syncing blob file …: No such file or directory")
+and twice at `src/blob/mod.rs:433` ("unlinking blob file …: No such file or
+directory"), and "panic in a destructor during cleanup" aborted the whole test
+process. The rerun, with nothing changed, passed in full.
+
+The cause is not established. What the source shows: the wait (`owed`) polls up to 1000 times
 with a `tokio::task::yield_now` between polls, so it is bounded by scheduler
 turns and not by time, on a multi-threaded runtime where the awaited row is
 published by another task; the test reaches it with a count of one through

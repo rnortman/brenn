@@ -36,21 +36,22 @@ use crate::spec::Provided;
 const EVENT_FIELD_MAX_CHARS: usize = 1000;
 // TODO(calendar-write-bounds-set-by-guest-fuel): bound the description by
 // Google's limit or the instance's blob limits.
-/// The most characters an event write's `description` may hold. Fuel holds
-/// it, under the host's fixed guest limits: the description rides the
-/// request's arguments, the in-flight row and the built body, each a pass the
-/// request's body bytes pay for, and a row of an ended request whose answer
-/// has not come, which nothing pays for. Measured on the real host at this
-/// bound, every other field at its widest, the costliest activation is the
-/// window of a create, an update and a delete new over five ended updates'
-/// rows, with a description of line feeds: 19.5M fuel of a 73.3M grant, 0.266
-/// of it, against the margin of 19/28. One such row adds up to 1.66M (U+0001)
-/// to every activation until its answer comes or 420 s pass. Such rows have
-/// the least room in an activation whose own bytes bring nothing above the
-/// grant's 50M floor: one small create over five ended updates' rows of
-/// U+0001 completes on 8.4M of a 50.1M grant, and the margin absorbs 15 more
-/// rows beside the five there, against 22 over the window. 8,000 is chosen
-/// and is not the most that held: nothing above it was measured.
+/// The most characters an event write's `description` may hold. What a longer
+/// one costs is fuel, and this class declares none above the standard: the
+/// description rides the request's arguments, the in-flight row and the built
+/// body, each a pass the request's body bytes pay for, and a row of an ended
+/// request whose answer has not come, which nothing pays for. Measured on the
+/// real host at this bound, every other field at its widest, the costliest
+/// activation is the window of a create, an update and a delete new over five
+/// ended updates' rows, with a description of line feeds: 19.5M fuel of a
+/// 73.3M grant, 0.266 of it, against the margin of 19/28. One such row adds up
+/// to 1.66M (U+0001) to every activation until its answer comes or 420 s pass.
+/// Such rows have the least room in an activation whose own bytes bring
+/// nothing above the standard 50M `minimum`: one small create over five ended
+/// updates' rows of U+0001 completes on 8.4M of a 50.1M grant, and the margin
+/// absorbs 15 more rows beside the five there, against 22 over the window.
+/// 8,000 is chosen and is not the most that held: nothing above it was
+/// measured.
 const EVENT_DESCRIPTION_MAX_CHARS: usize = 8_000;
 /// The most characters an event write's `time_zone` may hold: an IANA name,
 /// passed to Google as given.
