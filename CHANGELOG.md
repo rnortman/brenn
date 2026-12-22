@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.48.0] — 2026-12-21
+
 - **Breaking config: a `GoogleMapsTools` instance must add
   `fuel = { per_body_byte = 640 };`.** Fuel is the budget of instructions a
   WebAssembly component may spend each time it is run, and searching along a
