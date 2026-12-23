@@ -1,6 +1,6 @@
 //! The ActiveBridge struct (per-conversation CC subprocess wrapper) + constructor + small accessors that don't fit elsewhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -164,6 +164,9 @@ pub struct ActiveBridge {
     /// `.await`.
     pub(in crate::active_bridge) facts_delivery:
         std::sync::Mutex<super::facts_delivery::FactsDelivery>,
+    /// The `seq` of each chat message that is stored and that CC has not been
+    /// given. Never held across an `.await`.
+    pub(in crate::active_bridge) not_given: std::sync::Mutex<HashSet<i64>>,
     /// Messages held back from CC. The lock is never held across an `.await`.
     pub(in crate::active_bridge) hold: std::sync::Mutex<super::hold::Hold>,
     /// Serializes the delivery of answered cards: whoever holds it reads a
@@ -710,6 +713,7 @@ impl ActiveBridge {
             facts_delivery: std::sync::Mutex::new(super::facts_delivery::FactsDelivery::starting(
                 facts_due,
             )),
+            not_given: std::sync::Mutex::default(),
             hold: std::sync::Mutex::default(),
             card_delivery: tokio::sync::Mutex::default(),
             idle_hook_secs: app_config.idle_hook_secs,

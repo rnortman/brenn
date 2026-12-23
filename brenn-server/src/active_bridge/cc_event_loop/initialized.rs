@@ -12,6 +12,7 @@ use chrono::Utc;
 use tracing::{error, info, warn};
 
 use super::super::ActiveBridge;
+use super::super::bridge_io::persist_incoming_message_sync;
 
 pub(in crate::active_bridge) async fn handle_initialized(
     bridge: &ActiveBridge,
@@ -115,10 +116,34 @@ pub(in crate::active_bridge) async fn handle_initialized(
     // conversation's, as after `/clear` or a resume CC could not honor.
     let stored = conversation::get_conversation_opt(&conn, bridge.conversation_id)
         .and_then(|stored| stored.cc_session_id);
-    if stored.is_some_and(|stored| stored != info.session_id) {
+    if let Some(old_session_id) = stored.filter(|stored| *stored != info.session_id) {
+        // The command table is CC's, so any command counts as a clear.
+        let cleared = bridge.was_given_command();
+        info!(
+            conversation_id = bridge.conversation_id,
+            %old_session_id,
+            session_id = %info.session_id,
+            cleared,
+            "another CC session has replaced the conversation's"
+        );
+        if cleared {
+            persist_incoming_message_sync(
+                &conn,
+                bridge.conversation_id,
+                conversation::SESSION_CLEARED,
+                None,
+                None,
+                &serde_json::json!({"type": conversation::SESSION_CLEARED}),
+            );
+        }
         bridge.set_facts_due(FactsRecipient::NewSession);
     }
-    conversation::set_cc_session_id(&conn, bridge.conversation_id, &info.session_id);
+    conversation::set_cc_session_id(
+        &conn,
+        bridge.conversation_id,
+        &info.session_id,
+        bridge.is_session_unbriefed(),
+    );
     cc_profile_events::record(
         &conn,
         bridge.conversation_id,

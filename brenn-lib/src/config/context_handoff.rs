@@ -10,20 +10,71 @@ pub struct ContextHandoffRaw {
     pub mount: Option<String>,
     /// Defaults to [`ContextHandoff::DEFAULT_TARGET_TOKENS`].
     pub target_tokens: Option<usize>,
+    /// Defaults to [`ContextHandoff::DEFAULT_CHAT_HISTORY_TOKENS`].
+    pub chat_history_tokens: Option<usize>,
 }
 
 /// How an agent's context facts are kept.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextHandoff {
     /// The size the agent is asked to keep its list under. Reported, never
     /// enforced.
     pub target_tokens: usize,
+    /// About how much of the end of the chat a new session is given. 0: none.
+    pub chat_history_tokens: usize,
     pub store: FactsStore,
 }
 
 impl ContextHandoff {
     /// `target_tokens` for a block that states none.
     pub const DEFAULT_TARGET_TOKENS: usize = 8000;
+
+    /// `chat_history_tokens` for a block that states none.
+    pub const DEFAULT_CHAT_HISTORY_TOKENS: usize = 8000;
+
+    /// The defaults with the list in `store`.
+    pub fn with_defaults(store: FactsStore) -> Self {
+        Self {
+            target_tokens: Self::DEFAULT_TARGET_TOKENS,
+            chat_history_tokens: Self::DEFAULT_CHAT_HISTORY_TOKENS,
+            store,
+        }
+    }
+
+    /// Whether a new session is given any of the chat.
+    pub fn passes_chat_on(&self) -> bool {
+        self.chat_history_tokens > 0
+    }
+
+    /// The part of the chat that a new session is given, for what the old one is
+    /// told: a noun phrase. `None` if it is given none.
+    pub fn chat_passed_on(&self) -> Option<String> {
+        self.passes_chat_on().then(|| {
+            format!(
+                "the end of this chat (up to about {} tokens of it, without tool calls)",
+                self.chat_history_tokens
+            )
+        })
+    }
+
+    /// All that a new session is given, for what the old one is told: a noun
+    /// phrase that ends in "your context facts".
+    pub fn passed_on(&self) -> String {
+        match self.chat_passed_on() {
+            Some(chat) => format!("{chat} and your context facts"),
+            None => "your context facts".to_string(),
+        }
+    }
+
+    /// [`CHAT_IS_NOT_FOR_FACTS`] with a space in front, to follow a sentence.
+    /// Empty if no chat is passed on.
+    pub fn on_chat(&self) -> String {
+        if self.passes_chat_on() {
+            format!(" {CHAT_IS_NOT_FOR_FACTS}")
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// Where an agent's context facts are.
@@ -46,6 +97,12 @@ pub enum FactsStore {
 /// the object of "include".
 pub const FACTS_TO_INCLUDE: &str = "what you and the user are in the middle of, and anything the \
      user may mention without explaining";
+
+/// What an agent whose chat is passed on need not put into its facts, as
+/// sentences for the agent.
+pub const CHAT_IS_NOT_FOR_FACTS: &str = "Do not transcribe recent chat into the facts; Brenn \
+     passes the end of it on. Still record, in a line or two each, the matters that should \
+     outlast it.";
 
 /// How an agent's list stays small, as sentences for the agent.
 pub const HOW_FACTS_AGE: &str = "Shorten a finished matter to one short line, and delete it only when the user is unlikely \

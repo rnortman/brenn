@@ -283,6 +283,20 @@ kept shows that assertion failing. On the location given this is the same
 failure point as before, not a second one, and it adds nothing to what is
 known of the cause.
 
+The same assertion has also failed in another test,
+`every_holder_lets_go_and_nothing_outlives_the_windows`, so the failure is not
+confined to one test. This was a pre-commit `make check` on top of `97069e66`,
+of a change that touches no blob code (reading a conversation's stored chat):
+the usage read `BlobUsage { sealed: 1, unsealed: 0, charged_bytes: 2 }` where
+zero is expected, and the retry passed with nothing changed. In 8 further runs
+of the test target with that change, the test named first in this entry failed
+once, at the same line. The target was not run without the change.
+The 2 bytes fit the open reading above: this test's last call, `complete_late`,
+has the provider make a 2-byte blob, which the guest still holds when its answer
+reaches the waiter. That is from reading the code and was not reproduced. Blobs
+of earlier calls in this test are 2 bytes too, and it does not explain the
+failures of the test named first, whose last call makes no blob.
+
 ## `blob-unlink-already-gone-panic`
 
 `every_holder_lets_go_and_nothing_outlives_the_windows` in `brenn-bootstrap`
@@ -301,11 +315,12 @@ them remove a held blob: the boot sweep removes files with no referenced row,
 and the directory claim removes the owner record's temp file. Not known
 either: whether the blob store removed the file twice or something else
 removed it first, and whether this is related to
-`blob-restart-test-flaky-under-load`. That entry is a different failure of a
-different test in the same file, a usage assertion reading non-zero and not a
-panic in production code. The reruns of the crate's tests that were recorded
-failed that other test, one run in four with the change and one in six
-without it; no second unlink panic was recorded. The panic is not the defect.
+`blob-restart-test-flaky-under-load`. That entry is a different failure, a
+usage assertion reading non-zero and not a panic in production code; it has
+been seen in this test too. The reruns of the crate's tests that were recorded
+failed `a_request_on_the_providers_inbox_keeps_its_blob_across_a_restart`, one
+run in four with the change and one in six without it; no second unlink panic
+was recorded. The panic is not the defect.
 What needs finding is why the file was gone: if it was a held blob, this may
 be a blob reclaimed twice, which a deployed server could hit and not only a
 test. Done = the cause is found, and either the removal of a file already

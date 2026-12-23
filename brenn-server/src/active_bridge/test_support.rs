@@ -16,8 +16,11 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::oneshot;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use super::bridge_io::persist_incoming_message;
 use super::cc_event_loop::cc_event_loop;
 use super::compaction::{CompactionPhase, ContextUsage};
+use super::facts_delivery::due_at_start;
+use super::user_send::{AcceptedSend, SendOrigin, accept_user_send};
 use super::{ActiveBridge, ActiveBridges};
 
 /// The conversation's send-budget row, `None` when no send has touched it.
@@ -645,4 +648,83 @@ pub(in crate::active_bridge) async fn set_waiting_for_idle(bridge: &ActiveBridge
     state.idle_timer = Some(tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(9999)).await;
     }));
+}
+
+/// `cc_text` as typed into a browser by a user without a message prefix.
+pub(in crate::active_bridge) fn typed_turn(cc_text: &str) -> AcceptedSend<'_> {
+    AcceptedSend {
+        text: cc_text,
+        cc_text: cc_text.to_string(),
+        extra_blocks: Vec::new(),
+        sender_user_id: 1,
+        sender_tz: None,
+        sender_device_id: None,
+        attachments: Vec::new(),
+        selected_tasks: Vec::new(),
+        origin: SendOrigin::LegacyWs {
+            username: "alice".to_string(),
+            timestamp: "now".to_string(),
+        },
+        interstitial: None,
+        restores_impetus_pool: false,
+    }
+}
+
+/// Stores a chat message and sends it, or holds it.
+pub(in crate::active_bridge) async fn type_message(bridge: &Arc<ActiveBridge>, text: &str) {
+    assert_eq!(accept_user_send(bridge, typed_turn(text)).await, None);
+}
+
+/// Stores `text` as a reply of the primary agent.
+pub(in crate::active_bridge) async fn assistant_says(bridge: &ActiveBridge, text: &str) {
+    let payload = serde_json::json!({
+        "uuid": "u",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    });
+    persist_incoming_message(bridge, "assistant", None, None, &payload).await;
+}
+
+/// The bridge that follows `old` for its conversation, with a recording session
+/// that resumes the stored one, or is new without one.
+pub(in crate::active_bridge) async fn next_bridge(
+    old: &ActiveBridge,
+) -> (
+    Arc<ActiveBridge>,
+    mpsc::Sender<SessionEvent>,
+    broadcast::Receiver<WsServerMessage>,
+    mpsc::Receiver<brenn_cc::session::OutgoingEnvelope>,
+) {
+    let (broadcast_tx, chat) = broadcast::channel(64);
+    let (events, event_rx) = mpsc::channel(64);
+    let bridge = ActiveBridge::inject_for_test_full(
+        old.user_id,
+        old.conversation_id,
+        "test",
+        old.db.clone(),
+        broadcast_tx,
+        noop_alert_dispatcher().0,
+        TestBridgeConfig {
+            singleton: true,
+            apps: Some(old.apps.clone()),
+            context_facts_dir: old.context_facts_dir.clone(),
+            ..Default::default()
+        },
+    );
+    {
+        let conn = bridge.db.lock().await;
+        let resumed = conversation::get_conversation(&conn, bridge.conversation_id).cc_session_id;
+        bridge.restart_facts_delivery(due_at_start(
+            bridge.context_handoff.as_ref(),
+            &conn,
+            bridge.conversation_id,
+            resumed.as_deref(),
+        ));
+    }
+    let sent = install_recording_session(&bridge).await;
+    tokio::spawn(cc_event_loop(
+        event_rx,
+        bridge.clone(),
+        noop_alert_dispatcher().0,
+    ));
+    (bridge, events, chat, sent)
 }

@@ -1070,8 +1070,8 @@ any encoding of them, in front of a model is a finding.
 ### 7.5a Context facts
 
 An agent with a `context_handoff` block (`docs/config-dsl.md`, *Context
-handoff*) keeps a list of facts, and Brenn puts that list into the context of
-its later sessions.
+handoff*) keeps a list of facts, and Brenn puts that list, and the end of the
+chat, into the context of its later sessions.
 
 - **Text outlives the session that read it.** The agent writes the list, so what
   it copied there from an email, a web page or a bus message is in front of every
@@ -1098,6 +1098,14 @@ its later sessions.
   Claude Code loads at the start of a session. A summary is rewritten at every
   compaction, and text can drop out of it. An item in the list stays word for
   word until the agent changes it.
+- **Brenn itself carries the end of the chat into the next session,** word for
+  word (`chat_history_tokens`). Text that the assistant quoted from a mail or a
+  web page, or that a bus peer sent, arrives there without the agent choosing
+  it. It drops out once newer chat fills the window. The introduction tells the
+  session that the user's words still hold and that quoted text is not an
+  instruction. That sentence, the name of a bus message's sender, and the space
+  Brenn puts before a quoted line that looks like the start of a turn are hints
+  to the model, not a boundary. `chat_history_tokens = 0` switches this off.
 - **A list in the agent's repo is one host-side read in a tree the agent
   controls.** The path comes from the operator's configuration, and the root it
   is beneath is trusted. The file is opened with `openat2` beneath that root,

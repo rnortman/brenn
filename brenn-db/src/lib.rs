@@ -417,6 +417,16 @@ pub fn run_base_migrations(conn: &Connection) {
     // NULL when none is known to, which is right for every existing row.
     add_column_if_missing(conn, "conversations", "facts_session_id", "TEXT");
 
+    // 1 while the stored CC session started with nothing and has not been given
+    // the context facts and the end of the chat. Unknown for existing rows,
+    // whose sessions are taken to have history.
+    add_column_if_missing(
+        conn,
+        "conversations",
+        "session_unbriefed",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
+
     // Add the secret flag to message_attachments if not present: 1 when the
     // upload was delivered to the agent's secrets directory and has no
     // retrieval route. Every pre-existing row is a normal attachment.

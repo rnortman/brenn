@@ -360,7 +360,7 @@ async fn read_record_survives_a_swap(resumable: bool) -> bool {
     .await;
     if resumable {
         let conn = bridge.db.lock().await;
-        brenn_db::conversation::set_cc_session_id(&conn, bridge.conversation_id, "sess-1");
+        brenn_db::conversation::set_cc_session_id(&conn, bridge.conversation_id, "sess-1", false);
     }
     let read = uuid::Uuid::new_v4();
     messenger.note_conversation_sent(bridge.conversation_id, read, "brenn:somewhere");

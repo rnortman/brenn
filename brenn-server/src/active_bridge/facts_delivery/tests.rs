@@ -12,9 +12,11 @@ use tokio::sync::{broadcast, mpsc};
 use super::*;
 use crate::active_bridge::test_fixtures::{TestBridgeConfig, single_app_table};
 use crate::active_bridge::test_support::{
-    await_fence, drain_broadcast, event_fence, install_failing_session, install_recording_session,
-    set_context_usage, test_bridge_with_config,
+    assistant_says, await_fence, drain_broadcast, event_fence, install_failing_session,
+    install_recording_session, next_bridge, set_context_usage, test_bridge_with_config,
+    type_message, typed_turn,
 };
+use crate::active_bridge::user_send::accept_user_send;
 use crate::context_facts::apply_kept;
 
 struct Rig {
@@ -88,6 +90,38 @@ impl Rig {
             .count()
     }
 
+    /// The block ahead of `text`, which is typed now.
+    async fn block_ahead_of(&mut self, text: &str) -> String {
+        type_message(&self.bridge, text).await;
+        let blocks = self.sent();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[1], text);
+        blocks[0].clone()
+    }
+
+    async fn type_alone(&mut self, text: &str) {
+        type_message(&self.bridge, text).await;
+        assert_eq!(self.sent(), [text]);
+    }
+
+    async fn next(&self) -> Rig {
+        let (bridge, events, chat, sent) = next_bridge(&self.bridge).await;
+        Rig {
+            bridge,
+            events,
+            chat,
+            sent,
+        }
+    }
+
+    async fn clears(&self) -> usize {
+        let conn = self.bridge.db.lock().await;
+        conversation::get_messages(&conn, self.bridge.conversation_id)
+            .iter()
+            .filter(|row| row.msg_type == conversation::SESSION_CLEARED)
+            .count()
+    }
+
     fn due(&self) -> Option<FactsRecipient> {
         self.bridge.facts_delivery().due
     }
@@ -100,12 +134,14 @@ impl Rig {
 
 /// A bridge with one fact in `dir`, whose agent hands off if `handoff`.
 async fn rig_with(dir: &Path, handoff: bool, alerts: AlertDispatcher) -> Rig {
+    let handoff = handoff.then_some(ContextHandoff::with_defaults(FactsStore::Brenn));
+    rig_of(dir, handoff, alerts).await
+}
+
+async fn rig_of(dir: &Path, handoff: Option<ContextHandoff>, alerts: AlertDispatcher) -> Rig {
     let apps = single_app_table("test", |app| {
         app.singleton = true;
-        app.context_handoff = handoff.then_some(ContextHandoff {
-            target_tokens: 8000,
-            store: FactsStore::Brenn,
-        });
+        app.context_handoff = handoff;
     });
     let cfg = TestBridgeConfig {
         apps: Some(apps),
@@ -134,19 +170,18 @@ async fn a_process_start_needs_the_facts_unless_its_session_has_them() {
     let conn = db.lock().await;
     let user = brenn_db::auth::user::create_user(&conn, "alice", "$argon2id$fake");
     let id = conversation::create_conversation(&conn, user, "test", false);
-    let handoff = ContextHandoff {
-        target_tokens: 8000,
-        store: FactsStore::Brenn,
-    };
+    let handoff = ContextHandoff::with_defaults(FactsStore::Brenn);
     let due = |resume| due_at_start(Some(&handoff), &conn, id, resume);
 
     assert_eq!(due(None), Some(FactsRecipient::NewSession));
     assert_eq!(due(Some("s1")), Some(FactsRecipient::SessionWithHistory));
-    conversation::set_cc_session_id(&conn, id, "s1");
+    conversation::set_cc_session_id(&conn, id, "s1", false);
     conversation::mark_facts_in_session(&conn, id);
     assert_eq!(due(Some("s1")), None);
     assert_eq!(due(Some("s2")), Some(FactsRecipient::SessionWithHistory));
     assert_eq!(due_at_start(None, &conn, id, None), None);
+    conversation::set_cc_session_id(&conn, id, "s3", true);
+    assert_eq!(due(Some("s3")), Some(FactsRecipient::NewSession));
 }
 
 #[tokio::test]
@@ -361,4 +396,235 @@ async fn an_unusable_list_is_sent_as_such_and_raises_an_alert() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+const CHAT: &str = "<brenn-chat-history>";
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_new_session_gets_the_chat_after_the_facts_and_the_card_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.type_alone("did the garage reply").await;
+    assistant_says(&rig.bridge, "They did.").await;
+    // More rows than are read at once, without any text.
+    for _ in 0..250 {
+        let conn = rig.bridge.db.lock().await;
+        crate::active_bridge::bridge_io::persist_incoming_message_sync(
+            &conn,
+            rig.bridge.conversation_id,
+            "result",
+            None,
+            None,
+            &serde_json::json!({}),
+        );
+    }
+    rig.bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("ok tuesday").await;
+    let (facts, chat) = block.split_once(CHAT).expect("a history");
+    assert!(facts.contains("Garage door fixed"), "{facts}");
+    assert!(facts.contains("except for the end of the chat"), "{facts}");
+    let (_, chat) = chat.split_once("User: did the garage reply").unwrap();
+    assert!(chat.contains("You: They did."), "{chat}");
+    assert!(!chat.contains("ok tuesday"), "{chat}");
+    assert!(logs_contain("turns=2 since="));
+    assert!(logs_contain("not_given=1"));
+
+    let card = {
+        let conn = rig.bridge.db.lock().await;
+        conversation::get_messages(&conn, rig.bridge.conversation_id)
+            .into_iter()
+            .map(|row| row.payload)
+            .find(|payload| payload.contains("The last 2 turns of the chat"))
+            .expect("the card")
+    };
+    assert!(card.contains("Garage door fixed"), "{card}");
+    assert!(!card.contains("They did."), "{card}");
+}
+
+#[tokio::test]
+async fn the_first_message_of_a_conversation_is_not_its_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("hello").await;
+    assert!(!block.contains(CHAT), "{block}");
+    assert!(block.contains("the earlier ones; the user sees"), "{block}");
+}
+
+#[tokio::test]
+async fn no_chat_goes_to_a_session_with_history_or_if_it_is_switched_off() {
+    for (tokens, recipient) in [
+        (8000, FactsRecipient::SessionWithHistory),
+        (0, FactsRecipient::NewSession),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = ContextHandoff {
+            chat_history_tokens: tokens,
+            ..ContextHandoff::with_defaults(FactsStore::Brenn)
+        };
+        let mut rig = rig_of(dir.path(), Some(handoff), noop_alert_dispatcher().0).await;
+        rig.type_alone("earlier").await;
+        rig.bridge.set_facts_due(recipient);
+        let block = rig.block_ahead_of("hello").await;
+        assert!(block.ends_with("</brenn-context-facts>"), "{block}");
+        assert!(!block.contains("end of the chat"), "{block}");
+    }
+}
+
+#[tokio::test]
+async fn a_message_not_yet_sent_is_not_history_and_one_that_failed_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    let bridge = rig.bridge.clone();
+    let (_, pending) = bridge
+        .persist_user_message_with_attachments("pending", 1, None, None, None, |_| vec![])
+        .await;
+    rig.type_alone("earlier").await;
+    bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("overtakes").await;
+    assert!(block.contains("User: earlier"), "{block}");
+    assert!(!block.contains("pending"), "{block}");
+    let msg = brenn_cc::protocol::user_message("pending");
+    bridge.send_chat_message(msg, pending).await.unwrap();
+    assert_eq!(rig.sent(), ["pending"]);
+
+    install_failing_session(&bridge).await;
+    assert!(
+        accept_user_send(&bridge, typed_turn("failed"))
+            .await
+            .is_some()
+    );
+    rig.sent = install_recording_session(&bridge).await;
+    bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("later").await;
+    for text in ["earlier", "overtakes", "pending", "failed"] {
+        assert!(block.contains(&format!("User: {text}")), "{text}: {block}");
+    }
+    assert!(!block.contains("later"), "{block}");
+}
+
+#[tokio::test]
+async fn nothing_from_before_a_clear_is_passed_on() {
+    for torn_down in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig(dir.path()).await;
+        rig.initialized("s1").await;
+        rig.type_alone("old talk").await;
+        rig.type_alone("/clear").await;
+        rig.initialized("s2").await;
+        assert_eq!(rig.clears().await, 1);
+        if torn_down {
+            rig = rig.next().await;
+        }
+        let block = rig.block_ahead_of("new talk").await;
+        assert!(block.contains("This is a new Claude session"), "{block}");
+        assert!(!block.contains(CHAT), "{block}");
+        rig.initialized("s2").await;
+        assert_eq!(rig.clears().await, 1, "one clear, one row");
+
+        rig.bridge.set_facts_due(FactsRecipient::NewSession);
+        let block = rig.block_ahead_of("later").await;
+        assert!(block.contains("User: new talk"), "{block}");
+        assert!(!block.contains("old talk"), "{block}");
+    }
+}
+
+/// Without `context_handoff` too, for the time it is switched on.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_clear_is_recorded_without_the_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig_with(dir.path(), false, noop_alert_dispatcher().0).await;
+    rig.initialized("s1").await;
+    rig.type_alone("/clear").await;
+    rig.initialized("s2").await;
+    assert_eq!(rig.clears().await, 1);
+    assert!(logs_contain("old_session_id=s1 session_id=s2 cleared=true"));
+    let conn = rig.bridge.db.lock().await;
+    let id = rig.bridge.conversation_id;
+    assert!(!conversation::is_session_unbriefed(&conn, id));
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_session_that_was_not_resumed_gets_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.initialized("s1").await;
+    rig.type_alone("earlier").await;
+    rig.initialized("s2").await;
+    assert_eq!(rig.clears().await, 0);
+    assert!(logs_contain("cleared=false"));
+    let block = rig.block_ahead_of("later").await;
+    assert!(block.contains("User: earlier"), "{block}");
+}
+
+#[tokio::test]
+async fn a_session_given_only_a_command_is_still_new_on_the_next_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.type_alone("earlier").await;
+    rig.bridge.set_facts_due(FactsRecipient::NewSession);
+    rig.type_alone("/context").await;
+    rig.initialized("s1").await;
+
+    let mut rig = rig.next().await;
+    let block = rig.block_ahead_of("later").await;
+    assert!(block.contains("This is a new Claude session"), "{block}");
+    assert!(block.contains("User: earlier"), "{block}");
+    rig.initialized("s1").await;
+
+    let mut rig = rig.next().await;
+    let block = rig.block_ahead_of("last").await;
+    assert!(!block.contains("new Claude session"), "{block}");
+    assert!(!block.contains(CHAT), "{block}");
+}
+
+/// The turn of the command can report the session while the next message is
+/// being composed.
+#[tokio::test]
+async fn a_session_is_new_until_the_block_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.type_alone("earlier").await;
+    rig.bridge.set_facts_due(FactsRecipient::NewSession);
+    rig.type_alone("/context").await;
+    let block = rig.bridge.compose_due_facts().await.expect("a block");
+    rig.initialized("s1").await;
+    drop(block);
+
+    let mut rig = rig.next().await;
+    let block = rig.block_ahead_of("later").await;
+    assert!(block.contains("This is a new Claude session"), "{block}");
+    assert!(block.contains("User: earlier"), "{block}");
+}
+
+#[tokio::test]
+async fn a_block_for_a_session_with_history_does_not_brief_one_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path()).await;
+    rig.bridge.set_facts_due(FactsRecipient::SessionWithHistory);
+    let block = rig.bridge.compose_due_facts().await.expect("a block");
+    rig.bridge.set_facts_due(FactsRecipient::NewSession);
+    let _card = block.written(true);
+    assert_eq!(rig.due(), Some(FactsRecipient::NewSession));
+    rig.initialized("s1").await;
+    rig.result().await;
+    assert_eq!(rig.informed_session().await, None);
+}
+
+#[tokio::test]
+async fn a_command_to_an_earlier_process_does_not_count_as_a_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    rig.initialized("s1").await;
+    rig.type_alone("earlier").await;
+    rig.type_alone("/context").await;
+    rig.bridge.restart_facts_delivery(None);
+    rig.sent = install_recording_session(&rig.bridge).await;
+    rig.initialized("s2").await;
+    assert_eq!(rig.clears().await, 0);
+    let block = rig.block_ahead_of("later").await;
+    assert!(block.contains("User: earlier"), "{block}");
 }

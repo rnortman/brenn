@@ -19,7 +19,8 @@ use crate::active_bridge::profile_swap::tests::goal_for;
 use crate::active_bridge::profile_swap::{ProfileSwapHost, RespawnRequest};
 use crate::active_bridge::test_fixtures::{TestBridgeConfig, single_app_table};
 use crate::active_bridge::test_support::{
-    drain_broadcast, post_tool_use_req, pre_tool_use_req, set_context_usage,
+    assistant_says, drain_broadcast, next_bridge, post_tool_use_req, pre_tool_use_req,
+    set_context_usage, type_message,
 };
 use crate::active_bridge::tool_summary::{HandleBrennToolResult, PendingToolUse};
 
@@ -107,7 +108,7 @@ async fn handoff_with(start: Start, config: TestBridgeConfig) -> Handoff {
     .await;
     let handoff = {
         let conn = rig.bridge.db.lock().await;
-        conversation::set_cc_session_id(&conn, rig.bridge.conversation_id, "old");
+        conversation::set_cc_session_id(&conn, rig.bridge.conversation_id, "old", false);
         drop(conn);
         rig.bridge.send_message("turn").await.unwrap();
         rig.sent();
@@ -256,7 +257,7 @@ async fn a_new_session_gets_the_facts_and_then_the_held_messages_in_order() {
     assert!(!bridge.is_cc_idle());
     {
         let conn = bridge.db.lock().await;
-        conversation::set_cc_session_id(&conn, bridge.conversation_id, "new");
+        conversation::set_cc_session_id(&conn, bridge.conversation_id, "new", false);
     }
     let chat = drain_broadcast(&mut h.rig.chat);
     assert!(chat.iter().any(|message| matches!(
@@ -590,7 +591,7 @@ async fn the_call_is_refused_once_a_reload_has_moved_the_list() {
             app.singleton = true;
             app.context_handoff = Some(ContextHandoff {
                 target_tokens,
-                store,
+                ..ContextHandoff::with_defaults(store)
             });
         })
     };
@@ -890,10 +891,7 @@ async fn a_list_in_the_agents_repo_carries_a_handoff() {
         TestBridgeConfig {
             apps: Some(single_app_table("test", |app| {
                 app.singleton = true;
-                app.context_handoff = Some(ContextHandoff {
-                    target_tokens: 8000,
-                    store: store.clone(),
-                });
+                app.context_handoff = Some(ContextHandoff::with_defaults(store.clone()));
             })),
             ..Default::default()
         },
@@ -941,10 +939,7 @@ async fn an_unusable_list_in_the_agents_repo_is_alerted_with_its_path() {
                 singleton: true,
                 apps: Some(single_app_table("test", |app| {
                     app.singleton = true;
-                    app.context_handoff = Some(ContextHandoff {
-                        target_tokens: 8000,
-                        store: store.clone(),
-                    });
+                    app.context_handoff = Some(ContextHandoff::with_defaults(store.clone()));
                 })),
                 ..Default::default()
             },
@@ -1071,4 +1066,112 @@ async fn no_process_is_started_and_nothing_alerted_during_a_server_shutdown() {
         assert_eq!(h.starts(), 0, "{early}");
         h.rig.assert_alerts(0).await;
     }
+}
+
+#[tokio::test]
+async fn each_new_session_gets_the_chat_of_all_before_it_and_held_messages_once() {
+    let mut h = handoff(Start::Works).await;
+    let bridge = h.rig.bridge.clone();
+    type_message(&bridge, "did the garage reply").await;
+    assistant_says(&bridge, "They can come on Tuesday.").await;
+    h.agent_calls().await;
+    type_message(&bridge, "then take Tuesday").await;
+    type_message(&bridge, "and tell Bob").await;
+    assistant_says(&bridge, "Handing over.").await;
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    h.new_session_runs().await;
+    let sent = texts(&mut h.new);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0][1..], ["then take Tuesday", "and tell Bob"]);
+    let block = &sent[0][0];
+    assert!(block.contains("User: did the garage reply"), "{block}");
+    assert!(block.contains("They can come on Tuesday."), "{block}");
+    assert!(block.contains("Handing over."), "{block}");
+    assert!(!block.contains("then take Tuesday"), "{block}");
+    assert!(!block.contains("and tell Bob"), "{block}");
+
+    let (session, mut newest) = CcSession::recording_for_test();
+    *h.host.outcome.lock().unwrap() = Some(Some(session));
+    assistant_says(&bridge, "Bob knows.").await;
+    h.agent_calls().await;
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    h.new_session_runs().await;
+    type_message(&bridge, "thanks").await;
+    let sent = texts(&mut newest);
+    let mut rest = sent[0][0].as_str();
+    for turn in [
+        "User: did the garage reply",
+        "User: then take Tuesday",
+        "User: and tell Bob",
+        "Handing over.",
+        "Bob knows.",
+    ] {
+        let Some((_, after)) = rest.split_once(turn) else {
+            panic!("{turn} is missing or out of order in {}", sent[0][0]);
+        };
+        rest = after;
+    }
+    assert!(!rest.contains("thanks"), "{rest}");
+}
+
+#[tokio::test]
+async fn a_held_command_goes_first_and_is_history_for_the_next_message() {
+    let mut h = handoff(Start::Works).await;
+    h.agent_calls().await;
+    type_message(&h.rig.bridge, "/context").await;
+    type_message(&h.rig.bridge, "held").await;
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    let first = tokio::time::timeout(Duration::from_secs(5), h.new.recv());
+    let first = format!("{:?}", first.await.unwrap().unwrap().msg);
+    assert!(first.contains("/context"), "{first}");
+    assert!(!first.contains("brenn-context-facts"), "{first}");
+    h.rig.compact_command_ends().await;
+    let sent = texts(&mut h.new);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0][1], "held");
+    assert!(sent[0][0].contains("User: /context"), "{sent:?}");
+    assert!(!sent[0][0].contains("User: held"), "{sent:?}");
+}
+
+#[tokio::test]
+async fn messages_lost_after_the_old_session_was_given_up_are_in_the_history() {
+    let h = handoff(Start::Fails).await;
+    h.agent_calls().await;
+    type_message(&h.rig.bridge, "one").await;
+    type_message(&h.rig.bridge, "two").await;
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    h.is_gone().await;
+    assert!(h.rig.lost_messages().await.is_some());
+
+    let (bridge, _events, _chat, mut sent) = next_bridge(&h.rig.bridge).await;
+    type_message(&bridge, "hello?").await;
+    let sent = texts(&mut sent);
+    let (_, chat) = sent[0][0].split_once("User: one").expect("the first");
+    assert!(chat.contains("User: two"), "{chat}");
+    assert!(!chat.contains("You:"), "{chat}");
+    assert_eq!(sent[0][1], "hello?");
+}
+
+#[tokio::test]
+async fn messages_lost_with_the_old_session_stored_are_passed_on_by_a_later_handoff() {
+    let h = handoff(Start::Works).await;
+    h.agent_calls().await;
+    type_message(&h.rig.bridge, "lost").await;
+    let died = SessionEvent::Died(CcError::ProcessDied { exit_status: None });
+    h.rig.events.send(died).await.unwrap();
+    h.is_gone().await;
+    assert_eq!(h.stored_session().await.as_deref(), Some("old"));
+
+    let (bridge, _events, _chat, mut sent) = next_bridge(&h.rig.bridge).await;
+    type_message(&bridge, "hello?").await;
+    let resumed = texts(&mut sent);
+    assert!(!resumed[0][0].contains("chat-history"), "{resumed:?}");
+    bridge.set_facts_due(brenn_render::context_facts::FactsRecipient::NewSession);
+    type_message(&bridge, "later").await;
+    let new = texts(&mut sent);
+    assert!(new[0][0].contains("User: lost"), "{new:?}");
 }

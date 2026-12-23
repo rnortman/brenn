@@ -2737,6 +2737,7 @@ fn context_handoff(
         file,
         mount,
         target_tokens,
+        chat_history_tokens,
     } = &block.attrs;
     // TODO(context-handoff-non-singleton): the block is only for singletons.
     if !singleton {
@@ -2785,10 +2786,12 @@ fn context_handoff(
             attr.value.span().clone(),
         ));
     }
+    let chat_history = opt_int(chat_history_tokens.as_ref(), "chat_history_tokens", errors);
     (errors.len() == before).then_some(ContextHandoffRaw {
         file: file_path,
         mount: mount_slug,
         target_tokens: target,
+        chat_history_tokens: chat_history,
     })
 }
 

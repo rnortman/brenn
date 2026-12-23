@@ -13,7 +13,7 @@ use tracing::info;
 use super::ActiveBridge;
 use super::compaction::CompactionPhase;
 use super::facts_delivery::{FactsBlock, WrittenFacts};
-use super::hold::{Sent, WhenHeld};
+use super::hold::{Sent, UserSend, WhenHeld};
 
 /// The model of a conversation.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -122,7 +122,7 @@ impl ActiveBridge {
     pub async fn send_cc_only_system_text(&self, text: &str) -> Result<(), String> {
         let msg = brenn_cc::protocol::user_message(text);
         let _sent = self
-            .write_user_message(msg, "send_cc_only_system_text", WhenHeld::Queue)
+            .write_user_message(msg, "send_cc_only_system_text", WhenHeld::Queue, None)
             .await?;
         Ok(())
     }
@@ -135,6 +135,10 @@ impl ActiveBridge {
     /// stdin order. A caller that does not care about the flush may drop the
     /// receiver in [`Sent::Written`].
     ///
+    /// `chat_seq` is the `seq` of the message's row, if it is a chat message. The
+    /// row can be given to a new session as history once this returns, unless the
+    /// message is held.
+    ///
     /// Marks CC busy on success only: a failed send must not leave
     /// `cc_idle = false` with no turn in flight.
     pub(super) async fn write_user_message(
@@ -142,61 +146,83 @@ impl ActiveBridge {
         msg: CcOutgoing,
         cc_busy_reason: &'static str,
         when_held: WhenHeld,
+        chat_seq: Option<i64>,
     ) -> Result<Sent, String> {
-        // Before the session lock, so that a held sender does not wait for it.
-        let admitted = self.hold().admit(msg, cc_busy_reason, when_held)?;
-        let Some(msg) = admitted else {
-            return Ok(Sent::Held);
+        let send = UserSend {
+            msg,
+            cc_busy_reason,
+            chat_seqs: chat_seq.into_iter().collect(),
         };
-        let (sent, facts) = {
-            let session = self.session.lock().await;
-            let session = session
-                .as_ref()
-                .ok_or_else(|| "CC session is not running".to_string())?;
-            if !session.is_alive() {
-                return Err("CC session has died".to_string());
-            }
-            self.write_to_session(session, msg, cc_busy_reason, Write::Send(when_held))
-                .await?
-        };
+        let written = self.write_unless_held(send, when_held).await;
+        // Nobody sends it again, so the history is where CC can still see it.
+        if let (Err(_), Some(seq)) = (&written, chat_seq) {
+            self.not_given().remove(&seq);
+        }
+        let (sent, facts) = written?;
         if let Some(facts) = facts {
             self.show_written_facts(facts).await;
         }
         Ok(sent)
     }
 
-    /// Write a user message to `session`, whose lock the caller holds.
+    async fn write_unless_held(
+        &self,
+        send: UserSend,
+        when_held: WhenHeld,
+    ) -> Result<(Sent, Option<WrittenFacts>), String> {
+        // Before the session lock, so that a held sender does not wait for it.
+        let admitted = self.hold().admit(send, when_held)?;
+        let Some(send) = admitted else {
+            return Ok((Sent::Held, None));
+        };
+        let session = self.session.lock().await;
+        let session = session
+            .as_ref()
+            .ok_or_else(|| "CC session is not running".to_string())?;
+        if !session.is_alive() {
+            return Err("CC session has died".to_string());
+        }
+        self.write_to_session(session, send, Write::Send(when_held))
+            .await
+    }
+
+    /// Write a user message to `session`, whose lock the caller holds. Its chat
+    /// messages then count as given to CC, unless it is held after all.
     pub(super) async fn write_to_session(
         &self,
         session: &CcSession,
-        msg: CcOutgoing,
-        cc_busy_reason: &'static str,
+        send: UserSend,
         write: Write,
     ) -> Result<(Sent, Option<WrittenFacts>), String> {
         assert!(
-            matches!(msg, CcOutgoing::User { .. }),
-            "BUG: write_to_session was given {msg:?}"
+            matches!(send.msg, CcOutgoing::User { .. }),
+            "BUG: write_to_session was given {:?}",
+            send.msg
         );
         // A command that empties the context would take the facts with it.
-        let is_command = is_command(&msg);
+        let is_command = is_command(&send.msg);
         let facts = if is_command {
             None
         } else {
-            self.take_due_facts().await
+            self.compose_due_facts().await
         };
         let slot = session
             .reserve_outgoing()
             .await
             .map_err(|e| format!("failed to send to CC: {e}"))?;
 
-        let flushed = {
+        let (flushed, cc_busy_reason) = {
             // One step with the write: a message is in the stdin queue before a
             // hold begins, or it is held.
             let mut hold = self.hold();
-            let mut msg = match write {
-                Write::Release { .. } => msg,
-                Write::Send(when_held) => match hold.admit(msg, cc_busy_reason, when_held)? {
-                    Some(msg) => msg,
+            let UserSend {
+                mut msg,
+                cc_busy_reason,
+                chat_seqs,
+            } = match write {
+                Write::Release { .. } => send,
+                Write::Send(when_held) => match hold.admit(send, when_held)? {
+                    Some(send) => send,
                     None => return Ok((Sent::Held, None)),
                 },
             };
@@ -216,10 +242,15 @@ impl ActiveBridge {
             if is_command && joins_a_turn {
                 self.command_queued.store(true, Ordering::SeqCst);
             }
-            slot.send(msg)
+            let flushed = slot.send(msg);
+            let mut not_given = self.not_given();
+            for seq in &chat_seqs {
+                not_given.remove(seq);
+            }
+            (flushed, cc_busy_reason)
         };
         self.set_cc_busy(cc_busy_reason);
-        let is_first = self.note_message_given();
+        let is_first = self.note_message_given(is_command);
         let facts = facts.map(|facts: FactsBlock<'_>| facts.written(is_first));
         Ok((Sent::Written(flushed), facts))
     }
@@ -231,6 +262,15 @@ impl ActiveBridge {
     /// Any caller that must send without cancelling the timer should avoid this
     /// path and acquire the session directly.
     pub async fn send_outgoing(&self, msg: CcOutgoing) -> Result<(), String> {
+        self.send_with_seq(msg, None).await
+    }
+
+    /// [`ActiveBridge::send_outgoing`] for the chat message stored as `seq`.
+    pub(super) async fn send_chat_message(&self, msg: CcOutgoing, seq: i64) -> Result<(), String> {
+        self.send_with_seq(msg, Some(seq)).await
+    }
+
+    async fn send_with_seq(&self, msg: CcOutgoing, chat_seq: Option<i64>) -> Result<(), String> {
         {
             let mut state = self.compaction.lock().await;
             match &state.phase {
@@ -254,7 +294,7 @@ impl ActiveBridge {
         }
 
         let _sent = self
-            .write_user_message(msg, "send_outgoing", WhenHeld::Queue)
+            .write_user_message(msg, "send_outgoing", WhenHeld::Queue, chat_seq)
             .await?;
         Ok(())
     }
@@ -428,6 +468,7 @@ impl ActiveBridge {
                 brenn_cc::protocol::user_message(cc_text),
                 cc_busy_reason,
                 when_held,
+                None,
             )
             .await?;
         let Sent::Written(ack_rx) = sent else {
@@ -543,18 +584,26 @@ impl ActiveBridge {
 
     /// Persist a user-sent message with optional attachments.
     ///
-    /// Returns `(msg_id, db_seq)`. The `db_seq` is needed by the caller to stamp
-    /// the `UserMessageEcho` broadcast with `seq: Some(db_seq)` for frontend dedup.
+    /// Returns `(msg_id, db_seq)`. The caller has to send the message with
+    /// [`ActiveBridge::send_chat_message`]: until then it counts as not given to
+    /// CC.
+    ///
+    /// `bus_sender` is the participant that sent the message over the bus. The
+    /// payload keeps it, because `sender_user_id` then names the owner.
     pub async fn persist_user_message_with_attachments(
         &self,
         text: &str,
         sender_user_id: i64,
         sender_tz: Option<&str>,
         sender_device_id: Option<i64>,
+        bus_sender: Option<&str>,
         make_attachments: impl FnOnce(i64) -> Vec<conversation::StoredAttachment>,
     ) -> (i64, i64) {
-        let payload =
+        let mut payload =
             serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+        if let Some(sender) = bus_sender {
+            payload["bus_sender"] = sender.into();
+        }
         let conn = self.db.lock().await;
         let (msg_id, seq) = conversation::append_message(
             &conn,
@@ -572,16 +621,15 @@ impl ActiveBridge {
         if !attachments.is_empty() {
             conversation::insert_attachments(&conn, &attachments);
         }
+        self.not_given().insert(seq);
         (msg_id, seq)
     }
 }
 
 /// Persist an incoming CC message against a borrowed connection and return its DB seq.
 ///
-/// Sync inner used by `handle_turn_completed` inside the unified DB lock scope.
-/// The seq is required so callers can stamp live broadcasts with `seq: Some(db_seq)`,
-/// enabling frontend deduplication against history replay for the reconnect-from-idle
-/// race fix.
+/// Live broadcasts of the message must carry the seq, so that the frontend can
+/// deduplicate them against history replay.
 pub(super) fn persist_incoming_message_sync<T: serde::Serialize>(
     conn: &rusqlite::Connection,
     conversation_id: i64,
@@ -606,10 +654,8 @@ pub(super) fn persist_incoming_message_sync<T: serde::Serialize>(
     seq
 }
 
-/// Persist an incoming CC message and return its DB seq.
-///
-/// Async wrapper for non-turn-end callers (cc_event_loop). The turn-end path
-/// uses `persist_incoming_message_sync` directly inside the unified DB scope.
+/// [`persist_incoming_message_sync`] for a caller that does not hold the database
+/// lock.
 pub(super) async fn persist_incoming_message<T: serde::Serialize>(
     bridge: &ActiveBridge,
     msg_type: &str,
@@ -982,6 +1028,7 @@ mod tests {
                 bridge.user_id,
                 None,
                 Some(device_id),
+                None,
                 |_msg_id| vec![],
             )
             .await;

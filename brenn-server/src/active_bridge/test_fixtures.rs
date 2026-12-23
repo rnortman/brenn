@@ -716,6 +716,7 @@ impl ActiveBridge {
             context_facts_dir,
             context_handoff,
             facts_delivery: std::sync::Mutex::default(),
+            not_given: std::sync::Mutex::default(),
             hold: std::sync::Mutex::default(),
             card_delivery: tokio::sync::Mutex::default(),
             idle_hooks: std::sync::Mutex::new(Vec::new()),

@@ -28,7 +28,7 @@ use super::facts_delivery::WrittenFacts;
 pub(in crate::active_bridge) enum Hold {
     #[default]
     Open,
-    Holding(VecDeque<HeldMessage>),
+    Holding(VecDeque<UserSend>),
     /// Only the look at the stores after a turn may write a message from a
     /// store. CC owes a `result`, at which Brenn looks, or Brenn is looking.
     StoresClosed,
@@ -36,10 +36,13 @@ pub(in crate::active_bridge) enum Hold {
     Closed,
 }
 
+/// A user message on its way to CC.
 #[derive(Clone)]
-pub(in crate::active_bridge) struct HeldMessage {
-    msg: CcOutgoing,
-    cc_busy_reason: &'static str,
+pub(in crate::active_bridge) struct UserSend {
+    pub(super) msg: CcOutgoing,
+    pub(super) cc_busy_reason: &'static str,
+    /// The `seq` of each chat message in it.
+    pub(super) chat_seqs: Vec<i64>,
 }
 
 /// What becomes of a message if CC may not have it now.
@@ -99,10 +102,9 @@ impl Hold {
     /// Returns the message if it may be written now.
     pub(super) fn admit(
         &mut self,
-        msg: CcOutgoing,
-        cc_busy_reason: &'static str,
+        send: UserSend,
         when_held: WhenHeld,
-    ) -> Result<Option<CcOutgoing>, String> {
+    ) -> Result<Option<UserSend>, String> {
         if self.refuses(when_held) {
             let reason = match self {
                 Self::StoresClosed => "messages from a store wait for the end of CC's turn",
@@ -111,12 +113,9 @@ impl Hold {
             return Err(reason.to_string());
         }
         let Self::Holding(held) = self else {
-            return Ok(Some(msg));
+            return Ok(Some(send));
         };
-        held.push_back(HeldMessage {
-            msg,
-            cc_busy_reason,
-        });
+        held.push_back(send);
         Ok(None)
     }
 
@@ -276,12 +275,7 @@ impl ActiveBridge {
             return Ok(Released::Nothing);
         };
         let (_flushed, facts) = self
-            .write_to_session(
-                session,
-                next.msg,
-                next.cc_busy_reason,
-                Write::Release { turn_follows },
-            )
+            .write_to_session(session, next, Write::Release { turn_follows })
             .await?;
         let mut left = 0;
         let mut ended = false;
@@ -326,17 +320,18 @@ impl ActiveBridge {
 }
 
 /// What CC is given next, and how many of the held messages that is.
-fn next_message(held: &VecDeque<HeldMessage>) -> Option<(HeldMessage, usize)> {
+fn next_message(held: &VecDeque<UserSend>) -> Option<(UserSend, usize)> {
     let mut next = held.front()?.clone();
     let mut count = 1;
     if !is_command(&next.msg) {
         for more in held.iter().skip(1).take_while(|m| !is_command(&m.msg)) {
-            let (CcOutgoing::User { message }, CcOutgoing::User { message: more }) =
+            let (CcOutgoing::User { message }, CcOutgoing::User { message: added }) =
                 (&mut next.msg, &more.msg)
             else {
                 panic!("BUG: something other than a user message was held");
             };
-            message.content.extend(more.content.iter().cloned());
+            message.content.extend(added.content.iter().cloned());
+            next.chat_seqs.extend(&more.chat_seqs);
             count += 1;
         }
     }

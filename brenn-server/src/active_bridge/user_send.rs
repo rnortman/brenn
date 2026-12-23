@@ -14,6 +14,28 @@ use brenn_ws_types::{AttachmentMeta, SelectedTask, WsServerMessage};
 
 use super::ActiveBridge;
 
+/// [`ActiveBridge::not_delivered_text`] without `context_handoff`: no session is
+/// ever given the stored chat.
+pub(crate) const NOT_DELIVERED: &str =
+    "Message was saved but failed to reach the assistant. Please try sending again.";
+
+/// [`ActiveBridge::not_delivered_text`] with `context_handoff`: a later session
+/// may be given the end of the stored chat, and the message with it.
+const NOT_DELIVERED_YET: &str = "The message was saved but did not reach the assistant. \
+     It may still find it in the chat later and act on it, or it may never see it. Send it again \
+     if it still matters; if it no longer does, say so in your next message.";
+
+impl ActiveBridge {
+    /// What the sender is told if [`accept_user_send`] returns an error.
+    pub(crate) fn not_delivered_text(&self) -> &'static str {
+        if self.context_handoff.is_some() {
+            NOT_DELIVERED_YET
+        } else {
+            NOT_DELIVERED
+        }
+    }
+}
+
 /// Who spoke, and how the record should say so.
 #[derive(Debug, Clone)]
 pub(crate) enum SendOrigin {
@@ -131,6 +153,7 @@ pub(crate) async fn accept_user_send(
             send.sender_user_id,
             send.sender_tz,
             send.sender_device_id,
+            send.origin.bus_sender().as_deref(),
             |msg_id| {
                 attachments
                     .into_iter()
@@ -191,12 +214,12 @@ pub(crate) async fn accept_user_send(
         None
     };
 
-    if send.extra_blocks.is_empty() {
-        bridge.send_message(&send.cc_text).await.err()
+    let msg = if send.extra_blocks.is_empty() {
+        brenn_cc::protocol::user_message(&send.cc_text)
     } else {
-        let msg = brenn_cc::protocol::user_message_with_context(&send.cc_text, &send.extra_blocks);
-        bridge.send_outgoing(msg).await.err()
-    }
+        brenn_cc::protocol::user_message_with_context(&send.cc_text, &send.extra_blocks)
+    };
+    bridge.send_chat_message(msg, echo_db_seq).await.err()
 }
 
 #[cfg(test)]
@@ -205,7 +228,7 @@ mod tests {
 
     use super::*;
     use crate::active_bridge::test_fixtures::TestBridgeConfig;
-    use crate::active_bridge::test_support::make_bridge_no_loop;
+    use crate::active_bridge::test_support::{make_bridge_no_loop, typed_turn};
 
     /// What a CC session sends, while the test holds it.
     type Outgoing = Option<tokio::sync::mpsc::Receiver<brenn_cc::session::OutgoingEnvelope>>;
@@ -240,30 +263,11 @@ mod tests {
         (bridge, messenger, read, outgoing)
     }
 
-    fn turn(cc_text: &str) -> AcceptedSend<'_> {
-        AcceptedSend {
-            text: cc_text,
-            cc_text: cc_text.to_string(),
-            extra_blocks: Vec::new(),
-            sender_user_id: 1,
-            sender_tz: None,
-            sender_device_id: None,
-            attachments: Vec::new(),
-            selected_tasks: Vec::new(),
-            origin: SendOrigin::LegacyWs {
-                username: "alice".to_string(),
-                timestamp: "now".to_string(),
-            },
-            interstitial: None,
-            restores_impetus_pool: false,
-        }
-    }
-
     /// Accept a turn whose CC text is `cc_text` on a live bridge, and answer
     /// whether the read record survived it.
     async fn record_survives(cc_text: &str) -> bool {
         let (bridge, messenger, read, _outgoing) = bridge_with_a_read(true).await;
-        let mut send = turn("typed");
+        let mut send = typed_turn("typed");
         send.cc_text = cc_text.to_string();
         assert_eq!(accept_user_send(&bridge, send).await, None);
         messenger.conversation_has_read(bridge.conversation_id, read)
@@ -322,7 +326,7 @@ mod tests {
         let delivering = bridge.bus_delivery.lock().await;
         let accepted = tokio::spawn({
             let bridge = bridge.clone();
-            async move { accept_user_send(&bridge, turn("/clear")).await }
+            async move { accept_user_send(&bridge, typed_turn("/clear")).await }
         });
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -342,7 +346,11 @@ mod tests {
     #[tokio::test]
     async fn a_slash_turn_to_a_dead_session_clears_and_reports_the_send_error() {
         let (bridge, messenger, read, _outgoing) = bridge_with_a_read(false).await;
-        assert!(accept_user_send(&bridge, turn("/clear")).await.is_some());
+        assert!(
+            accept_user_send(&bridge, typed_turn("/clear"))
+                .await
+                .is_some()
+        );
         assert!(!messenger.conversation_has_read(bridge.conversation_id, read));
     }
 }

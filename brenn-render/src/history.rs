@@ -49,11 +49,49 @@ pub fn find_replay_seam(conn: &Connection, conversation_id: i64, limit: usize) -
     Some(seam)
 }
 
+/// A stored outgoing `user` row.
+pub(crate) enum UserRow<'a> {
+    /// A message of Brenn's own, shown as a card.
+    System {
+        rendered_html: &'a str,
+        category: SystemMessageCategory,
+    },
+    /// A chat message. A message of Brenn's from before it had cards looks the
+    /// same.
+    Chat {
+        text: &'a str,
+        /// The participant that sent it over the bus. The row's `sender_user_id`
+        /// is then the owner, not the sender.
+        bus_sender: Option<&'a str>,
+    },
+}
+
+/// Reads the payload of an outgoing `user` row. Panics on a shape that Brenn
+/// does not write.
+pub(crate) fn parse_user_row<'a>(payload: &'a serde_json::Value, msg_id: i64) -> UserRow<'a> {
+    let string = |value: &'a serde_json::Value, key: &str| {
+        value.as_str().unwrap_or_else(|| {
+            panic!("stored user message {msg_id} must have a string as its {key}")
+        })
+    };
+    let optional = |key: &str| {
+        let value = &payload[key];
+        (!value.is_null()).then(|| string(value, key))
+    };
+    match optional("rendered_html") {
+        Some(rendered_html) => UserRow::System {
+            rendered_html,
+            category: parse_system_category(payload, msg_id),
+        },
+        None => UserRow::Chat {
+            text: string(&payload["message"]["content"], "content"),
+            bus_sender: optional("bus_sender"),
+        },
+    }
+}
+
 /// Parse `system_category` from a JSON payload, panicking on data-integrity
 /// violations (missing or unrecognized value when `rendered_html` is present).
-///
-/// Extracted to eliminate duplication between `build_history` and
-/// `build_simplified_page`, which must enforce identical invariants.
 fn parse_system_category(payload: &serde_json::Value, msg_id: i64) -> SystemMessageCategory {
     if payload["system_category"].is_null() {
         panic!(
@@ -174,75 +212,49 @@ pub fn build_history(
 
             match msg.msg_type.as_str() {
                 "user" if msg.direction == MessageDirection::Outgoing => {
-                    // Dispatch to the correct wire variant based on whether
-                    // `rendered_html` is present in the persisted payload.
-                    // - Present → system row (written by `send_system_message`) →
-                    //   emit `SystemMessageBroadcast`.
-                    // - Absent → chat-input row or legacy `send_internal_user_message`
-                    //   row → emit `UserMessageEcho` (plain bubble).
-                    //
-                    // Read `rendered_html` FIRST so that a system row whose
-                    // `message.content` is missing is not silently dropped by the
-                    // `?` filter that lives in the chat-row branch below.
-                    //
-                    // This is the existing DB-shape distinction since commit
-                    // `1e8bb90`; no new persistence-level discriminator is added.
-                    if let Some(rendered_html) = payload["rendered_html"].as_str() {
-                        // System row: `system_category` must be present and valid.
-                        // Panic on missing or unrecognized — data-integrity violation.
-                        // Also panic if `rendered_html` is present but `system_category`
-                        // is absent, which would mean we wrote a malformed row.
-                        let category =
-                            parse_system_category(&payload, msg.id);
-
-                        // Build timestamp from `created_at`; system rows have no
-                        // `sender_tz` so we pass None.
-                        let timestamp =
-                            build_history_timestamp(&msg.created_at, None);
-
-                        Some(WsServerMessage::SystemMessageBroadcast {
+                    match parse_user_row(&payload, msg.id) {
+                        UserRow::System {
+                            rendered_html,
+                            category,
+                        } => Some(WsServerMessage::SystemMessageBroadcast {
                             rendered_html: rendered_html.to_string(),
                             category,
-                            timestamp,
+                            // System rows have no `sender_tz`.
+                            timestamp: build_history_timestamp(&msg.created_at, None),
                             seq: Some(msg.seq),
                             text: None,
-                        })
-                    } else {
-                        // Chat-input row (or legacy `send_internal_user_message` row).
-                        // Only replay rows whose payload carries a content string.
-                        let text = payload["message"]["content"].as_str()?;
+                        }),
+                        UserRow::Chat { text, bus_sender } => {
+                            let username = match bus_sender {
+                                Some(sender) => sender.to_string(),
+                                None => msg
+                                    .sender_user_id
+                                    .and_then(|uid| conversation::get_username(conn, uid))
+                                    .unwrap_or_default(),
+                            };
 
-                        // Resolve username from sender_user_id.
-                        let username = msg.sender_user_id
-                            .and_then(|uid| conversation::get_username(conn, uid))
-                            .unwrap_or_default();
+                            let timestamp =
+                                build_history_timestamp(&msg.created_at, msg.sender_tz.as_deref());
 
-                        // Build timestamp in sender's local timezone.
-                        let timestamp =
-                            build_history_timestamp(&msg.created_at, msg.sender_tz.as_deref());
+                            let attachments = attachments_by_msg
+                                .get(&msg.id)
+                                .cloned()
+                                .unwrap_or_default();
 
-                        // Include any attachments for this message.
-                        let attachments = attachments_by_msg
-                            .get(&msg.id)
-                            .cloned()
-                            .unwrap_or_default();
-
-                        Some(WsServerMessage::UserMessageEcho {
-                            text: text.to_string(),
-                            username,
-                            timestamp,
-                            attachments,
-                            // Selected tasks are ephemeral context (not persisted in DB).
-                            // Replayed messages won't show task chips. See select-and-chat design.
-                            selected_tasks: vec![],
-                            seq: Some(msg.seq),
-                            bus_sender: None,
-                        })
+                            Some(WsServerMessage::UserMessageEcho {
+                                text: text.to_string(),
+                                username,
+                                timestamp,
+                                attachments,
+                                // Selected tasks are not persisted.
+                                selected_tasks: vec![],
+                                seq: Some(msg.seq),
+                                bus_sender: None,
+                            })
+                        }
                     }
                 }
                 "assistant" => {
-                    // Parse content blocks from raw JSON, render through
-                    // the Phase 8 markdown pipeline.
                     let content_blocks = parse_content_blocks(&payload);
                     let rendered = crate::markdown::render_content_blocks(&content_blocks);
                     Some(WsServerMessage::AssistantMessage {
@@ -411,52 +423,48 @@ pub fn build_simplified_page(
 
             match msg.msg_type.as_str() {
                 "user" if msg.direction == MessageDirection::Outgoing => {
-                    // Check for system-origin row first (rendered_html present
-                    // iff written by `send_system_message`).
-                    if let Some(rendered_html) = payload["rendered_html"].as_str() {
-                        // System row: `system_category` must be present and valid.
-                        // Panic on missing or unrecognized — data-integrity violation.
-                        let category = parse_system_category(&payload, msg.id);
-
-                        let timestamp = build_history_timestamp(&msg.created_at, None);
-
-                        Some(HistoryPageMessage {
+                    match parse_user_row(&payload, msg.id) {
+                        UserRow::System {
+                            rendered_html,
+                            category,
+                        } => Some(HistoryPageMessage {
                             seq: msg.seq,
                             role: "user".to_string(),
                             rendered_html: rendered_html.to_string(),
-                            timestamp,
+                            timestamp: build_history_timestamp(&msg.created_at, None),
                             username: None,
                             category: Some(category),
                             attachments: vec![],
                             subagent: None,
-                        })
-                    } else {
-                        // Chat-input row (or pre-1e8bb906 legacy system row):
-                        // fall through to the plain-bubble path.
-                        let text = payload["message"]["content"].as_str()?;
-                        let username = msg
-                            .sender_user_id
-                            .and_then(|uid| username_cache.get(&uid).cloned());
-                        let timestamp =
-                            build_history_timestamp(&msg.created_at, msg.sender_tz.as_deref());
+                        }),
+                        UserRow::Chat { text, bus_sender } => {
+                            let username = match bus_sender {
+                                Some(sender) => Some(sender.to_string()),
+                                None => msg
+                                    .sender_user_id
+                                    .and_then(|uid| username_cache.get(&uid).cloned()),
+                            };
+                            let timestamp =
+                                build_history_timestamp(&msg.created_at, msg.sender_tz.as_deref());
 
-                        // Escape user text for safe innerHTML.
-                        let escaped = brenn_lib::util::html_escape(text);
-                        let rendered_html = format!("<div class=\"msg-text\">{escaped}</div>");
+                            // Escape user text for safe innerHTML.
+                            let escaped = brenn_lib::util::html_escape(text);
+                            let rendered_html = format!("<div class=\"msg-text\">{escaped}</div>");
 
-                        let attachments =
-                            attachments_by_msg.get(&msg.id).cloned().unwrap_or_default();
+                            let attachments =
+                                attachments_by_msg.get(&msg.id).cloned().unwrap_or_default();
 
-                        Some(HistoryPageMessage {
-                            seq: msg.seq,
-                            role: "user".to_string(),
-                            rendered_html,
-                            timestamp,
-                            username,
-                            category: None,
-                            attachments,
-                            subagent: None,
-                        })
+                            Some(HistoryPageMessage {
+                                seq: msg.seq,
+                                role: "user".to_string(),
+                                rendered_html,
+                                timestamp,
+                                username,
+                                category: None,
+                                attachments,
+                                subagent: None,
+                            })
+                        }
                     }
                 }
                 "assistant" => {
@@ -516,11 +524,9 @@ fn tool_summary_subagent(payload: &serde_json::Value, msg_id: i64) -> Option<Sub
     }
 }
 
-/// Parse ContentBlock array from a stored assistant message payload.
-///
-/// The payload is the full serialized `AssistantMessage` from brenn-cc.
-/// We extract `message.content` and deserialize each element as a ContentBlock.
-fn parse_content_blocks(payload: &serde_json::Value) -> Vec<ContentBlock> {
+/// The content blocks of a stored assistant message, whose payload is a serialized
+/// `AssistantMessage`. Empty if it has no content; panics if a block is malformed.
+pub(crate) fn parse_content_blocks(payload: &serde_json::Value) -> Vec<ContentBlock> {
     let content = match payload.get("message").and_then(|m| m.get("content")) {
         Some(c) => c,
         None => return Vec::new(),
@@ -854,9 +860,6 @@ mod tests {
         }
     }
 
-    /// Chat-input rows (no rendered_html) must replay as `UserMessageEcho`
-    /// (plain bubble). This also covers legacy `send_internal_user_message`
-    /// rows, which have the same DB shape — they render as plain bubbles per R6.
     #[test]
     fn replay_row_without_rendered_html_emits_user_message_echo() {
         let db = init_db_memory();
@@ -2021,6 +2024,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_session_is_not_shown() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "test", "$argon2id$fake");
+        let conv_id = create_conv_with_messages(&conn, user_id, 2);
+        let shown = test_build_history(&conn, conv_id).len();
+        conversation::append_message(
+            &conn,
+            conv_id,
+            MessageDirection::Incoming,
+            conversation::SESSION_CLEARED,
+            None,
+            None,
+            r#"{"type":"session_cleared"}"#,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(test_build_history(&conn, conv_id).len(), shown);
+        assert_eq!(conversation::count_replayable_messages(&conn, conv_id), 2);
+    }
+
+    #[test]
     fn find_replay_seam_no_seam_when_under_limit() {
         let db = init_db_memory();
         let conn = db.blocking_lock();
@@ -2321,8 +2347,6 @@ mod tests {
         assert!(page[0].rendered_html.contains("&lt;script&gt;"));
     }
 
-    // --- history-simplified-attachments: new tests ---
-
     #[test]
     fn build_simplified_page_includes_attachments() {
         let db = init_db_memory();
@@ -2494,9 +2518,45 @@ mod tests {
         );
     }
 
-    // --- system-msg-backfill-gap: new tests ---
+    #[test]
+    fn a_bus_message_is_replayed_under_its_sender() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "alice", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+        insert_user_outgoing(
+            &conn,
+            conv_id,
+            r#"{"message":{"content":"lights on"},"bus_sender":"surface:bob"}"#,
+            Some(user_id),
+        );
 
-    /// Helper: insert one outgoing user message with the given payload.
+        match &test_build_history(&conn, conv_id)[..] {
+            [WsServerMessage::UserMessageEcho { username, .. }] => {
+                assert_eq!(username, "surface:bob");
+            }
+            other => panic!("expected one UserMessageEcho, got {other:?}"),
+        }
+        let max_seq = conversation::get_max_seq(&conn, conv_id).unwrap();
+        let (page, _) = build_simplified_page(&conn, conv_id, max_seq + 1);
+        assert_eq!(page[0].username.as_deref(), Some("surface:bob"));
+    }
+
+    #[test]
+    #[should_panic(expected = "must have a string as its content")]
+    fn a_chat_row_without_a_content_string_panics() {
+        parse_user_row(&serde_json::json!({"message": {"content": []}}), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "must have a string as its rendered_html")]
+    fn a_system_row_whose_html_is_no_string_panics() {
+        parse_user_row(
+            &serde_json::json!({"message": {"content": "x"}, "rendered_html": 1}),
+            1,
+        );
+    }
+
     fn insert_user_outgoing(
         conn: &Connection,
         conv_id: i64,
@@ -2638,9 +2698,8 @@ mod tests {
         );
     }
 
-    /// Pre-1e8bb906 legacy system rows (no `rendered_html`/`system_category`)
-    /// degrade to a plain user bubble — unchanged from today, same as
-    /// `build_history` degrade behavior.
+    /// Stored system rows without `rendered_html` and `system_category` are shown
+    /// as plain user bubbles.
     #[test]
     fn simplified_page_legacy_pre_1e8bb906_system_row_degrades() {
         let db = init_db_memory();

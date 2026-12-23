@@ -1608,6 +1608,7 @@ vocabulary! {
         opt file: V,
         opt mount: V,
         opt target_tokens: V,
+        opt chat_history_tokens: V,
     }
 
     /// An `attachment_target import { … }` block: one upload affordance an app

@@ -2528,7 +2528,8 @@ keeps it going: a summary, later a summary of the summary. With a
 `context_handoff` block the agent keeps a short list of context facts instead.
 When the context gets long, Brenn asks the agent to update the list and to call
 `RequestCompaction`. Brenn then replaces the Claude Code process with a new
-session that starts from the list. In the browser it stays one conversation.
+session that starts from the list and the end of the chat. In the browser it
+stays one conversation.
 
 ```
 agent PersonalAssistant {
@@ -2539,6 +2540,7 @@ agent PersonalAssistant {
     file = "context.facts";
     mount = "ws-alice";
     target_tokens = 8000;
+    chat_history_tokens = 8000;
   }
 }
 ```
@@ -2548,12 +2550,29 @@ agent PersonalAssistant {
 | `file` | The agent's own facts file, relative to its working directory or to `mount`. Without it, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
 | `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
 | `target_tokens` | The size the agent is asked to keep the list under; 8000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
+| `chat_history_tokens` | About how much of the end of the chat a new session is given, in tokens, estimated at 3.1 characters each; 8000 if left out. `0` switches it off. |
 
 An empty block, `context_handoff {}`, is enough for a list that Brenn keeps.
 Refused: the block without `singleton = true`; `mount` without `file`, or naming
 a mount the agent does not have; a `file` in a read-only mount, or one that is
 not a plain relative path (absolute, or with `.` or `..`); and
 `target_tokens = 0`.
+
+**The end of the chat** goes to every session that starts with nothing, word for
+word, with the time and speaker of each turn. A message that came over the bus
+is given with its sender's name. An attached file is given as its path, a secret
+one as its name with the instruction not to read it. Tool calls and their
+results, thinking, the text of subagents, and messages from Brenn and Claude
+Code are left out. If the chat is longer than
+`chat_history_tokens`, the oldest turns are dropped, and the oldest one that
+still fits in part keeps its end. The chat does not reach back past a `/clear`
+that Claude Code acted on, which it does only if messages reach it without a
+prefix (`prefix_device`, on by default, adds one). A session that is resumed or
+was compacted is not given the chat.
+
+A new session starts with the list and the chat already in its context, so set
+the `compact_*` thresholds well above `target_tokens` and `chat_history_tokens`
+together, or it will soon be asked to hand off again.
 
 **When it happens.** The agent's `compact_*` settings decide when Brenn asks for
 a handoff, and a singleton must set at least one of them. Percentages that are
@@ -2565,8 +2584,8 @@ Set `compact_hard_pct` below its default of 95, with or without this block.
 Claude Code can compact on its own, or refuse a message, before the context is
 95 % full: in our measurements, somewhere between 76 and 94 %.
 
-**Nothing is forced.** The new session knows only the list, so it starts only
-when the agent calls `RequestCompaction`. Brenn refuses the call while the list
+**Nothing is forced.** The new session knows only the list and the end of the
+chat, so it starts only when the agent calls `RequestCompaction`. Brenn refuses the call while the list
 is empty or cannot be used, or while the agent has background tasks running.
 After three prompts that the agent did not follow, Brenn raises a Warning alert
 and stops asking until the user sends a message or Claude Code compacts. If the

@@ -168,11 +168,12 @@ pub(super) fn test_model_infos() -> Vec<brenn_ws_types::ModelInfo> {
 }
 
 /// Returns true if `msg` is the CC-send-failure error emitted when the
-/// injected test bridge has no CC session. Tests use this to distinguish
-/// expected infrastructure noise from unexpected auth/routing errors.
+/// injected test bridge, of an agent without `context_handoff`, has no CC
+/// session. Tests use this to distinguish expected infrastructure noise from
+/// unexpected auth/routing errors.
 pub(super) fn is_cc_send_failure_error(msg: &WsServerMessage) -> bool {
     matches!(msg, WsServerMessage::Error { message }
-        if message == super::messaging::CC_SEND_FAILURE_MSG)
+        if message == crate::active_bridge::NOT_DELIVERED)
 }
 
 pub(super) fn test_apps_with_working_dir(

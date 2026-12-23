@@ -215,7 +215,7 @@ async fn the_list_in_a_prompt_does_not_count_as_giving_the_facts() {
         // and clearing it would show.
         let conn = bridge.db.lock().await;
         conversation::mark_facts_in_session(&conn, bridge.conversation_id);
-        conversation::set_cc_session_id(&conn, bridge.conversation_id, "current");
+        conversation::set_cc_session_id(&conn, bridge.conversation_id, "current", false);
     }
     user_asks(&bridge).await;
     let prompt = h.prompt();

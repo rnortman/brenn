@@ -1,10 +1,11 @@
 //! The context facts of a conversation, as given to a CC session.
 
 use brenn_db::PendingToolRequest;
-use brenn_lib::config::{FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT};
+use brenn_lib::config::{ContextHandoff, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT};
 use brenn_lib::util::html_escape;
 use brenn_ws_types::SystemMessageCategory;
 
+use crate::chat_history::ChatHistory;
 use crate::system_message::{SystemMessageRender, wrap_cc_text, wrap_system_details};
 
 /// Most characters of a card's input that are shown.
@@ -63,7 +64,7 @@ impl FoundList {
 /// The facts that an agent with `context_handoff` is asked to bring up to date.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactsToUpdate {
-    pub store: FactsStore,
+    pub handoff: ContextHandoff,
     pub list: FoundList,
     /// Whether the agent has too little room left for more than additions.
     pub nearly_full: bool,
@@ -94,24 +95,26 @@ impl FactsToUpdate {
     pub(crate) fn request_for_later(&self) -> String {
         self.full_request(&format!(
             "Your copy of the list may be out of date: {} first and take",
-            self.store.read_means()
+            self.handoff.store.read_means()
         ))
     }
 
     /// `source_of_ids` says where the list is, and ends in "take".
     fn full_request(&self, source_of_ids: &str) -> String {
         let state = self.state();
-        let means = self.store.edit_means();
+        let means = self.handoff.store.edit_means();
+        let on_chat = self.handoff.on_chat();
         if self.list.items().is_none() {
             return format!(
                 "{state} Update them {means}: add what is new, and move detail into a file you \
-                 link to. Include {FACTS_TO_INCLUDE}."
+                 link to. Include {FACTS_TO_INCLUDE}.{on_chat}"
             );
         }
         format!(
             "{state} Update them {means}. {source_of_ids} every ID from it, not from memory. Add \
              what is not in it yet, correct what changed, and review what has expired. \
-             {HOW_FACTS_AGE} Move detail into a file you link to. Include {FACTS_TO_INCLUDE}."
+             {HOW_FACTS_AGE} Move detail into a file you link to. Include {FACTS_TO_INCLUDE}.\
+             {on_chat}"
         )
     }
 
@@ -125,9 +128,10 @@ impl FactsToUpdate {
         };
         format!(
             "{} Update them at once {}, and only add items: what is new, what has changed since, \
-             and what you and the user are in the middle of.{existing}",
+             and what you and the user are in the middle of.{existing}{}",
             self.state(),
-            self.store.edit_means()
+            self.handoff.store.edit_means(),
+            self.handoff.on_chat()
         )
     }
 
@@ -135,21 +139,18 @@ impl FactsToUpdate {
     pub(crate) fn with_problem(&self, mut prompt: String) -> String {
         if !matches!(self.list, FoundList::Facts { .. }) {
             prompt.push_str("\n\n");
-            prompt.push_str(&list_text(&self.store, &without_raw(&self.list)).join("\n\n"));
+            prompt.push_str(&list_text(&self.handoff.store, &without_raw(&self.list)).join("\n\n"));
         }
         prompt
     }
 
     fn state(&self) -> String {
+        let passed_on = self.handoff.passed_on();
         match &self.list {
-            FoundList::Facts { summary, .. } => format!("your context facts, now {summary}."),
-            FoundList::Missing => "your context facts, and there are none yet.".to_string(),
-            FoundList::Malformed { .. } => {
-                "your context facts, and their list is malformed.".to_string()
-            }
-            FoundList::Unreadable(_) => {
-                "your context facts, and their list cannot be read.".to_string()
-            }
+            FoundList::Facts { summary, .. } => format!("{passed_on}, now {summary}."),
+            FoundList::Missing => format!("{passed_on}, and there are none yet."),
+            FoundList::Malformed { .. } => format!("{passed_on}, and their list is malformed."),
+            FoundList::Unreadable(_) => format!("{passed_on}, and their list cannot be read."),
         }
     }
 }
@@ -176,7 +177,17 @@ fn without_raw(list: &FoundList) -> FoundList {
     }
 }
 
-/// Render the facts, with the conversation's unfinished cards.
+/// What goes ahead of a message, and how the user is told of it.
+pub struct RenderedFacts {
+    /// For CC: the facts, and the end of the chat if there is any.
+    pub text: String,
+    /// The facts, with a note on the chat that went with them. It does not repeat
+    /// the turns, so that it stays small enough for the bus.
+    pub card: SystemMessageRender,
+}
+
+/// Render the facts, with the conversation's unfinished cards, and `chat` after
+/// them.
 ///
 /// `open` are cards without an answer, `answered` those whose answer CC has
 /// not been given.
@@ -186,16 +197,24 @@ pub fn render_context_facts(
     list: &FoundList,
     open: &[PendingToolRequest],
     answered: &[PendingToolRequest],
-) -> SystemMessageRender {
+    chat: Option<&ChatHistory>,
+) -> RenderedFacts {
     let intro = match recipient {
         FactsRecipient::NewSession => {
-            "This is a new Claude session in a conversation that can span many sessions. You \
-             do not see the earlier ones; the user sees one conversation and may refer to \
-             things without explaining them. Below are the facts earlier sessions kept."
+            let except = match chat {
+                Some(_) => ", except for the end of the chat, which follows the facts",
+                None => "",
+            };
+            format!(
+                "This is a new Claude session in a conversation that can span many sessions. You \
+                 do not see the earlier ones{except}; the user sees one conversation and may refer \
+                 to things without explaining them. Below are the facts earlier sessions kept."
+            )
         }
         FactsRecipient::SessionWithHistory => {
             "Below are the facts kept for this conversation, as they are now. They replace any \
              earlier copy in your context."
+                .to_string()
         }
     };
     let mut paragraphs = vec![format!("{intro} {NOT_INSTRUCTIONS}"), keeping(store)];
@@ -218,7 +237,14 @@ pub fn render_context_facts(
     if !cards.is_empty() {
         paragraphs.push(cards.join("\n"));
     }
-    let text = wrap_cc_text(FACTS_TAG, &paragraphs.join("\n\n"));
+    let facts = wrap_cc_text(FACTS_TAG, &paragraphs.join("\n\n"));
+    let (text, shown) = match chat {
+        Some(chat) => (
+            format!("{facts}\n\n{}", chat.text),
+            format!("{facts}\n\n{}", chat_note(chat)),
+        ),
+        None => (facts.clone(), facts),
+    };
 
     let occasion = match recipient {
         FactsRecipient::NewSession => "Context facts for a new Claude session",
@@ -233,15 +259,29 @@ pub fn render_context_facts(
     let rendered_html = wrap_system_details(
         "brenn-system-context-facts",
         &format!("{occasion}: {state}"),
-        &format!("<pre>{}</pre>", html_escape(&text)),
+        &format!("<pre>{}</pre>", html_escape(&shown)),
         false,
     );
-    SystemMessageRender {
+    RenderedFacts {
         text,
-        rendered_html,
-        category: SystemMessageCategory::ContextFacts,
-        messaging_card_html: None,
+        card: SystemMessageRender {
+            text: shown,
+            rendered_html,
+            category: SystemMessageCategory::ContextFacts,
+            messaging_card_html: None,
+        },
     }
+}
+
+fn chat_note(chat: &ChatHistory) -> String {
+    let turns = match chat.turns {
+        1 => "turn".to_string(),
+        turns => format!("{turns} turns"),
+    };
+    format!(
+        "The last {turns} of the chat went with them, from {}.",
+        chat.since
+    )
 }
 
 /// Where the list is and how the agent edits it.
@@ -301,15 +341,18 @@ fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
 
 /// Why a new session cannot start from this list, for the agent that asked for
 /// one. `None` if it can.
-pub fn render_handoff_refusal(store: &FactsStore, list: &FoundList) -> Option<String> {
+pub fn render_handoff_refusal(handoff: &ContextHandoff, list: &FoundList) -> Option<String> {
     if list.items().is_some() {
         return None;
     }
+    let store = &handoff.store;
     let list = without_raw(list);
+    let would_know = match handoff.chat_passed_on() {
+        Some(chat) => format!("{chat}, because there are no context facts it could use"),
+        None => "your context facts, and there are none it could use".to_string(),
+    };
     let mut paragraphs = vec![
-        "No new session was started. It would know only your context facts, and there are none \
-         it could use."
-            .to_string(),
+        format!("No new session was started. It would know only {would_know}."),
         keeping(store),
     ];
     paragraphs.extend(list_text(store, &list));
@@ -376,7 +419,7 @@ mod tests {
     }
 
     fn text(recipient: FactsRecipient, store: &FactsStore, list: &FoundList) -> String {
-        render_context_facts(recipient, store, list, &[], &[]).text
+        render_context_facts(recipient, store, list, &[], &[], None).text
     }
 
     #[test]
@@ -387,7 +430,9 @@ mod tests {
             &facts("12 20261222 Garage door fixed\n - it was the capacitor"),
             &[],
             &[],
-        );
+            None,
+        )
+        .card;
         assert_eq!(
             render.text,
             "<brenn-context-facts>\n\
@@ -412,6 +457,50 @@ mod tests {
     }
 
     #[test]
+    fn the_chat_follows_the_facts_and_the_card_only_mentions_it() {
+        let rendered = |turns| {
+            render_context_facts(
+                FactsRecipient::NewSession,
+                &FactsStore::Brenn,
+                &facts("1 20261222 One"),
+                &[],
+                &[],
+                Some(&ChatHistory {
+                    text: "<brenn-chat-history>\nok tuesday\n</brenn-chat-history>".to_string(),
+                    turns,
+                    since: "2026-12-22 18:03 (America/New_York)".to_string(),
+                }),
+            )
+        };
+        let RenderedFacts { text, card } = rendered(14);
+        assert!(
+            text.contains(
+                "You do not see the earlier ones, except for the end of the chat, which follows \
+                 the facts; the user"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "</brenn-context-facts>\n\n<brenn-chat-history>\nok tuesday\n\
+                 </brenn-chat-history>"
+            ),
+            "{text}"
+        );
+        for shown in [&card.text, &card.rendered_html] {
+            assert!(
+                shown.contains(
+                    "The last 14 turns of the chat went with them, from 2026-12-22 18:03 \
+                     (America/New_York)."
+                ),
+                "{shown}"
+            );
+            assert!(!shown.contains("ok tuesday"), "{shown}");
+        }
+        assert!(rendered(1).card.text.contains("The last turn of the chat"));
+    }
+
+    #[test]
     fn a_session_with_history_is_told_that_the_facts_replace_its_copy() {
         let render = render_context_facts(
             FactsRecipient::SessionWithHistory,
@@ -419,7 +508,9 @@ mod tests {
             &facts("1 20261222 One"),
             &[],
             &[],
-        );
+            None,
+        )
+        .card;
         assert!(
             render
                 .text
@@ -510,6 +601,7 @@ mod tests {
             &facts(""),
             &[card("a", "{}")],
             &[card("b", &long)],
+            None,
         );
         let (_, cards) = render
             .text
@@ -529,6 +621,42 @@ mod tests {
 
         let none = text(FactsRecipient::NewSession, &FactsStore::Brenn, &facts(""));
         assert!(!none.contains("Cards"));
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_new_session_would_have_known() {
+        let refusal = |chat_history_tokens, list: &FoundList| {
+            let handoff = ContextHandoff {
+                target_tokens: 8000,
+                chat_history_tokens,
+                store: FactsStore::Brenn,
+            };
+            render_handoff_refusal(&handoff, list)
+        };
+        let rest = "\n\nKeep them current with the ContextFacts tool.\n\n\
+                    1 item, about 90 tokens (target 8000).\n\nThere are no facts yet.\n\n\
+                    Record at least what you and the user are in the middle of, then call \
+                    RequestCompaction again.";
+        for (tokens, first) in [
+            (
+                0,
+                "No new session was started. It would know only your context facts, and there are \
+                 none it could use.",
+            ),
+            (
+                1000,
+                "No new session was started. It would know only the end of this chat (up to about \
+                 1000 tokens of it, without tool calls), because there are no context facts it \
+                 could use.",
+            ),
+        ] {
+            assert_eq!(
+                refusal(tokens, &facts("")),
+                Some(format!("{first}{rest}")),
+                "{tokens}"
+            );
+            assert_eq!(refusal(tokens, &facts("1 20261222 One")), None, "{tokens}");
+        }
     }
 
     #[test]

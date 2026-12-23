@@ -4,28 +4,77 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **Upgrade note: check the database for malformed messages before you
+  upgrade.** Brenn now panics, with a Critical alert, on any stored chat message
+  that it cannot read; the browser used to leave some of them out. No version of
+  Brenn is known to have written one, but the effect would be severe: a
+  conversation with a recent one does not open in the browser, and an agent with
+  `context_handoff` stops answering once a new session would be given that part
+  of the chat. A malformed time has only the second effect. To check, make a
+  copy that only you can read, with
+  `( umask 077; sqlite3 <database> ".backup check.db" )`, open it with
+  `sqlite3 -readonly check.db`, and run:
+
+  ```sql
+  SELECT id, conversation_id, seq, created_at FROM messages
+  WHERE (msg_type = 'assistant' OR (msg_type = 'user' AND direction = 'outgoing'))
+    AND (CASE
+        WHEN NOT json_valid(payload) THEN 1
+        WHEN msg_type = 'assistant' THEN
+          coalesce(json_type(payload, '$.message.content'), 'array') <> 'array'
+        WHEN coalesce(json_type(payload, '$.rendered_html'), 'null') = 'null' THEN
+          json_type(payload, '$.message.content') IS NOT 'text'
+          OR coalesce(json_type(payload, '$.bus_sender'), 'null') NOT IN ('null', 'text')
+        ELSE json_type(payload, '$.rendered_html') <> 'text'
+          OR json_type(payload, '$.system_category') IS NOT 'text' END
+      OR created_at NOT GLOB '*[0-9]+00:00'
+      OR julianday(created_at) IS NULL
+      OR datetime(substr(created_at, 1, 19), '+0 days')
+        IS NOT replace(substr(created_at, 1, 19), 'T', ' '));
+  ```
+
+  It should return no rows. It does not check the single parts of a reply, or
+  whether the category of a card is one that Brenn knows. A valid time that does
+  not end in `+00:00` is harmless. Any other row has to be corrected before you
+  can rely on its conversation in this version. If the conversation works in the
+  version you have, you can stay on that until then. Look for what wrote the
+  row, which would be a bug in Brenn. Correct the row in the database itself,
+  with Brenn stopped, and keep a note of what it held. Then make a new copy and
+  run the query on that. Delete `check.db*` afterwards; the copy holds every
+  conversation.
 - **New: context handoffs, instead of compaction, for singleton agents.** With a
   `context_handoff` block, the agent keeps a short list of dated facts: what is
   going on and what the user may refer to. When its context gets long, Brenn asks
   it to update the list, then continues the conversation in a new Claude Code
-  session that starts from it, so no summary is ever made of a summary. In the
-  browser it stays one conversation, and messages sent during the change are
-  held and then answered by the new session. Without the block, conversations
-  are compacted as before (`docs/config-dsl.md`, *Context handoff*).
+  session that starts from the list and the end of the chat, so no summary is
+  ever made of a summary. In the browser it stays one conversation, and messages
+  sent during the change are held and then answered by the new session. Without
+  the block, conversations are compacted as before (`docs/config-dsl.md`,
+  *Context handoff*).
   - **Where the list is.** By default Brenn keeps it beside the database, in
     `<database path>.context`, and the agent edits it with a new tool,
     `ContextFacts`. Back that directory up with the database. With `file`, the
     list is a file in the agent's working directory or one of its mounts; to
     edit it with `graf facts apply`, the agent needs a graf release newer than
     0.5.0.
+  - **The end of the chat goes along,** word for word, with the time and speaker
+    of each turn but without tool calls, so the agent need not copy it into the
+    list. `chat_history_tokens` sets how much, about 8000 tokens by default; `0`
+    switches it off. Set the `compact_*` thresholds well above this and the
+    size of the list (`target_tokens`) together, or the new session will soon be
+    asked to hand off again.
   - **Nothing is forced.** The new session starts only when the agent asks for
     it, and not while the list is empty or background tasks run. After three
     requests that lead to no handoff, Brenn raises a Warning alert and stops
     asking until the user writes or the conversation is compacted.
   - **Facts outlast the session that wrote them,** and so does any hostile text
-    the agent copied into them from a mail or a web page. Read
-    `docs/security-posture.md`, section 7.5a, before you switch this on for an
-    agent that reads text from strangers.
+    the agent copied into them from a mail or a web page, or quoted near the end
+    of the chat. Read `docs/security-posture.md`, section 7.5a, before you
+    switch this on for an agent that reads text from strangers.
+  - **A message that did not reach the agent may still be acted on later,**
+    because a new session can find it in the chat. The error or card that
+    reports such a message says so, and asks the user to repeat what still
+    matters and to say what no longer does.
 - **A conversation whose context is full gets going again by itself.** When a
   message no longer fits and Claude Code does not compact on its own (its
   `autoCompactEnabled` setting is off), every later message used to fail with
@@ -42,6 +91,9 @@ All notable changes to Brenn are documented here.
 - **Fixed: a conversation keeps its model when it changes Claude account twice
   without a message from the browser in between.** The second change put it on
   the agent's default model.
+- Fixed: a chat message that came over the bus still shows its sender after the
+  page is reloaded, not the conversation's owner. Messages stored by earlier
+  versions keep the owner's name.
 - Fixed: the "Compaction failed" card is shown. Brenn waited for a value that
   Claude Code does not send.
 - Fixed: when two repositories changed at almost the same time, an agent could

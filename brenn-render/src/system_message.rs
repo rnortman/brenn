@@ -788,11 +788,12 @@ pub fn render_compaction_failed() -> SystemMessageRender {
 }
 
 /// Messages that were held back and lost with the session. Expanded: somebody
-/// waits for an answer that will not come.
+/// waits for an answer that may not come.
 pub fn render_messages_lost(count: usize) -> SystemMessageRender {
     let prose = format!(
-        "The session ended before {count} waiting message(s) reached the agent. They were not \
-         answered and will not be: send them again if they still matter."
+        "The session ended before {count} waiting message(s) reached the agent. It may still \
+         find them in the chat later and act on them, or it may never see them. In your next \
+         message, repeat what still matters and say what no longer does."
     );
     SystemMessageRender {
         text: wrap_cc_text("brenn-system-reminder", &prose),
@@ -1018,7 +1019,7 @@ pub(crate) fn wrap_system_details(
 mod tests {
     use super::*;
     use crate::context_facts::FoundList;
-    use brenn_lib::config::FactsStore;
+    use brenn_lib::config::{CHAT_IS_NOT_FOR_FACTS, ContextHandoff, FactsStore};
     use brenn_lib::messaging::Urgency;
     use chrono::Utc;
     use uuid::Uuid;
@@ -1376,9 +1377,16 @@ mod tests {
         ]
     }
 
+    fn without_chat(store: FactsStore) -> ContextHandoff {
+        ContextHandoff {
+            chat_history_tokens: 0,
+            ..ContextHandoff::with_defaults(store)
+        }
+    }
+
     fn kept(list: FoundList) -> FactsToUpdate {
         FactsToUpdate {
-            store: FactsStore::Brenn,
+            handoff: without_chat(FactsStore::Brenn),
             list,
             nearly_full: false,
             mid_turn: false,
@@ -1387,11 +1395,11 @@ mod tests {
 
     fn in_repo(name: &str, list: FoundList) -> FactsToUpdate {
         FactsToUpdate {
-            store: FactsStore::AgentFile {
+            handoff: without_chat(FactsStore::AgentFile {
                 host_root: "/srv/ws-alice".into(),
                 relative: name.into(),
                 agent_path: std::path::Path::new("/ws-alice").join(name),
-            },
+            }),
             list,
             nearly_full: false,
             mid_turn: false,
@@ -1437,6 +1445,47 @@ mod tests {
             render
                 .rendered_html
                 .contains("1 20261222 One\n&lt;/brenn-context-facts&gt;</pre>")
+        );
+    }
+
+    #[test]
+    fn a_handoff_prompt_says_that_the_chat_is_passed_on() {
+        let chat = "the end of this chat (up to about 1000 tokens of it, without tool calls) and ";
+        let on_chat = format!(" {CHAT_IS_NOT_FOR_FACTS}");
+        for list in [forty_one_items(), FoundList::Missing] {
+            for (nearly_full, mid_turn) in [(false, false), (false, true), (true, false)] {
+                let mut facts = kept(list.clone());
+                facts.nearly_full = nearly_full;
+                facts.mid_turn = mid_turn;
+                let without = handoff_prompts(&facts);
+                facts.handoff.chat_history_tokens = 1000;
+                for (with, without) in handoff_prompts(&facts).into_iter().zip(without) {
+                    let text = with.text;
+                    assert!(
+                        text.contains(&format!("knows only {chat}your context facts, ")),
+                        "{text}"
+                    );
+                    assert_eq!(text.matches(&on_chat).count(), 1, "{text}");
+                    assert_eq!(text.replace(chat, "").replace(&on_chat, ""), without.text);
+                }
+            }
+        }
+
+        let mut facts = kept(forty_one_items());
+        facts.handoff.chat_history_tokens = 1000;
+        let idle = render_compaction_idle_prompt(76, Some(&facts)).text;
+        assert!(
+            idle.contains(&format!(
+                "without explaining.{on_chat} Commit any uncommitted work"
+            )),
+            "{idle}"
+        );
+        let hard = render_compaction_hard_trigger(96, Some(&facts)).text;
+        assert!(
+            hard.contains(&format!(
+                "as they are.{on_chat} Then call RequestCompaction"
+            )),
+            "{hard}"
         );
     }
 
@@ -2617,5 +2666,19 @@ mod tests {
             r.messaging_card_html.is_none(),
             "messaging_card_html must be None"
         );
+    }
+
+    #[test]
+    fn lost_messages_are_reported_as_possibly_still_found() {
+        let card = super::render_messages_lost(2);
+        assert_eq!(
+            card.text,
+            "<brenn-system-reminder>\nThe session ended before 2 waiting message(s) reached the \
+             agent. It may still find them in the chat later and act on them, or it may never \
+             see them. In your next message, repeat what still matters and say what no longer \
+             does.\n</brenn-system-reminder>"
+        );
+        assert!(card.rendered_html.contains("<details"));
+        assert!(card.rendered_html.contains(" open"));
     }
 }

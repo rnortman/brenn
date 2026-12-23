@@ -11,11 +11,6 @@ use tracing::{error, info, warn};
 use super::connection::WsConnection;
 use crate::active_bridge::ActiveBridge;
 
-/// User-facing error message sent when a message is persisted but CC delivery fails.
-/// Used as a typed constant so tests can match without brittle substring coupling.
-pub(super) const CC_SEND_FAILURE_MSG: &str =
-    "Message was saved but failed to reach the assistant. Please try sending again.";
-
 // impl WsConnection — message send, stop, compaction, persist-and-send
 impl WsConnection {
     /// Handle SendMessage: spawn/lookup bridge and send the message.
@@ -524,7 +519,7 @@ impl WsConnection {
                 "CC send failed after message persisted"
             );
             let send_result = self.send_ws(WsServerMessage::Error {
-                message: CC_SEND_FAILURE_MSG.to_string(),
+                message: bridge.not_delivered_text().to_string(),
             });
             if send_result != super::connection::SendResult::Ok {
                 warn!(
@@ -2451,16 +2446,33 @@ mod tests {
         );
     }
 
+    fn apps_with_handoff()
+    -> std::sync::Arc<indexmap::IndexMap<String, brenn_lib::config::AppConfig>> {
+        let mut cfg = crate::test_support::app_config::default_test_app_config("test", "Test App");
+        cfg.context_handoff = Some(brenn_lib::config::ContextHandoff::with_defaults(
+            brenn_lib::config::FactsStore::Brenn,
+        ));
+        std::sync::Arc::new(indexmap::IndexMap::from([("test".to_string(), cfg)]))
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_to_an_agent_that_hands_off_warns_of_a_later_reading() {
+        let (mut conn, mut ws_rx, ..) =
+            test_ws_conn_with_active_bridge_and_apps(apps_with_handoff()).await;
+        conn.handle_send_message("lost", vec![], None, vec![]).await;
+        let msgs = collect_messages(&mut ws_rx).await;
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, WsServerMessage::Error { message }
+                if message.contains("find it in the chat later"))),
+            "{msgs:?}"
+        );
+    }
+
     #[tokio::test]
     async fn request_compaction_asks_for_the_facts_of_an_agent_that_hands_off() {
-        let mut cfg = crate::test_support::app_config::default_test_app_config("test", "Test App");
-        cfg.context_handoff = Some(brenn_lib::config::ContextHandoff {
-            target_tokens: 8000,
-            store: brenn_lib::config::FactsStore::Brenn,
-        });
-        let apps = std::sync::Arc::new(indexmap::IndexMap::from([("test".to_string(), cfg)]));
         let (mut conn, _ws_rx, db, _user_id, conv_id) =
-            test_ws_conn_with_active_bridge_and_apps(apps).await;
+            test_ws_conn_with_active_bridge_and_apps(apps_with_handoff()).await;
         conn.handle_request_compaction().await;
         let rows = brenn_db::conversation::get_messages(&*db.lock().await, conv_id);
         assert!(

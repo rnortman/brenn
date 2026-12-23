@@ -853,7 +853,7 @@ async fn send_text(
             bridge,
             bus,
             &Outbound::Record(ChatEvent::Error {
-                message: "message was saved but did not reach the assistant".to_string(),
+                message: bridge.not_delivered_text().to_string(),
                 correlation,
             }),
         )
@@ -1906,10 +1906,10 @@ mod tests {
                 apps: handoff.then(|| {
                     crate::active_bridge::test_fixtures::single_app_table(APP, |app| {
                         app.singleton = true;
-                        app.context_handoff = Some(brenn_lib::config::ContextHandoff {
-                            target_tokens: 8000,
-                            store: brenn_lib::config::FactsStore::Brenn,
-                        });
+                        app.context_handoff =
+                            Some(brenn_lib::config::ContextHandoff::with_defaults(
+                                brenn_lib::config::FactsStore::Brenn,
+                            ));
                     })
                 }),
                 ..Default::default()
@@ -2158,6 +2158,12 @@ mod tests {
         let rows = user_rows(&db, conversation_id).await;
         assert_eq!(rows.len(), 1, "one accepted command is one persisted row");
         assert!(rows[0].contains("what is the balance"));
+        let row: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+        assert_eq!(
+            row["bus_sender"],
+            format!("conversation:{conversation_id}"),
+            "the row is the owner's, so its payload names the peer"
+        );
 
         // What the model sees, and who it is told said it: several peers can
         // drive one conversation, so the attribution is the message.
@@ -3995,13 +4001,47 @@ mod tests {
         assert_eq!(errors.len(), 1, "the peer hears about it: {events:?}");
         assert_eq!(errors[0].0, "d-1");
         assert!(
-            errors[0].1.contains("did not reach"),
+            errors[0].1.contains("failed to reach"),
             "and hears which failure it was: {}",
             errors[0].1
         );
     }
 
-    /// The same ordering on the other turn-provoking verb.
+    #[tokio::test]
+    async fn a_failed_send_warns_of_a_later_reading_only_where_there_can_be_one() {
+        for handoff in [false, true] {
+            let (bridge, messenger, db) = chat_bridge_full(ChatFixture {
+                handoff,
+                ..Default::default()
+            })
+            .await;
+            let conversation_id = bridge.conversation_id;
+            let bus = ChatBus::new(messenger.clone(), &bridge);
+            let commands = command_cursor(&bridge, &bus).await;
+            publish_command(
+                &messenger,
+                conversation_id,
+                &chat::encode(&ChatCommand::Send {
+                    text: "against a dead bridge".to_string(),
+                    model: None,
+                    attachments: vec![],
+                    correlation: Some("d-2".to_string()),
+                }),
+            )
+            .await;
+            drain_commands(&bridge, &bus, &commands, &[]).await;
+
+            let events = record_bodies(&messenger, &db, conversation_id).await;
+            let errors = correlated_errors(&events);
+            assert_eq!(errors.len(), 1, "{events:?}");
+            assert_eq!(
+                errors[0].1.contains("find it in the chat later"),
+                handoff,
+                "{errors:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_compaction_whose_handoff_fails_draws_nothing() {
         let (bridge, messenger, db) = chat_bridge().await;

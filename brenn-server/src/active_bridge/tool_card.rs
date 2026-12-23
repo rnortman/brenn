@@ -345,6 +345,7 @@ impl ActiveBridge {
                 brenn_cc::protocol::user_message_with_context(first, more),
                 "deliver_pending_results",
                 when_held,
+                None,
             )
             .await
         {

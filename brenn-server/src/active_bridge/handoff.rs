@@ -1,5 +1,6 @@
 //! Handing a conversation over to a new CC session, which starts from the
-//! context facts, at the end of the turn in which the agent asked for it.
+//! context facts and the end of the chat, at the end of the turn in which the
+//! agent asked for it.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -85,7 +86,7 @@ pub(super) async fn handoff_refusal(
         ));
     }
     render_handoff_refusal(
-        &handoff.store,
+        handoff,
         &bridge.find_facts(handoff, Local::now().date_naive()).await,
     )
 }

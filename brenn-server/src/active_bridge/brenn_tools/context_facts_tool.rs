@@ -54,6 +54,7 @@ async fn execute(bridge: &ActiveBridge, input: &serde_json::Value) -> Result<Str
         handoff @ ContextHandoff {
             target_tokens,
             store: FactsStore::Brenn,
+            ..
         },
     ) = &bridge.context_handoff
     else {
@@ -159,10 +160,7 @@ mod tests {
         };
         let apps = single_app_table("testapp", |app| {
             app.singleton = true;
-            app.context_handoff = Some(ContextHandoff {
-                target_tokens: 8000,
-                store: FactsStore::Brenn,
-            });
+            app.context_handoff = Some(ContextHandoff::with_defaults(FactsStore::Brenn));
         });
         ActiveBridge::inject_for_test_full(
             user_id,
@@ -327,7 +325,7 @@ mod tests {
             app.singleton = true;
             app.context_handoff = Some(ContextHandoff {
                 target_tokens: 10,
-                store: FactsStore::Brenn,
+                ..ContextHandoff::with_defaults(FactsStore::Brenn)
             });
         });
         bridge.apps.store(reloaded.load());

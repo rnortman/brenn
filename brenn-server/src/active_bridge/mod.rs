@@ -61,5 +61,7 @@ pub(crate) use tool_summary::{FamilyCard, emit_family_card, mark_tool_handled};
 pub(in crate::active_bridge) use tool_summary::{
     PendingToolUse, emit_prerendered_summary, emit_tool_result_summaries,
 };
+#[cfg(test)]
+pub(crate) use user_send::NOT_DELIVERED;
 pub(crate) use user_send::{AcceptedSend, Interstitial, SendOrigin, accept_user_send};
 pub use watchdog::spawn_watchdog;

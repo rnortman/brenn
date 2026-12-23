@@ -185,10 +185,7 @@ mod tests {
     }
 
     fn found_kept(file: &Path) -> FoundList {
-        let handoff = ContextHandoff {
-            target_tokens: 8000,
-            store: FactsStore::Brenn,
-        };
+        let handoff = ContextHandoff::with_defaults(FactsStore::Brenn);
         find_list(&handoff, file, day("2026-12-22"))
     }
 
@@ -235,14 +232,11 @@ mod tests {
         if let Some(content) = content {
             std::fs::write(root.path().join(name), content).unwrap();
         }
-        let handoff = ContextHandoff {
-            target_tokens: 8000,
-            store: FactsStore::AgentFile {
-                host_root: root.path().to_path_buf(),
-                relative: PathBuf::from(name),
-                agent_path: Path::new("/ws").join(name),
-            },
-        };
+        let handoff = ContextHandoff::with_defaults(FactsStore::AgentFile {
+            host_root: root.path().to_path_buf(),
+            relative: PathBuf::from(name),
+            agent_path: Path::new("/ws").join(name),
+        });
         find_list(&handoff, Path::new("/nonexistent"), day("2026-12-22"))
     }
 
@@ -324,14 +318,11 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
-        let handoff = ContextHandoff {
-            target_tokens: 8000,
-            store: FactsStore::AgentFile {
-                host_root: root.path().to_path_buf(),
-                relative: PathBuf::from("link"),
-                agent_path: PathBuf::from("/ws/link"),
-            },
-        };
+        let handoff = ContextHandoff::with_defaults(FactsStore::AgentFile {
+            host_root: root.path().to_path_buf(),
+            relative: PathBuf::from("link"),
+            agent_path: PathBuf::from("/ws/link"),
+        });
         let found = find_list(&handoff, Path::new("/nonexistent"), day("2026-12-22"));
         assert!(matches!(found, FoundList::Unreadable(_)), "{found:?}");
     }

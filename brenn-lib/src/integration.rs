@@ -467,22 +467,25 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
 /// `context_handoff`.
 fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> VirtualToolDef {
     if let Some(handoff) = handoff {
+        let comma = if handoff.passes_chat_on() { "," } else { "" };
         return VirtualToolDef {
             name: "RequestCompaction".to_string(),
             cli: CliAccess::ConversationBound,
             description: format!(
-                "Continue this conversation in a new Claude session, which will know only your \
-                 context facts and nothing else of this session. Before calling this tool, bring \
+                "Continue this conversation in a new Claude session, which will know only \
+                 {}{comma} and nothing else of this session. Before calling this tool, bring \
                  the facts up to date {}: include {}. Unless the list has just been shown to \
-                 you, {} first and take every ID from it, not from memory. {} If Brenn has asked \
-                 you only to add items, do just that, without reading the list first. Commit any \
-                 uncommitted work. The new session starts when the turn of this call ends, and \
-                 messages that arrive after the call go to it.\n\n\
+                 you, {} first and take every ID from it, not from memory. {}{} If Brenn \
+                 has asked you only to add items, do just that, without reading the list first. \
+                 Commit any uncommitted work. The new session starts when the turn of this call \
+                 ends, and messages that arrive after the call go to it.\n\n\
                  Only call this at natural break points, not mid-task.",
+                handoff.passed_on(),
                 handoff.store.edit_means(),
                 crate::config::FACTS_TO_INCLUDE,
                 handoff.store.read_means(),
-                crate::config::HOW_FACTS_AGE
+                crate::config::HOW_FACTS_AGE,
+                handoff.on_chat()
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
         };
@@ -2912,10 +2915,9 @@ mod tests {
             AppCapability::PwaPush,
             AppCapability::MqttPublish,
         ]);
-        cfg.context_handoff = Some(crate::config::ContextHandoff {
-            target_tokens: 8000,
-            store: crate::config::FactsStore::Brenn,
-        });
+        cfg.context_handoff = Some(crate::config::ContextHandoff::with_defaults(
+            crate::config::FactsStore::Brenn,
+        ));
         core_virtual_tools(&cfg)
             .into_iter()
             .chain(repo_virtual_tools(&[test_mount("notes")]))
@@ -2929,10 +2931,7 @@ mod tests {
         use crate::config::{ContextHandoff, FactsStore};
         let offered = |store: Option<FactsStore>| {
             let mut cfg = minimal_app_config_for_tool_test(&[]);
-            cfg.context_handoff = store.map(|store| ContextHandoff {
-                target_tokens: 8000,
-                store,
-            });
+            cfg.context_handoff = store.map(ContextHandoff::with_defaults);
             core_virtual_tools(&cfg)
                 .iter()
                 .any(|def| def.name == "ContextFacts")
@@ -2962,10 +2961,7 @@ mod tests {
         use crate::config::{ContextHandoff, FactsStore};
         let tool = |store: Option<FactsStore>| {
             let mut cfg = minimal_app_config_for_tool_test(&[]);
-            cfg.context_handoff = store.map(|store| ContextHandoff {
-                target_tokens: 8000,
-                store,
-            });
+            cfg.context_handoff = store.map(ContextHandoff::with_defaults);
             core_virtual_tools(&cfg)
                 .into_iter()
                 .find(|def| def.name == "RequestCompaction")
@@ -3001,6 +2997,44 @@ mod tests {
                 assert!(tool.description.contains(part), "{}", tool.description);
             }
         }
+    }
+
+    #[test]
+    fn request_compaction_says_whether_the_chat_is_passed_on() {
+        let description = |chat_history_tokens| {
+            let handoff = crate::config::ContextHandoff {
+                target_tokens: 8000,
+                chat_history_tokens,
+                store: crate::config::FactsStore::Brenn,
+            };
+            request_compaction_tool(Some(&handoff)).description
+        };
+        let without = description(0);
+        assert!(
+            without.starts_with(
+                "Continue this conversation in a new Claude session, which will know only your \
+                 context facts and nothing else of this session. Before calling this tool, "
+            ),
+            "{without}"
+        );
+        assert!(!without.contains("chat"), "{without}");
+        let with = description(1000);
+        assert!(
+            with.starts_with(
+                "Continue this conversation in a new Claude session, which will know only the end \
+                 of this chat (up to about 1000 tokens of it, without tool calls) and your \
+                 context facts, and nothing else of this session. Before calling this tool, "
+            ),
+            "{with}"
+        );
+        assert!(
+            with.contains(&format!(
+                "{} {} If Brenn has asked you only to add items",
+                crate::config::HOW_FACTS_AGE,
+                crate::config::CHAT_IS_NOT_FOR_FACTS
+            )),
+            "{with}"
+        );
     }
 
     /// The config language refuses a provided `mcp_name` against a literal

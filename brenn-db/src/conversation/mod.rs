@@ -238,12 +238,20 @@ fn insert_conversation(
 }
 
 /// Set the CC session_id on a conversation (after CC sends system/init).
-pub fn set_cc_session_id(conn: &Connection, conversation_id: i64, cc_session_id: &str) {
+/// `unbriefed`: the session started with nothing and has not been given the
+/// context facts and the end of the chat.
+pub fn set_cc_session_id(
+    conn: &Connection,
+    conversation_id: i64,
+    cc_session_id: &str,
+    unbriefed: bool,
+) {
     let now = format_ts_for_db(Utc::now());
     let rows = conn
         .execute(
-            "UPDATE conversations SET cc_session_id = ?1, updated_at = ?2 WHERE id = ?3",
-            (cc_session_id, &now, conversation_id),
+            "UPDATE conversations \
+             SET cc_session_id = ?1, session_unbriefed = ?2, updated_at = ?3 WHERE id = ?4",
+            (cc_session_id, unbriefed, &now, conversation_id),
         )
         .expect("failed to set cc_session_id");
     assert!(rows == 1, "conversation {conversation_id} not found");
@@ -258,6 +266,17 @@ pub fn clear_cc_session_id(conn: &Connection, conversation_id: i64) {
         )
         .expect("failed to clear cc_session_id");
     assert!(rows == 1, "conversation {conversation_id} not found");
+}
+
+/// Whether the stored CC session started with nothing and has not been given the
+/// context facts and the end of the chat.
+pub fn is_session_unbriefed(conn: &Connection, conversation_id: i64) -> bool {
+    conn.query_row(
+        "SELECT session_unbriefed FROM conversations WHERE id = ?1",
+        [conversation_id],
+        |row| row.get(0),
+    )
+    .expect("failed to read session_unbriefed")
 }
 
 /// The CC session that has the conversation's context facts in its context.
@@ -965,6 +984,52 @@ pub fn get_artifact_messages(conn: &Connection, conversation_id: i64) -> Vec<Mes
         .collect()
 }
 
+/// `msg_type` of the row that marks where the user cleared CC's context. What was
+/// said before it is not given to a later CC session.
+pub const SESSION_CLEARED: &str = "session_cleared";
+
+/// Get up to `limit` rows before `before_seq` from which the chat between the user
+/// and the primary agent can be read, newest first: outgoing `user` rows,
+/// `assistant` rows that are not a subagent's, and the `result` and
+/// [`SESSION_CLEARED`] rows that delimit them.
+pub fn get_chat_rows_before(
+    conn: &Connection,
+    conversation_id: i64,
+    before_seq: i64,
+    limit: usize,
+) -> Vec<Message> {
+    let mut stmt = conn
+        .prepare(select_messages!(
+            "FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+             AND ((msg_type = 'user' AND direction = 'outgoing') \
+             OR (msg_type = 'assistant' AND parent_tool_use_id IS NULL) \
+             OR msg_type IN ('result', ?4)) \
+             ORDER BY seq DESC LIMIT ?3"
+        ))
+        .expect("failed to prepare get_chat_rows_before");
+    stmt.query_map(
+        (conversation_id, before_seq, limit as i64, SESSION_CLEARED),
+        |row| Ok(row_to_message(row)),
+    )
+    .expect("failed to query chat rows")
+    .map(|r| r.expect("failed to read message row"))
+    .collect()
+}
+
+/// The newest browser timezone stored with a user message of the conversation, as
+/// the IANA name that was stored.
+pub fn get_latest_sender_tz(conn: &Connection, conversation_id: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT sender_tz FROM messages WHERE conversation_id = ?1 \
+         AND msg_type = 'user' AND sender_tz IS NOT NULL \
+         ORDER BY seq DESC LIMIT 1",
+        [conversation_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .expect("failed to query the latest sender timezone")
+}
+
 /// SQL filter for simplified history types (user text + assistant text only).
 const SIMPLIFIED_FILTER: &str = "\
     ((msg_type = 'user' AND direction = 'outgoing') \
@@ -1190,6 +1255,51 @@ mod tests {
     }
 
     #[test]
+    fn chat_rows_come_newest_first_without_subagents_and_other_kinds() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = setup_user(&conn);
+        let conv_id = create_conversation(&conn, user_id, "test", false);
+        let other = create_conversation(&conn, user_id, "test", false);
+        let append = |conv, direction, msg_type, parent, tz| {
+            append_message(
+                &conn, conv, direction, msg_type, None, parent, "{}", None, tz, None,
+            )
+            .1
+        };
+        use MessageDirection::{Incoming, Outgoing};
+        assert_eq!(get_latest_sender_tz(&conn, conv_id), None);
+
+        let cleared = append(conv_id, Incoming, SESSION_CLEARED, None, None);
+        let typed = append(conv_id, Outgoing, "user", None, Some("Asia/Tokyo"));
+        append(conv_id, Incoming, "user", None, None);
+        let reply = append(conv_id, Incoming, "assistant", None, None);
+        append(conv_id, Incoming, "assistant", Some("toolu_1"), None);
+        append(conv_id, Incoming, "tool_summary", None, None);
+        append(conv_id, Incoming, "compact_boundary", None, None);
+        let result = append(conv_id, Incoming, "result", None, None);
+        let from_bus = append(conv_id, Outgoing, "user", None, None);
+        append(other, Outgoing, "user", None, Some("Europe/Paris"));
+
+        let seqs = |before, limit| -> Vec<i64> {
+            get_chat_rows_before(&conn, conv_id, before, limit)
+                .iter()
+                .map(|m| m.seq)
+                .collect()
+        };
+        assert_eq!(
+            seqs(i64::MAX, 10),
+            [from_bus, result, reply, typed, cleared]
+        );
+        assert_eq!(seqs(from_bus, 2), [result, reply]);
+        assert_eq!(seqs(reply, 2), [typed, cleared]);
+        assert_eq!(
+            get_latest_sender_tz(&conn, conv_id).as_deref(),
+            Some("Asia/Tokyo")
+        );
+    }
+
+    #[test]
     fn the_facts_session_is_the_current_one_until_cleared() {
         let db = init_db_memory();
         let conn = db.blocking_lock();
@@ -1199,9 +1309,9 @@ mod tests {
         mark_facts_in_session(&conn, conv_id);
         assert_eq!(get_facts_session_id(&conn, conv_id), None, "no session yet");
 
-        set_cc_session_id(&conn, conv_id, "sess-1");
+        set_cc_session_id(&conn, conv_id, "sess-1", false);
         mark_facts_in_session(&conn, conv_id);
-        set_cc_session_id(&conn, conv_id, "sess-2");
+        set_cc_session_id(&conn, conv_id, "sess-2", false);
         assert_eq!(
             get_facts_session_id(&conn, conv_id).as_deref(),
             Some("sess-1")
@@ -1211,13 +1321,26 @@ mod tests {
     }
 
     #[test]
+    fn each_session_is_stored_with_whether_it_is_briefed() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = setup_user(&conn);
+        let conv_id = create_conversation(&conn, user_id, "test", false);
+        assert!(!is_session_unbriefed(&conn, conv_id));
+        for unbriefed in [true, false] {
+            set_cc_session_id(&conn, conv_id, "sess-1", unbriefed);
+            assert_eq!(is_session_unbriefed(&conn, conv_id), unbriefed);
+        }
+    }
+
+    #[test]
     fn set_cc_session_id_updates_conversation() {
         let db = init_db_memory();
         let conn = db.blocking_lock();
         let user_id = setup_user(&conn);
         let conv_id = create_conversation(&conn, user_id, "test", false);
 
-        set_cc_session_id(&conn, conv_id, "cc-uuid-abc123");
+        set_cc_session_id(&conn, conv_id, "cc-uuid-abc123", false);
 
         let conv = get_conversation(&conn, conv_id);
         assert_eq!(conv.cc_session_id.as_deref(), Some("cc-uuid-abc123"));
@@ -1677,7 +1800,7 @@ mod tests {
         let conn = db.blocking_lock();
         let user_id = setup_user(&conn);
         let conv_id = create_conversation(&conn, user_id, "test", false);
-        set_cc_session_id(&conn, conv_id, "cc-session-xyz");
+        set_cc_session_id(&conn, conv_id, "cc-session-xyz", false);
 
         let found = get_conversation_by_cc_session(&conn, "cc-session-xyz");
         assert_eq!(found.unwrap().id, conv_id);

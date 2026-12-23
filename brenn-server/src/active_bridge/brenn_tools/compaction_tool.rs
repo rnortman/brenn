@@ -11,6 +11,7 @@
 //! back.
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
+use brenn_lib::config::ContextHandoff;
 use tracing::info;
 
 use super::super::ActiveBridge;
@@ -22,11 +23,21 @@ use super::super::tool_summary::{
 };
 
 /// What the agent is told when its request for a new session is accepted.
-const HANDOFF_ACCEPTED: &str = "A new session starts from your context facts after this turn. \
-    Messages that arrive now go to the new session. If a message still shows up in this turn, \
-    handle it, and update the facts if needed, before you finish. A message after the end of \
-    this turn means that the handoff was called off and this session goes on: handle the \
-    message, and call RequestCompaction again once the facts are current.";
+fn handoff_accepted(handoff: &ContextHandoff) -> String {
+    let when_to_update = if handoff.passes_chat_on() {
+        "if something in it should outlast the chat"
+    } else {
+        "if needed"
+    };
+    format!(
+        "A new session starts from {} after this turn. Messages that arrive now go to the new \
+         session. If a message still shows up in this turn, handle it, and update the facts \
+         {when_to_update}, before you finish. A message after the end of this turn means that \
+         the handoff was called off and this session goes on: handle the message, and call \
+         RequestCompaction again once the facts are current.",
+        handoff.passed_on()
+    )
+}
 
 /// Handle both PreToolUse and PostToolUse arms for `MCP_REQUEST_COMPACTION_TOOL`.
 ///
@@ -118,7 +129,7 @@ pub(super) async fn handle(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
 
-            let handoff = bridge.context_handoff.is_some();
+            let handoff = bridge.context_handoff.as_ref();
             {
                 let mut state = bridge.compaction.lock().await;
                 state.cancel_idle_timer();
@@ -126,12 +137,12 @@ pub(super) async fn handle(
             }
             // Before the hook is answered: CC takes up in this turn what was
             // written ahead of the answer.
-            if handoff {
+            if handoff.is_some() {
                 bridge.hold_messages();
             }
 
             info!(
-                handoff,
+                handoff = handoff.is_some(),
                 "RequestCompaction PostToolUse — pending turn completion"
             );
 
@@ -139,15 +150,51 @@ pub(super) async fn handle(
 
             Some(HandleBrennToolResult::Respond(
                 CcApprovalDecision::Continue {
-                    updated_output: Some(if handoff {
-                        HANDOFF_ACCEPTED.to_string()
-                    } else {
-                        "Compaction will begin after this turn completes.".to_string()
+                    updated_output: Some(match handoff {
+                        Some(handoff) => handoff_accepted(handoff),
+                        None => "Compaction will begin after this turn completes.".to_string(),
                     }),
                 },
             ))
         }
 
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use brenn_lib::config::FactsStore;
+
+    use super::*;
+
+    #[test]
+    fn the_answer_says_what_the_new_session_starts_from() {
+        for (chat_history_tokens, starts_from, when_to_update) in [
+            (0, "your context facts", "if needed"),
+            (
+                1000,
+                "the end of this chat (up to about 1000 tokens of it, without tool calls) and \
+                 your context facts",
+                "if something in it should outlast the chat",
+            ),
+        ] {
+            let answer = handoff_accepted(&ContextHandoff {
+                target_tokens: 8000,
+                chat_history_tokens,
+                store: FactsStore::Brenn,
+            });
+            assert_eq!(
+                answer,
+                format!(
+                    "A new session starts from {starts_from} after this turn. Messages that \
+                     arrive now go to the new session. If a message still shows up in this turn, \
+                     handle it, and update the facts {when_to_update}, before you finish. A \
+                     message after the end of this turn means that the handoff was called off \
+                     and this session goes on: handle the message, and call RequestCompaction \
+                     again once the facts are current."
+                )
+            );
+        }
     }
 }

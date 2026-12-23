@@ -1,14 +1,20 @@
-//! Giving a CC session the conversation's context facts: when they are due, and
-//! the block that carries them ahead of the next message.
+//! Giving a CC session the conversation's context facts, and a new one the end of
+//! the chat: when they are due, and the block that carries them ahead of the next
+//! message.
+
+use std::collections::HashSet;
 
 use brenn_db::conversation;
 use brenn_lib::config::{ContextHandoff, FactsStore};
 use brenn_obs::alerting::AlertSeverity;
-use brenn_render::context_facts::{FactsRecipient, FactsToUpdate, FoundList, render_context_facts};
+use brenn_render::chat_history::ChatHistoryReader;
+use brenn_render::context_facts::{
+    FactsRecipient, FactsToUpdate, FoundList, RenderedFacts, render_context_facts,
+};
 use brenn_render::system_message::SystemMessageRender;
 use chrono::{Local, NaiveDate};
 use rusqlite::Connection;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::ActiveBridge;
 use super::compaction::is_context_nearly_full;
@@ -21,6 +27,9 @@ pub(in crate::active_bridge) struct FactsDelivery {
     due: Option<FactsRecipient>,
     /// Whether the process has been given a user message.
     message_given: bool,
+    /// Whether the process has been given a command, which may have cleared its
+    /// context.
+    command_given: bool,
     /// The process's first message carried the facts and no `result` has
     /// followed. A later message can wait in CC behind a turn, whose `result`
     /// does not show that CC has read it.
@@ -36,8 +45,19 @@ impl FactsDelivery {
     }
 
     /// Records a user message to the process. Returns whether it was the first.
-    fn give_message(&mut self) -> bool {
+    fn give_message(&mut self, is_command: bool) -> bool {
+        self.command_given |= is_command;
         !std::mem::replace(&mut self.message_given, true)
+    }
+
+    /// Records that the facts, composed for `recipient`, are on their way to CC.
+    fn give_facts(&mut self, recipient: FactsRecipient, is_first: bool) {
+        // If the session was replaced by a new one meanwhile, that one still lacks
+        // the chat.
+        if self.due == Some(recipient) {
+            self.due = None;
+        }
+        self.unconfirmed = is_first && self.due.is_none();
     }
 
     /// A session that is new stays so until it has been given the facts.
@@ -60,6 +80,9 @@ pub(in crate::active_bridge) fn due_at_start(
     handoff?;
     match resume_session_id {
         None => Some(FactsRecipient::NewSession),
+        Some(_) if conversation::is_session_unbriefed(conn, conversation_id) => {
+            Some(FactsRecipient::NewSession)
+        }
         Some(resumed) => {
             let informed = conversation::get_facts_session_id(conn, conversation_id);
             (informed.as_deref() != Some(resumed)).then_some(FactsRecipient::SessionWithHistory)
@@ -67,41 +90,29 @@ pub(in crate::active_bridge) fn due_at_start(
     }
 }
 
-/// The facts block for one message. If it is dropped before
-/// [`FactsBlock::written`], the facts are due again.
+/// The facts block for one message. The facts stay due until
+/// [`FactsBlock::written`].
 pub(super) struct FactsBlock<'a> {
-    due: TakenDue<'a>,
-    render: SystemMessageRender,
+    bridge: &'a ActiveBridge,
+    recipient: FactsRecipient,
+    rendered: RenderedFacts,
     /// Why the list itself could not be shown, for the operator.
     problem: Option<String>,
 }
 
-struct TakenDue<'a> {
-    bridge: &'a ActiveBridge,
-    recipient: FactsRecipient,
-    written: bool,
-}
-
-impl Drop for TakenDue<'_> {
-    fn drop(&mut self) {
-        if !self.written {
-            self.bridge.set_facts_due(self.recipient);
-        }
-    }
-}
-
 impl FactsBlock<'_> {
     pub(super) fn text(&self) -> &str {
-        &self.render.text
+        &self.rendered.text
     }
 
     /// Records that a message with the block is on its way to CC. `is_first`:
     /// nothing was given to the process before it.
-    pub(super) fn written(mut self, is_first: bool) -> WrittenFacts {
-        self.due.written = true;
-        self.due.bridge.facts_delivery().unconfirmed = is_first;
+    pub(super) fn written(self, is_first: bool) -> WrittenFacts {
+        self.bridge
+            .facts_delivery()
+            .give_facts(self.recipient, is_first);
         WrittenFacts {
-            render: self.render,
+            card: self.rendered.card,
             problem: self.problem,
         }
     }
@@ -110,7 +121,7 @@ impl FactsBlock<'_> {
 /// A block that was sent and is not in the chat yet.
 #[must_use]
 pub(super) struct WrittenFacts {
-    render: SystemMessageRender,
+    card: SystemMessageRender,
     problem: Option<String>,
 }
 
@@ -141,8 +152,26 @@ impl ActiveBridge {
 
     /// Records that the process has been given a user message, with the facts or
     /// without. Returns whether it was the first.
-    pub(super) fn note_message_given(&self) -> bool {
-        self.facts_delivery().give_message()
+    pub(super) fn note_message_given(&self, is_command: bool) -> bool {
+        self.facts_delivery().give_message(is_command)
+    }
+
+    /// Whether the process has been given a command.
+    pub(in crate::active_bridge) fn was_given_command(&self) -> bool {
+        self.facts_delivery().command_given
+    }
+
+    /// Whether the session started with nothing and still has to be given the
+    /// facts.
+    pub(in crate::active_bridge) fn is_session_unbriefed(&self) -> bool {
+        self.facts_delivery().due == Some(FactsRecipient::NewSession)
+    }
+
+    /// The chat messages that CC is still to be given. A `seq` is added under the
+    /// database lock that its row is written under, so whoever has that lock finds
+    /// both or neither.
+    pub(super) fn not_given(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.not_given.lock().expect("not_given lock poisoned")
     }
 
     /// Records in the conversation's row that its session has the facts, if the
@@ -195,7 +224,7 @@ impl ActiveBridge {
         let handoff = self.context_handoff.as_ref()?;
         let list = self.find_facts(handoff, Local::now().date_naive()).await;
         Some(FactsToUpdate {
-            store: handoff.store.clone(),
+            handoff: handoff.clone(),
             list,
             nearly_full: is_context_nearly_full(self),
             // Looked up after the list, so that a turn which began meanwhile counts.
@@ -203,14 +232,10 @@ impl ActiveBridge {
         })
     }
 
-    /// The facts block, if the next message has to carry one.
-    pub(super) async fn take_due_facts(&self) -> Option<FactsBlock<'_>> {
-        let recipient = self.facts_delivery().due.take()?;
-        let due = TakenDue {
-            bridge: self,
-            recipient,
-            written: false,
-        };
+    /// The facts block, if the next message has to carry one. For a new session
+    /// the end of the chat is in it.
+    pub(super) async fn compose_due_facts(&self) -> Option<FactsBlock<'_>> {
+        let recipient = self.facts_delivery().due?;
         let handoff = self
             .context_handoff
             .as_ref()
@@ -219,17 +244,55 @@ impl ActiveBridge {
         let list = self.find_facts(handoff, Local::now().date_naive()).await;
         let problem = self.list_problem(store, &list);
 
-        let (open, answered) = {
-            // One lock for both, so a card answered meanwhile is in one of them.
+        let chat_tokens = match recipient {
+            FactsRecipient::NewSession => handoff.chat_history_tokens,
+            FactsRecipient::SessionWithHistory => 0,
+        };
+        let (open, answered, reader) = {
+            // One lock for all: a card answered meanwhile is in one of the lists, and
+            // chat rows added from here on are left out.
             let conn = self.db.lock().await;
             (
                 brenn_db::get_pending_tool_requests_for_conversation(&conn, self.conversation_id),
                 brenn_db::get_undelivered_results(&conn, self.conversation_id),
+                (chat_tokens > 0).then(|| {
+                    let not_given = self.not_given().clone();
+                    ChatHistoryReader::new(&conn, self.conversation_id, chat_tokens, not_given)
+                }),
             )
         };
+        let chat = match reader {
+            Some(mut reader) => {
+                // The lock is free between pages.
+                while {
+                    let conn = self.db.lock().await;
+                    reader.read_page(&conn)
+                } {}
+                reader.finish()
+            }
+            None => None,
+        };
+        if recipient == FactsRecipient::NewSession {
+            info!(
+                conversation_id = self.conversation_id,
+                chat_history_tokens = chat_tokens,
+                turns = chat.as_ref().map_or(0, |chat| chat.turns),
+                since = chat.as_ref().map(|chat| chat.since.as_str()),
+                not_given = self.not_given().len(),
+                "context facts and chat composed for a new session"
+            );
+        }
         Some(FactsBlock {
-            due,
-            render: render_context_facts(recipient, store, &list, &open, &answered),
+            bridge: self,
+            recipient,
+            rendered: render_context_facts(
+                recipient,
+                store,
+                &list,
+                &open,
+                &answered,
+                chat.as_ref(),
+            ),
             problem,
         })
     }
@@ -237,7 +300,7 @@ impl ActiveBridge {
     /// Shows a block that was sent as a card in the chat, and alerts if the
     /// list in it could not be used.
     pub(super) async fn show_written_facts(&self, facts: WrittenFacts) {
-        self.persist_and_broadcast_system_message(facts.render, None)
+        self.persist_and_broadcast_system_message(facts.card, None)
             .await;
         if let Some(problem) = facts.problem {
             self.alert_dispatcher.alert(

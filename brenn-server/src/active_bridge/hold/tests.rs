@@ -20,7 +20,7 @@ use crate::active_bridge::compaction::set_idle_and_drain;
 use crate::active_bridge::test_fixtures::{TestBridgeConfig, single_app_table};
 use crate::active_bridge::test_support::{
     await_fence, drain_broadcast, event_fence, install_failing_session, install_recording_session,
-    set_context_usage, thresholds,
+    set_context_usage, thresholds, type_message,
 };
 use crate::active_bridge::{ActiveBridges, CompactionPhase, deliver_conversation_backlog};
 use crate::messaging_router::{DeliveryBinding, WakeRouterImpl};
@@ -81,10 +81,8 @@ pub(in crate::active_bridge) async fn rig_with(handoff: bool, mut config: TestBr
     let apps = config.apps.take().unwrap_or_else(|| {
         single_app_table("test", |app| {
             app.singleton = true;
-            app.context_handoff = handoff.then_some(ContextHandoff {
-                target_tokens: 8000,
-                store: FactsStore::Brenn,
-            });
+            app.context_handoff =
+                handoff.then_some(ContextHandoff::with_defaults(FactsStore::Brenn));
         })
     });
     let db = crate::test_support::init_db_memory();
@@ -561,7 +559,7 @@ async fn what_cannot_be_written_stays_held_and_is_reported_at_the_teardown() {
     release(&rig.bridge).await.unwrap_err();
     assert!(rig.bridge.is_holding_messages());
     assert!(
-        rig.bridge.take_due_facts().await.is_some(),
+        rig.bridge.compose_due_facts().await.is_some(),
         "the facts are still due"
     );
     rig.process_dies().await;
@@ -624,18 +622,21 @@ async fn a_sender_overtaken_by_the_hold_is_held() {
     rig.bridge.set_facts_due(FactsRecipient::NewSession);
     {
         let session = rig.bridge.session.lock().await;
-        let mut send = std::pin::pin!(rig.bridge.send_message("overtaken"));
+        let mut send = std::pin::pin!(type_message(&rig.bridge, "overtaken"));
         assert!(futures::poll!(&mut send).is_pending());
         rig.bridge.hold_messages();
         drop(session);
-        send.await.unwrap();
+        send.await;
     }
     assert!(rig.sent().is_empty());
+    assert_eq!(rig.bridge.not_given().len(), 1);
     release(&rig.bridge).await.unwrap();
     let sent = rig.sent();
     assert_eq!(sent.len(), 1);
     assert!(sent[0][0].starts_with("<brenn-context-facts>"));
-    assert_eq!(sent[0][1], "overtaken");
+    assert!(!sent[0][0].contains("overtaken"), "{}", sent[0][0]);
+    assert_eq!(sent[0][1..], ["overtaken"]);
+    assert!(rig.bridge.not_given().is_empty());
 }
 
 #[tokio::test]

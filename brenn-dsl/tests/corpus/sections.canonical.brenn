@@ -92,6 +92,7 @@ agent PersonalAssistant(slug: String) {
     file = "notes/context.facts";
     mount = "ws";
     target_tokens = 6000;
+    chat_history_tokens = 4000;
   }
 }
 

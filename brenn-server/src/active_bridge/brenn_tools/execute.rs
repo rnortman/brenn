@@ -221,10 +221,9 @@ pub(super) mod tests {
             app.messaging = None;
             app.mounts = mounts.clone();
             app.integrations = integrations.clone();
-            app.context_handoff = Some(brenn_lib::config::ContextHandoff {
-                target_tokens: 8000,
-                store: brenn_lib::config::FactsStore::Brenn,
-            });
+            app.context_handoff = Some(brenn_lib::config::ContextHandoff::with_defaults(
+                brenn_lib::config::FactsStore::Brenn,
+            ));
             let policy = app.policy_mut();
             for cap in [
                 AppCapability::MessagingPublish,

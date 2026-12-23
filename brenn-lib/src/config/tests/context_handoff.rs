@@ -41,12 +41,13 @@ fn an_empty_block_is_carried() {
 fn every_key_is_carried() {
     assert_eq!(
         lowered(
-            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_tokens = 5000; }"#
+            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_tokens = 5000; chat_history_tokens = 0; }"#
         ),
         ContextHandoffRaw {
             file: Some(PathBuf::from("pa/context.facts")),
             mount: Some("notes".to_string()),
             target_tokens: Some(5000),
+            chat_history_tokens: Some(0),
         }
     );
 }
@@ -178,9 +179,25 @@ fn a_block_without_a_file_resolves_to_a_list_kept_by_brenn() {
         resolved(dir.path(), ContextHandoffRaw::default(), false),
         ContextHandoff {
             target_tokens: 8000,
+            chat_history_tokens: 8000,
             store: FactsStore::Brenn,
         }
     );
+}
+
+#[test]
+fn a_stated_chat_history_is_kept_even_if_it_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    for tokens in [0, 1000] {
+        let handoff = ContextHandoffRaw {
+            chat_history_tokens: Some(tokens),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolved(dir.path(), handoff, false).chat_history_tokens,
+            tokens
+        );
+    }
 }
 
 #[test]
@@ -190,7 +207,7 @@ fn a_file_resolves_beneath_the_working_directory_or_its_mount() {
         let handoff = ContextHandoffRaw {
             file: Some(PathBuf::from("a.facts")),
             mount: mount.map(str::to_string),
-            target_tokens: None,
+            ..Default::default()
         };
         resolved(dir.path(), handoff, container).store
     };
