@@ -202,6 +202,8 @@ mod tests {
         let db = db::init_db(&tmp.path().join("brenn.sqlite"));
         // `db` holds a live SQLite connection to `tmp`'s path; forget prevents
         // Drop from deleting the directory while the connection is open.
+        // TODO(tests-leave-temp-dirs-behind): nothing deletes it afterwards
+        // either; each call leaves a directory with a database in it.
         std::mem::forget(tmp);
         let state = AppState {
             build_id: crate::test_support::TEST_BUILD_ID,

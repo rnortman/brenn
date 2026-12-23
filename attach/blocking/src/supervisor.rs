@@ -361,6 +361,9 @@ impl SharedState {
     }
 
     /// Every tracked channel that has a position.
+    // TODO(attach-void-cursor-still-reported): a cursor the server answered
+    // with an `EpochChanged` or `CursorUnusable` gap is still reported here
+    // until a later delivery of the channel replaces it.
     pub(crate) fn snapshot(&self) -> BTreeMap<String, Cursor> {
         self.positions
             .iter()

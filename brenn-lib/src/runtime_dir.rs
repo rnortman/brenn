@@ -190,6 +190,8 @@ pub fn test_runtime_dir_once() -> &'static PathBuf {
         let path = tmp.path().to_path_buf();
         // Leak the TempDir so the path outlives this call; the OS cleans it up
         // when the process exits.
+        // TODO(tests-leave-temp-dirs-behind): nothing removes it at exit; each
+        // test process that gets here leaves one directory.
         std::mem::forget(tmp);
         // Validate via the same pure validator production uses.
         validate_runtime_dir(path)

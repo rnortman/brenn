@@ -318,6 +318,8 @@ impl RecordedSession {
 fn fixture_tool_socket(app_slug: &str, conversation_id: i64) -> super::tool_socket::ToolSocket {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // TODO(tests-leave-temp-dirs-behind): nothing removes the root or the
+    // numbered directories in it.
     let root = ROOT.get_or_init(|| {
         tempfile::tempdir()
             .expect("tempdir for fixture tool sockets")

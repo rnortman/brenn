@@ -690,6 +690,51 @@ longer costs a walk of an unbounded queue under the shared lock.
 Code site (`TODO(efficiency-explicit-ack-queue-unbounded-and-scanned-under-shared-lock)`):
 `SharedState::outstanding` in `attach/blocking/src/supervisor.rs`.
 
+## `attach-void-cursor-still-reported`
+
+After the server answers a channel's cursor with a gap of `EpochChanged` or
+`CursorUnusable`, the client goes on using that cursor until a later delivery
+of the channel replaces it. On a channel with nothing to replay none does, and
+the dead cursor is held in two places:
+
+- `BlockingClient::cursors()` reports it (`SharedState::snapshot`,
+  `attach/blocking/src/supervisor.rs`). An application that saves the map and
+  passes it to `attach_from`, as the documentation says to, presents it again
+  at every start and is told of the same gap each time.
+- `Subscriptions` presents it at every reconnect
+  (`ChannelSubscription::token`, `attach/client/src/subs.rs`), and each is
+  answered with the same gap.
+
+`BeyondRetained` is not such a gap: that cursor is still good.
+
+On either gap, clear the token as the result is taken in, before any row of
+the new span. In the blocking client, set the channel's position to none and
+drop its outstanding deliveries (`SharedState::positions` and `outstanding`),
+so that acknowledging a delivery from before the gap does not bring its cursor
+back. For a subscribe's answer, do it as the answer is routed, before any row
+of the new span is buffered. For a `Resubscribed`, do it as `recv` returns the
+event, since deliveries of the old span may still be buffered ahead of it.
+Decide also what becomes of deliveries still buffered when a dropped channel
+is subscribed again.
+
+Also state on `SubscribeAnswer::Subscribed` whether the subscribe carried a
+resume claim: an application cannot tell from outside, and has to compare
+`cursors()` before the call.
+
+The documentation says that only `unsubscribe` and a `Cursorless` subscribe
+give up a position. Change it with the behaviour: `BlockingClient::cursors`
+and `ack`, the crate documentation of `brenn-attach-blocking`, and
+`docs/python-binding.md`.
+
+Done when tests hold that, after each of the two gaps with no rows, in a
+subscribe answer and in a `Resubscribed`, `cursors()` omits the channel and
+the next reconnect presents no cursor; that acknowledging a delivery from
+before the gap does not bring its cursor back; and that the channel returns
+on the first acknowledged delivery of the new span.
+
+Code site (`TODO(attach-void-cursor-still-reported)`): `SharedState::snapshot`
+in `attach/blocking/src/supervisor.rs`.
+
 ## `efficiency-head-read-rereads-every-source-each-pass`
 
 The MQTT egress reader's head read (`brenn-server/src/mqtt_egress.rs`,
@@ -6731,3 +6776,28 @@ fails there at random teaches retry-until-green. Done = the cause is found and b
 tests pass reliably under the full parallel `make check`, or they are shown to have
 failed for a real reason and that is fixed; a retry is not a fix. Code sites
 (`TODO(boot-log-capture-tests-flaky)`): the two tests.
+
+## `tests-leave-temp-dirs-behind`
+
+Three test helpers create a directory with `tempfile::tempdir()` and then give up the
+`TempDir` that would have deleted it. A directory made that way in `/tmp` stays there
+until something clears it.
+
+- `fixture_tool_socket` (`brenn-server/src/active_bridge/test_fixtures.rs`) calls `.keep()`
+  on one root directory per test process and makes a numbered directory in it for each
+  fixture bridge. Dropping a fixture's `ToolSocket` removes only the socket's own directory
+  inside the numbered one, so the root and every numbered directory stay. The root is a
+  `static` path shared by all the process's fixtures; the numbered directories keep fixtures
+  with the same app slug and conversation id from clearing each other's socket.
+- `test_runtime_dir_once` (`brenn-lib/src/runtime_dir.rs`) calls `std::mem::forget` on the
+  `TempDir`, which leaves one directory per test process that calls it. The path is handed out
+  as `&'static` and has to exist for the life of the process. The comment there says the OS
+  cleans the directory up when the process exits; it does not.
+- `test_state_with_alerter` (the tests in `brenn-server/src/routes/redirector.rs`) calls
+  `std::mem::forget` on the `TempDir`, which leaves one directory per call, with the SQLite
+  database `brenn.sqlite` in it. The directory is kept because the returned state holds an
+  open connection to that database.
+
+Done = no test run leaves a directory behind. Code sites
+(`TODO(tests-leave-temp-dirs-behind)`): the `.keep()` call and the two `std::mem::forget`
+calls.
