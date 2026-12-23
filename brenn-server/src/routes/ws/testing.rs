@@ -303,6 +303,28 @@ pub(super) async fn test_ws_conn_with_resume_conv() -> (
     test_ws_conn_with_resume_conv_and_apps(test_apps()).await
 }
 
+/// The texts of the device reminders stored in the conversation, oldest first.
+pub(super) async fn stored_device_reminders(db: &brenn_db::Db, conv_id: i64) -> Vec<String> {
+    let conn = db.lock().await;
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload FROM messages WHERE conversation_id = ?1 \
+             AND payload LIKE '%DeviceSlugReminder%' ORDER BY id",
+        )
+        .expect("prepare");
+    stmt.query_map(rusqlite::params![conv_id], |row| row.get::<_, String>(0))
+        .expect("query device reminders")
+        .map(|payload| {
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload.expect("payload column")).expect("payload is JSON");
+            payload["message"]["content"]
+                .as_str()
+                .expect("the reminder's text")
+                .to_string()
+        })
+        .collect()
+}
+
 /// Like `test_ws_conn_with_resume_conv` but with a custom working_dir.
 pub(super) async fn test_ws_conn_with_working_dir(
     working_dir: std::path::PathBuf,

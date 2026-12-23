@@ -168,7 +168,7 @@ pub(super) struct WsConnection {
     pub(super) ws_tx: mpsc::Sender<WsServerMessage>,
     pub(super) state: AppState,
     /// True when auto-attached to another user's single-instance bridge.
-    /// Viewer-only connections can observe but not send messages or spawn CC.
+    /// Viewer-only connections can observe the session but not act on it.
     pub(super) viewer_only: bool,
     /// IANA timezone reported by the browser (e.g. "Asia/Tokyo"). Defaults to UTC.
     pub(super) timezone: chrono_tz::Tz,

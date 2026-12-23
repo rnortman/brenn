@@ -45,17 +45,18 @@ pub struct AppConfigRaw {
     /// Idle timeout in seconds before killing CC when no subscribers are
     /// connected. Only meaningful when `persistent = true`. Default: 1800 (30 min).
     pub idle_timeout_secs: Option<u64>,
-    /// Context usage percentage for the LLM nudge reminder.
-    /// Only meaningful for `singleton` apps. Default: 60.
+    /// Context usage percentage for the LLM nudge reminder. Default: 60.
+    /// Setting any `compact_*` attribute switches compaction on, or handoffs
+    /// with `context_handoff`.
     pub compact_reminder_pct: Option<u8>,
     /// Context usage percentage to trigger soft compaction (idle + high context).
-    /// Required for `singleton` apps. Default: 75.
+    /// Default: 75.
     pub compact_soft_pct: Option<u8>,
     /// Context usage percentage for the UI red indicator.
-    /// Only meaningful for `singleton` apps. Default: 80.
+    /// Default: 80.
     pub compact_red_pct: Option<u8>,
     /// Context usage percentage to trigger hard (immediate) compaction.
-    /// Only meaningful for `singleton` apps. Default: 95.
+    /// Default: 95.
     pub compact_hard_pct: Option<u8>,
     /// Absolute context-token threshold for the LLM nudge reminder. Optional
     /// alternative to `compact_reminder_pct`; whichever fires first wins.
@@ -92,9 +93,11 @@ pub struct AppConfigRaw {
     pub multiuser: bool,
     /// Prepend `[username ...]` to messages sent to CC. Defaults to `multiuser` value.
     ///
-    /// Governs the legacy websocket door only. Input arriving over the bus
-    /// always carries the publishing participant's id — which peer is speaking
-    /// is not optional context on a channel several peers can drive.
+    /// Governs the legacy websocket door, and whether the chat that a new session
+    /// of an agent with `context_handoff` is given names who typed each message.
+    /// Input arriving over the bus always carries the publishing participant's
+    /// id — which peer is speaking is not optional context on a channel several
+    /// peers can drive.
     pub prefix_username: Option<bool>,
     /// Prepend timestamp (with timezone) to messages sent to CC. Defaults to `multiuser` value.
     ///
@@ -235,7 +238,8 @@ pub struct AppConfig {
     /// Idle timeout for persistent apps. `None` when `persistent` is false.
     /// Default: 30 minutes when `persistent` is true and no override given.
     pub idle_timeout: Option<std::time::Duration>,
-    /// Compaction config for singleton apps. `None` when compaction is not configured.
+    /// When conversations are compacted or handed off. `None` without any
+    /// `compact_*` setting.
     pub compaction: Option<CompactionConfig>,
     /// Idle hook delay in seconds. `0` = disabled (no idle hooks fire).
     /// See `IdleHook` in `brenn/src/idle_hooks.rs` for the full lifecycle.
@@ -247,17 +251,20 @@ pub struct AppConfig {
     pub multiuser: bool,
     /// Prepend `[username ...]` to messages sent to CC.
     ///
-    /// Read by the legacy websocket door only. Bus-originated commands are
+    /// Read by the legacy websocket door, and for the chat that a new session of
+    /// an agent with `context_handoff` is given. Bus-originated commands are
     /// prefixed with the publishing participant's id and a UTC timestamp
-    /// regardless of these three flags, and never with a device.
+    /// regardless of this flag and the next two, and never with a device.
     pub prefix_username: bool,
     /// Prepend timestamp (with timezone) to messages sent to CC.
     ///
-    /// Read by the legacy websocket door only; see `prefix_username`.
+    /// Read by the legacy websocket door only; on bus-originated commands see
+    /// `prefix_username`.
     pub prefix_timestamp: bool,
     /// Prepend device slug to messages sent to CC. Default: true.
     ///
-    /// Read by the legacy websocket door only; see `prefix_username`.
+    /// Read by the legacy websocket door only; on bus-originated commands see
+    /// `prefix_username`.
     pub prefix_device: bool,
     /// Path mapper for translating between host and CC-visible paths.
     pub path_mapper: PathMapper,
@@ -464,6 +471,14 @@ pub fn model_allowed(allow: Option<&[String]>, alias: &str) -> bool {
 }
 
 impl AppConfig {
+    /// The `context_handoff` block for one conversation of this agent, with the
+    /// path of its own list.
+    pub fn context_handoff_for(&self, conversation_id: i64) -> Option<ContextHandoff> {
+        self.context_handoff
+            .as_ref()
+            .map(|handoff| handoff.for_conversation(conversation_id))
+    }
+
     /// Copy-on-write access to the resolved policy.
     ///
     /// Clones the inner `Arc` when shared, so the mutation is never visible to
@@ -728,7 +743,8 @@ impl std::fmt::Debug for AppConfig {
     }
 }
 
-/// Resolved compaction configuration for singleton apps.
+/// When an agent's conversations are compacted or, with `context_handoff`,
+/// handed off.
 #[derive(Debug, Clone)]
 pub struct CompactionConfig {
     /// Context usage percentage for the LLM nudge reminder ("consider compacting").

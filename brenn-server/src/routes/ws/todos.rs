@@ -2,11 +2,14 @@
 //! `handle_todo_refresh`, `handle_todo_done`, `inject_todo_error`,
 //! `handle_todo_schedule`, `handle_todo_reorder`.
 
+use std::sync::Arc;
+
 use brenn_obs::security::{SecurityEventType, log_and_alert_security_event};
 use brenn_ws_types::WsServerMessage;
 use tracing::warn;
 
 use super::connection::WsConnection;
+use crate::active_bridge::ActiveBridge;
 
 // impl WsConnection — todo state, mutations (done, schedule, reorder), and error injection
 impl WsConnection {
@@ -225,6 +228,19 @@ impl WsConnection {
         self.send_todo_state(config).await;
     }
 
+    /// The bridge whose agent is told of a todo fault. `None` if no process
+    /// runs, and for a connection that only watches another user's session: his
+    /// agent is not told what a viewer did.
+    async fn bridge_to_tell(&self) -> Option<Arc<ActiveBridge>> {
+        if self.viewer_only {
+            return None;
+        }
+        self.state
+            .active_bridges
+            .get(self.current_conversation_id?)
+            .await
+    }
+
     /// Inject a system message describing a failed graf query into the active
     /// bridge's chat. The LLM sees the error and can help the user diagnose.
     /// The browser receives a visible error card (red, expanded by default).
@@ -232,10 +248,7 @@ impl WsConnection {
     /// No active bridge means no chat — skip the inject (errors are ephemeral;
     /// not queued for offline bridges).
     async fn inject_graf_query_error(&self, error_message: &str) {
-        let Some(conv_id) = self.current_conversation_id else {
-            return;
-        };
-        let Some(bridge) = self.state.active_bridges.get(conv_id).await else {
+        let Some(bridge) = self.bridge_to_tell().await else {
             return;
         };
         let device_slug_owned = self.fetch_device_slug().await;
@@ -258,10 +271,7 @@ impl WsConnection {
     ///
     /// No active bridge means no CC to inject into — skip silently.
     async fn maybe_inject_lint_errors(&self, lint_errors: &[brenn_ws_types::TodoLintError]) {
-        let Some(conv_id) = self.current_conversation_id else {
-            return;
-        };
-        let Some(bridge) = self.state.active_bridges.get(conv_id).await else {
+        let Some(bridge) = self.bridge_to_tell().await else {
             return;
         };
         // Sort for stable comparison. Build an owned sorted copy for snapshot storage.
@@ -316,10 +326,7 @@ impl WsConnection {
         extra_args: &[(&str, &str)],
         payload: &serde_json::Value,
     ) {
-        let Some(conv_id) = self.current_conversation_id else {
-            return;
-        };
-        let Some(bridge) = self.state.active_bridges.get(conv_id).await else {
+        let Some(bridge) = self.bridge_to_tell().await else {
             return;
         };
         let device_slug_owned = self.fetch_device_slug().await;
@@ -689,6 +696,31 @@ mod tests {
             cc_rx.try_recv().is_ok(),
             "inject_graf_query_error must send CcOutgoing to CC when active bridge exists"
         );
+    }
+
+    #[tokio::test]
+    async fn a_viewers_todo_faults_do_not_reach_the_agent_he_watches() {
+        let (mut conn, mut ws_rx, _db, _user_id, conv_id) =
+            test_ws_conn_with_active_bridge_and_apps(test_apps_with_failing_graf()).await;
+        let bridge = conn.state.active_bridges.get(conv_id).await.unwrap();
+        let mut cc_rx = bridge.install_recording_session_for_test().await;
+        conn.viewer_only = true;
+
+        // The change fails, and so does the query that follows it.
+        conn.handle_todo_done("todo/x.md", None, "2026-12-23".parse().unwrap())
+            .await;
+        let lint = TodoLintError {
+            path: "todo/x.md".to_string(),
+            message: "bad date".to_string(),
+            repo: None,
+        };
+        conn.maybe_inject_lint_errors(&[lint]).await;
+
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::TodoDoneResult { success: false, .. })
+        ));
+        assert!(cc_rx.try_recv().is_err());
     }
 
     /// Full injection path: `run_todo_mutation` with a failing closure →

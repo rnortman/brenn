@@ -161,10 +161,11 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
     new_model_slug
 }
 
-/// Broadcast a `ContextUsage` message. No-op for non-singleton apps.
+/// Broadcast a `ContextUsage` message. No-op for an app without `compact_*`
+/// settings.
 pub(super) fn broadcast_context_usage(bridge: &ActiveBridge, usage: &ContextUsage) {
     let Some(config) = bridge.compaction_config.as_ref() else {
-        return; // Non-singleton apps: never broadcast context.
+        return;
     };
     bridge.broadcast(WsServerMessage::ContextUsage {
         usage_pct: usage.usage_pct,
@@ -401,7 +402,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },
@@ -655,7 +655,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 ..Default::default()
             },
         );
@@ -758,7 +757,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 ..Default::default()
             },
         );
@@ -830,7 +828,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 ..Default::default()
             },
         );
@@ -982,7 +979,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },
@@ -1098,7 +1094,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },
@@ -1179,7 +1174,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },
@@ -1262,7 +1256,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },
@@ -1353,7 +1346,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },

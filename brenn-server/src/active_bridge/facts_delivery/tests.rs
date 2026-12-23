@@ -10,7 +10,7 @@ use brenn_ws_types::{PermissionModeValue, SystemMessageCategory, WsServerMessage
 use tokio::sync::{broadcast, mpsc};
 
 use super::*;
-use crate::active_bridge::test_fixtures::{TestBridgeConfig, single_app_table};
+use crate::active_bridge::test_fixtures::{TestBridgeConfig, single_app_table, swap_single_app};
 use crate::active_bridge::test_support::{
     assistant_says, await_fence, drain_broadcast, event_fence, install_failing_session,
     install_recording_session, next_bridge, set_context_usage, test_bridge_with_config,
@@ -128,7 +128,7 @@ impl Rig {
 
     async fn informed_session(&self) -> Option<String> {
         let conn = self.bridge.db.lock().await;
-        conversation::get_facts_session_id(&conn, self.bridge.conversation_id)
+        conversation::get_facts_record(&conn, self.bridge.conversation_id).0
     }
 }
 
@@ -176,10 +176,17 @@ async fn a_process_start_needs_the_facts_unless_its_session_has_them() {
     assert_eq!(due(None), Some(FactsRecipient::NewSession));
     assert_eq!(due(Some("s1")), Some(FactsRecipient::SessionWithHistory));
     conversation::set_cc_session_id(&conn, id, "s1", false);
-    conversation::mark_facts_in_session(&conn, id);
+    conversation::mark_facts_in_session(&conn, id, "brenn");
     assert_eq!(due(Some("s1")), None);
     assert_eq!(due(Some("s2")), Some(FactsRecipient::SessionWithHistory));
     assert_eq!(due_at_start(None, &conn, id, None), None);
+    conn.execute("UPDATE conversations SET facts_list = NULL", [])
+        .unwrap();
+    assert_eq!(
+        due(Some("s1")),
+        Some(FactsRecipient::SessionWithHistory),
+        "the row is older than the record of the list"
+    );
     conversation::set_cc_session_id(&conn, id, "s3", true);
     assert_eq!(due(Some("s3")), Some(FactsRecipient::NewSession));
 }
@@ -346,7 +353,7 @@ async fn without_the_block_nothing_is_due_but_a_compaction_is_recorded() {
     rig.initialized("s1").await;
     {
         let conn = rig.bridge.db.lock().await;
-        conversation::mark_facts_in_session(&conn, rig.bridge.conversation_id);
+        conversation::mark_facts_in_session(&conn, rig.bridge.conversation_id, "brenn");
     }
     set_context_usage(&rig.bridge, 10);
     rig.event(SessionEvent::CompactBoundary { metadata: None })
@@ -440,6 +447,26 @@ async fn a_new_session_gets_the_chat_after_the_facts_and_the_card_names_it() {
     };
     assert!(card.contains("Garage door fixed"), "{card}");
     assert!(!card.contains("They did."), "{card}");
+}
+
+#[tokio::test]
+async fn the_chat_names_who_typed_if_the_agent_is_told_so_live() {
+    for prefix_username in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig(dir.path()).await;
+        swap_single_app(&rig.bridge.apps, "test", |app| {
+            app.prefix_username = prefix_username;
+        });
+        rig.type_alone("earlier").await;
+        rig.bridge.set_facts_due(FactsRecipient::NewSession);
+        let block = rig.block_ahead_of("hello").await;
+        assert_eq!(
+            block.contains("User (testuser): earlier"),
+            prefix_username,
+            "{block}"
+        );
+        assert_eq!(block.contains("User: earlier"), !prefix_username, "{block}");
+    }
 }
 
 #[tokio::test]
@@ -627,4 +654,69 @@ async fn a_command_to_an_earlier_process_does_not_count_as_a_clear() {
     assert_eq!(rig.clears().await, 0);
     let block = rig.block_ahead_of("later").await;
     assert!(block.contains("User: earlier"), "{block}");
+}
+
+/// The operator moves the list while no process runs.
+#[tokio::test]
+async fn a_resumed_session_is_given_a_list_that_has_moved_once() {
+    let repo = tempfile::tempdir().unwrap();
+    let in_repo = |name: &str| FactsStore::AgentFile {
+        host_root: repo.path().to_path_buf(),
+        relative: name.into(),
+        agent_path: Path::new("/ws-alice").join(name),
+    };
+    let other_repo = tempfile::tempdir().unwrap();
+    let same_path_elsewhere = FactsStore::AgentFile {
+        host_root: other_repo.path().to_path_buf(),
+        relative: "a.facts".into(),
+        agent_path: "/ws-alice/a.facts".into(),
+    };
+    let kept = || FactsStore::Brenn;
+    for (from, to, expected) in [
+        (
+            in_repo("a.facts"),
+            in_repo("new/{conversation}.facts"),
+            Some("/ws-alice/new/1.facts"),
+        ),
+        (kept(), in_repo("a.facts"), Some("/ws-alice/a.facts")),
+        (
+            in_repo("a.facts"),
+            same_path_elsewhere,
+            Some("/ws-alice/a.facts"),
+        ),
+        (in_repo("a.facts"), kept(), Some("ContextFacts tool")),
+        (kept(), kept(), None),
+        (
+            in_repo("{conversation}.facts"),
+            in_repo("{conversation}.facts"),
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = Some(ContextHandoff::with_defaults(from.clone()));
+        let mut rig = rig_of(dir.path(), handoff, noop_alert_dispatcher().0).await;
+        assert_eq!(rig.bridge.conversation_id, 1);
+        rig.initialized("s1").await;
+        rig.bridge.set_facts_due(FactsRecipient::NewSession);
+        assert!(rig.message_carries_facts().await);
+        rig.result().await;
+
+        swap_single_app(&rig.bridge.apps, "test", |app| {
+            app.context_handoff = Some(ContextHandoff::with_defaults(to.clone()));
+        });
+        let mut rig = rig.next().await;
+        rig.initialized("s1").await;
+        match expected {
+            None => assert!(!rig.message_carries_facts().await, "{from:?} {to:?}"),
+            Some(place) => {
+                let block = rig.block_ahead_of("hello").await;
+                assert!(block.contains(place), "{block}");
+                assert!(block.contains("replace any earlier copy"), "{block}");
+                rig.result().await;
+                let mut rig = rig.next().await;
+                rig.initialized("s1").await;
+                assert!(!rig.message_carries_facts().await, "{from:?} {to:?}");
+            }
+        }
+    }
 }

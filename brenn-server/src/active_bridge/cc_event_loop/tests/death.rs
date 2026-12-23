@@ -91,8 +91,6 @@ async fn died_with_server_shutting_down_suppresses_alerts() {
         "an intentional shutdown completes the conversation; it never errors it"
     );
 
-    // Alert side is also silent — this is the test that guards against
-    // the #4 warning-storm root cause returning.
     assert_eq!(
         alert_count.load(Ordering::SeqCst),
         0,
@@ -102,10 +100,6 @@ async fn died_with_server_shutting_down_suppresses_alerts() {
 
 #[tokio::test]
 async fn died_without_shutdown_flag_still_alerts() {
-    // Regression complement: when neither drain_on_idle nor
-    // server_shutting_down is set, a real unexpected death still fires
-    // the Warning alert + errors the conversation. Ensures fix #4 is
-    // suppression-only, not general-purpose alert silencing.
     use std::sync::atomic::AtomicU32;
     let alert_count = Arc::new(AtomicU32::new(0));
     let (dispatcher, _h) = AlertDispatcher::new(
@@ -115,7 +109,7 @@ async fn died_without_shutdown_flag_still_alerts() {
     let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_with_dispatcher(dispatcher).await;
 
     assert!(!bridge.server_shutting_down.load(Ordering::SeqCst));
-    assert!(!bridge.drain_on_idle.load(Ordering::SeqCst));
+    assert!(!bridge.killed.load(Ordering::SeqCst));
 
     event_tx
         .send(SessionEvent::Died(brenn_cc::error::CcError::SendFailed))
@@ -227,11 +221,10 @@ async fn died_alert_tolerates_an_already_reaped_session() {
 }
 
 #[tokio::test]
-async fn died_with_drain_on_idle_skips_error() {
+async fn died_by_a_kill_skips_error() {
     let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
 
-    // Simulate intentional drain shutdown.
-    bridge.drain_on_idle.store(true, Ordering::SeqCst);
+    bridge.killed.store(true, Ordering::SeqCst);
 
     let fence = event_fence(&bridge);
     event_tx
@@ -259,6 +252,32 @@ async fn died_with_drain_on_idle_skips_error() {
             }
             _ => {}
         }
+    }
+}
+
+#[tokio::test]
+async fn a_kill_does_not_claim_a_death_that_came_first() {
+    for crashed in [false, true] {
+        let (dispatcher, alerts, _drainer) = brenn_obs::alerting::make_counting_alerter();
+        let (bridge, event_tx, _broadcast_rx, active_bridges) =
+            test_bridge_with_dispatcher(dispatcher.clone()).await;
+        install_failing_session(&bridge).await;
+        if crashed {
+            let session = bridge.session.lock().await;
+            session.as_ref().unwrap().mark_dead_for_test();
+        }
+        bridge.kill_session(&active_bridges).await;
+
+        let fence = event_fence(&bridge);
+        event_tx
+            .send(SessionEvent::Died(brenn_cc::error::CcError::ProcessDied {
+                exit_status: None,
+            }))
+            .await
+            .unwrap();
+        await_fence_n(fence, 2).await;
+        dispatcher.flush().await;
+        assert_eq!(alerts.load(Ordering::SeqCst), u32::from(crashed));
     }
 }
 
@@ -351,7 +370,7 @@ async fn cc_exit_removes_from_registry() {
             .is_some()
     );
 
-    bridge_ref.drain_on_idle.store(true, Ordering::SeqCst);
+    bridge_ref.killed.store(true, Ordering::SeqCst);
     event_tx
         .send(SessionEvent::Died(brenn_cc::error::CcError::SendFailed))
         .await
@@ -389,7 +408,7 @@ async fn cc_exit_completes_conversation() {
         assert_eq!(conv.status, ConversationStatus::Active);
     }
 
-    bridge.drain_on_idle.store(true, Ordering::SeqCst);
+    bridge.killed.store(true, Ordering::SeqCst);
     event_tx
         .send(SessionEvent::Died(brenn_cc::error::CcError::SendFailed))
         .await

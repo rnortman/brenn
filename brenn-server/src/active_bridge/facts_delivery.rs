@@ -69,23 +69,26 @@ impl FactsDelivery {
     }
 }
 
-/// Whether a process that starts with `resume_session_id` needs the facts.
-/// Never without `handoff`.
+/// Whether a process that starts with `resume_session_id` needs the facts: also
+/// if its session was given another list than the one in `handoff`, which is the
+/// block for this conversation. Never without `handoff`.
 pub(in crate::active_bridge) fn due_at_start(
     handoff: Option<&ContextHandoff>,
     conn: &Connection,
     conversation_id: i64,
     resume_session_id: Option<&str>,
 ) -> Option<FactsRecipient> {
-    handoff?;
+    let handoff = handoff?;
     match resume_session_id {
         None => Some(FactsRecipient::NewSession),
         Some(_) if conversation::is_session_unbriefed(conn, conversation_id) => {
             Some(FactsRecipient::NewSession)
         }
         Some(resumed) => {
-            let informed = conversation::get_facts_session_id(conn, conversation_id);
-            (informed.as_deref() != Some(resumed)).then_some(FactsRecipient::SessionWithHistory)
+            let (informed, list) = conversation::get_facts_record(conn, conversation_id);
+            let has_them =
+                informed.as_deref() == Some(resumed) && list == Some(handoff.store.recorded_as());
+            (!has_them).then_some(FactsRecipient::SessionWithHistory)
         }
     }
 }
@@ -178,7 +181,15 @@ impl ActiveBridge {
     /// process's first message carried them and they are not due again.
     pub(in crate::active_bridge) fn confirm_facts(&self, conn: &Connection) {
         if std::mem::take(&mut self.facts_delivery().unconfirmed) {
-            conversation::mark_facts_in_session(conn, self.conversation_id);
+            let handoff = self
+                .context_handoff
+                .as_ref()
+                .expect("BUG: facts were given without context_handoff");
+            conversation::mark_facts_in_session(
+                conn,
+                self.conversation_id,
+                &handoff.store.recorded_as(),
+            );
         }
     }
 
@@ -257,7 +268,13 @@ impl ActiveBridge {
                 brenn_db::get_undelivered_results(&conn, self.conversation_id),
                 (chat_tokens > 0).then(|| {
                     let not_given = self.not_given().clone();
-                    ChatHistoryReader::new(&conn, self.conversation_id, chat_tokens, not_given)
+                    ChatHistoryReader::new(
+                        &conn,
+                        self.conversation_id,
+                        chat_tokens,
+                        not_given,
+                        self.app_config().prefix_username,
+                    )
                 }),
             )
         };

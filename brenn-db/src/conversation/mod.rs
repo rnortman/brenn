@@ -279,22 +279,29 @@ pub fn is_session_unbriefed(conn: &Connection, conversation_id: i64) -> bool {
     .expect("failed to read session_unbriefed")
 }
 
-/// The CC session that has the conversation's context facts in its context.
-pub fn get_facts_session_id(conn: &Connection, conversation_id: i64) -> Option<String> {
+/// The CC session that was given the conversation's context facts, and the list
+/// they came from. A session has the current facts only if both are the current
+/// ones.
+pub fn get_facts_record(
+    conn: &Connection,
+    conversation_id: i64,
+) -> (Option<String>, Option<String>) {
     conn.query_row(
-        "SELECT facts_session_id FROM conversations WHERE id = ?1",
+        "SELECT facts_session_id, facts_list FROM conversations WHERE id = ?1",
         [conversation_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
-    .expect("failed to read facts_session_id")
+    .expect("failed to read the facts record")
 }
 
-/// Record that the conversation's current CC session has the context facts.
-pub fn mark_facts_in_session(conn: &Connection, conversation_id: i64) {
+/// Record that the conversation's current CC session has the context facts, from
+/// `list`.
+pub fn mark_facts_in_session(conn: &Connection, conversation_id: i64, list: &str) {
     let rows = conn
         .execute(
-            "UPDATE conversations SET facts_session_id = cc_session_id WHERE id = ?1",
-            [conversation_id],
+            "UPDATE conversations SET facts_session_id = cc_session_id, facts_list = ?2 \
+             WHERE id = ?1",
+            rusqlite::params![conversation_id, list],
         )
         .expect("failed to set facts_session_id");
     assert!(rows == 1, "conversation {conversation_id} not found");
@@ -304,7 +311,7 @@ pub fn mark_facts_in_session(conn: &Connection, conversation_id: i64) {
 pub fn clear_facts_session_id(conn: &Connection, conversation_id: i64) {
     let rows = conn
         .execute(
-            "UPDATE conversations SET facts_session_id = NULL WHERE id = ?1",
+            "UPDATE conversations SET facts_session_id = NULL, facts_list = NULL WHERE id = ?1",
             [conversation_id],
         )
         .expect("failed to clear facts_session_id");
@@ -1305,19 +1312,19 @@ mod tests {
         let conn = db.blocking_lock();
         let user_id = setup_user(&conn);
         let conv_id = create_conversation(&conn, user_id, "test", false);
-        assert_eq!(get_facts_session_id(&conn, conv_id), None);
-        mark_facts_in_session(&conn, conv_id);
-        assert_eq!(get_facts_session_id(&conn, conv_id), None, "no session yet");
+        assert_eq!(get_facts_record(&conn, conv_id), (None, None));
+        mark_facts_in_session(&conn, conv_id, "brenn");
+        assert_eq!(get_facts_record(&conn, conv_id).0, None, "no session yet");
 
         set_cc_session_id(&conn, conv_id, "sess-1", false);
-        mark_facts_in_session(&conn, conv_id);
+        mark_facts_in_session(&conn, conv_id, "/ws/a.facts");
         set_cc_session_id(&conn, conv_id, "sess-2", false);
         assert_eq!(
-            get_facts_session_id(&conn, conv_id).as_deref(),
-            Some("sess-1")
+            get_facts_record(&conn, conv_id),
+            (Some("sess-1".into()), Some("/ws/a.facts".into()))
         );
         clear_facts_session_id(&conn, conv_id);
-        assert_eq!(get_facts_session_id(&conn, conv_id), None);
+        assert_eq!(get_facts_record(&conn, conv_id), (None, None));
     }
 
     #[test]

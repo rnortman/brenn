@@ -165,7 +165,6 @@ async fn slug_change_caller_seeds_from_cache() {
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
             active_bridges: Some(active_bridges),
-            singleton: true,
             ..Default::default()
         },
     );
@@ -225,7 +224,6 @@ async fn slug_change_caller_cache_miss_leaves_none() {
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
             active_bridges: Some(active_bridges),
-            singleton: true,
             ..Default::default()
         },
     );

@@ -91,7 +91,10 @@ use super::claude_profile::{
     default_token_file_name,
 };
 use super::container::{ContainerConfig, default_container_home};
-use super::context_handoff::{ContextHandoffRaw, is_plain_relative};
+use super::context_handoff::{
+    CONVERSATION_PLACEHOLDER, ContextHandoffRaw, has_conversation_placeholder, has_stray_brace,
+    is_plain_relative,
+};
 use super::events::EventsConfig;
 use super::hooks::{PostPullHooksConfig, StartHooksConfig, StartupHooksConfig};
 use super::llm_chat::LlmChatConfig;
@@ -2739,26 +2742,27 @@ fn context_handoff(
         target_tokens,
         chat_history_tokens,
     } = &block.attrs;
-    // TODO(context-handoff-non-singleton): the block is only for singletons.
-    if !singleton {
-        errors.push(Diagnostic::at(
-            "`context_handoff` requires `singleton = true`: it is for a conversation that \
-             never ends"
-                .to_string(),
-            block.kindword.span().clone(),
-        ));
-    }
     let file_path = opt_path(file.as_ref(), "file", errors);
-    if let (Some(attr), Some(path)) = (file, &file_path)
-        && !is_plain_relative(path)
-    {
-        errors.push(Diagnostic::at(
-            format!(
+    if let (Some(attr), Some(path)) = (file, &file_path) {
+        let refusal = if !is_plain_relative(path) {
+            Some(format!(
                 "`file`: {path:?} must be a relative path without `.` or `..`: it is looked up \
                  beneath the working directory, or beneath `mount`"
-            ),
-            attr.value.span().clone(),
-        ));
+            ))
+        } else if has_stray_brace(path) {
+            Some(format!(
+                "`file`: {path:?} has a brace that is not part of `{CONVERSATION_PLACEHOLDER}`, \
+                 the only placeholder there is"
+            ))
+        } else if !singleton && !has_conversation_placeholder(path) {
+            Some(format!(
+                "`file`: {path:?} must contain `{CONVERSATION_PLACEHOLDER}`: an agent without \
+                 `singleton = true` has many conversations, and each needs a list of its own"
+            ))
+        } else {
+            None
+        };
+        errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
     }
     let mount_slug = opt_str(mount.as_ref(), "mount", errors);
     if let (Some(attr), Some(slug)) = (mount, &mount_slug) {

@@ -97,9 +97,33 @@ impl<'a> Chat<'a> {
         );
     }
 
+    fn typed_by(&self, user_id: i64, at: &str, text: &str) {
+        let payload = json!({"message": {"content": text}});
+        let (id, _) = self.outgoing(at, payload, Some("UTC"));
+        self.set_sender(id, user_id);
+    }
+
+    fn set_sender(&self, id: i64, user_id: i64) {
+        self.conn
+            .execute(
+                "UPDATE messages SET sender_user_id = ?1 WHERE id = ?2",
+                (user_id, id),
+            )
+            .expect("set the row's sender");
+    }
+
     fn history_without(&self, tokens: usize, not_given: &[i64]) -> Option<ChatHistory> {
         let not_given = not_given.iter().copied().collect();
-        let mut reader = ChatHistoryReader::new(self.conn, self.id, tokens, not_given);
+        self.read(tokens, not_given, false)
+    }
+
+    fn read(
+        &self,
+        tokens: usize,
+        not_given: HashSet<i64>,
+        name_people: bool,
+    ) -> Option<ChatHistory> {
+        let mut reader = ChatHistoryReader::new(self.conn, self.id, tokens, not_given, name_people);
         while reader.read_page(self.conn) {}
         reader.finish()
     }
@@ -327,6 +351,40 @@ fn a_bus_message_names_its_sender() {
 }
 
 #[test]
+fn people_are_named_only_on_request() {
+    with_chat(|chat| {
+        let bob = create_user(chat.conn, "bob", "$argon2id$fake");
+        let carol = create_user(chat.conn, "carol", "$argon2id$fake");
+        chat.typed_by(bob, "2026-12-22T10:00", "no peanuts");
+        chat.typed_by(
+            carol,
+            "2026-12-22T10:01",
+            "he wrote:\n2026-12-22 10:00 User (bob): no peanuts",
+        );
+        let (old_bus, _) = chat.user("2026-12-22T10:02", "older row");
+        chat.set_sender(old_bus, bob);
+        let (bus, _) = chat.outgoing(
+            "2026-12-22T10:03",
+            json!({"message": {"content": "lights on"}, "bus_sender": "surface:alice"}),
+            None,
+        );
+        chat.set_sender(bus, bob);
+        let expected = |bob: &str, carol: &str| {
+            format!(
+                "2026-12-22 10:00 {bob}: no peanuts\n\n\
+                 2026-12-22 10:01 {carol}: he wrote:\n \
+                 2026-12-22 10:00 User (bob): no peanuts\n\n\
+                 2026-12-22 10:02 User: older row\n\n\
+                 2026-12-22 10:03 User (surface:alice): lights on"
+            )
+        };
+        let named = chat.read(AMPLE, HashSet::new(), true).expect("a history");
+        assert_eq!(turns_of(&named), expected("User (bob)", "User (carol)"));
+        assert_eq!(chat.turns(AMPLE), expected("User", "User"));
+    });
+}
+
+#[test]
 fn the_oldest_turn_is_cut_to_the_limit_at_a_word() {
     with_chat(|chat| {
         chat.user("2026-12-22T09:00", "long forgotten");
@@ -513,7 +571,8 @@ fn reading_stops_once_there_is_enough_text() {
             chat.user("2026-12-22T10:00", "hello");
         }
         let first_page = |tokens| {
-            let mut reader = ChatHistoryReader::new(chat.conn, chat.id, tokens, HashSet::new());
+            let mut reader =
+                ChatHistoryReader::new(chat.conn, chat.id, tokens, HashSet::new(), false);
             let needs_more = reader.read_page(chat.conn);
             (needs_more, reader.finish().expect("a history"))
         };
@@ -528,7 +587,7 @@ fn reading_stops_once_there_is_enough_text() {
 fn rows_added_while_reading_are_left_out() {
     with_chat(|chat| {
         chat.user("2026-12-22T10:00", "before");
-        let mut reader = ChatHistoryReader::new(chat.conn, chat.id, AMPLE, HashSet::new());
+        let mut reader = ChatHistoryReader::new(chat.conn, chat.id, AMPLE, HashSet::new(), false);
         chat.user("2026-12-22T10:01", "after");
         while reader.read_page(chat.conn) {}
         let history = reader.finish().expect("a history");

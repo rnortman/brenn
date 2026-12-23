@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 use super::Watchdog;
 use crate::active_bridge::ActiveBridge;
 use crate::active_bridge::CompactionPhase;
+use crate::active_bridge::cc_event_loop::ShutdownReason;
 use crate::active_bridge::registry::ActiveBridges;
 use crate::active_bridge::test_fixtures::TestBridgeConfig;
 use crate::active_bridge::test_support::{
@@ -295,17 +296,17 @@ async fn watchdog_ignores_server_shutdown() {
     );
 }
 
-/// A per-conversation idle-drain flag must NOT suppress the dead-event-loop
-/// predicate: a deferred drain runs *from* the event loop, so once the loop is
-/// dead the drain can never complete and the bridge is genuinely wedged.
+/// A kill under way must NOT suppress the dead-event-loop predicate, although it
+/// makes the death intentional: with the loop dead, nothing handles that death.
 #[tokio::test]
-async fn watchdog_dead_loop_with_drain_flag_still_wedges() {
+async fn watchdog_dead_loop_with_a_kill_under_way_still_wedges() {
     let registry = ActiveBridges::new();
     let (bridge, _broadcast_rx) = registered_bridge(&registry).await;
     let cid = bridge.conversation_id;
 
     bridge.install_event_loop_handle(finished_handle().await);
-    bridge.drain_on_idle.store(true, Ordering::SeqCst); // drain flagged, but loop is dead
+    bridge.killed.store(true, Ordering::SeqCst);
+    assert!(ShutdownReason::from_bridge(&bridge).is_intentional());
 
     let (ad, captured, drain_handle) = make_capturing_alerter_with_severity();
     let mut watchdog = Watchdog::new(WatchdogConfig::default(), registry.clone(), ad);
@@ -313,7 +314,7 @@ async fn watchdog_dead_loop_with_drain_flag_still_wedges() {
 
     assert!(
         registry.get(cid).await.is_none(),
-        "a dead event loop with an un-completable deferred drain must still wedge"
+        "a dead event loop must still wedge while a kill is under way"
     );
     assert!(bridge.died_handled());
 
@@ -332,7 +333,9 @@ async fn watchdog_dead_session_busy_bridge_needs_grace() {
     let cid = bridge.conversation_id;
 
     // Busy (cc_idle=false) with no session → cannot make progress. No event-loop
-    // handle installed, so predicate 1 does not fire.
+    // handle installed, so predicate 1 does not fire. The stop that is due waits
+    // for a turn end that cannot come.
+    bridge.drain_on_idle.store(true, Ordering::SeqCst);
     bridge.cc_idle.store(false, Ordering::SeqCst);
 
     // Default grace = 60s / 30s sweep = 2 sweeps of separation. Firing at

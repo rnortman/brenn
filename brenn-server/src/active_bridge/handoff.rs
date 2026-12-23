@@ -9,7 +9,6 @@ use brenn_cc::error::CcError;
 use brenn_cc::session::SessionEvent;
 use brenn_db::conversation;
 use brenn_lib::config::ContextHandoff;
-use brenn_obs::alerting::AlertSeverity;
 use brenn_render::context_facts::render_handoff_refusal;
 use brenn_render::system_message::{SystemMessageRender, render_handoff_called_off};
 use brenn_ws_types::{CcState, WsServerMessage};
@@ -134,7 +133,6 @@ async fn hand_off(bridge: Arc<ActiveBridge>) {
         Ok(guard) => guard,
         Err(NotReplaced::Settled) => return,
         Err(NotReplaced::Failed(failure)) => {
-            bridge.note_failed_handoff(failure.what_happened());
             failure.hand_to_death_path().await;
             return;
         }
@@ -180,7 +178,6 @@ async fn report_broken_handoff(bridge: &ActiveBridge, failure: &tokio::task::Joi
     if bridge.died_handled() {
         return;
     }
-    bridge.note_failed_handoff("it broke off");
     let died = SessionEvent::Died(CcError::ProcessDied { exit_status: None });
     if bridge.cc_event_tx.send(died).await.is_err() {
         error!(
@@ -195,40 +192,11 @@ impl ActiveBridge {
     /// this session started. The agent cannot bring the list up to date where it
     /// is now, and the conversation may not get this one again.
     pub(super) fn facts_list_moved(&self) -> bool {
-        let configured = self.app_config();
-        configured.context_handoff.as_ref().map(|now| &now.store)
-            != self.context_handoff.as_ref().map(|running| &running.store)
-    }
-
-    /// Leaves word of a failed handoff for the death that is about to be
-    /// reported. The event loop alone decides which alert it raises, so a drain
-    /// that begins or is cancelled in between cannot cause two or none.
-    fn note_failed_handoff(&self, what_happened: &str) {
-        *self
-            .handoff_failure
-            .lock()
-            .expect("handoff_failure lock poisoned") = Some(what_happened.to_string());
-    }
-
-    /// Alerts about a failed handoff, if the death being handled is the end of
-    /// one. For a death that raises no alert itself.
-    pub(super) fn alert_failed_handoff(&self) {
-        let failure = self
-            .handoff_failure
-            .lock()
-            .expect("handoff_failure lock poisoned")
-            .take();
-        let Some(what_happened) = failure else {
-            return;
-        };
-        self.alert_dispatcher.alert(
-            AlertSeverity::Warning,
-            "Handoff failed".to_string(),
-            format!(
-                "Conversation {} ({}) could not be handed over to a new session: {what_happened}",
-                self.conversation_id, self.app_slug
-            ),
-        );
+        let configured = self
+            .app_config()
+            .context_handoff_for(self.conversation_id)
+            .map(|now| now.store);
+        configured.as_ref() != self.context_handoff.as_ref().map(|running| &running.store)
     }
 }
 

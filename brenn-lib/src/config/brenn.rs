@@ -32,6 +32,8 @@ use super::watchdog::WatchdogConfig;
 /// Audited from a live CC session's `system/init` response (CC 2.1.112,
 /// 2026-04-18; includes tools surfaced by
 /// `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`).
+// TODO(cc-tools-and-messages-unvetted): newer CC versions have tools that are
+// not listed here.
 pub const CC_KNOWN_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "Bash",

@@ -80,6 +80,10 @@ pub(super) async fn handle_client_message(
         }
     };
 
+    if acts_on_session(&msg) && conn.refuse_viewer() {
+        return;
+    }
+
     match msg {
         WsClientMessage::SendMessage {
             text,
@@ -617,10 +621,54 @@ pub(super) async fn handle_client_message(
         }
         WsClientMessage::DebugViewportSnapshot { snapshot } => {
             // Diagnostic, not usage-billable — no `record_usage`/`EventType`
-            // on purpose (the design explicitly excludes usage accounting for
-            // debug snapshots).
+            // on purpose.
             conn.handle_debug_viewport_snapshot(snapshot).await;
         }
+    }
+}
+
+/// Whether a message acts on the session the connection is attached to, which a
+/// connection that only watches another user's session may not do. Without a
+/// wildcard, so that a new message has to be put on one side.
+fn acts_on_session(msg: &WsClientMessage) -> bool {
+    match msg {
+        WsClientMessage::SendMessage { .. }
+        | WsClientMessage::PermissionResponse { .. }
+        | WsClientMessage::ToolCardResponse { .. }
+        | WsClientMessage::StopRequest
+        | WsClientMessage::RequestCompaction
+        | WsClientMessage::RunTarget { .. } => true,
+        // Its handler refuses a viewer once the diagnostic is recorded.
+        WsClientMessage::DebugViewportSnapshot { .. } => false,
+        // Reading, choosing or taking over a session.
+        WsClientMessage::ListConversations
+        | WsClientMessage::SwitchConversation { .. }
+        | WsClientMessage::NewConversation
+        | WsClientMessage::Reconnect { .. }
+        | WsClientMessage::ReopenArtifact { .. }
+        | WsClientMessage::LoadArtifactSnapshot { .. }
+        | WsClientMessage::LoadMoreHistory { .. }
+        | WsClientMessage::StealApp => false,
+        // Its handler admits only the conversation's owner.
+        WsClientMessage::SetConversationPrivacy { .. } => false,
+        // The todo list belongs to the app, whoever has a session there. Its
+        // handlers must not tell the agent of a watched session about a fault.
+        WsClientMessage::TodoRefresh
+        | WsClientMessage::TodoDone { .. }
+        | WsClientMessage::TodoSchedule { .. }
+        | WsClientMessage::TodoReorder { .. } => false,
+        // About the sender's own browser and device.
+        WsClientMessage::ClientError { .. }
+        | WsClientMessage::PushClickTrace { .. }
+        | WsClientMessage::SetTimezone { .. }
+        | WsClientMessage::SetDeviceInfo { .. }
+        | WsClientMessage::SetViewportClass { .. }
+        | WsClientMessage::PushVapidKeyRequest
+        | WsClientMessage::PushSubscribe { .. }
+        | WsClientMessage::PushUnsubscribe
+        | WsClientMessage::DeviceLocationShare { .. }
+        | WsClientMessage::DeviceLocationFix { .. }
+        | WsClientMessage::DeviceLocationClear => false,
     }
 }
 
@@ -863,6 +911,7 @@ mod tests {
     /// Assert: dispatching `msg_json` does NOT touch the timer (same
     /// handle id before and after).
     async fn assert_does_not_touch_timer(msg_json: &str) {
+        serde_json::from_str::<WsClientMessage>(msg_json).expect("a message that is dispatched");
         let (mut conn, _ws_rx, bridge) = ws_conn_with_idle_hook_bridge().await;
         let before = bridge
             .idle_hook_timer_handle_id_for_test()
@@ -961,7 +1010,7 @@ mod tests {
         // The request is unknown so that nothing is sent to CC, which could
         // touch the timer: only the dispatch arm is under test.
         assert_does_not_touch_timer(
-            r#"{"type":"ToolCardResponse","request_id":"unknown","decision":{"type":"Allow"}}"#,
+            r#"{"type":"ToolCardResponse","request_id":"unknown","decision":{"decision":"Allow","updated_input":null}}"#,
         )
         .await;
     }
@@ -1549,83 +1598,116 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // SetViewportClass — layout frame delivery
-    //
-    // Verifies that dispatching SetViewportClass sends the correct SetLayout
-    // frame to the client. This tests the send_layout call path at the
-    // dispatch level (complement to the connect-time test in event_loop.rs).
-    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn a_viewer_cannot_act_on_the_session_it_watches() {
+        let allow = r#""request_id":"req1","decision":{"decision":"Allow","updated_input":null}"#;
+        let snapshot = minimal_debug_snapshot_json();
+        for msg in [
+            r#"{"type":"SendMessage","text":"hello","attachments":[],"selected_tasks":[]}"#,
+            &format!(r#"{{"type":"PermissionResponse",{allow}}}"#),
+            &format!(r#"{{"type":"ToolCardResponse",{allow}}}"#),
+            r#"{"type":"StopRequest"}"#,
+            r#"{"type":"RequestCompaction"}"#,
+            r#"{"type":"RunTarget","target":"import","upload_ids":["x"]}"#,
+            &snapshot,
+        ] {
+            let (mut conn, mut ws_rx, db, _uid, conv_id) = test_ws_conn_with_active_bridge().await;
+            let bridge = conn.state.active_bridges.get(conv_id).await.unwrap();
+            let mut to_cc = bridge.install_recording_session_for_test().await;
+            bridge
+                .insert_pending_permission_for_test("req1", "bash", serde_json::json!({}), None)
+                .await;
+            conn.viewer_only = true;
 
-    // -----------------------------------------------------------------------
-    // SendMessage dispatch — record_usage guard
-    //
-    // Verifies that the `if dispatched` guard in the SendMessage arm of
-    // handle_client_message prevents writing a usage_events row when
-    // handle_send_message returns false. This tests the wiring in dispatch.rs,
-    // complementing the per-rejection tests in messaging.rs that only call
-    // handle_send_message directly.
-    // -----------------------------------------------------------------------
+            handle_client_message(msg, &mut conn, TEST_CLIENT_IP).await;
 
-    /// A viewer-only `SendMessage` dispatched through `handle_client_message` must
-    /// NOT write a `usage_events` row (the `if dispatched` guard in dispatch.rs).
-    ///
-    /// Paired with the viewer-only test in messaging.rs (which asserts `!dispatched`)
-    /// to pin the full call chain: rejection → false → guard → no DB write.
+            let answers = collect_messages(&mut ws_rx).await;
+            assert!(
+                matches!(answers[..], [WsServerMessage::AppBusy { .. }]),
+                "{msg}: {answers:?}"
+            );
+            assert!(bridge.has_pending_permissions().await, "{msg}");
+            assert!(to_cc.try_recv().is_err(), "{msg}: CC was sent something");
+            let db = db.lock().await;
+            assert!(conversation::get_messages(&db, conv_id).is_empty(), "{msg}");
+            let usage: i64 = db
+                .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(usage, 0, "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_viewers_debug_snapshot_still_reaches_the_operator() {
+        let (mut conn, mut ws_rx, _db, captured, alert_handle) =
+            ws_conn_with_capturing_alerter(None).await;
+        conn.viewer_only = true;
+        handle_client_message(&minimal_debug_snapshot_json(), &mut conn, TEST_CLIENT_IP).await;
+        let answers = collect_messages(&mut ws_rx).await;
+        assert!(
+            matches!(answers[..], [WsServerMessage::AppBusy { .. }]),
+            "{answers:?}"
+        );
+        let alerts = drain_alerts(conn, captured, alert_handle).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_viewer_can_leave_or_take_over_the_session_it_watches() {
+        for way_out in ["StealApp", "NewConversation", "SwitchConversation"] {
+            let (mut conn, mut ws_rx, db, user_id, _watched) =
+                test_ws_conn_with_active_bridge_and_apps(test_apps_single_instance()).await;
+            let own = {
+                let db = db.lock().await;
+                conversation::create_conversation(&db, user_id, TEST_APP_SLUG, false)
+            };
+            conn.viewer_only = true;
+            let msg = if way_out == "SwitchConversation" {
+                format!(r#"{{"type":"{way_out}","conversation_id":{own}}}"#)
+            } else {
+                format!(r#"{{"type":"{way_out}"}}"#)
+            };
+
+            handle_client_message(&msg, &mut conn, TEST_CLIENT_IP).await;
+
+            let answers = collect_messages(&mut ws_rx).await;
+            assert!(
+                !answers.iter().any(|m| matches!(
+                    m,
+                    WsServerMessage::AppBusy { .. } | WsServerMessage::Error { .. }
+                )),
+                "{way_out}: {answers:?}"
+            );
+            assert!(!conn.viewer_only, "{way_out}");
+        }
+    }
+
     #[tokio::test]
     async fn send_message_rejection_does_not_write_usage_event() {
-        let (mut conn, _ws_rx, db, _uid) = test_ws_conn_for_app(test_apps_single_instance()).await;
-
-        // Make the connection a viewer (another user owns a live bridge).
-        let other_user_id = {
-            let c = db.lock().await;
-            create_user(&c, "otherviewer", "$argon2id$fake")
-        };
-        let other_conv_id = {
-            let c = db.lock().await;
-            conversation::create_conversation(&c, other_user_id, TEST_APP_SLUG, false)
-        };
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let other_bridge = ActiveBridge::inject_for_test(
-            other_user_id,
-            other_conv_id,
-            TEST_APP_SLUG,
-            db.clone(),
-            broadcast_tx,
-        );
-        conn.state
-            .active_bridges
-            .insert(other_conv_id, other_bridge.clone())
-            .await;
-        conn.attach_to_bridge(&other_bridge).await;
-        conn.viewer_only = true;
+        let (mut conn, mut ws_rx, db, _uid, _conv_id) = test_ws_conn_with_resume_conv().await;
 
         handle_client_message(
-            r#"{"type":"SendMessage","text":"hello","attachments":[],"selected_tasks":[]}"#,
+            r#"{"type":"SendMessage","text":"hello","attachments":[],"selected_tasks":[{"ref":"../x.md"}]}"#,
             &mut conn,
             TEST_CLIENT_IP,
         )
         .await;
 
-        // No usage_events row must be written for a rejected send.
-        let count: i64 = {
-            let db_conn = db.lock().await;
-            db_conn
-                .query_row(
-                    "SELECT COUNT(*) FROM usage_events WHERE event_type = 'send_message'",
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("count query must succeed")
-        };
-        assert_eq!(
-            count, 0,
-            "viewer-only rejection must not write a usage_events row (if dispatched guard broken)"
+        let answers = collect_messages(&mut ws_rx).await;
+        assert!(
+            matches!(&answers[..], [WsServerMessage::Error { message }] if message.contains("Invalid task")),
+            "{answers:?}"
         );
+        let count: i64 = db
+            .lock()
+            .await
+            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     /// A valid `SendMessage` dispatched through `handle_client_message` writes
-    /// exactly one `usage_events` row — the positive side of the guard.
+    /// exactly one `usage_events` row.
     #[tokio::test]
     async fn send_message_dispatch_writes_usage_event() {
         let (mut conn, _ws_rx, db, _uid, _conv_id) = test_ws_conn_with_resume_conv().await;

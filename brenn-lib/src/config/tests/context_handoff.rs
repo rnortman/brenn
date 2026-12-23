@@ -53,8 +53,74 @@ fn every_key_is_carried() {
 }
 
 #[test]
-fn a_block_without_singleton_is_refused() {
-    assert_refused("context_handoff {}", "requires `singleton = true`");
+fn a_file_is_for_one_conversation_unless_the_agent_is_a_singleton() {
+    for (singleton, file, refusal) in [
+        ("", "a.facts", Some("must contain `{conversation}`")),
+        ("", "context/{conversation}.facts", None),
+        ("singleton = true;", "a.facts", None),
+        ("singleton = true;", "context/{conversation}.facts", None),
+        (
+            "",
+            "{conversaton}.facts",
+            Some("not part of `{conversation}`"),
+        ),
+        (
+            "singleton = true;",
+            "{conversation}/a{.facts",
+            Some("not part of `{conversation}`"),
+        ),
+        (
+            "singleton = true;",
+            "{{conversation}}.facts",
+            Some("not part of `{conversation}`"),
+        ),
+    ] {
+        let body = format!(r#"{singleton} context_handoff {{ file = "{file}"; }}"#);
+        match refusal {
+            Some(expected) => assert_refused(&body, expected),
+            None => {
+                let mut config = config_from_dsl(&document(&body));
+                let handoff = config.apps[0].context_handoff.take().expect("a block");
+                assert_eq!(handoff.file, Some(PathBuf::from(file)));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_agent_with_many_conversations_can_have_a_list_that_brenn_keeps() {
+    let mut config = config_from_dsl(&document("context_handoff {}"));
+    assert_eq!(
+        config.apps[0].context_handoff.take(),
+        Some(ContextHandoffRaw::default())
+    );
+}
+
+#[test]
+fn a_conversations_id_replaces_every_placeholder_in_its_file() {
+    let handoff = |relative: &str| {
+        ContextHandoff::with_defaults(FactsStore::AgentFile {
+            host_root: PathBuf::from("/srv/{conversation}"),
+            relative: relative.into(),
+            agent_path: Path::new("/ws/{conversation}").join(relative),
+        })
+    };
+    for (file, filled) in [
+        ("a.facts", "a.facts"),
+        ("{conversation}/a.facts", "42/a.facts"),
+        ("{conversation}/of-{conversation}.md", "42/of-42.md"),
+    ] {
+        let whole = handoff(file).for_conversation(42);
+        assert_eq!(whole, handoff(filled), "{file}");
+        assert_eq!(whole.store.is_markdown(), filled.ends_with(".md"));
+        assert_eq!(
+            whole.store.recorded_as(),
+            format!("/ws/{{conversation}}/{filled} at /srv/{{conversation}}/{filled}")
+        );
+        assert!(whole.store.edit_means().contains(filled));
+    }
+    let kept = ContextHandoff::with_defaults(FactsStore::Brenn);
+    assert_eq!(kept.for_conversation(42), kept);
 }
 
 #[test]

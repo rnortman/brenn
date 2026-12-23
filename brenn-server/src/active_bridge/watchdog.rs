@@ -90,11 +90,10 @@ impl Watchdog {
                 continue;
             }
 
-            // Predicate 1: a dead event loop is deterministic and immediate. A
-            // deferred idle-drain runs *from* the event loop, so it can never
-            // complete once the loop is dead — a drain flag must not suppress
-            // this, or a bridge that got flagged for drain after its loop died
-            // would wedge silently forever.
+            // Predicate 1: a dead event loop is deterministic and immediate.
+            // Neither a stop that is due nor a kill under way suppresses it: the
+            // turn end that carries out the stop is handled by the event loop,
+            // and so is the death that follows the kill.
             if bridge.event_loop_finished() {
                 self.handle_wedge(&bridge, WedgePredicate::DeadEventLoop)
                     .await;
@@ -113,10 +112,12 @@ impl Watchdog {
                 continue;
             }
 
-            // A live event loop will still carry a deferred drain to completion,
-            // so an intentional drain does suppress the busy-I/O predicate below.
-            // So does a profile swap or a handoff: it is between two processes on purpose,
-            // and it holds the session lock the reaping below would need.
+            // A kill that is under way takes the session's I/O down on purpose, so
+            // it suppresses the busy-I/O predicate below. A stop that is only due
+            // does not: with the I/O dead, the turn end it waits for never comes.
+            // A profile swap or a handoff suppresses it too: it is between two
+            // processes on purpose, and it holds the session lock the reaping
+            // below would need.
             if reason.is_intentional() || bridge.swapping.load(Ordering::SeqCst) {
                 continue;
             }

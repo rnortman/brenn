@@ -31,7 +31,7 @@ use super::registry::ActiveBridges;
 /// Named-field configuration for `ActiveBridge::inject_for_test_full`.
 ///
 /// All fields default to the minimal safe test configuration: no mounts,
-/// no optional services, identity path mapper, non-shared, non-singleton.
+/// no optional services, identity path mapper, non-shared.
 /// Call sites use struct-update syntax (`TestBridgeConfig { field, ..Default::default() }`)
 /// so future fields do not require a sweep of existing tests.
 pub(in crate::active_bridge) struct TestBridgeConfig {
@@ -48,7 +48,6 @@ pub(in crate::active_bridge) struct TestBridgeConfig {
     /// it still returns the resolved registry regardless of which path was taken.
     pub active_bridges: Option<ActiveBridges>,
     pub idle_timeout: Option<Duration>,
-    pub singleton: bool,
     pub compaction_config: Option<brenn_lib::config::CompactionConfig>,
     pub mounts: Vec<brenn_lib::config::ResolvedMount>,
     pub repo_sync_sender: Option<brenn_git::sync::SyncTriggerSender>,
@@ -145,7 +144,6 @@ impl Default for TestBridgeConfig {
             shared: false,
             active_bridges: None,
             idle_timeout: None,
-            singleton: false,
             compaction_config: None,
             mounts: vec![],
             repo_sync_sender: None,
@@ -610,7 +608,6 @@ impl ActiveBridge {
             shared,
             active_bridges: active_bridges_opt,
             idle_timeout,
-            singleton,
             compaction_config,
             mounts,
             repo_sync_sender,
@@ -661,7 +658,7 @@ impl ActiveBridge {
         let spawned_generation = apps.generation();
         let context_handoff = apps
             .get(app_slug)
-            .and_then(|app| app.context_handoff.clone());
+            .and_then(|app| app.context_handoff_for(conversation_id));
         #[cfg(test)]
         let (epoch_tx, _epoch_rx) = watch::channel(0u64);
         // Same rule as production: the bus door exists exactly where a messenger
@@ -684,6 +681,7 @@ impl ActiveBridge {
             db,
             subscribers: tokio::sync::RwLock::new(HashMap::new()),
             drain_on_idle: AtomicBool::new(false),
+            killed: AtomicBool::new(false),
             cc_idle: AtomicBool::new(true),
             background_task_ids: std::sync::Mutex::new(Vec::new()),
             follow_up_turn_due: AtomicBool::new(false),
@@ -723,7 +721,6 @@ impl ActiveBridge {
             idle_hook_timer: std::sync::Mutex::new(None),
             frontmatter: brenn_lib::config::FrontmatterRenderConfig::default(),
             viewport_class: std::sync::Mutex::new(ViewportClass::Wide),
-            singleton,
             compaction: tokio::sync::Mutex::new(CompactionState::default()),
             compaction_config,
             context_usage: std::sync::Mutex::new(None),
@@ -769,7 +766,6 @@ impl ActiveBridge {
             superseded_killing: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_ack: std::sync::Mutex::new(None),
-            handoff_failure: std::sync::Mutex::new(None),
             cc_event_tx: cc_event_tx.unwrap_or_else(|| tokio::sync::mpsc::channel(1).0),
             tool_socket: fixture_tool_socket(app_slug, conversation_id),
             #[cfg(test)]

@@ -39,7 +39,7 @@ impl ActiveBridge {
     /// Returns whether it was killed.
     ///
     /// The guards are `retire_if_stale_and_idle`'s: mid-turn waits for the turn
-    /// end, a draining bridge dies anyway, a bridge mid-swap is having its
+    /// end, a draining bridge dies by its drain, a bridge mid-swap is having its
     /// process replaced already, and a server on its way down starts nothing
     /// and kills nothing the shutdown has walked past. Unlike that path,
     /// outstanding background work defers the kill, condemned by a reload or
@@ -238,13 +238,13 @@ mod tests {
         );
         match ShutdownReason::from_bridge(&bridge) {
             ShutdownReason::Intentional {
-                drain,
+                killed: _,
                 server,
                 reload,
                 superseded,
             } => {
                 assert!(superseded, "a retired process names the supersede");
-                assert!(!drain && !server && !reload, "and none of the other three");
+                assert!(!server && !reload, "and neither of the other causes");
             }
             other => panic!("a retired process must die intentionally, got {other:?}"),
         }

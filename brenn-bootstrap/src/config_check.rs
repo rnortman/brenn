@@ -89,7 +89,7 @@ pub fn run_config_check(file: &Path, roots: &Roots) -> bool {
     // stats paths and reads secrets, and a workstation must be able to check a
     // config destined for another host.
     let refusal = brenn_lib::config::pwa_push_grant_without_section(&document.config)
-        .or_else(|| brenn_lib::config::singleton_without_compaction(&document.config));
+        .or_else(|| brenn_lib::config::missing_compaction_settings(&document.config));
     if let Some(refusal) = refusal {
         eprintln!("{}: refused:\n{refusal}", file.display());
         return false;
@@ -1791,15 +1791,18 @@ new alice: Assistant();
     }
 
     #[test]
-    fn a_singleton_without_a_compaction_threshold_is_refused() {
-        for block in ["", "context_handoff {}"] {
+    fn a_singleton_or_a_handoff_without_a_compaction_threshold_is_refused() {
+        for agent in [
+            "singleton = true;",
+            "singleton = true; context_handoff {}",
+            "context_handoff {}",
+        ] {
             for threshold in ["", "compact_soft_pct = 75;"] {
                 let document = format!(
                     r#"{SURFACE_INDEX_DECL}
 agent Assistant() {{
-    singleton = true;
     {threshold}
-    {block}
+    {agent}
 }}
 
 new alice: Assistant();
@@ -1808,7 +1811,7 @@ new alice: Assistant();
                 // The front end accepts it either way.
                 let (ok, report) = check("main.brenn", &document);
                 assert!(report.is_empty(), "{report}");
-                assert_eq!(ok, !threshold.is_empty(), "{threshold:?} {block:?}");
+                assert_eq!(ok, !threshold.is_empty(), "{threshold:?} {agent:?}");
             }
         }
     }

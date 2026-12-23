@@ -1,7 +1,10 @@
 //! The context facts of a conversation, as given to a CC session.
 
 use brenn_db::PendingToolRequest;
-use brenn_lib::config::{ContextHandoff, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT};
+use brenn_lib::config::{
+    ADD_EDIT, ContextHandoff, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT,
+    LIST_EXAMPLE,
+};
 use brenn_lib::util::html_escape;
 use brenn_ws_types::SystemMessageCategory;
 
@@ -135,13 +138,19 @@ impl FactsToUpdate {
         )
     }
 
-    /// `prompt`, with what keeps the agent from updating the list as it is.
-    pub(crate) fn with_problem(&self, mut prompt: String) -> String {
-        if !matches!(self.list, FoundList::Facts { .. }) {
-            prompt.push_str("\n\n");
-            prompt.push_str(&list_text(&self.handoff.store, &without_raw(&self.list)).join("\n\n"));
+    /// `prompt`, with what keeps the agent from updating the list as it is, or
+    /// how to write the first item if there is none.
+    pub(crate) fn with_help_on_list(&self, prompt: String) -> String {
+        let store = &self.handoff.store;
+        let mut paragraphs = vec![prompt];
+        match &self.list {
+            FoundList::Facts { items, .. } if items.is_empty() => {
+                paragraphs.extend(how_to_write_the_first(store));
+            }
+            FoundList::Facts { .. } => {}
+            list => paragraphs.extend(list_text(store, &without_raw(list))),
         }
-        prompt
+        paragraphs.join("\n\n")
     }
 
     fn state(&self) -> String {
@@ -294,11 +303,32 @@ fn keeping(store: &FactsStore) -> String {
     format!("Keep them current {}.{shown}", store.edit_means())
 }
 
+/// How the agent writes the first item into a file of its own. `None` for a list
+/// that Brenn keeps, whose tool describes its edits.
+fn how_to_write_the_first(store: &FactsStore) -> Option<String> {
+    if matches!(store, FactsStore::Brenn) {
+        return None;
+    }
+    let place = if store.is_markdown() {
+        ", inside the `facts` block"
+    } else {
+        ""
+    };
+    Some(format!(
+        "With graf, the edit `{ADD_EDIT}` adds an item, and graf writes the rest; `graf facts \
+         apply` reads edits from stdin. Without graf, write the list in this form{place}, not as \
+         markdown bullets:\n{LIST_EXAMPLE}\nThe first line holds an ID above every one used so \
+         far. {ITEM_FORMAT}"
+    ))
+}
+
 fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
     let kept_by_brenn = matches!(store, FactsStore::Brenn);
     match list {
         FoundList::Facts { summary, items } if items.is_empty() => {
-            vec![format!("{summary}."), "There are no facts yet.".to_string()]
+            let mut text = vec![format!("{summary}."), "There are no facts yet.".to_string()];
+            text.extend(how_to_write_the_first(store));
+            text
         }
         FoundList::Facts { summary, items } => {
             vec![format!("{summary}.\n{ITEM_FORMAT}"), items.clone()]
@@ -309,10 +339,13 @@ fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
             } else {
                 "empty"
             };
-            vec![format!(
-                "There are no facts yet. The file does not exist: create it first, {content}. \
-                 graf's tools refuse a missing file."
-            )]
+            let mut text = vec![format!(
+                "There are no facts yet, and the file does not exist. Before you record the first \
+                 one, create the file, {content}, and its directory if that is missing. graf's \
+                 tools refuse a missing file."
+            )];
+            text.extend(how_to_write_the_first(store));
+            text
         }
         FoundList::Malformed { faults, raw } => {
             let remedy = if kept_by_brenn {
@@ -556,12 +589,74 @@ mod tests {
         assert!(!empty.contains("Each item:"));
 
         let bare = text(new, &agent_file("context.facts"), &FoundList::Missing);
-        assert!(bare.contains("create it first, empty."), "{bare}");
+        assert!(
+            bare.contains(
+                "There are no facts yet, and the file does not exist. Before you record the \
+                 first one, create the file, empty, and its directory if that is missing. graf's \
+                 tools refuse a missing file."
+            ),
+            "{bare}"
+        );
         let markdown = text(new, &agent_file("context.md"), &FoundList::Missing);
         assert!(
-            markdown.contains("create it first, with an empty `facts` block"),
+            markdown.contains("create the file, with an empty `facts` block, which is"),
             "{markdown}"
         );
+    }
+
+    #[test]
+    fn a_file_without_items_comes_with_how_to_write_the_first() {
+        let expected = |place: &str| {
+            format!(
+                "\n\nWith graf, the edit `+ TEXT` adds an item, and graf writes the rest; `graf \
+                 facts apply` reads edits from stdin. Without graf, write the list in this \
+                 form{place}, not as markdown bullets:\n\
+                 // Next ID: 3\n\
+                 1 YYYYMMDD TEXT\n\
+                 2 YYYYMMDD TEXT\n\
+                 The first line holds an ID above every one used so far. Each item: ID, date last \
+                 written or confirmed (YYYYMMDD), optional expiry date (good through that day, \
+                 then review), text. A line starting with a space continues the item above."
+            )
+        };
+        let given = |store: &FactsStore, list: &FoundList| {
+            let handoff = ContextHandoff::with_defaults(store.clone());
+            [
+                text(FactsRecipient::NewSession, store, list),
+                text(FactsRecipient::SessionWithHistory, store, list),
+                render_handoff_refusal(&handoff, list).unwrap_or_default(),
+            ]
+        };
+        for (name, place) in [
+            ("context.facts", ""),
+            ("context.md", ", inside the `facts` block"),
+        ] {
+            let store = agent_file(name);
+            for (list, before) in [
+                (facts(""), "There are no facts yet."),
+                (FoundList::Missing, "graf's tools refuse a missing file."),
+            ] {
+                let expected = format!("{before}{}\n", expected(place));
+                for text in given(&store, &list) {
+                    assert_eq!(text.matches(&expected).count(), 1, "{name}: {text}");
+                }
+            }
+            for list in [
+                facts("1 20261222 One"),
+                FoundList::Malformed {
+                    faults: "file line 1: no".to_string(),
+                    raw: None,
+                },
+                FoundList::Unreadable("it is not a regular file".to_string()),
+            ] {
+                for text in given(&store, &list) {
+                    assert!(!text.contains("+ TEXT"), "{name}: {text}");
+                }
+            }
+        }
+        for text in given(&FactsStore::Brenn, &facts("")) {
+            assert!(!text.contains("+ TEXT"), "{text}");
+        }
     }
 
     #[test]

@@ -157,14 +157,8 @@ impl ActiveBridges {
                 continue;
             }
             bridge.mark_reload_stale();
-            // An idle bridge already draining is refused by the retirement and
-            // may be resting there on background work the drain waited for;
-            // nothing else re-runs its drain, so it runs now, without that
-            // wait.
-            let killed = bridge.retire_if_stale_and_idle().await
-                || (bridge.is_cc_idle()
-                    && bridge.drain_on_idle.load(Ordering::SeqCst)
-                    && bridge.maybe_drain().await);
+            let killed =
+                bridge.retire_if_stale_and_idle().await || bridge.drain_if_due_and_idle().await;
             if killed {
                 outcome.retired.push(bridge.conversation_id);
             } else {
@@ -442,16 +436,13 @@ mod tests {
         );
         match ShutdownReason::from_bridge(&bridge) {
             ShutdownReason::Intentional {
-                drain,
+                killed: _,
                 server,
                 reload,
                 superseded,
             } => {
                 assert!(reload, "a retired process names the reload");
-                assert!(
-                    !drain && !server && !superseded,
-                    "and none of the other three"
-                );
+                assert!(!server && !superseded, "and neither of the other causes");
             }
             other => panic!("a retired process must die intentionally, got {other:?}"),
         }

@@ -528,11 +528,6 @@ async fn await_died_ack(
 }
 
 impl FailedReplacement<'_> {
-    /// How far the replacement got, for the operator.
-    pub(super) fn what_happened(&self) -> &str {
-        &self.what_happened
-    }
-
     /// Let the ordinary death path own what follows, alerts and teardown
     /// included. Raises no alert itself.
     pub(super) async fn hand_to_death_path(self) {

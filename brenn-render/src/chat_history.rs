@@ -52,6 +52,9 @@ pub struct ChatHistoryReader {
     /// Rows from this `seq` on have been read or came too late.
     before_seq: i64,
     not_given: HashSet<i64>,
+    /// The names looked up so far, by user id. `None` if a typed message is not
+    /// labelled with who typed it.
+    names: Option<HashMap<i64, Option<String>>>,
     zone: Tz,
     limit_chars: usize,
     /// Finished turns, newest first.
@@ -118,12 +121,14 @@ impl Turn {
 impl ChatHistoryReader {
     /// A reader for the chat as it is now, of which about the last
     /// `limit_tokens` are wanted. `not_given` has the `seq` of each message that
-    /// is stored and that CC is still to be given; they are left out.
+    /// is stored and that CC is still to be given; they are left out. With
+    /// `name_people`, each typed message says who typed it.
     pub fn new(
         conn: &Connection,
         conversation_id: i64,
         limit_tokens: usize,
         not_given: HashSet<i64>,
+        name_people: bool,
     ) -> Self {
         let zone = match conversation::get_latest_sender_tz(conn, conversation_id) {
             Some(name) => name.parse().unwrap_or_else(|_| {
@@ -140,6 +145,7 @@ impl ChatHistoryReader {
             conversation_id,
             before_seq: conversation::get_max_seq(conn, conversation_id).map_or(0, |max| max + 1),
             not_given,
+            names: name_people.then(HashMap::new),
             zone,
             // 3.1 characters a token, as `graf-facts` counts the list of facts.
             limit_chars: limit_tokens.saturating_mul(31) / 10,
@@ -165,7 +171,7 @@ impl ChatHistoryReader {
                 self.finish_reply();
                 return false;
             }
-            self.read_row(row, &attachments);
+            self.read_row(conn, row, &attachments);
             if self.chars > self.limit_chars {
                 return false;
             }
@@ -177,7 +183,12 @@ impl ChatHistoryReader {
         true
     }
 
-    fn read_row(&mut self, row: &Message, attachments: &HashMap<i64, Vec<AttachmentMeta>>) {
+    fn read_row(
+        &mut self,
+        conn: &Connection,
+        row: &Message,
+        attachments: &HashMap<i64, Vec<AttachmentMeta>>,
+    ) {
         if row.msg_type == "result" {
             self.finish_reply();
             return;
@@ -205,8 +216,20 @@ impl ChatHistoryReader {
         let attachments = attachments.get(&row.id).map_or(&[][..], Vec::as_slice);
         if let Some(body) = user_body(text, attachments) {
             self.finish_reply();
-            let speaker = match bus_sender {
-                Some(sender) => format!("{USER} ({sender})"),
+            // A bus message is stored in the name of the conversation's owner, and
+            // an old one does not say that it came over the bus. Only a typed
+            // message has a time zone.
+            let typed_by = row.sender_user_id.filter(|_| row.sender_tz.is_some());
+            let name = match (bus_sender, typed_by, &mut self.names) {
+                (Some(sender), _, _) => Some(sender.to_string()),
+                (None, Some(id), Some(names)) => names
+                    .entry(id)
+                    .or_insert_with(|| conversation::get_username(conn, id))
+                    .clone(),
+                _ => None,
+            };
+            let speaker = match name {
+                Some(name) => format!("{USER} ({name})"),
                 None => USER.to_string(),
             };
             self.push_turn(Turn::new(at, speaker, &body));

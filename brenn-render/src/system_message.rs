@@ -294,7 +294,7 @@ pub fn render_compaction_reminder(
              and use RequestCompaction. Only do this if it makes sense — don't interrupt \
              ongoing work."
         ),
-        Some(facts) => facts.with_problem(format!(
+        Some(facts) => facts.with_help_on_list(format!(
             "Context is at {usage_pct}% — getting long. If you're at a natural break point, \
              this would be a good time to go on in a new session that knows only {} Commit any \
              uncommitted work, then call RequestCompaction. Only do this if it makes sense — \
@@ -351,7 +351,7 @@ pub fn render_compaction_hard_trigger(
             "Context is critically full ({usage_pct}% of limit). Persist essential \
              state immediately — this will be compacted in a moment. Be very brief."
         ),
-        Some(facts) => facts.with_problem(format!(
+        Some(facts) => facts.with_help_on_list(format!(
             "Context is critically full ({usage_pct}% of limit). It will be replaced by a new \
              session that knows only {} Then call RequestCompaction. Be very brief.",
             facts.brief_request()
@@ -390,7 +390,7 @@ pub fn render_compaction_idle_prompt(
         }
         Some(facts) => {
             let (request, list) = facts.request();
-            let prose = facts.with_problem(format!(
+            let prose = facts.with_help_on_list(format!(
                 "Your context is getting long (currently {usage_pct}% full). It will be replaced \
                  by a new session that knows only {request} Commit any uncommitted work, then \
                  call RequestCompaction. Keep your response brief."
@@ -606,14 +606,15 @@ pub fn render_ui_error(
 
 /// Category 9: prompt the LLM that the sending device has no human-assigned slug.
 ///
-/// Used by `persist_and_send` in `routes/ws.rs` when `assigned_slug IS NULL`
-/// and the 24-hour rate-limit window has passed.
+/// `shared_sender` is the sender's user name if several users share the
+/// conversation.
 pub fn render_device_slug_reminder(
     guessed_slug: &str,
     platform: Option<&str>,
     screen_width: Option<u32>,
     screen_height: Option<u32>,
     user_agent: Option<&str>,
+    shared_sender: Option<&str>,
 ) -> SystemMessageRender {
     // Classify browser/platform from the raw UA rather than exposing the raw
     // UA string to LLM context (prompt-injection mitigation). The raw UA is
@@ -627,14 +628,25 @@ pub fn render_device_slug_reminder(
         _ => "unknown".to_string(),
     };
 
-    let prose = format!(
-        "The user just sent a message from a device you have not yet given a \
-human-friendly name. Current name: {guessed_slug}. Browser: {browser_str}. \
-Platform: {platform_str}. Screen: {screen_str}.\n\n\
-Ask the user what they would like to call this device, then call \
+    let sender = shared_sender.unwrap_or("The user");
+    let request = match shared_sender {
+        Some(name) => format!(
+            "Several users share this conversation. Ask {name} what they would \
+like to call this device, then call DeviceAssignSlug with their answer and \
+with `username` set to \"{name}\"; without it the call is refused. If they do \
+not respond or ask you to defer, you can ignore this; you will be reminded \
+again in 24 hours."
+        ),
+        None => "Ask the user what they would like to call this device, then call \
 DeviceAssignSlug with their answer. If the user does not respond or \
 asks you to defer, you can ignore this; you will be reminded again in \
 24 hours."
+            .to_string(),
+    };
+    let prose = format!(
+        "{sender} just sent a message from a device you have not yet given a \
+human-friendly name. Current name: {guessed_slug}. Browser: {browser_str}. \
+Platform: {platform_str}. Screen: {screen_str}.\n\n{request}"
     );
     let text = wrap_cc_text("brenn-system-reminder", &prose);
 
@@ -690,7 +702,7 @@ pub fn render_user_compaction_request(
         }
         Some(facts) => {
             let (request, list) = facts.request();
-            let prose = facts.with_problem(format!(
+            let prose = facts.with_help_on_list(format!(
                 "The user has asked for your context to be replaced by a new session that knows \
                  only {request} Commit any uncommitted work, then call RequestCompaction. Keep \
                  your response brief."
@@ -1019,7 +1031,9 @@ pub(crate) fn wrap_system_details(
 mod tests {
     use super::*;
     use crate::context_facts::FoundList;
-    use brenn_lib::config::{CHAT_IS_NOT_FOR_FACTS, ContextHandoff, FactsStore};
+    use brenn_lib::config::{
+        CHAT_IS_NOT_FOR_FACTS, ContextHandoff, FactsStore, ITEM_FORMAT, LIST_EXAMPLE,
+    };
     use brenn_lib::messaging::Urgency;
     use chrono::Utc;
     use uuid::Uuid;
@@ -1414,6 +1428,24 @@ mod tests {
         }
     }
 
+    fn no_items() -> FoundList {
+        FoundList::Facts {
+            summary: "0 items, about 0 tokens (target 8000)".to_string(),
+            items: String::new(),
+        }
+    }
+
+    fn malformed(raw: Option<&str>) -> FoundList {
+        FoundList::Malformed {
+            faults: "file line 1: no".to_string(),
+            raw: raw.map(str::to_string),
+        }
+    }
+
+    fn unreadable() -> FoundList {
+        FoundList::Unreadable("it is not a regular file".to_string())
+    }
+
     #[test]
     fn the_handoff_idle_prompt_asks_for_the_facts_and_the_call() {
         let render = render_compaction_idle_prompt(76, Some(&kept(forty_one_items())));
@@ -1581,16 +1613,12 @@ mod tests {
 
     #[test]
     fn a_list_without_items_is_neither_sent_nor_referred_to() {
-        let empty = FoundList::Facts {
-            summary: "0 items, about 0 tokens (target 8000)".to_string(),
-            items: String::new(),
-        };
-        let malformed = FoundList::Malformed {
-            faults: "file line 1: no".to_string(),
-            raw: None,
-        };
-        let unreadable = FoundList::Unreadable("it is not a regular file".to_string());
-        for list in [empty, FoundList::Missing, malformed, unreadable] {
+        for list in [
+            no_items(),
+            FoundList::Missing,
+            malformed(None),
+            unreadable(),
+        ] {
             for nearly_full in [false, true] {
                 let mut facts = in_repo("context.facts", list.clone());
                 facts.nearly_full = nearly_full;
@@ -1651,32 +1679,67 @@ mod tests {
 
     #[test]
     fn a_handoff_prompt_says_what_is_wrong_with_the_list() {
-        let malformed = FoundList::Malformed {
-            faults: "file line 1: no".to_string(),
-            raw: Some("<<<<<<< HEAD".to_string()),
-        };
-        let unreadable = FoundList::Unreadable("it is not a regular file".to_string());
-        for (facts, expected) in [
+        let malformed = malformed(Some("<<<<<<< HEAD"));
+        for (facts, expected, paragraphs) in [
             (
                 in_repo("context.facts", FoundList::Missing),
-                "create it first, empty.",
+                "create the file, empty, and its directory",
+                3,
             ),
             (
                 in_repo("context.md", FoundList::Missing),
-                "create it first, with an empty `facts` block",
+                "create the file, with an empty `facts` block",
+                3,
             ),
             (
                 in_repo("context.facts", malformed.clone()),
                 "Repair the file before you edit any facts. Faults:\nfile line 1: no",
+                2,
             ),
-            (kept(malformed), "You cannot repair it."),
-            (in_repo("context.facts", unreadable), "not a regular file"),
+            (kept(malformed), "You cannot repair it.", 2),
+            (
+                in_repo("context.facts", unreadable()),
+                "not a regular file",
+                2,
+            ),
         ] {
             for render in handoff_prompts(&facts) {
                 assert!(render.text.contains(expected), "{}", render.text);
                 assert!(!render.text.contains("<<<<<<<"), "{}", render.text);
-                assert_eq!(render.rendered_html.matches("<p>").count(), 2);
+                assert_eq!(render.rendered_html.matches("<p>").count(), paragraphs);
             }
+        }
+    }
+
+    #[test]
+    fn a_handoff_prompt_says_how_to_write_the_first_item_of_a_file() {
+        let ending = format!(
+            ", not as markdown bullets:\n{LIST_EXAMPLE}\nThe first line holds an ID above every \
+             one used so far. {ITEM_FORMAT}\n</brenn-system-reminder>"
+        );
+        for (name, form) in [
+            ("context.facts", "in this form"),
+            ("context.md", "in this form, inside the `facts` block"),
+        ] {
+            for (list, paragraphs) in [(no_items(), 2), (FoundList::Missing, 3)] {
+                for render in handoff_prompts(&in_repo(name, list.clone())) {
+                    let text = render.text;
+                    assert!(
+                        text.contains("\n\nWith graf, the edit `+ TEXT` adds"),
+                        "{text}"
+                    );
+                    assert!(text.ends_with(&format!("{form}{ending}")), "{text}");
+                    assert_eq!(render.rendered_html.matches("<p>").count(), paragraphs);
+                }
+            }
+            for list in [forty_one_items(), malformed(None), unreadable()] {
+                for render in handoff_prompts(&in_repo(name, list)) {
+                    assert!(!render.text.contains("+ TEXT"), "{}", render.text);
+                }
+            }
+        }
+        for render in handoff_prompts(&kept(no_items())) {
+            assert!(!render.text.contains("+ TEXT"), "{}", render.text);
         }
     }
 
@@ -2300,6 +2363,7 @@ mod tests {
             Some(1920),
             Some(1080),
             Some("Mozilla/5.0 (X11; Linux x86_64) Chrome/125"),
+            None,
         );
         assert!(
             got.text.starts_with("<brenn-system-reminder>"),
@@ -2342,6 +2406,51 @@ mod tests {
             got.category,
             brenn_ws_types::SystemMessageCategory::DeviceSlugReminder
         );
+    }
+
+    /// Only the text for CC names the sender.
+    #[test]
+    fn render_device_slug_reminder_names_the_sender_in_a_shared_conversation() {
+        let render = |shared_sender| {
+            super::render_device_slug_reminder(
+                "chrome-linux",
+                Some("Linux x86_64"),
+                Some(1920),
+                Some(1080),
+                Some("Mozilla/5.0 (X11; Linux x86_64) Chrome/125"),
+                shared_sender,
+            )
+        };
+        let own = render(None);
+        assert_eq!(
+            own.text,
+            super::wrap_cc_text(
+                "brenn-system-reminder",
+                "The user just sent a message from a device you have not yet given a \
+                 human-friendly name. Current name: chrome-linux. Browser: chrome. \
+                 Platform: linux. Screen: 1920x1080.\n\n\
+                 Ask the user what they would like to call this device, then call \
+                 DeviceAssignSlug with their answer. If the user does not respond or \
+                 asks you to defer, you can ignore this; you will be reminded again in \
+                 24 hours."
+            )
+        );
+        let shared = render(Some("alice"));
+        assert_eq!(
+            shared.text,
+            super::wrap_cc_text(
+                "brenn-system-reminder",
+                "alice just sent a message from a device you have not yet given a \
+                 human-friendly name. Current name: chrome-linux. Browser: chrome. \
+                 Platform: linux. Screen: 1920x1080.\n\n\
+                 Several users share this conversation. Ask alice what they would like \
+                 to call this device, then call DeviceAssignSlug with their answer and \
+                 with `username` set to \"alice\"; without it the call is refused. If \
+                 they do not respond or ask you to defer, you can ignore this; you will \
+                 be reminded again in 24 hours."
+            )
+        );
+        assert_eq!(shared.rendered_html, own.rendered_html);
     }
 
     // ── Rendering fidelity: ingress rows drain to the same output as the

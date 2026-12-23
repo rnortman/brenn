@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tracing::{debug, error, info, warn};
 
@@ -183,8 +184,10 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
 }
 
 /// Callback for the soft-trigger idle timer. Prompts the agent only if the
-/// phase is still `WaitingForIdle` and the session is alive.
-pub(super) async fn compaction_idle_timer_fired(bridge: &ActiveBridge) {
+/// phase is still `WaitingForIdle` and the session is alive. A stop that is due
+/// has waited for the timer; if the prompt cannot be sent, no turn end will
+/// carry it out, so this does.
+pub(super) async fn compaction_idle_timer_fired(bridge: &Arc<ActiveBridge>) {
     // Read ahead of the lock, so that the prompt follows the phase at once.
     let facts = bridge.facts_to_update().await;
     let mut state = bridge.compaction.lock().await;
@@ -219,6 +222,9 @@ pub(super) async fn compaction_idle_timer_fired(bridge: &ActiveBridge) {
     if let Err(e) = bridge.send_system_message(rendered, None).await {
         error!("failed to send soft-trigger persist message: {e}");
         bridge.compaction.lock().await.phase = CompactionPhase::Normal;
+        if bridge.drain_on_idle.load(Ordering::SeqCst) {
+            bridge.maybe_drain().await;
+        }
     }
 }
 
@@ -231,7 +237,7 @@ mod tests {
     use super::super::super::ActiveBridges;
     use super::super::super::test_support::{
         await_fence, drain_broadcast, event_fence, set_context_usage, set_waiting_for_idle,
-        test_bridge_singleton, thresholds,
+        test_bridge, thresholds,
     };
     use super::super::context::broadcast_context_usage;
     use super::*;
@@ -252,11 +258,10 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_cancels_waiting_for_idle() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
         set_waiting_for_idle(&bridge).await;
 
-        // send_message should cancel the timer and send normally.
-        // It will fail (no CC session) but the phase should be reset.
+        // The send fails (no CC session), but the phase is reset first.
         let _ = bridge.send_message("user message").await;
 
         let state = bridge.compaction.lock().await;
@@ -269,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn died_event_clears_idle_timer_and_reminder() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         {
             let mut state = bridge.compaction.lock().await;
             state.phase = CompactionPhase::WaitingForIdle;
@@ -509,9 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn evaluate_triggers_no_config_returns_false() {
-        // Bridge without compaction config (non-singleton).
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
-        // test_bridge_singleton has no compaction config.
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
         set_context_usage(&bridge, 96);
 
         let sent = evaluate_compaction_triggers(&bridge).await;
@@ -560,7 +563,6 @@ mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges.clone()),
-                singleton: true,
                 compaction_config: Some(config),
                 ..Default::default()
             },

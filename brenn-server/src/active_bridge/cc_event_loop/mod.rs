@@ -47,7 +47,11 @@ use streaming::handle_stream_event;
 pub(in crate::active_bridge) enum ShutdownReason {
     /// Intentional teardown — suppress alert and leave conversation Active.
     Intentional {
-        drain: bool,
+        /// Brenn killed this process, whatever for: a stop that was due, a
+        /// takeover, a retirement. Set by the kill itself: a crash while a
+        /// process with a stop due waits for its turn, for background work or
+        /// for the compaction idle timer is still unexpected.
+        killed: bool,
         server: bool,
         /// A reload's retirement killed this process because what it was
         /// spawned with moved. The wake path spawns its successor from the new
@@ -64,13 +68,13 @@ pub(in crate::active_bridge) enum ShutdownReason {
 
 impl ShutdownReason {
     pub(in crate::active_bridge) fn from_bridge(bridge: &ActiveBridge) -> Self {
-        let drain = bridge.drain_on_idle.load(Ordering::SeqCst);
+        let killed = bridge.killed.load(Ordering::SeqCst);
         let server = bridge.server_shutting_down.load(Ordering::SeqCst);
         let reload = bridge.is_reload_killing();
         let superseded = bridge.is_superseded_killing();
-        if drain || server || reload || superseded {
+        if killed || server || reload || superseded {
             ShutdownReason::Intentional {
-                drain,
+                killed,
                 server,
                 reload,
                 superseded,
@@ -80,14 +84,14 @@ impl ShutdownReason {
         }
     }
 
-    /// Whether this death was an intentional teardown (drain or server
-    /// shutdown). The watchdog uses this to suppress wedge handling.
+    /// Whether this death was an intentional teardown (a kill or a server
+    /// shutdown).
     pub(in crate::active_bridge) fn is_intentional(&self) -> bool {
         matches!(self, ShutdownReason::Intentional { .. })
     }
 
-    /// Whether a process-wide server shutdown is in progress. Unlike a
-    /// per-conversation idle-drain, a server shutdown suppresses even the
+    /// Whether a process-wide server shutdown is in progress. Unlike a kill of
+    /// one conversation's process, a server shutdown suppresses even the
     /// dead-event-loop wedge predicate — the whole process is going down.
     pub(in crate::active_bridge) fn is_server_shutdown(&self) -> bool {
         matches!(self, ShutdownReason::Intentional { server: true, .. })
@@ -259,34 +263,25 @@ pub(super) async fn cc_event_loop(
                         "CC session died, but death already handled — skipping duplicate reset"
                     );
                 } else if let ShutdownReason::Intentional {
-                    drain,
+                    killed,
                     server,
                     reload,
                     superseded,
                 } = shutdown_reason
                 {
-                    // Intentional shutdown — not an error. `drain` is a
-                    // per-conversation drain (tab close, idle); `server` is a
-                    // process-wide SIGTERM; `reload` is a retirement whose
-                    // successor the wake path spawns; `superseded` is the
-                    // retirement of a conversation a newer one replaced as
-                    // the agent's current conversation. All skip the Warning alert,
-                    // except for a handoff that failed while a drain was due,
-                    // and leave the conversation in Active state so the next
-                    // restart can resume it.
+                    // Not an error: skip the Warning alert and leave the
+                    // conversation in Active state so the next restart can
+                    // resume it.
                     // Still clear runtime state so a reconnecting CC sees a
                     // clean slate, and mark the death handled so the watchdog
                     // does not treat the ended loop as a wedge.
-                    if !server {
-                        bridge.alert_failed_handoff();
-                    }
                     reset_session_runtime_state(&bridge, CompactionPhase::Normal).await;
                     bridge
                         .died_handled
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     info!(
                         conversation_id = bridge.conversation_id,
-                        drain_shutdown = drain,
+                        killed,
                         server_shutdown = server,
                         reload_retire = reload,
                         superseded_retire = superseded,

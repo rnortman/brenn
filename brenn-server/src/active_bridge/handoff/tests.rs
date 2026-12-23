@@ -24,7 +24,9 @@ use crate::active_bridge::test_support::{
 };
 use crate::active_bridge::tool_summary::{HandleBrennToolResult, PendingToolUse};
 
+mod leaving;
 mod prompts;
+mod two_conversations;
 
 /// Starts at most one replacement, once `gate` opens. Without a session, the
 /// start fails; asked again, it panics.
@@ -87,6 +89,15 @@ async fn handoff(start: Start) -> Handoff {
 /// A bridge in a running turn, whose conversation has a session and a list with
 /// one fact.
 async fn handoff_with(start: Start, config: TestBridgeConfig) -> Handoff {
+    let (host, new) = host(start);
+    let config = TestBridgeConfig {
+        swap_host: Some(host.clone()),
+        ..config
+    };
+    Handoff::begin(rig_with(true, config).await, host, new).await
+}
+
+fn host(start: Start) -> (Arc<Host>, mpsc::Receiver<OutgoingEnvelope>) {
     let (session, new) = CcSession::recording_for_test();
     let host = Arc::new(Host {
         outcome: Mutex::new(match start {
@@ -98,27 +109,37 @@ async fn handoff_with(start: Start, config: TestBridgeConfig) -> Handoff {
         asked: Mutex::new(vec![]),
         resumes: AtomicBool::new(false),
     });
-    let mut rig = rig_with(
-        true,
-        TestBridgeConfig {
-            swap_host: Some(host.clone()),
-            ..config
-        },
-    )
-    .await;
-    let handoff = {
-        let conn = rig.bridge.db.lock().await;
-        conversation::set_cc_session_id(&conn, rig.bridge.conversation_id, "old", false);
-        drop(conn);
-        rig.bridge.send_message("turn").await.unwrap();
-        rig.sent();
-        Handoff { rig, host, new }
-    };
-    handoff.write_facts("// Next ID: 2\n1 20261222 Garage door fixed\n");
-    handoff
+    (host, new)
 }
 
 impl Handoff {
+    async fn begin(
+        mut rig: Rig,
+        host: Arc<Host>,
+        new: mpsc::Receiver<OutgoingEnvelope>,
+    ) -> Handoff {
+        let handoff = {
+            let conn = rig.bridge.db.lock().await;
+            conversation::set_cc_session_id(&conn, rig.bridge.conversation_id, "old", false);
+            drop(conn);
+            rig.bridge.send_message("turn").await.unwrap();
+            rig.sent();
+            Handoff { rig, host, new }
+        };
+        handoff.write_facts("// Next ID: 2\n1 20261222 Garage door fixed\n");
+        handoff
+    }
+
+    /// Another conversation of the same agent, in the same state.
+    async fn another(&self) -> Handoff {
+        let (host, new) = host(Start::Works);
+        let config = TestBridgeConfig {
+            swap_host: Some(host.clone()),
+            ..Default::default()
+        };
+        Handoff::begin(self.rig.another(config).await, host, new).await
+    }
+
     fn write_facts(&self, list: &str) {
         let name = format!("{}.facts", self.rig.bridge.conversation_id);
         std::fs::write(self.rig.facts_dir.path().join(name), list).unwrap();
@@ -187,7 +208,7 @@ impl Handoff {
     /// The session that is recorded as having the facts.
     async fn informed_session(&self) -> Option<String> {
         let conn = self.rig.bridge.db.lock().await;
-        conversation::get_facts_session_id(&conn, self.rig.bridge.conversation_id)
+        conversation::get_facts_record(&conn, self.rig.bridge.conversation_id).0
     }
 }
 
@@ -395,7 +416,7 @@ async fn a_profile_change_sends_the_facts_only_to_a_session_without_them() {
         h.host.resumes.store(true, Ordering::SeqCst);
         if informed {
             let conn = bridge.db.lock().await;
-            conversation::mark_facts_in_session(&conn, bridge.conversation_id);
+            conversation::mark_facts_in_session(&conn, bridge.conversation_id, "brenn");
         }
         h.rig.turn_ends().await;
         h.old_process_dies().await;
@@ -899,7 +920,7 @@ async fn a_list_in_the_agents_repo_carries_a_handoff() {
     .await;
     let refusal = h.refusal().await.unwrap();
     assert!(refusal.contains("/ws-alice/context.facts"), "{refusal}");
-    assert!(refusal.contains("reate it"), "{refusal}");
+    assert!(refusal.contains("create the file, empty,"), "{refusal}");
 
     let secret = repo.path().join("secret");
     std::fs::write(&secret, "// Next ID: 2\n1 20261222 Not for the agent\n").unwrap();
@@ -936,7 +957,6 @@ async fn an_unusable_list_in_the_agents_repo_is_alerted_with_its_path() {
     let (bridge, _events, _chat, _bridges) =
         crate::active_bridge::test_support::test_bridge_with_config(
             TestBridgeConfig {
-                singleton: true,
                 apps: Some(single_app_table("test", |app| {
                     app.singleton = true;
                     app.context_handoff = Some(ContextHandoff::with_defaults(store.clone()));
@@ -1030,6 +1050,61 @@ async fn an_old_process_that_died_first_is_an_ordinary_death() {
     assert_eq!(h.stored_session().await.as_deref(), Some("old"));
     assert!(h.rig.lost_messages().await.is_some());
     h.rig.assert_alerts(1).await;
+}
+
+/// Kills the process as a takeover does, in a task that has reached the session
+/// lock, which the caller or the handoff holds.
+async fn kill_waits(bridge: &Arc<ActiveBridge>) -> tokio::task::JoinHandle<()> {
+    let bridge = bridge.clone();
+    let kill = tokio::spawn(async move { bridge.kill_session(&bridge.active_bridges).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!kill.is_finished());
+    kill
+}
+
+#[tokio::test]
+async fn a_takeover_before_the_replacement_keeps_the_old_session_and_is_no_crash() {
+    let h = handoff(Start::Works).await;
+    h.agent_calls().await;
+    h.rig.bridge.send_message("held").await.unwrap();
+    let guard = h.rig.bridge.session.lock().await;
+    let kill = kill_waits(&h.rig.bridge).await;
+    h.rig.turn_ends().await;
+    assert_eq!(h.phase().await, "HandingOff");
+    drop(guard);
+    kill.await.unwrap();
+    h.rig.process_dies().await;
+    assert_eq!(h.starts(), 0);
+    assert_eq!(h.stored_session().await.as_deref(), Some("old"));
+    assert!(h.rig.lost_messages().await.is_some());
+    h.rig.assert_alerts(0).await;
+}
+
+#[tokio::test]
+async fn a_takeover_during_the_replacement_hides_only_the_death_it_causes() {
+    for start in [Start::Works, Start::Fails] {
+        let works = matches!(start, Start::Works);
+        let h = handoff(start).await;
+        h.agent_calls().await;
+        h.rig.turn_ends().await;
+        until("the old process is retired", async || {
+            h.rig.bridge.swapping.load(Ordering::SeqCst)
+        })
+        .await;
+        let kill = kill_waits(&h.rig.bridge).await;
+        let epoch = || *h.rig.bridge.event_loop_epoch.borrow();
+        let before = epoch();
+        h.old_process_dies().await;
+        kill.await.unwrap();
+        if works {
+            h.rig.process_dies().await;
+        }
+        // The old process's death, the next one, and the teardown.
+        until("the event loop has ended", async || epoch() == before + 3).await;
+        assert_eq!(h.starts(), 1);
+        assert_eq!(h.stored_session().await, None);
+        h.rig.assert_alerts(u32::from(!works)).await;
+    }
 }
 
 #[tokio::test]

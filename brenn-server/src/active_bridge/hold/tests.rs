@@ -33,7 +33,7 @@ pub(in crate::active_bridge) struct Rig {
     /// What the process is given that was running from the start.
     pub(in crate::active_bridge) sent: mpsc::Receiver<OutgoingEnvelope>,
     alerts: Arc<AtomicU32>,
-    pub(in crate::active_bridge) facts_dir: tempfile::TempDir,
+    pub(in crate::active_bridge) facts_dir: Arc<tempfile::TempDir>,
 }
 
 /// The text blocks of each user message in `sent`.
@@ -93,8 +93,26 @@ pub(in crate::active_bridge) async fn rig_with(handoff: bool, mut config: TestBr
         (user, id)
     };
     let messenger = drain_messenger(&db, "test", "alice", None).await;
-    let facts_dir = tempfile::tempdir().unwrap();
-    let registry = ActiveBridges::new();
+    let shared = TestBridgeConfig {
+        apps: Some(apps),
+        messenger: Some(messenger),
+        active_bridges: Some(ActiveBridges::new()),
+        ..config
+    };
+    let facts_dir = Arc::new(tempfile::tempdir().unwrap());
+    rig_in(db, user, conversation, facts_dir, shared).await
+}
+
+/// The running bridge of `conversation`. `config` has the agent, the bus and the
+/// registry.
+async fn rig_in(
+    db: brenn_db::Db,
+    user: i64,
+    conversation: i64,
+    facts_dir: Arc<tempfile::TempDir>,
+    mut config: TestBridgeConfig,
+) -> Rig {
+    let registry = config.active_bridges.clone().expect("a registry");
     let (broadcast_tx, chat) = broadcast::channel(64);
     let (alert_dispatcher, alerts, _drainer) = make_counting_alerter();
     let (events, event_rx) = mpsc::channel(64);
@@ -106,12 +124,8 @@ pub(in crate::active_bridge) async fn rig_with(handoff: bool, mut config: TestBr
         broadcast_tx,
         alert_dispatcher.clone(),
         TestBridgeConfig {
-            singleton: true,
             compaction_config: Some(config.compaction_config.take().unwrap_or_else(thresholds)),
-            apps: Some(apps),
             context_facts_dir: facts_dir.path().to_path_buf(),
-            messenger: Some(messenger),
-            active_bridges: Some(registry.clone()),
             cc_event_tx: Some(events.clone()),
             ..config
         },
@@ -134,6 +148,23 @@ pub(in crate::active_bridge) async fn rig_with(handoff: bool, mut config: TestBr
 }
 
 impl Rig {
+    /// The running bridge of another conversation of the same agent and user.
+    pub(in crate::active_bridge) async fn another(&self, config: TestBridgeConfig) -> Rig {
+        let db = self.bridge.db.clone();
+        let user = self.bridge.user_id;
+        let conversation = {
+            let conn = db.lock().await;
+            brenn_db::conversation::create_conversation(&conn, user, "test", false)
+        };
+        let shared = TestBridgeConfig {
+            apps: Some(self.bridge.apps.clone()),
+            messenger: self.bridge.messenger().cloned(),
+            active_bridges: Some(self.registry.clone()),
+            ..config
+        };
+        rig_in(db, user, conversation, self.facts_dir.clone(), shared).await
+    }
+
     pub(in crate::active_bridge) async fn event(&self, event: SessionEvent) {
         let fence = event_fence(&self.bridge);
         self.events.send(event).await.unwrap();
@@ -158,7 +189,7 @@ impl Rig {
             .await;
     }
 
-    async fn process_dies(&self) {
+    pub(in crate::active_bridge) async fn process_dies(&self) {
         // The loop signals once for the death and once when it has torn down.
         let fence = event_fence(&self.bridge);
         let died = SessionEvent::Died(CcError::ProcessDied { exit_status: None });

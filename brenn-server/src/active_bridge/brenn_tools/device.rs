@@ -41,13 +41,17 @@ fn resolve_user_scope(
             app = %bridge.app_slug,
             "device tool called on shared bridge without username: rejecting"
         );
-        return Err(json!({"error": "not_allowed_on_shared_bridge"}));
+        return Err(json!({
+            "error": "username_required",
+            "hint": "Several users share this conversation, so this tool has to be told \
+                     which user you mean. Call it again with `username` set to that user's \
+                     Brenn user name. If you do not know the name, ask."
+        }));
     }
 
     match username {
         None => Ok(UserScope::BridgeOwner),
         Some(uname) => {
-            // When allowed_users is non-empty, validate the requested username is in the list.
             let allowed_users = bridge.app_config().allowed_users.clone();
             if !allowed_users.is_empty() && !allowed_users.iter().any(|u| u == uname) {
                 warn!(
@@ -306,7 +310,7 @@ mod tests {
     };
     use super::super::super::test_fixtures::swap_single_app;
     use super::super::super::test_support::{
-        create_test_device_for_user, post_tool_use_req, test_bridge,
+        assert_asks_for_username, create_test_device_for_user, post_tool_use_req, test_bridge,
         test_bridge_with_allowed_users, test_shared_bridge,
     };
     use super::super::super::tool_summary::HandleBrennToolResult;
@@ -762,7 +766,6 @@ mod tests {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_shared_bridge().await;
         let device_id =
             create_test_device_for_user(&bridge.db, bridge.user_id, "Mozilla/5.0 Chrome/125").await;
-        // No username on shared bridge → refused.
         let req = post_tool_use_req(
             MCP_DEVICE_ASSIGN_SLUG_TOOL,
             serde_json::json!({"device": device_id.to_string(), "slug": "laptop"}),
@@ -773,10 +776,7 @@ mod tests {
                 updated_output: Some(output),
             })) => {
                 let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
-                assert_eq!(
-                    parsed["error"], "not_allowed_on_shared_bridge",
-                    "DeviceAssignSlug must be refused on shared bridge without username: {parsed}"
-                );
+                assert_asks_for_username(&parsed);
             }
             other => panic!("expected Continue with error, got {other:?}"),
         }
@@ -785,7 +785,6 @@ mod tests {
     #[tokio::test]
     async fn device_list_refused_on_shared_bridge() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_shared_bridge().await;
-        // No username on shared bridge → refused.
         let req = post_tool_use_req(MCP_DEVICE_LIST_TOOL, serde_json::json!({}));
         let result = handle_brenn_tools(&bridge, &req).await;
         match result {
@@ -793,10 +792,7 @@ mod tests {
                 updated_output: Some(output),
             })) => {
                 let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
-                assert_eq!(
-                    parsed["error"], "not_allowed_on_shared_bridge",
-                    "DeviceList must be refused on shared bridge without username: {parsed}"
-                );
+                assert_asks_for_username(&parsed);
             }
             other => panic!("expected Continue with error, got {other:?}"),
         }
@@ -807,7 +803,6 @@ mod tests {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_shared_bridge().await;
         let device_id =
             create_test_device_for_user(&bridge.db, bridge.user_id, "Mozilla/5.0 Chrome/125").await;
-        // No username on shared bridge → refused.
         let req = post_tool_use_req(
             MCP_DEVICE_GET_TOOL,
             serde_json::json!({"device": device_id.to_string()}),
@@ -818,10 +813,7 @@ mod tests {
                 updated_output: Some(output),
             })) => {
                 let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
-                assert_eq!(
-                    parsed["error"], "not_allowed_on_shared_bridge",
-                    "DeviceGet must be refused on shared bridge without username: {parsed}"
-                );
+                assert_asks_for_username(&parsed);
             }
             other => panic!("expected Continue with error, got {other:?}"),
         }

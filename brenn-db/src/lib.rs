@@ -417,6 +417,10 @@ pub fn run_base_migrations(conn: &Connection) {
     // NULL when none is known to, which is right for every existing row.
     add_column_if_missing(conn, "conversations", "facts_session_id", "TEXT");
 
+    // The list that session was given: `brenn` for a list that Brenn keeps, else
+    // the path the agent knows it by and the file on the host. NULL when unknown.
+    add_column_if_missing(conn, "conversations", "facts_list", "TEXT");
+
     // 1 while the stored CC session started with nothing and has not been given
     // the context facts and the end of the chat. Unknown for existing rows,
     // whose sessions are taken to have history.

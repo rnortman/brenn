@@ -1321,7 +1321,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                 "platform, user_agent, screen dimensions, and timestamps. When `truncated: true` is ",
                 "present, more devices exist — use DeviceGet to narrow the search. ",
                 "Pass `username` to restrict results to a specific user's devices. ",
-                "Required on shared bridges — omitting it returns an error."
+                "Required if several users share this conversation — omitting it then returns an error."
             )
             .to_string(),
             input_schema: serde_json::json!({
@@ -1329,7 +1329,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                 "properties": {
                     "username": {
                         "type": "string",
-                        "description": "Optional. Restrict results to devices associated with this username. Required on shared bridges."
+                        "description": "Optional. Restrict results to devices associated with this username. Required if several users share this conversation."
                     },
                     "limit": {
                         "type": "integer",
@@ -1352,7 +1352,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                 "matches exist beyond the 10-record cap. Use `DeviceAssignSlug` with the ",
                 "numeric `id` or `guessed_slug` (never an assigned slug) to mutate. ",
                 "Pass `username` to scope results to a specific user's devices. ",
-                "Required on shared bridges — omitting it returns an error."
+                "Required if several users share this conversation — omitting it then returns an error."
             )
             .to_string(),
             input_schema: serde_json::json!({
@@ -1364,7 +1364,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                     },
                     "username": {
                         "type": "string",
-                        "description": "Optional. Scope results to this user's devices. Required on shared bridges."
+                        "description": "Optional. Scope results to this user's devices. Required if several users share this conversation."
                     },
                     "limit": {
                         "type": "integer",
@@ -1386,7 +1386,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                 "to an unambiguous identifier first. Pass `slug: \"\"` to clear the assigned name. ",
                 "Slug format: 1–32 chars, lowercase ASCII letters/digits/-; must start with a letter. ",
                 "Pass `username` to operate on a specific user's device namespace. ",
-                "Required on shared bridges — omitting it returns an error."
+                "Required if several users share this conversation — omitting it then returns an error."
             )
             .to_string(),
             input_schema: serde_json::json!({
@@ -1402,7 +1402,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                     },
                     "username": {
                         "type": "string",
-                        "description": "Optional. Operate on this user's device namespace. Required on shared bridges."
+                        "description": "Optional. Operate on this user's device namespace. Required if several users share this conversation."
                     }
                 },
                 "required": ["device", "slug"]
@@ -1430,7 +1430,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                 "\n\n",
                 "`device` is the numeric id (as string) or the globally-unique guessed_slug — ",
                 "NOT an assigned slug. Use DeviceGet to resolve a human name first. ",
-                "Pass `username` to operate on a specific user's device. Required on shared bridges."
+                "Pass `username` to operate on a specific user's device. Required if several users share this conversation."
             )
             .to_string(),
             input_schema: serde_json::json!({
@@ -1450,7 +1450,7 @@ fn device_virtual_tools() -> Vec<VirtualToolDef> {
                     },
                     "username": {
                         "type": "string",
-                        "description": "Optional. Operate on this user's device. Required on shared bridges."
+                        "description": "Optional. Operate on this user's device. Required if several users share this conversation."
                     }
                 },
                 "required": ["device"]
@@ -2985,8 +2985,23 @@ mod tests {
                 "in the file /ws/context.facts, with `graf_facts_apply`",
                 "read the file first and take every ID",
             ),
+            (
+                FactsStore::AgentFile {
+                    host_root: "/srv/notes".into(),
+                    relative: "{conversation}.facts".into(),
+                    agent_path: "/ws/{conversation}.facts".into(),
+                },
+                "bring the facts up to date in this conversation's own facts file, whose path you \
+                 were last given with the facts, with `graf_facts_apply`",
+                "read the file first and take every ID",
+            ),
         ] {
             let tool = tool(Some(store));
+            assert!(
+                !tool.description.contains("{conversation}"),
+                "{}",
+                tool.description
+            );
             assert!(tool.input_schema["properties"].get("hints").is_none());
             for part in [
                 place,

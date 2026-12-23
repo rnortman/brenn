@@ -2,8 +2,8 @@
 //!
 //! Pre/Post handler for `mcp__brenn__RequestCompaction`. The LLM calls this
 //! tool to voluntarily compact its context. Pre validates the request (only
-//! singleton apps support compaction; refuse if compaction is already in
-//! progress), Post sets `CompactionPhase::PendingTurnCompletion` so that
+//! apps with `compact_*` settings support compaction; refuse if compaction is
+//! already in progress), Post sets `CompactionPhase::PendingTurnCompletion` so that
 //! `/compact` runs when the turn completes.
 //!
 //! With `context_handoff` a new session starts then instead. Pre also refuses
@@ -53,11 +53,11 @@ pub(super) async fn handle(
             tool_use_id,
             ..
         } if tool_name == MCP_REQUEST_COMPACTION_TOOL => {
-            if !bridge.singleton {
-                info!("RequestCompaction denied — not a singleton app");
+            if bridge.compaction_config.is_none() {
+                info!("RequestCompaction denied — no `compact_*` settings");
                 return Some(HandleBrennToolResult::Respond(CcApprovalDecision::Deny {
-                    reason: "Compaction is not available for this app. Only singleton \
-                             apps (one conversation per user) support compaction."
+                    reason: "Compaction is not available for this agent: it has no `compact_*` \
+                             settings."
                         .to_string(),
                 }));
             }

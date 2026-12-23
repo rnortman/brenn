@@ -195,7 +195,7 @@ pub(in crate::active_bridge) async fn handle_initialized(
                 "CC reports tools not in CC_KNOWN_TOOLS: {unknown:?}. \
                  These tools are not in the vetted list and will be blocked \
                  if any app uses disabled_tools. \
-                 Update CC_KNOWN_TOOLS in brenn-lib/src/config.rs after vetting."
+                 Update CC_KNOWN_TOOLS in brenn-lib/src/config/brenn.rs after vetting."
             ),
         );
     }

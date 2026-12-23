@@ -158,10 +158,10 @@ mod tests {
     use super::super::super::handle_brenn_tools;
     use super::super::super::mcp_constants::MCP_REQUEST_COMPACTION_TOOL;
     use super::super::super::test_support::{
-        install_recording_session, set_waiting_for_idle, test_bridge, test_bridge_singleton,
-        user_text,
+        install_recording_session, set_waiting_for_idle, test_bridge, user_text,
     };
     use super::super::super::tool_summary::HandleBrennToolResult;
+    use super::super::tests::test_bridge_with_compaction_config;
     use super::*;
     use brenn_cc::session::{
         ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest,
@@ -169,8 +169,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn compaction_pre_tool_use_denied_non_singleton() {
-        // Non-singleton bridge should deny RequestCompaction.
+    async fn compaction_pre_tool_use_denied_without_compact_settings() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
 
         let (resp_tx, _) = oneshot::channel();
@@ -188,19 +187,18 @@ mod tests {
         let result = handle_brenn_tools(&bridge, &req).await;
         match result {
             Some(HandleBrennToolResult::Respond(CcApprovalDecision::Deny { reason })) => {
-                assert!(
-                    reason.contains("not available"),
-                    "denial reason should mention not available: {reason}"
+                assert_eq!(
+                    reason,
+                    "Compaction is not available for this agent: it has no `compact_*` settings."
                 );
             }
-            other => panic!("expected Deny for non-singleton, got {other:?}"),
+            other => panic!("expected Deny without thresholds, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn compaction_pre_tool_use_allowed_singleton() {
-        // Singleton bridge should allow RequestCompaction.
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+    async fn compaction_pre_tool_use_allowed_with_compact_settings() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
 
         let (resp_tx, _) = oneshot::channel();
         let req = ApprovalRequest {
@@ -217,13 +215,13 @@ mod tests {
         let result = handle_brenn_tools(&bridge, &req).await;
         match result {
             Some(HandleBrennToolResult::Respond(CcApprovalDecision::Allow { .. })) => {}
-            other => panic!("expected Allow for singleton, got {other:?}"),
+            other => panic!("expected Allow with thresholds, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn compaction_pre_tool_use_denied_already_in_progress() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         bridge.compaction.lock().await.phase =
             CompactionPhase::PendingTurnCompletion { hints: None };
 
@@ -249,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_post_tool_use_sets_pending() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
 
         let (resp_tx, _) = oneshot::channel();
         let req = ApprovalRequest {
@@ -290,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_post_tool_use_no_hints() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
 
         let (resp_tx, _) = oneshot::channel();
         let req = ApprovalRequest {
@@ -318,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_succeeds_during_compacting() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         let mut rx = install_recording_session(&bridge).await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
         bridge
@@ -344,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_succeeds_during_pending_turn_completion() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         let mut rx = install_recording_session(&bridge).await;
         bridge.compaction.lock().await.phase =
             CompactionPhase::PendingTurnCompletion { hints: None };
@@ -370,7 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_succeeds_during_persisting_state() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         let mut rx = install_recording_session(&bridge).await;
         bridge.compaction.lock().await.phase = CompactionPhase::PersistingState;
         bridge
@@ -395,9 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_outgoing_preserves_non_text_block_during_compacting() {
-        // Non-text content blocks (ToolResult) previously lost during compaction
-        // must now be sent intact through the normal send path (AC 4).
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         let mut rx = install_recording_session(&bridge).await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
 
@@ -442,7 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_pre_tool_use_denied_during_compacting_phase() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
 
         let (resp_tx, _) = oneshot::channel();
@@ -467,7 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_pre_tool_use_allowed_during_waiting_for_idle() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         set_waiting_for_idle(&bridge).await;
 
         let (resp_tx, _) = oneshot::channel();
@@ -506,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_pre_tool_use_denied_during_persisting_state() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;
         bridge.compaction.lock().await.phase = CompactionPhase::PersistingState;
 
         let (resp_tx, _) = oneshot::channel();

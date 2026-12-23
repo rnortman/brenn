@@ -23,12 +23,6 @@ use crate::active_bridge::ActiveBridge;
 /// headroom.
 const SHUTDOWN_HOOK_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long `run_idle_hooks_for_shutdown` will wait for compaction to
-/// return to `Normal` before giving up and proceeding to drain. The
-/// expected case is that compaction was the reason CC went busy in the
-/// first place; once it finishes we want to fire hooks normally.
-const SHUTDOWN_COMPACTION_WAIT: Duration = Duration::from_secs(30);
-
 /// Trait for idle hooks. All methods take `&self`; implementations use
 /// interior mutability (`AtomicBool`, `Mutex`) for any per-cycle state.
 pub trait IdleHook: Send + Sync {
@@ -223,28 +217,12 @@ pub async fn run_idle_hooks(bridge: &Arc<ActiveBridge>) {
 
 /// Run hooks during bridge shutdown. Differs from `run_idle_hooks`:
 ///
-/// - Waits up to `SHUTDOWN_COMPACTION_WAIT` for compaction to return to
-///   `Normal` (compaction was likely *why* CC was busy). If still not
-///   normal at the bound, give up and return — caller proceeds to drain.
+/// - Does not look at the compaction phase: a caller asks
+///   `ActiveBridge::clear_way_to_stop` first.
 /// - The hook fan-out is wrapped in an outer `SHUTDOWN_HOOK_RUN_TIMEOUT`.
 /// - Returns after the message is sent (or skipped). The next turn-end
 ///   path picks up `drain_on_idle` and finishes the kill.
 pub async fn run_idle_hooks_for_shutdown(bridge: &Arc<ActiveBridge>) {
-    // Wait briefly for compaction to clear. Polling is cheap and the
-    // common case (no compaction) returns immediately on the first check.
-    let started = std::time::Instant::now();
-    while !bridge.compaction_phase_is_normal().await {
-        if started.elapsed() >= SHUTDOWN_COMPACTION_WAIT {
-            warn!(
-                conversation_id = bridge.conversation_id,
-                "run_idle_hooks_for_shutdown: compaction did not clear within \
-                 {SHUTDOWN_COMPACTION_WAIT:?}, proceeding to drain without firing"
-            );
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-
     let hooks = bridge.snapshot_idle_hooks();
     if hooks.is_empty() {
         return;

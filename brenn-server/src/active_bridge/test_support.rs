@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::bridge_io::persist_incoming_message;
 use super::cc_event_loop::cc_event_loop;
-use super::compaction::{CompactionPhase, ContextUsage};
+use super::compaction::{CompactionPhase, ContextUsage, handle_turn_completed};
 use super::facts_delivery::due_at_start;
 use super::user_send::{AcceptedSend, SendOrigin, accept_user_send};
 use super::{ActiveBridge, ActiveBridges};
@@ -319,6 +319,18 @@ pub(in crate::active_bridge) async fn test_shared_bridge() -> (
     .await
 }
 
+/// Asserts that `answer` refuses a call without `username` in a shared
+/// conversation, and says why and what to do.
+pub(in crate::active_bridge) fn assert_asks_for_username(answer: &serde_json::Value) {
+    assert_eq!(answer["error"], "username_required", "{answer}");
+    let hint = answer["hint"].as_str().expect("the refusal has a hint");
+    assert!(hint.contains("`username`"), "{hint}");
+    assert!(
+        hint.contains("Several users share this conversation"),
+        "{hint}"
+    );
+}
+
 /// Overwrite `bridge.session` with `CcSession::dummy_for_test()`: alive flag = true,
 /// send channel closed → all sends return `Err(CcError::SendFailed)`.
 ///
@@ -432,24 +444,6 @@ pub(in crate::active_bridge) async fn test_bridge_with_cwd_and_mounts(
     test_bridge_with_cwd_and_mounts_and_mapper(cwd, mounts, PathMapper::Identity).await
 }
 
-/// Helper: create a singleton test bridge.
-pub(in crate::active_bridge) async fn test_bridge_singleton() -> (
-    Arc<ActiveBridge>,
-    mpsc::Sender<SessionEvent>,
-    broadcast::Receiver<WsServerMessage>,
-    ActiveBridges,
-) {
-    let (alert_dispatcher, _handle) = noop_alert_dispatcher();
-    test_bridge_with_config(
-        TestBridgeConfig {
-            singleton: true,
-            ..Default::default()
-        },
-        alert_dispatcher,
-    )
-    .await
-}
-
 // -----------------------------------------------------------------------
 // Device virtual tool integration tests
 // -----------------------------------------------------------------------
@@ -468,10 +462,8 @@ pub(in crate::active_bridge) async fn create_test_device_for_user(
 
 /// Build an `ApprovalRequest` for a `PostToolUse` of the given tool.
 ///
-/// `tool_response` uses the canonical object form
-/// `{"content": [{"type": "text", "text": "__NOOP__"}]}` so intercept modules
-/// that call `is_noop_tool_response` / `warn_if_unexpected_tool_response` see a
-/// well-formed response and don't emit spurious warnings.
+/// `tool_response` is the stub's content array,
+/// `[{"type": "text", "text": "__NOOP__"}]`, the form observed from CC 2.1.357.
 ///
 /// Each call gets a fresh `tool_use_id` (`use_post_<n>`), as CC gives each
 /// tool call its own, so a test may send several on one bridge. See
@@ -486,7 +478,7 @@ pub(crate) fn post_tool_use_req(tool_name: &str, tool_input: serde_json::Value) 
 /// given `tool_use_id`, for tests that track several calls on one bridge.
 ///
 /// `request_id` is `req_{tool_use_id}`; `callback_id` is `cb1`; the response
-/// is the canonical `__NOOP__` object, as in [`post_tool_use_req`].
+/// is the `__NOOP__` content array, as in [`post_tool_use_req`].
 pub(crate) fn post_tool_use_req_with_id(
     tool_name: &str,
     tool_input: serde_json::Value,
@@ -500,7 +492,7 @@ pub(crate) fn post_tool_use_req_with_id(
             tool_name: tool_name.to_string(),
             tool_input,
             tool_use_id: tool_use_id.to_string(),
-            tool_response: serde_json::json!({"content": [{"type": "text", "text": "__NOOP__"}]}),
+            tool_response: serde_json::json!([{"type": "text", "text": "__NOOP__"}]),
         },
         response_tx: tx,
     }
@@ -650,6 +642,91 @@ pub(in crate::active_bridge) async fn set_waiting_for_idle(bridge: &ActiveBridge
     }));
 }
 
+/// The registered bridge of an agent with [`thresholds`], idle over the soft one
+/// with the idle timer running. The receiver has what CC is given.
+pub(crate) async fn bridge_with_running_idle_timer(
+    (user_id, conversation_id): (i64, i64),
+    app_slug: &str,
+    db: brenn_db::Db,
+    apps: brenn_lib::config::AppTable,
+    active_bridges: &ActiveBridges,
+) -> (
+    Arc<ActiveBridge>,
+    mpsc::Receiver<brenn_cc::session::OutgoingEnvelope>,
+) {
+    let (broadcast_tx, _) = broadcast::channel(64);
+    let alerts = noop_alert_dispatcher().0;
+    let bridge = ActiveBridge::inject_for_test_full(
+        user_id,
+        conversation_id,
+        app_slug,
+        db,
+        broadcast_tx,
+        alerts.clone(),
+        TestBridgeConfig {
+            apps: Some(apps),
+            active_bridges: Some(active_bridges.clone()),
+            compaction_config: Some(thresholds()),
+            ..Default::default()
+        },
+    );
+    active_bridges.insert(conversation_id, bridge.clone()).await;
+    let sent = install_recording_session(&bridge).await;
+    set_context_usage(&bridge, 80);
+    let result = serde_json::from_value(serde_json::json!({"is_error": false, "num_turns": 1}));
+    handle_turn_completed(&bridge, &result.unwrap(), &alerts).await;
+    assert!(matches!(
+        bridge.compaction.lock().await.phase,
+        CompactionPhase::WaitingForIdle
+    ));
+    (bridge, sent)
+}
+
+/// The registered bridge of a conversation whose CC is in a turn, with its event
+/// loop running. With `stop_due`, the last tab has left it. The handle ends with
+/// the event loop.
+pub(crate) async fn bridge_in_a_turn(
+    (user_id, conversation_id): (i64, i64),
+    app_slug: &str,
+    db: brenn_db::Db,
+    alerts: AlertDispatcher,
+    active_bridges: &ActiveBridges,
+    stop_due: bool,
+) -> (mpsc::Sender<SessionEvent>, tokio::task::JoinHandle<()>) {
+    let (broadcast_tx, _) = broadcast::channel(64);
+    let (events, event_rx) = mpsc::channel(64);
+    let bridge = ActiveBridge::inject_for_test_full(
+        user_id,
+        conversation_id,
+        app_slug,
+        db,
+        broadcast_tx,
+        alerts.clone(),
+        TestBridgeConfig {
+            active_bridges: Some(active_bridges.clone()),
+            cc_event_tx: Some(events.clone()),
+            ..Default::default()
+        },
+    );
+    active_bridges.insert(conversation_id, bridge.clone()).await;
+    install_failing_session(&bridge).await;
+    bridge.set_cc_busy("test turn");
+    if stop_due {
+        bridge.add_subscriber(user_id, "alice").await;
+        bridge.remove_subscriber(user_id).await;
+    }
+    assert_eq!(
+        bridge
+            .drain_on_idle
+            .load(std::sync::atomic::Ordering::SeqCst),
+        stop_due
+    );
+    (
+        events,
+        tokio::spawn(cc_event_loop(event_rx, bridge, alerts)),
+    )
+}
+
 /// `cc_text` as typed into a browser by a user without a message prefix.
 pub(in crate::active_bridge) fn typed_turn(cc_text: &str) -> AcceptedSend<'_> {
     AcceptedSend {
@@ -657,7 +734,7 @@ pub(in crate::active_bridge) fn typed_turn(cc_text: &str) -> AcceptedSend<'_> {
         cc_text: cc_text.to_string(),
         extra_blocks: Vec::new(),
         sender_user_id: 1,
-        sender_tz: None,
+        sender_tz: Some("UTC"),
         sender_device_id: None,
         attachments: Vec::new(),
         selected_tasks: Vec::new(),
@@ -704,7 +781,6 @@ pub(in crate::active_bridge) async fn next_bridge(
         broadcast_tx,
         noop_alert_dispatcher().0,
         TestBridgeConfig {
-            singleton: true,
             apps: Some(old.apps.clone()),
             context_facts_dir: old.context_facts_dir.clone(),
             ..Default::default()

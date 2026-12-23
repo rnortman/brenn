@@ -274,8 +274,8 @@ mod tests {
 
     use super::super::super::mcp_constants::MCP_SET_USER_TIMEZONE_TOOL;
     use super::super::super::test_support::{
-        create_test_device_for_user, post_tool_use_req, pre_tool_use_req, test_bridge,
-        test_shared_bridge,
+        assert_asks_for_username, create_test_device_for_user, post_tool_use_req, pre_tool_use_req,
+        test_bridge, test_shared_bridge,
     };
     use super::super::super::tool_summary::HandleBrennToolResult;
     use super::super::handle_brenn_tools;
@@ -690,10 +690,7 @@ mod tests {
                 updated_output: Some(output),
             })) => {
                 let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
-                assert_eq!(
-                    parsed["error"], "not_allowed_on_shared_bridge",
-                    "must reject on shared bridge without username: {parsed}"
-                );
+                assert_asks_for_username(&parsed);
             }
             other => panic!("expected Continue with error, got {other:?}"),
         }
@@ -703,6 +700,39 @@ mod tests {
             tz.is_none(),
             "no write must occur on shared bridge rejection: {tz:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn set_user_timezone_shared_bridge_with_username() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_shared_bridge().await;
+        let alice_id = {
+            let conn = bridge.db.lock().await;
+            brenn_db::auth::user::create_user(&conn, "alice", "$argon2id$fake")
+        };
+        let device_id =
+            create_test_device_for_user(&bridge.db, alice_id, "Mozilla/5.0 Chrome/125").await;
+
+        let req = post_tool_use_req(
+            MCP_SET_USER_TIMEZONE_TOOL,
+            serde_json::json!({
+                "device": device_id.to_string(),
+                "timezone": "Asia/Tokyo",
+                "username": "alice"
+            }),
+        );
+        let result = handle_brenn_tools(&bridge, &req).await;
+        match result {
+            Some(HandleBrennToolResult::Respond(CcApprovalDecision::Continue {
+                updated_output: Some(output),
+            })) => {
+                let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(parsed["ok"], true, "expected ok: {parsed}");
+            }
+            other => panic!("expected Continue with ok, got {other:?}"),
+        }
+
+        let (tz, _) = get_tz_columns(&bridge, device_id, alice_id).await;
+        assert_eq!(tz.as_deref(), Some("Asia/Tokyo"));
     }
 
     #[tokio::test]

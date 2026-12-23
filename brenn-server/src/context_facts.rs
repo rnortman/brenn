@@ -259,6 +259,7 @@ mod tests {
         let find = |content| found_in_repo("context.facts", content);
         assert_eq!(find(None), FoundList::Missing);
         assert_eq!(items(find(Some(b""))), "");
+        assert_eq!(items(find(Some(b"// Next ID: 7\n"))), "");
         assert_eq!(
             items(find(Some(b"// Next ID: 2\n1 20261222 One\n"))),
             "1 20261222 One"
@@ -277,6 +278,8 @@ mod tests {
             items(find(&format!("# Notes\n\n{block}"))),
             "1 20261222 One"
         );
+        assert_eq!(items(find("```facts\n```\n")), "");
+        assert_eq!(items(find("```facts\n// Next ID: 7\n```\n")), "");
         for (content, expected) in [
             ("# Notes\n".to_string(), "no ```facts block"),
             (format!("{block}\n{block}"), "several facts blocks"),

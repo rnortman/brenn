@@ -42,7 +42,7 @@ All notable changes to Brenn are documented here.
   with Brenn stopped, and keep a note of what it held. Then make a new copy and
   run the query on that. Delete `check.db*` afterwards; the copy holds every
   conversation.
-- **New: context handoffs, instead of compaction, for singleton agents.** With a
+- **New: context handoffs, instead of compaction, for long conversations.** With a
   `context_handoff` block, the agent keeps a short list of dated facts: what is
   going on and what the user may refer to. When its context gets long, Brenn asks
   it to update the list, then continues the conversation in a new Claude Code
@@ -56,13 +56,15 @@ All notable changes to Brenn are documented here.
     `ContextFacts`. Back that directory up with the database. With `file`, the
     list is a file in the agent's working directory or one of its mounts; to
     edit it with `graf facts apply`, the agent needs a graf release newer than
-    0.5.0.
+    0.5.0. An agent without `singleton = true` has many conversations, so its
+    `file` must contain `{conversation}`, which stands for the conversation's id.
   - **The end of the chat goes along,** word for word, with the time and speaker
     of each turn but without tool calls, so the agent need not copy it into the
     list. `chat_history_tokens` sets how much, about 8000 tokens by default; `0`
-    switches it off. Set the `compact_*` thresholds well above this and the
-    size of the list (`target_tokens`) together, or the new session will soon be
-    asked to hand off again.
+    switches it off. With `prefix_username`, on by default for a `multiuser`
+    agent, it says who typed what. Set the `compact_*` thresholds well above
+    this and the size of the list (`target_tokens`) together, or the new session
+    will soon be asked to hand off again.
   - **Nothing is forced.** The new session starts only when the agent asks for
     it, and not while the list is empty or background tasks run. After three
     requests that lead to no handoff, Brenn raises a Warning alert and stops
@@ -75,6 +77,27 @@ All notable changes to Brenn are documented here.
     because a new session can find it in the chat. The error or card that
     reports such a message says so, and asks the user to repeat what still
     matters and to say what no longer does.
+- **New: any agent can have its long conversations compacted, not only a
+  `singleton` one.** The `compact_*` settings, which say how full the context may
+  get before Brenn acts, no longer need `singleton = true` (one conversation per
+  user). With them, Brenn compacts each long conversation of the agent, or hands
+  it off with `context_handoff`, and the agent can call `RequestCompaction`.
+- **Changed: a long conversation is compacted or handed off even after its last
+  tab has closed.** This is for every agent with `compact_*` settings, except one
+  with `single_instance = true`, which is allowed only one Claude Code process.
+  Once the context is over `compact_soft_pct` (75 % by default), Brenn waits until
+  nothing has happened for `compact_idle_secs` (270 by default) and then prompts
+  the agent. If the last tab closed or switched away before that, Brenn usually
+  stopped the process and the prompt was lost. Now the process stays for the
+  rest of that time, does the compaction or handoff with nobody watching, and
+  then stops. A message sent in time cancels it.
+- **Fixed: a user who only watches another user's session could act on it.** This
+  concerns agents with `single_instance = true`. The watching user was shown the
+  open approval requests and could answer them, even with a rule that lasts, as
+  well as stop the running turn, request a compaction and send a debug snapshot
+  to the agent. All of this is now refused, as sending a message already was.
+  Taking the app over is still possible, and so is changing its todo list, but if
+  such a change fails, the other user's agent is no longer told.
 - **A conversation whose context is full gets going again by itself.** When a
   message no longer fits and Claude Code does not compact on its own (its
   `autoCompactEnabled` setting is off), every later message used to fail with
@@ -87,10 +110,26 @@ All notable changes to Brenn are documented here.
   the card's `request_id`, so an agent with several open cards can tell which one
   was answered.
 - **`config-check` refuses a singleton agent without a compaction setting.** Boot
-  and reload already refused it. Set at least `compact_soft_pct`.
+  and reload already refused it. Set at least `compact_soft_pct`. All three also
+  refuse any agent with `context_handoff` and no such setting.
+- **Fixed: in a conversation that several users share, the agent is told how to
+  name a user's device.** It has to say whose device it means, with `username`.
+  The reminder to name a device now says so, and so does the refusal of
+  `DeviceAssignSlug`, `DeviceList`, `DeviceGet` and `SetUserTimezone` without it.
+  The refusal used to give no reason, and an agent could tell users that an
+  administrator had to set the name. If your prompts or scripts look for its
+  error code, it is now `username_required` (was `not_allowed_on_shared_bridge`).
 - **Fixed: a conversation keeps its model when it changes Claude account twice
   without a message from the browser in between.** The second change put it on
   the agent's default model.
+- Fixed: a crash of Claude Code raised no alert if it came after the last tab had
+  left and before Brenn had stopped the process.
+- Fixed: taking over a `single_instance` agent raised a false "CC session died"
+  alert and marked the conversation that was ended as failed.
+- Fixed: leaving a conversation over `compact_soft_pct` could freeze the tab for
+  up to 30 seconds.
+- Fixed: the display of how full the context is stayed in the browser after a
+  switch to another conversation, and a click on it acted on the wrong one.
 - Fixed: a chat message that came over the bus still shows its sender after the
   page is reloaded, not the conversation's owner. Messages stored by earlier
   versions keep the owner's name.
@@ -98,6 +137,8 @@ All notable changes to Brenn are documented here.
   Claude Code does not send.
 - Fixed: when two repositories changed at almost the same time, an agent could
   be sent the same repo-sync notice twice.
+- Fixed: calls of Brenn's own tools no longer log a false warning about a Claude
+  Code protocol change.
 
 ## [0.48.0] — 2026-12-21
 

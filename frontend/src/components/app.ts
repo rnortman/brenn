@@ -1133,6 +1133,11 @@ export class BrennApp extends LitElement {
         this.currentIsOwner = msg.is_owner;
         this.currentConversationShared = msg.shared;
         this.showStealButton = false;
+        if (switched) {
+          // The figure belongs to the conversation left behind, and a click on
+          // it would act on this one.
+          this.contextUsage = null;
+        }
         if (switched || msg.reload) {
           this._primeForReplay(msg.conversation_id);
           // Reset pane slots to bundle defaults — ArtifactIndex will

@@ -1910,15 +1910,25 @@ mod tests {
         assert_eq!(json_variant_name(&json!({"k": "v"})), "object");
     }
 
-    // -----------------------------------------------------------------------
-    // is_noop_tool_response (pure predicate behind
-    // warn_if_unexpected_tool_response — review F27)
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn is_noop_tool_response_accepts_canonical_shape() {
+    fn is_noop_tool_response_accepts_the_result_object() {
         let v = json!({"content": [{"type": "text", "text": "__NOOP__"}]});
         assert!(is_noop_tool_response(&v));
+    }
+
+    #[test]
+    fn is_noop_tool_response_accepts_a_bare_content_array() {
+        assert!(is_noop_tool_response(
+            &json!([{"text": "__NOOP__", "type": "text"}])
+        ));
+    }
+
+    #[test]
+    fn is_noop_tool_response_rejects_other_bare_arrays() {
+        assert!(!is_noop_tool_response(&json!([])));
+        assert!(!is_noop_tool_response(
+            &json!([{"type": "text", "text": "real output"}])
+        ));
     }
 
     #[test]

@@ -56,12 +56,15 @@ pub struct ToolErr<'a> {
     pub ok: bool,
 }
 
-/// Returns `true` if `tool_response` has the expected noop shape emitted by
-/// `noop_mcp.py`: `{"content": [{"type": "text", "text": "__NOOP__"}]}`.
+/// Returns `true` if `tool_response` is the `__NOOP__` answer of `noop_mcp.py`,
+/// in either form: the MCP result object
+/// `{"content": [{"type": "text", "text": "__NOOP__"}]}`, or its content array
+/// alone, `[{"type": "text", "text": "__NOOP__"}]`, which CC hands to the hook.
 pub fn is_noop_tool_response(tool_response: &serde_json::Value) -> bool {
     tool_response
         .get("content")
-        .and_then(|c| c.as_array())
+        .unwrap_or(tool_response)
+        .as_array()
         .and_then(|arr| arr.first())
         .and_then(|first| first.get("text"))
         .and_then(|t| t.as_str())
@@ -78,9 +81,6 @@ pub fn warn_if_unexpected_tool_response(
     tool_name: &str,
     tool_response: &serde_json::Value,
 ) {
-    // TODO(intercept-noop-shape): in production every `BrennSend` trips this
-    // warning while the response *is* `__NOOP__` — the shape check above misses
-    // whatever wrapping the live tool_response carries. Log noise on every send.
     if !is_noop_tool_response(tool_response) {
         warn!(
             tool = tool_name,

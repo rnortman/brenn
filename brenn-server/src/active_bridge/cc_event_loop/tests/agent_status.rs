@@ -361,7 +361,7 @@ async fn a_drain_ends_the_session_ok() {
     let rig = quiet_rig(None).await;
     rig.send(initialized()).await;
     rig.bridge
-        .drain_on_idle
+        .killed
         .store(true, std::sync::atomic::Ordering::SeqCst);
     rig.send(SessionEvent::Died(brenn_cc::error::CcError::ProcessDied {
         exit_status: None,

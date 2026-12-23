@@ -1115,6 +1115,11 @@ chat, into the context of its later sessions.
   another host file into its context by planting a link. Brenn never writes the
   file. A second path that reads agent-controlled files into a context without
   this confinement is a finding.
+- **A list in the agent's repo can be read by every conversation of the agent.**
+  With `{conversation}` in `file` each conversation has its own file, but all of
+  them are in the same tree. So what one user said in a private conversation can
+  reach another user's session. A list that Brenn keeps cannot, for a
+  containerized agent.
 - **A list that Brenn keeps** is in `<database path>.context`, mode 0700, in a
   file named by the conversation's id. The `ContextFacts` tool takes no path and
   reaches only its own conversation's list. A containerized agent cannot reach

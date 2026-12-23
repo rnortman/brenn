@@ -1,19 +1,6 @@
-//! Drain-family tests: `drain_pending_events` startup queue/messaging drain —
-//! ingress event queue draining (no-events noop, no-session park,
-//! submit-then-drain roundtrip, singleton/non-singleton at loop start,
-//! repo-sync staleness drop + collapse), messaging-pushes integration
-//! (combined event+push delivery, send-failure parking, messaging-only
-//! delivery), and the AC2/AC3 durability cases (real D1 broken-pipe window,
-//! drain-path recovery after session-death flush failure).
-//! The shared helpers
-//! (`enqueue_ingress`, `pending_ingress_count`, `bridge_with_unspawned_event_loop`,
-//! `bridge_with_messenger_for_drain`, `seed_pending_push`) and
-//! `DRAIN_TEST_CHANNEL_UUID` remain in `tests/mod.rs` as their single home,
-//! reached here via `super::`.
+//! `drain_pending_events`: what it delivers, drops, collapses or leaves pending.
 
-use super::super::super::test_support::{
-    await_fence, drain_broadcast, event_fence, test_bridge_singleton,
-};
+use super::super::super::test_support::{await_fence, drain_broadcast, event_fence, test_bridge};
 use super::super::*;
 use super::{
     DRAIN_TEST_MQTT_CLIENT, DRAIN_TEST_MQTT_TOPIC, bridge_with_messenger_for_drain,
@@ -46,9 +33,8 @@ async fn owed_on_the_bus(bridge: &ActiveBridge) -> bool {
 
 #[tokio::test]
 async fn drain_pending_events_no_events_is_noop() {
-    let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+    let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
 
-    // No events queued — drain should be a no-op (no error, no message).
     drain_pending_events(&bridge).await;
 
     let conn = bridge.db.lock().await;
@@ -57,7 +43,7 @@ async fn drain_pending_events_no_events_is_noop() {
 
 #[tokio::test]
 async fn drain_pending_events_with_no_session_leaves_events_pending() {
-    let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+    let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
 
     // Enqueue events.
     {
@@ -97,12 +83,9 @@ async fn drain_pending_events_with_no_session_leaves_events_pending() {
 /// and no spurious rows for other conversations appear.
 #[tokio::test]
 async fn submit_ingress_then_drain_roundtrip() {
-    // Use bridge_with_unspawned_event_loop (not test_bridge_singleton) because
-    // it configures a messenger — test_bridge_singleton does not.
     let (bridge, _event_tx, _event_rx, _broadcast_rx, _alert_dispatcher, _active_bridges) =
-        bridge_with_unspawned_event_loop(true).await;
+        bridge_with_unspawned_event_loop().await;
 
-    // submit_ingress via the bridge's messenger — full path including DB insert.
     let messenger = bridge
         .messenger
         .as_ref()
@@ -118,7 +101,6 @@ async fn submit_ingress_then_drain_roundtrip() {
         )
         .await;
 
-    // Confirm the row landed.
     {
         let conn = bridge.db.lock().await;
         assert_eq!(
@@ -139,7 +121,6 @@ async fn submit_ingress_then_drain_roundtrip() {
         1,
         "push must remain pending after failed drain (no session)"
     );
-    // No pushes for other conversations.
     let total_pending: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM messaging_pending_pushes pp \
@@ -156,53 +137,12 @@ async fn submit_ingress_then_drain_roundtrip() {
 }
 
 #[tokio::test]
-async fn drain_runs_for_non_singleton_at_event_loop_start() {
-    // Test bridge has no real session, so the send will fail and the
-    // event stays pending — but the send attempt is observable as a
-    // SystemMessageBroadcast broadcast.
-    let (bridge, _event_tx, event_rx, mut broadcast_rx, alert_dispatcher, _active_bridges) =
-        bridge_with_unspawned_event_loop(false).await;
-
-    {
-        let conn = bridge.db.lock().await;
-        enqueue_ingress(
-            &conn,
-            bridge.conversation_id,
-            "cron",
-            "Drain me (non-singleton)",
-            "{}",
-        );
-    }
-
-    let fence = event_fence(&bridge);
-    tokio::spawn(cc_event_loop(event_rx, bridge.clone(), alert_dispatcher));
-
-    await_fence(fence).await;
-
-    let msgs = drain_broadcast(&mut broadcast_rx);
-    let saw_system_broadcast = msgs
-        .iter()
-        .any(|m| matches!(m, WsServerMessage::SystemMessageBroadcast { .. }));
-    assert!(
-        saw_system_broadcast,
-        "non-singleton drain should have attempted send (SystemMessageBroadcast), got {msgs:?}"
-    );
-
-    let conn = bridge.db.lock().await;
-    assert_eq!(
-        pending_ingress_count(&conn, bridge.conversation_id),
-        1,
-        "event stays pending after failed send (at-least-once)"
-    );
-}
-
-#[tokio::test]
-async fn drain_runs_for_singleton_at_event_loop_start() {
+async fn drain_runs_at_event_loop_start() {
     // The test bridge has no real CC session, so the send fails and events
     // stay pending — but the attempt is observable as a SystemMessageBroadcast
     // that fires before the no-session check.
     let (bridge, _event_tx, event_rx, mut broadcast_rx, alert_dispatcher, _active_bridges) =
-        bridge_with_unspawned_event_loop(true).await;
+        bridge_with_unspawned_event_loop().await;
 
     {
         let conn = bridge.db.lock().await;
@@ -220,7 +160,7 @@ async fn drain_runs_for_singleton_at_event_loop_start() {
         .any(|m| matches!(m, WsServerMessage::SystemMessageBroadcast { .. }));
     assert!(
         saw_system_broadcast,
-        "singleton drain should have attempted send (SystemMessageBroadcast), got {msgs:?}"
+        "the drain should have attempted send (SystemMessageBroadcast), got {msgs:?}"
     );
 
     let conn = bridge.db.lock().await;
@@ -233,13 +173,12 @@ async fn drain_runs_for_singleton_at_event_loop_start() {
 
 #[tokio::test]
 async fn drain_drops_stale_repo_sync_events() {
-    // Integration: verify the drain-time staleness wiring (design M4).
     // A conversation whose `updated_at` is older than the staleness cap
     // has its `repo_sync:*` rows silently marked delivered *without*
     // inject. Non-repo_sync rows from the same conversation are still
     // attempted.
     let (bridge, _event_tx, event_rx, _broadcast_rx, alert_dispatcher, _active_bridges) =
-        bridge_with_unspawned_event_loop(false).await;
+        bridge_with_unspawned_event_loop().await;
 
     // Force the staleness cap low so we can backdate the conversation
     // by a known amount without waiting.
@@ -318,12 +257,11 @@ async fn drain_drops_stale_repo_sync_events() {
 
 #[tokio::test]
 async fn drain_collapses_multiple_repo_sync_pulled_events() {
-    // Integration: two `repo_sync:pulled` rows for the same slug from
-    // two cycles fold into a single synthesized `repo_sync:summary`
-    // inject. We can observe the combined
-    // event via the SystemMessageBroadcast rendered_html body.
+    // Two `repo_sync:pulled` rows for the same slug from two cycles fold into
+    // a single synthesized `repo_sync:summary` inject, observable in the
+    // SystemMessageBroadcast rendered_html body.
     let (bridge, _event_tx, event_rx, mut broadcast_rx, alert_dispatcher, _active_bridges) =
-        bridge_with_unspawned_event_loop(false).await;
+        bridge_with_unspawned_event_loop().await;
 
     {
         let conn = bridge.db.lock().await;

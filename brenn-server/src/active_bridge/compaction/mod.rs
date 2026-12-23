@@ -697,7 +697,7 @@ pub(super) mod tests {
     use super::super::test_support::{
         await_fence, drain_broadcast, event_fence, install_failing_session,
         install_recording_session, recv_broadcast, set_context_usage, set_waiting_for_idle,
-        stated_cost_map, test_bridge, test_bridge_singleton, thresholds, user_text,
+        stated_cost_map, test_bridge, thresholds, user_text,
     };
     use super::*;
     use brenn_cc::protocol::incoming::{ResultMessage, ResultOrigin};
@@ -755,7 +755,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn the_alert_about_unanswered_prompts_gives_the_last_refusal() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
         let (alerts, captured, _drainer) = brenn_obs::alerting::make_capturing_alerter();
         for last_refusal in [Some("Background tasks are running: bash-7"), None] {
             let mut state = CompactionState {
@@ -1164,7 +1164,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn turn_completed_with_pending_compaction_transitions_state() {
         // No session → /compact send falls through → resets to Normal.
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         bridge.compaction.lock().await.phase = CompactionPhase::PendingTurnCompletion {
             hints: Some("remember groceries".into()),
         };
@@ -1174,8 +1174,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        // CostUsage is broadcast before Status::Idle — receive in order
-        // (quality-5: no sleep+drain; use sequential recv_broadcast instead).
+        // CostUsage is broadcast before Status::Idle.
         let cost_msg = recv_broadcast(&mut broadcast_rx).await;
         assert!(
             matches!(cost_msg, WsServerMessage::CostUsage { .. }),
@@ -1203,7 +1202,7 @@ pub(super) mod tests {
     async fn turn_completed_during_compacting_resets_phase() {
         // Turn completion during Compacting resets phase to Normal and broadcasts
         // CostUsage then Status::Idle — no drain attempt.
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         // Install a recording session so we can assert no send occurs (no drain attempt).
         let mut rx = install_recording_session(&bridge).await;
         {
@@ -1226,7 +1225,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        // CostUsage before Status::Idle (quality-5: sequential recv, no sleep).
+        // CostUsage is broadcast before Status::Idle.
         let cost_msg = recv_broadcast(&mut broadcast_rx).await;
         assert!(
             matches!(cost_msg, WsServerMessage::CostUsage { .. }),
@@ -1272,7 +1271,7 @@ pub(super) mod tests {
     /// must fire.
     #[tokio::test]
     async fn user_message_during_compacting_does_not_reset_phase() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
         // compact_boundary_seen defaults to false — no need to set it.
         // Pre-seed context_usage so we can assert it is not nulled.
@@ -1328,7 +1327,7 @@ pub(super) mod tests {
     /// real `/compact` TurnCompleted after `CompactBoundary`.
     #[tokio::test]
     async fn multiple_user_turns_during_compacting_do_not_reset_phase() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
         *bridge.context_usage.lock().expect("context_usage lock") = Some(ContextUsage {
             current_tokens: 80_000,
@@ -1433,7 +1432,7 @@ pub(super) mod tests {
     /// `compact_boundary_seen` → `false`.
     #[tokio::test]
     async fn compacting_resets_after_boundary_and_turn_completed() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
         *bridge.context_usage.lock().expect("context_usage lock") = Some(ContextUsage {
             current_tokens: 150_000,
@@ -1504,7 +1503,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn died_event_resets_compaction_state() {
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         // Set up all compaction state fields to non-default values so the
         // assertions below are non-vacuous.
         {
@@ -1548,7 +1547,7 @@ pub(super) mod tests {
     async fn compaction_send_does_not_set_busy_when_send_fails() {
         // Session is alive but send channel is closed → send_message returns Err.
         // set_cc_busy must not fire; phase resets to Normal.
-        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, event_tx, mut broadcast_rx, _ab) = test_bridge().await;
         install_failing_session(&bridge).await;
         bridge.compaction.lock().await.phase =
             CompactionPhase::PendingTurnCompletion { hints: None };
@@ -2073,8 +2072,7 @@ pub(super) mod tests {
         TurnCompletedOutcome { cache_lookups }
     }
 
-    /// Helper: create a singleton test bridge with compaction config for context
-    /// tracking tests.
+    /// A test bridge with the standard compaction [`thresholds`].
     pub(in crate::active_bridge) async fn test_bridge_with_compaction_config() -> (
         Arc<ActiveBridge>,
         mpsc::Sender<SessionEvent>,
@@ -2102,7 +2100,6 @@ pub(super) mod tests {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 active_bridges: Some(active_bridges.clone()),
-                singleton: true,
                 compaction_config: Some(thresholds()),
                 ..Default::default()
             },

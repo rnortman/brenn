@@ -116,13 +116,6 @@ impl WsConnection {
         target_name: &str,
         upload_ids: &[String],
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.viewer_only {
-            let _ = self.send_ws(WsServerMessage::AppBusy {
-                message: "This app has an active session from another user.".to_string(),
-            });
-            return None;
-        }
-
         if upload_ids.is_empty() {
             log_and_alert_security_event(
                 &self.state.alert_dispatcher,
@@ -463,22 +456,6 @@ mod tests {
             .await
             .insert(upload_id, pending);
         upload_id
-    }
-
-    #[tokio::test]
-    async fn run_target_viewer_only_rejected() {
-        let (mut conn, mut ws_rx, _db, _uid, _wd, _tmp) = test_ws_conn_for_target(true).await;
-        conn.viewer_only = true;
-
-        conn.handle_run_target("import", &["fake-id".to_string()])
-            .await;
-
-        let msgs = collect_messages(&mut ws_rx).await;
-        assert!(
-            msgs.iter()
-                .any(|m| matches!(m, WsServerMessage::AppBusy { .. })),
-            "expected AppBusy, got: {msgs:?}"
-        );
     }
 
     #[tokio::test]

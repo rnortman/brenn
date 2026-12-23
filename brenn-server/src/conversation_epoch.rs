@@ -165,7 +165,8 @@ impl EpochReconciler {
                 continue;
             }
             bridge.mark_superseded();
-            let retired = bridge.retire_if_superseded_and_idle().await;
+            let retired = bridge.retire_if_superseded_and_idle().await
+                || bridge.drain_if_due_and_idle().await;
             debug!(
                 conversation_id = bridge.conversation_id,
                 retired, "conversation epoch: superseded session condemned"
@@ -225,6 +226,7 @@ mod tests {
     use brenn_messaging_store::store::RingStores;
 
     use super::EpochReconciler;
+    use crate::active_bridge::test_support::bridge_with_running_idle_timer;
     use crate::active_bridge::{ActiveBridge, ActiveBridges, test_bridge_for_reload};
 
     const APP: &str = "cogsworth";
@@ -578,6 +580,29 @@ mod tests {
         f.reconciler.reconcile(APP).await;
         assert_eq!(app_rows(&f.db).await, 3);
         assert_eq!(singleton(&f.db, f.owner).await.epoch.as_deref(), Some("2"));
+    }
+
+    /// The last tab has left, and the process rests on the compaction idle timer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_conversation_waiting_to_be_prompted_is_stopped_unprompted() {
+        let f = fixture().await;
+        let (bridge, mut sent) = bridge_with_running_idle_timer(
+            (f.owner, f.old),
+            APP,
+            f.db.clone(),
+            f.messenger.app_table(),
+            &f.registry,
+        )
+        .await;
+        bridge.add_subscriber(f.owner, OWNER).await;
+        bridge.remove_subscriber(f.owner).await;
+        assert!(f.registry.get(f.old).await.is_some(), "the timer holds it");
+
+        apply(&f, "1");
+        f.reconciler.reconcile(APP).await;
+        assert!(f.registry.get(f.old).await.is_none(), "stopped at once");
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        assert!(sent.try_recv().is_err(), "no prompt");
     }
 
     /// A session of a user other than the configured owner (a former owner's) is not condemned.

@@ -73,7 +73,12 @@ pub struct ActiveBridge {
     /// When set, the bridge should be killed when CC becomes idle (between turns).
     /// Set by `maybe_drain` when the subscriber map empties (under subscribers lock).
     /// Cleared by `add_subscriber` (reconnection cancels drain, also under lock).
+    /// The process can live on for minutes with it set, so it does not make a
+    /// death intentional; `killed` does.
     pub(super) drain_on_idle: AtomicBool,
+    /// Set by `kill_session` in the instant before it kills a live process, and
+    /// never cleared. The death that follows is intentional.
+    pub(super) killed: AtomicBool,
     /// Whether CC is idle (between turns). Set to `true` by `handle_turn_completed`,
     /// set to `false` by `send_message` (user sends a new message → CC starts working).
     /// Used by `maybe_drain` to decide kill-now vs wait-for-turn.
@@ -158,7 +163,8 @@ pub struct ActiveBridge {
     pub(super) idle_hook_secs: u64,
     /// Directory of the context facts Brenn keeps, one file per conversation.
     pub(in crate::active_bridge) context_facts_dir: PathBuf,
-    /// The agent's `context_handoff` block when this process was spawned.
+    /// The agent's `context_handoff` block when this process was spawned, for
+    /// this conversation.
     pub(in crate::active_bridge) context_handoff: Option<brenn_lib::config::ContextHandoff>,
     /// Whether the CC session has the context facts. Never held across an
     /// `.await`.
@@ -189,13 +195,10 @@ pub struct ActiveBridge {
     /// reconcile table vs swipe view). Defaults to Wide. Updated by WS
     /// connections via `set_viewport_class()`.
     pub(super) viewport_class: std::sync::Mutex<ViewportClass>,
-    /// Whether this app is singleton (one conversation per user, context grows
-    /// without bound). Only singleton apps support compaction.
-    pub(in crate::active_bridge) singleton: bool,
     /// LLM-initiated compaction state (phase + compaction-related flags).
     pub(in crate::active_bridge) compaction: tokio::sync::Mutex<CompactionState>,
-    /// Compaction config (thresholds). `None` when compaction is not configured
-    /// (non-singleton apps).
+    /// Compaction config (thresholds). `None` for an agent without `compact_*`
+    /// settings, which is neither compacted nor handed off.
     pub(super) compaction_config: Option<brenn_lib::config::CompactionConfig>,
     /// Most recent context fill derived from the NDJSON stream. `std::sync::Mutex`
     /// because it's only accessed for quick reads/writes, never held across `.await`.
@@ -216,12 +219,9 @@ pub struct ActiveBridge {
     /// check and by the `model_window_cache` upsert.
     pub(super) cc_version: std::sync::Mutex<Option<String>>,
     /// Process-wide shutdown flag (cloned from `AppState::server_shutting_down`).
-    /// Checked by the `SessionEvent::Died` handler alongside `drain_on_idle` to
-    /// suppress the "CC session died" Warning alert during intentional server
-    /// teardown (SIGTERM from systemctl, etc.). Distinct from `drain_on_idle`
-    /// (per-conversation drain) and `CcSession::shutting_down` (gates the
-    /// reader-task Critical alert). All three signal "this death was expected";
-    /// we just need to check all of them.
+    /// While it is set, a CC death is expected and raises no "CC session died"
+    /// alert. Distinct from `killed` (this conversation's process only) and
+    /// `CcSession::shutting_down` (gates the reader-task Critical alert).
     pub(super) server_shutting_down: Arc<AtomicBool>,
     /// Repo-sync trigger sender. `None` when no sync-enabled clones are
     /// configured. Used by the `GitRepoPull` and `GitRepoCommitAndPush`
@@ -354,10 +354,6 @@ pub struct ActiveBridge {
     /// ordinary death and no swap can be woken by a stale signal.
     pub(in crate::active_bridge) swap_ack:
         std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    /// How a handoff failed, set just before the bridge is given to the death
-    /// path. The event loop's `Died` arm alerts about it if that death raises
-    /// no alert itself.
-    pub(in crate::active_bridge) handoff_failure: std::sync::Mutex<Option<String>>,
     /// The sender half of the CC event channel this bridge's event loop reads.
     /// A swap hands it to the replacement process so the existing loop stays the
     /// consumer, and a failed swap sends a synthetic `Died` down it.
@@ -561,10 +557,11 @@ impl ActiveBridge {
         // an early return below drops it, which removes the directory.
         let tool_socket = bind_tool_socket(app_config, conversation_id)?;
 
+        let context_handoff = app_config.context_handoff_for(conversation_id);
         let facts_due = {
             let conn = db.lock().await;
             super::facts_delivery::due_at_start(
-                app_config.context_handoff.as_ref(),
+                context_handoff.as_ref(),
                 &conn,
                 conversation_id,
                 resume_session_id.as_deref(),
@@ -681,6 +678,7 @@ impl ActiveBridge {
             db: db.clone(),
             subscribers: tokio::sync::RwLock::new(HashMap::new()),
             drain_on_idle: AtomicBool::new(false),
+            killed: AtomicBool::new(false),
             // CC has completed its handshake (control_response received) and is
             // waiting for input. No turn is in progress. The system/init message
             // is informational metadata, not a readiness signal.
@@ -709,7 +707,7 @@ impl ActiveBridge {
             container_spawn: app_config.container_spawn.clone(),
             mounts: app_config.mounts.clone(),
             context_facts_dir: context_facts_dir.to_path_buf(),
-            context_handoff: app_config.context_handoff.clone(),
+            context_handoff,
             facts_delivery: std::sync::Mutex::new(super::facts_delivery::FactsDelivery::starting(
                 facts_due,
             )),
@@ -721,7 +719,6 @@ impl ActiveBridge {
             idle_hook_timer: std::sync::Mutex::new(None),
             frontmatter: app_config.frontmatter.clone(),
             viewport_class: std::sync::Mutex::new(ViewportClass::Wide),
-            singleton: app_config.singleton,
             compaction: tokio::sync::Mutex::new(CompactionState::default()),
             compaction_config: app_config.compaction.clone(),
             context_usage: std::sync::Mutex::new(None),
@@ -768,7 +765,6 @@ impl ActiveBridge {
             superseded_killing: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_ack: std::sync::Mutex::new(None),
-            handoff_failure: std::sync::Mutex::new(None),
             cc_event_tx,
             tool_socket,
             #[cfg(test)]

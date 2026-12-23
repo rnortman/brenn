@@ -497,7 +497,6 @@ async fn version_floor_panics_on_old_cc() {
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
             active_bridges: Some(active_bridges),
-            singleton: true,
             ..Default::default()
         },
     );
@@ -536,7 +535,6 @@ async fn version_floor_panics_on_missing_version() {
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
             active_bridges: Some(active_bridges),
-            singleton: true,
             ..Default::default()
         },
     );
@@ -576,7 +574,6 @@ async fn init_seed_none_on_cache_miss() {
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
             active_bridges: Some(active_bridges),
-            singleton: true,
             ..Default::default()
         },
     );

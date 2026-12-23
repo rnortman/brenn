@@ -392,15 +392,41 @@ fn validate_singleton_requires_compaction() {
 }
 
 #[test]
-#[should_panic(expected = "compaction settings require")]
-fn validate_compaction_without_singleton_panics() {
+fn an_agent_that_is_not_a_singleton_can_have_thresholds() {
+    let dir = tempfile::tempdir().unwrap();
+    for context_handoff in [None, Some(ContextHandoffRaw::default())] {
+        let config = BrennConfig {
+            server: super::test_server_config(),
+            apps: vec![AppConfigRaw {
+                slug: "dev".to_string(),
+                working_dir: Some(dir.path().to_path_buf()),
+                compact_soft_pct: Some(75),
+                context_handoff: context_handoff.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resolved = validate_and_resolve(
+            &config,
+            &IntegrationRegistry::new(vec![]),
+            crate::runtime_dir::test_runtime_dir_once(),
+        );
+        let app = &resolved.apps["dev"];
+        assert!(app.compaction.is_some());
+        assert_eq!(app.context_handoff.is_some(), context_handoff.is_some());
+    }
+}
+
+#[test]
+#[should_panic(expected = "a handoff needs a threshold to start")]
+fn a_handoff_block_requires_compaction_settings() {
     let dir = tempfile::tempdir().unwrap();
     let config = BrennConfig {
         server: super::test_server_config(),
         apps: vec![AppConfigRaw {
             slug: "dev".to_string(),
             working_dir: Some(dir.path().to_path_buf()),
-            compact_reminder_pct: Some(60),
+            context_handoff: Some(ContextHandoffRaw::default()),
             ..Default::default()
         }],
         ..Default::default()

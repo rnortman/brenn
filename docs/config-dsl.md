@@ -2523,9 +2523,12 @@ the conversation has gone idle.
 
 #### Context handoff
 
-A singleton's conversation never ends, and by default Claude Code's compaction
-keeps it going: a summary, later a summary of the summary. With a
-`context_handoff` block the agent keeps a short list of context facts instead.
+By default, Claude Code's compaction keeps a long conversation going: a summary,
+later a summary of the summary. With a `context_handoff` block the agent keeps a
+short list of context facts instead. Each conversation has its own list, except
+that all conversations of a singleton share a `file` without `{conversation}`
+(below). The block is above all for a singleton, whose conversation never ends,
+but any agent can have it.
 When the context gets long, Brenn asks the agent to update the list and to call
 `RequestCompaction`. Brenn then replaces the Claude Code process with a new
 session that starts from the list and the end of the chat. In the browser it
@@ -2543,24 +2546,44 @@ agent PersonalAssistant {
     chat_history_tokens = 8000;
   }
 }
+
+agent HouseHelper {
+  multiuser = true;
+  allowed_users = ["alice", "bob"];
+  compact_soft_pct = 75;
+  mount ws-house { working_dir = true; }
+  context_handoff {
+    file = "context/{conversation}.facts";
+  }
+}
 ```
 
 | Attribute | Meaning |
 |---|---|
-| `file` | The agent's own facts file, relative to its working directory or to `mount`. Without it, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
+| `file` | The agent's own facts file, relative to its working directory or to `mount`. `{conversation}` in it stands for the conversation's id (below). Without `file`, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
 | `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
 | `target_tokens` | The size the agent is asked to keep the list under; 8000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
 | `chat_history_tokens` | About how much of the end of the chat a new session is given, in tokens, estimated at 3.1 characters each; 8000 if left out. `0` switches it off. |
 
 An empty block, `context_handoff {}`, is enough for a list that Brenn keeps.
-Refused: the block without `singleton = true`; `mount` without `file`, or naming
-a mount the agent does not have; a `file` in a read-only mount, or one that is
-not a plain relative path (absolute, or with `.` or `..`); and
-`target_tokens = 0`.
+Refused: the block without any `compact_*` setting; `mount` without `file`, or
+naming a mount the agent does not have; a `file` in a read-only mount, or one
+that is not a plain relative path (absolute, or with `.` or `..`); a `file`
+without `{conversation}` unless the agent has `singleton = true`; any other `{`
+or `}` in `file`; and `target_tokens = 0`.
+
+**`{conversation}`** can stand anywhere in `file`, also as part of a name, and
+more than once. In an f-string it is written `{{conversation}}`. An agent without
+`singleton = true` has many conversations, and each needs a list of its own, so
+there it is required. A singleton that has several users, or that moves to a new
+conversation through a [conversation epoch](#conversation-epoch), can use it for
+the same purpose.
 
 **The end of the chat** goes to every session that starts with nothing, word for
-word, with the time and speaker of each turn. A message that came over the bus
-is given with its sender's name. An attached file is given as its path, a secret
+word, with the time and speaker of each turn. If the agent has `prefix_username`, which
+is on by default for a `multiuser` agent, each typed message is given with the
+name of the user who typed it, and otherwise as the user's. A message that came
+over the bus is always given with its sender's name. An attached file is given as its path, a secret
 one as its name with the instruction not to read it. Tool calls and their
 results, thinking, the text of subagents, and messages from Brenn and Claude
 Code are left out. If the chat is longer than
@@ -2575,10 +2598,20 @@ the `compact_*` thresholds well above `target_tokens` and `chat_history_tokens`
 together, or it will soon be asked to hand off again.
 
 **When it happens.** The agent's `compact_*` settings decide when Brenn asks for
-a handoff, and a singleton must set at least one of them. Percentages that are
+a handoff, or compacts a conversation of an agent without the block. Any agent
+can set them; a singleton, and any agent with the block, must set at least one.
+Percentages that are
 left out then default to 60 (`compact_reminder_pct`), 75 (`compact_soft_pct`),
 80 (`compact_red_pct`) and 95 (`compact_hard_pct`), and `compact_idle_secs` to
 270; the token limits (`compact_*_tokens`) stay off unless set.
+
+Over the soft threshold, Brenn asks once nothing has happened in the conversation
+for `compact_idle_secs`, whether or not a browser tab still has it open. When the
+last tab leaves in that time, the Claude Code process stays for the rest of it,
+and stops after the handoff or compaction. A message cancels the request. An
+agent with `single_instance = true` is the exception: once no tab is left, and
+the time that `persistent` adds is over, its process stops at once, and Brenn
+does not ask.
 
 Set `compact_hard_pct` below its default of 95, with or without this block.
 Claude Code can compact on its own, or refuse a message, before the context is
@@ -2602,8 +2635,9 @@ compaction (`autoCompactEnabled`, on by default) is off.
 **A list that Brenn keeps** is `<database path>.context/<conversation id>.facts`,
 one for each conversation. The directory has mode 0700 and the file 0600; both
 are created when the agent first edits the list. Back them up together with the
-database. To write or repair a list by hand, find the conversation's id, which
-for a singleton is the newest one of the user and the agent:
+database. To write or repair a list by hand, find the conversation's id. It is
+the number at the end of the conversation's address, `/app/<agent>/c/<id>`. For a
+singleton it is the newest one of the user and the agent:
 
 ```
 sqlite3 <database path> "SELECT c.id FROM conversations c JOIN users u ON u.id = c.user_id
@@ -2636,13 +2670,21 @@ only reads it.
 - Brenn tells the agent to edit this file with `graf facts apply`, which needs a
   graf release newer than 0.5.0 where the agent runs; with an older graf, or
   none, the agent has to edit the file directly.
-- Brenn does not create the file. While it is missing, the agent is told to.
+- Brenn does not create the file. While it is missing, the agent is told to
+  create it before it records the first fact. While the list has no items, the
+  agent is told how to write one, with and without graf.
 - Brenn does not read it through a symlink, if it has more than one hard link,
   or if it is larger than 256 KiB.
-- The file belongs to the agent, not to one conversation. If the agent has
-  several users, or moves to a new conversation through a
-  [conversation epoch](#conversation-epoch), those conversations share it. If a
-  new conversation is to start without facts, leave `file` out.
+- With `{conversation}` in `file`, each conversation has a file of its own and
+  starts without facts. Without it, which only a singleton may do, all of the
+  agent's conversations share one file.
+- Files of conversations that are no longer used stay in the repo; Brenn deletes
+  none. Conversation ids start again with a new database, so two Brenn instances
+  that share a repo need different directories.
+
+**If you move the list,** by changing `file` or `mount`, or by adding or removing
+`file`, each conversation is given the new list with its next message. Brenn does
+not copy the old one: move the file yourself, or the new list starts empty.
 
 ### Assemblies
 

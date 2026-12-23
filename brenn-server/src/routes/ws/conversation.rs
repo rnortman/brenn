@@ -352,7 +352,8 @@ impl WsConnection {
             conversation::set_conversation_shared(&conn, conversation_id, shared);
         }
 
-        // Update ActiveBridge if one exists, and broadcast to other subscribers.
+        // TODO(security-made-private-conversation-still-open-to-attached-user):
+        // other users' connections stay attached, with full rights.
         if let Some(bridge) = self.state.active_bridges.get(conversation_id).await {
             bridge.set_shared(shared);
             bridge.broadcast(WsServerMessage::PrivacyChanged {
@@ -502,7 +503,50 @@ mod tests {
     use super::super::dispatch::handle_client_message;
     use super::super::testing::*;
     use crate::active_bridge::ActiveBridge;
-    use crate::state::AppState;
+    use crate::active_bridge::test_support::{bridge_in_a_turn, bridge_with_running_idle_timer};
+    use crate::state::{AppState, BusHold};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_instance_agent_has_stopped_a_before_b_is_started() {
+        for detached_first in [false, true] {
+            switch_away_from_a_running_timer(detached_first).await;
+        }
+    }
+
+    /// The user is on A, whose compaction idle timer runs, and switches to B.
+    async fn switch_away_from_a_running_timer(detached_first: bool) {
+        let (mut conn, _ws_rx, db, user_id) =
+            test_ws_conn_for_app(test_apps_single_instance()).await;
+        let (a, b) = {
+            let c = db.lock().await;
+            let new = || conversation::create_conversation(&c, user_id, TEST_APP_SLUG, false);
+            (new(), new())
+        };
+        let (bridge, mut sent) = bridge_with_running_idle_timer(
+            (user_id, a),
+            TEST_APP_SLUG,
+            db.clone(),
+            conn.state.apps.clone(),
+            &conn.state.active_bridges,
+        )
+        .await;
+        conn.attach_to_bridge(&bridge).await;
+
+        if detached_first {
+            conn.detach().await;
+            assert!(conn.state.active_bridges.get(a).await.is_none());
+            assert!(conn.state.wake_spawns.lock().unwrap().is_empty());
+        }
+
+        conn.handle_switch_conversation(b).await;
+        assert!(conn.state.active_bridges.get(a).await.is_none());
+        assert_eq!(
+            *conn.state.wake_spawns.lock().unwrap(),
+            [(b, BusHold::Unheld)]
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        assert!(sent.try_recv().is_err(), "A got no prompt");
+    }
 
     #[tokio::test]
     async fn resume_sets_title_when_missing() {
@@ -939,6 +983,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_takeover_raises_no_crash_alert() {
+        for stop_due in [false, true] {
+            let (mut conn, _ws_rx, db, user_id) =
+                test_ws_conn_for_app(test_apps_single_instance()).await;
+            let id = {
+                let c = db.lock().await;
+                conversation::create_conversation(&c, user_id, TEST_APP_SLUG, false)
+            };
+            let (dispatcher, alerts, _drainer) = brenn_obs::alerting::make_counting_alerter();
+            let (events, event_loop) = bridge_in_a_turn(
+                (user_id, id),
+                TEST_APP_SLUG,
+                db.clone(),
+                dispatcher.clone(),
+                &conn.state.active_bridges,
+                stop_due,
+            )
+            .await;
+
+            conn.handle_steal_app().await;
+            assert!(conn.state.active_bridges.get(id).await.is_none());
+            // Plays the reader of the killed process.
+            let died = brenn_cc::error::CcError::ProcessDied { exit_status: None };
+            events
+                .send(brenn_cc::session::SessionEvent::Died(died))
+                .await
+                .unwrap();
+            event_loop.await.unwrap();
+
+            dispatcher.flush().await;
+            assert_eq!(
+                alerts.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "stop due: {stop_due}"
+            );
+            let c = db.lock().await;
+            assert_eq!(
+                conversation::get_conversation(&c, id).status,
+                ConversationStatus::Completed,
+                "stop due: {stop_due}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn new_conversation_clears_viewer_only() {
         let (mut conn, mut _ws_rx, db, _user_id) =
             test_ws_conn_for_app(test_apps_single_instance()).await;
@@ -1237,7 +1326,6 @@ mod tests {
         let (ws_tx, mut ws_rx) = mpsc::channel(256);
         let (broadcast_tx, _) = broadcast::channel::<WsServerMessage>(64);
 
-        // Alice creates a shared conversation with a live bridge.
         let (alice_id, bob_id, conv_id, bob_device_id) = {
             let conn = db.lock().await;
             let alice = create_user(&conn, "alice", "$argon2id$fake");
@@ -1258,7 +1346,6 @@ mod tests {
         );
         state.active_bridges.insert(conv_id, bridge.clone()).await;
 
-        // Bob connects and is pointed at Alice's shared conversation.
         let mut conn = WsConnBuilder {
             current_conversation_id: Some(conv_id),
             broadcast_rx: Some(bridge.subscribe()),
@@ -1273,19 +1360,16 @@ mod tests {
         }
         .build();
 
-        // Bob sends a message — should succeed (not get Error/AppBusy).
         conn.handle_send_message("Hello from Bob", vec![], None, vec![])
             .await;
 
         let msgs = collect_messages(&mut ws_rx).await;
 
-        // A CC-send-failure error IS expected (injected bridge has no CC session).
         let cc_send_error = msgs.iter().find(|m| is_cc_send_failure_error(m));
         assert!(
             cc_send_error.is_some(),
             "expected CC-send-failure error frame (injected bridge has no session), got: {msgs:?}"
         );
-        // Should NOT get an auth error or AppBusy.
         let has_authz_error = msgs.iter().any(|m| match m {
             WsServerMessage::AppBusy { .. } => true,
             WsServerMessage::Error { .. } => !is_cc_send_failure_error(m),
@@ -1295,6 +1379,14 @@ mod tests {
             !has_authz_error,
             "non-owner should be able to send to shared multiuser conversation, got: {msgs:?}"
         );
+
+        let reminders = stored_device_reminders(&db, conv_id).await;
+        let [reminder] = reminders.as_slice() else {
+            panic!("expected one device reminder, got: {reminders:?}");
+        };
+        assert!(reminder.contains("bob just sent a message"), "{reminder}");
+        assert!(reminder.contains("`username` set to \"bob\""), "{reminder}");
+        assert!(!reminder.contains("alice"), "{reminder}");
     }
 
     #[tokio::test]
@@ -1344,100 +1436,48 @@ mod tests {
         );
     }
 
+    /// Another user's session is the only one of a `multiuser` agent with
+    /// `single_instance`, and the user connects.
     #[tokio::test]
-    async fn single_instance_multiuser_auto_attach_can_send() {
-        // In a single_instance + multiuser app, auto-attached users should NOT be viewer_only
-        // for shared conversations — they should be able to participate.
-        let (mut conn, mut ws_rx, db, _user_id) =
-            test_ws_conn_for_app(test_apps_single_instance_multiuser()).await;
+    async fn only_a_shared_session_can_be_used_by_who_is_attached_to_it() {
+        for shared in [true, false] {
+            let (mut conn, mut ws_rx, db, _user_id) =
+                test_ws_conn_for_app(test_apps_single_instance_multiuser()).await;
+            let (other_user, other_conv) = {
+                let c = db.lock().await;
+                let user = create_user(&c, "otheruser", "$argon2id$fake");
+                let conv = conversation::create_conversation(&c, user, TEST_APP_SLUG, shared);
+                (user, conv)
+            };
+            let (broadcast_tx, _) = broadcast::channel(64);
+            let bridge = ActiveBridge::inject_for_test_shared(
+                other_user,
+                other_conv,
+                TEST_APP_SLUG,
+                shared,
+                db.clone(),
+                broadcast_tx,
+            );
+            let registry = conn.state.active_bridges.clone();
+            registry.insert(other_conv, bridge).await;
 
-        // Create another user's shared bridge.
-        let other_user_id = {
-            let c = db.lock().await;
-            create_user(&c, "otheruser", "$argon2id$fake")
-        };
-        let other_conv_id = {
-            let c = db.lock().await;
-            conversation::create_conversation(&c, other_user_id, "test", true)
-        };
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let other_bridge = ActiveBridge::inject_for_test_shared(
-            other_user_id,
-            other_conv_id,
-            "test",
-            true,
-            db.clone(),
-            broadcast_tx,
-        );
-        conn.state
-            .active_bridges
-            .insert(other_conv_id, other_bridge.clone())
+            conn.run_setup(None, None).await;
+            assert_eq!(conn.current_conversation_id, Some(other_conv));
+            assert_eq!(conn.viewer_only, !shared);
+            collect_messages(&mut ws_rx).await;
+
+            handle_client_message(
+                r#"{"type":"SendMessage","text":"hello","attachments":[],"selected_tasks":[]}"#,
+                &mut conn,
+                TEST_CLIENT_IP,
+            )
             .await;
-
-        // Simulate the auto-attach path from handle_ws — the key behavior
-        // is that viewer_only should be false for multiuser + shared.
-        conn.attach_to_bridge(&other_bridge).await;
-        // This is the fix: !(multiuser && bridge.shared) = !(true && true) = false
-        conn.viewer_only = !other_bridge
-            .shared
-            .load(std::sync::atomic::Ordering::Relaxed);
-
-        // User should be able to send (not get AppBusy).
-        conn.handle_send_message("hello", vec![], None, vec![])
-            .await;
-
-        let msgs = collect_messages(&mut ws_rx).await;
-        let has_app_busy = msgs
-            .iter()
-            .any(|m| matches!(m, WsServerMessage::AppBusy { .. }));
-        assert!(
-            !has_app_busy,
-            "multiuser participant should not get AppBusy, got: {msgs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn single_instance_non_multiuser_auto_attach_is_viewer_only() {
-        // Regression: in non-multiuser single_instance, auto-attach should still be viewer_only.
-        let (mut conn, mut ws_rx, db, _user_id) =
-            test_ws_conn_for_app(test_apps_single_instance()).await;
-
-        let other_user_id = {
-            let c = db.lock().await;
-            create_user(&c, "otheruser", "$argon2id$fake")
-        };
-        let other_conv_id = {
-            let c = db.lock().await;
-            conversation::create_conversation(&c, other_user_id, "test", false)
-        };
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let other_bridge = ActiveBridge::inject_for_test(
-            other_user_id,
-            other_conv_id,
-            "test",
-            db.clone(),
-            broadcast_tx,
-        );
-        conn.state
-            .active_bridges
-            .insert(other_conv_id, other_bridge.clone())
-            .await;
-
-        // Simulate auto-attach as viewer (non-multiuser).
-        conn.attach_to_bridge(&other_bridge).await;
-        conn.viewer_only = true; // non-multiuser → viewer_only
-
-        conn.handle_send_message("hello", vec![], None, vec![])
-            .await;
-
-        let msgs = collect_messages(&mut ws_rx).await;
-        let has_app_busy = msgs
-            .iter()
-            .any(|m| matches!(m, WsServerMessage::AppBusy { .. }));
-        assert!(
-            has_app_busy,
-            "non-multiuser auto-attach should be viewer_only, got: {msgs:?}"
-        );
+            let refused = collect_messages(&mut ws_rx)
+                .await
+                .iter()
+                .any(|m| matches!(m, WsServerMessage::AppBusy { .. }));
+            assert_eq!(refused, !shared);
+        }
     }
 
     #[tokio::test]

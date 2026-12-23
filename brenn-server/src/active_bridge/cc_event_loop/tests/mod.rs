@@ -63,9 +63,7 @@ use super::super::ActiveBridges;
 /// events into the DB *before* `cc_event_loop` starts. Used to exercise
 /// the drain-at-loop-start path (which only inspects events that are
 /// already in the queue at that moment).
-pub(super) async fn bridge_with_unspawned_event_loop(
-    singleton: bool,
-) -> (
+pub(super) async fn bridge_with_unspawned_event_loop() -> (
     Arc<ActiveBridge>,
     mpsc::Sender<SessionEvent>,
     mpsc::Receiver<SessionEvent>,
@@ -106,7 +104,6 @@ pub(super) async fn bridge_with_unspawned_event_loop(
         broadcast_tx,
         brenn_obs::alerting::noop_alert_dispatcher().0,
         TestBridgeConfig {
-            singleton,
             messenger: Some(messenger),
             active_bridges: Some(active_bridges.clone()),
             ..Default::default()

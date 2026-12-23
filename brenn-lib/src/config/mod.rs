@@ -78,7 +78,7 @@ pub use repo::*;
 #[cfg(test)]
 pub(crate) use resolve::shallow_merge_toml;
 pub use resolve::{
-    ResolvedConfig, pwa_push_grant_without_section, resolve_apps, singleton_without_compaction,
+    ResolvedConfig, missing_compaction_settings, pwa_push_grant_without_section, resolve_apps,
     validate_and_resolve,
 };
 pub use secret::SecretString;

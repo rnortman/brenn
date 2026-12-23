@@ -680,8 +680,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::super::test_support::{
-        create_test_device_for_user, test_bridge, test_bridge_singleton,
-        test_bridge_with_failing_session,
+        create_test_device_for_user, test_bridge, test_bridge_with_failing_session,
     };
 
     #[tokio::test]
@@ -740,7 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_system_message_persists_rendered_html_and_category() {
-        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge().await;
 
         let render = brenn_render::system_message::render_compaction_reminder(75, None);
         // Test bridge has no real CC session so the send to CC fails, but
@@ -772,8 +771,7 @@ mod tests {
         drop(conn);
 
         // ── Broadcast assertions ─────────────────────────────────────────────
-        // The broadcast must be `SystemMessageBroadcast` (not `UserMessageEcho`)
-        // — this pins the wire-variant split that is the core structural fix.
+        // The broadcast must be `SystemMessageBroadcast`, not `UserMessageEcho`.
         let mut found = false;
         while let Ok(msg) = broadcast_rx.try_recv() {
             if let WsServerMessage::SystemMessageBroadcast {
@@ -804,7 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_system_message_attributes_to_specified_user() {
-        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge().await;
 
         // Create a second, non-owner user.
         let other_uid = {
@@ -863,7 +861,7 @@ mod tests {
     /// attached tabs can deduplicate against history replay.
     #[tokio::test]
     async fn persist_broadcast_send_emits_some_seq() {
-        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge().await;
 
         let render = brenn_render::system_message::render_compaction_reminder(75, None);
         let _ = bridge.send_system_message(render, None).await;
@@ -894,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_system_message_attributes_to_owner_when_none() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
 
         let render = brenn_render::system_message::render_compaction_reminder(82, None);
         let _ = bridge.send_system_message(render, None).await;
@@ -995,12 +993,12 @@ mod tests {
 
     #[tokio::test]
     async fn send_outgoing_cancels_waiting_for_idle() {
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
         super::super::test_support::set_waiting_for_idle(&bridge).await;
 
         // Call send_outgoing directly (not via send_message) to pin the postcondition
-        // at the send_outgoing API boundary. It will fail (no CC session) but the
-        // WaitingForIdle branch at bridge_io.rs:82-88 executes before the session check.
+        // at the send_outgoing API boundary. It fails (no CC session), but only
+        // after WaitingForIdle is cancelled.
         let _ = bridge
             .send_outgoing(brenn_cc::protocol::builders::user_message("direct send"))
             .await;
@@ -1074,7 +1072,7 @@ mod tests {
         use std::time::Duration;
         use tokio::time::timeout;
 
-        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
         let mut rx = super::super::test_support::install_stalling_session(&bridge).await;
         bridge.cc_idle.store(true, Ordering::SeqCst);
 

@@ -404,6 +404,37 @@ removed with it. Code sites (`TODO(cc-profile-backfill-retire)`): the
 `CcProfileBackfill` variant in `brenn-bootstrap/src/cli.rs` and `open_existing`
 in `brenn-bootstrap/src/store_open.rs`.
 
+## `cc-tools-and-messages-unvetted`
+
+Claude Code 2.1.357 has tools and system messages that Brenn does not know. In
+every server process that starts a session on it, Brenn raises the Warning
+alerts "Unknown CC tools detected" and "Unknown CC system message subtype".
+
+- Tools not in `CC_KNOWN_TOOLS` (`brenn-lib/src/config/brenn.rs`): `ListAgents`,
+  `McpTaskCheck`, `PublishPlugin`, `ReportFindings`, `SavePlugin`,
+  `ShareOnboardingGuide`, `Workflow`. `McpTaskCheck` was reported by only some
+  sessions.
+- System messages that `SystemMessage` (`brenn-cc/src/protocol/incoming.rs`) has
+  no variant for: `commands_changed`, which lists the slash commands, and
+  `thinking_tokens`, a running estimate. Brenn drops both after the alert.
+
+What it means today, in the alert's words: "These tools are not in the vetted
+list and will be blocked if any app uses disabled_tools". The `--tools` list for
+such an agent is `CC_KNOWN_TOOLS` without the disabled ones. An agent without
+`disabled_tools` has all of these tools, unvetted.
+
+Needs a decision on each tool: what it can do, and whether an agent should have
+it by default. Listing a tool does more than end the alert: it also gives the
+tool to every agent with `disabled_tools` that does not name it there. Leaving
+it out keeps the alert, and agents without `disabled_tools` have the tool all
+the same. So neither fits a tool that agents should not have by default, and the
+decision has to say what happens to such a tool. A newer Claude Code may have
+more, so start from the alerts of the version then in use.
+
+Done = the decision on each tool is made and carried out, no tool is listed only
+to end the alert, each message is handled or deliberately ignored, and a session
+on that version raises neither alert.
+
 ## `chrome-ignores-phone-unsafe-areas`
 
 Every surface page is served with `viewport-fit=cover`
@@ -450,33 +481,6 @@ surface binding on an ingress-family channel that omits either depth panics
 at boot with the text an agent's subscription gets, the check is one piece
 of code for all of them, and `docs/config-dsl.md` states the rule once for
 every subscriber.
-
-## `context-handoff-non-singleton`
-
-`context_handoff` is refused for an agent without `singleton = true`, so
-Brenn never starts a handoff in such an agent's conversations, however long
-they get. The user's words on what handoffs are for: "long-lived
-conversations (the singletons, though potentially others I guess...
-singletons ar emost important)".
-
-Two older refusals stand in the way besides the block's own. The compaction
-thresholds, which decide when Brenn asks for a handoff, require
-`singleton = true` (`brenn-lib/src/config/resolve.rs`). The
-`RequestCompaction` call, which starts one, is denied
-(`brenn-server/src/active_bridge/brenn_tools/compaction_tool.rs`). A list
-that Brenn keeps is already separate for each conversation. A list in the
-agent's repo is one file, which all of the agent's conversations would share
-and could edit at the same time.
-
-Needs a design: whether `file` is refused for such agents, shared, or
-becomes one file per conversation; and whether the thresholds open only
-together with `context_handoff` or for compaction too.
-
-Done = an agent without `singleton = true` can have a `context_handoff`
-block with thresholds; each of its conversations is prompted and handed off
-on its own, with a test in which two conversations of one agent do so
-without touching each other's list or session; and `docs/config-dsl.md` says
-what `file` means for such an agent.
 
 ## `correctness-await-guard-lint-misses-wrapped-guards`
 
@@ -597,6 +601,26 @@ counts only the installing thread's panics: a thread-local counter seam, or a
 hook that compares `std::thread::current().id()` with the id recorded at
 install. Done = a panic on another thread during any of the three tests' windows
 does not change what they assert. The comment is at the test lock.
+
+## `correctness-single-instance-not-checked-on-wake`
+
+`single_instance = true` is meant to allow one live Claude Code process per
+agent. Brenn checks it when a message is sent to a conversation without a
+process (`check_single_instance_blocked`,
+`brenn-server/src/routes/ws/connection.rs`), but not when it starts a process
+by itself: after a switch to another conversation, on connecting to one, for a
+new conversation of a `persistent` agent, or for a bus message. These all end
+in `spawn_if_absent` (`brenn-server/src/state.rs`), which looks only for a
+process of the same conversation. So a second process starts whenever the
+first one is still there: Claude Code is busy or has background work, a tab is
+still open on it, or the agent is `persistent`. Found by reading the code, not
+reproduced.
+
+Needs a design: what a tab shows when it switches to a conversation whose
+process may not start, and what becomes of a bus message for one.
+
+Done = no path starts a second process for such an agent, with a test for each
+of the paths above.
 
 ## `dense-request-arguments-outgrow-guest`
 
@@ -2756,6 +2780,32 @@ and their scope set as a sixth component beside
 `brenn-wasm/components/google-gmail-*`, on `brenn-google-workspace`, or this
 entry removed because nobody needs them.
 
+## `security-made-private-conversation-still-open-to-attached-user`
+
+When the owner of a shared conversation of a `multiuser` agent makes it private,
+only the browser removes the other users: `frontend/src/components/app.ts`
+answers `PrivacyChanged` with a new conversation. The backend leaves their
+connections attached. A client that ignores the message goes on receiving the
+conversation, and can send messages, stop turns and answer approval requests,
+because `resolve_bridge` (`brenn-server/src/routes/ws/messaging.rs`) checks access
+only when no process runs, and the other handlers look the process up by the
+connection's current conversation. If the process ends and is started again, the
+connection is attached again without a check
+(`brenn-server/src/routes/ws/event_loop.rs`, `BridgeSpawned`). Found by reading
+the code, not reproduced.
+
+Reacting to the broadcast is not enough: a connection drops broadcasts while a
+history reload is pending or after it has lagged, and a message can arrive before
+the broadcast is read. Needs a design: where access is asked again, and what the
+removed user is left with. With `single_instance`, a user may watch another
+user's private conversation, so there he could become a viewer instead.
+
+Done = from the moment a conversation is private, a connection of another user
+gets nothing more of it and cannot act on it, except as the design allows for
+`single_instance`, with tests for a client that ignores `PrivacyChanged`, for one
+whose broadcast was dropped, and for a process that is started again. The comment
+is in `handle_set_conversation_privacy`.
+
 ## `security-posture-approval-gate-vs-auto-mode`
 
 `docs/security-posture.md` §7.3 ("The approval gate — the central invariant")
@@ -3110,7 +3160,10 @@ The same holds for the context facts of an agent with `context_handoff`.
 Unit tests hold what `due_at_start` answers, and the profile swap's use of it is
 tested. If `spawn_new` gave it another session id than the one it resumes, or
 dropped the answer, every wake would send the facts again, or a new session
-would start without them, and no test would fail.
+would start without them, and no test would fail. `spawn_new` also has to take
+the block from `AppConfig::context_handoff_for` with its own conversation id. If
+it took the agent's block as configured, all conversations would share one file
+with `{conversation}` in its name, and every handoff would be refused.
 
 Code site (`TODO(test-spawn-new-unreachable-in-test-build)`):
 `brenn-server/src/active_bridge/bridge.rs`, at the `SessionStart::begin` call
@@ -3119,7 +3172,8 @@ in `spawn_new`.
 Done = a test runs `spawn_new` against a stub program, and fails when the
 `SessionStart::begin` call there is given no `Messenger` or another
 conversation's id, and when the first message to a session that lacks the
-context facts goes without them, or one to a session that has them carries them.
+context facts goes without them, or one to a session that has them carries them,
+and when the facts file is not the one of the conversation.
 
 ## `harness-flush-on-err`
 
@@ -4272,20 +4326,6 @@ supervisor honors.
 Code site (`TODO(dispatcher-completion-kick)`):
 `brenn-messaging/src/dispatcher.rs` (the supervisor task's normal-completion
 arm).
-
----
-
-## `intercept-noop-shape`
-
-`is_noop_tool_response` expects `{"content":[{"type":"text","text":"__NOOP__"}]}`
-but the live PostToolUse `tool_response` from a `BrennSend` does not match, so
-every send logs "PostToolUse tool_response was not the expected `__NOOP__`"
-while the response really is the noop. Pure log noise, on the hottest path there
-is. Done when the check accepts the shape `noop_mcp.py` actually produces (and
-still rejects a genuinely different response).
-
-Code site (`TODO(intercept-noop-shape)`):
-`brenn-server/src/intercept_helpers.rs` (`warn_if_unexpected_tool_response`).
 
 ---
 

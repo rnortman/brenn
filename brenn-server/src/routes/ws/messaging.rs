@@ -13,10 +13,23 @@ use crate::active_bridge::ActiveBridge;
 
 // impl WsConnection — message send, stop, compaction, persist-and-send
 impl WsConnection {
+    /// Tells a connection that only watches another user's session that it may
+    /// not act on it. Returns whether it is one.
+    pub(super) fn refuse_viewer(&self) -> bool {
+        if self.viewer_only {
+            let _ = self.send_ws(WsServerMessage::AppBusy {
+                message: "This app has an active session from another user. \
+                          You can force-close it to start your own."
+                    .to_string(),
+            });
+        }
+        self.viewer_only
+    }
+
     /// Handle SendMessage: spawn/lookup bridge and send the message.
     ///
     /// Returns `true` if the message was dispatched to CC, `false` on any
-    /// rejection path (viewer-only, validation failure, SSRF, bridge error).
+    /// rejection path (validation failure, SSRF, bridge error).
     pub(super) async fn handle_send_message(
         &mut self,
         text: &str,
@@ -24,15 +37,6 @@ impl WsConnection {
         model: Option<&str>,
         selected_tasks: Vec<brenn_ws_types::SelectedTask>,
     ) -> bool {
-        if self.viewer_only {
-            let _ = self.send_ws(WsServerMessage::AppBusy {
-                message: "This app has an active session from another user. \
-                          You can force-close it to start your own."
-                    .to_string(),
-            });
-            return false;
-        }
-
         // Two independent gates, both of which a model must clear. The app's
         // allow-list is policy and always applies, with no empty-cache escape
         // hatch. The cached CC-reported list is fact and applies whenever it is
@@ -437,6 +441,10 @@ impl WsConnection {
                     device.screen_width,
                     device.screen_height,
                     device.user_agent.as_deref(),
+                    bridge
+                        .shared
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then_some(self.username.as_str()),
                 ))
             } else {
                 None
@@ -570,16 +578,13 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
 impl WsConnection {
     /// Handle `WsClientMessage::DebugViewportSnapshot`.
     ///
-    /// Steps (in order):
-    /// 1. Write a structured INFO log with a greppable tag (`debug_viewport_snapshot`)
-    ///    containing full user/conversation context and the serialized payload.
-    ///    This log succeeds unconditionally — the bridge resolution below is best-effort.
-    /// 2. Inject the snapshot into the user's current CC conversation via the
-    ///    system-message dual-delivery path (persisted + broadcast as a neutral
-    ///    collapsed card, sent to CC as a `<brenn-debug-snapshot>`-tagged host message).
+    /// The snapshot is always recorded in the log, with the greppable tag
+    /// `debug_viewport_snapshot`, and sent as an alert. It is then given to the
+    /// agent as a system message, best-effort; a viewer of another user's session
+    /// is refused that part.
     ///
     /// This is a diagnostic, not a usage-billable user action — no `record_usage` or
-    /// `EventType`. A well-formed message never panics the connection (AC7).
+    /// `EventType`. A well-formed message never panics the connection.
     pub(super) async fn handle_debug_viewport_snapshot(
         &mut self,
         mut snapshot: Box<DebugViewportSnapshotData>,
@@ -663,6 +668,11 @@ impl WsConnection {
             full_json,
         );
 
+        // The diagnostic is recorded; another user's agent is not told of it.
+        if self.refuse_viewer() {
+            return;
+        }
+
         // Step 3: inject as a system message. resolve_bridge creates a fresh
         // conversation if there is none (Case 3). On None it has already sent an
         // Error frame; log a warn and return — the INFO log above already captured
@@ -706,54 +716,6 @@ mod tests {
     use super::truncate_title;
     use crate::active_bridge::ActiveBridge;
     use crate::state::AppState;
-
-    #[tokio::test]
-    async fn viewer_only_rejects_send_message_without_security_event() {
-        let (mut conn, mut ws_rx, db, _user_id) =
-            test_ws_conn_for_app(test_apps_single_instance()).await;
-
-        // Create another user's bridge and simulate auto-attach.
-        let other_user_id = {
-            let c = db.lock().await;
-            create_user(&c, "otheruser", "$argon2id$fake")
-        };
-        let other_conv_id = {
-            let c = db.lock().await;
-            conversation::create_conversation(&c, other_user_id, "test", false)
-        };
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let other_bridge = ActiveBridge::inject_for_test(
-            other_user_id,
-            other_conv_id,
-            "test",
-            db.clone(),
-            broadcast_tx,
-        );
-        conn.state
-            .active_bridges
-            .insert(other_conv_id, other_bridge.clone())
-            .await;
-
-        // Simulate auto-attach as viewer.
-        conn.attach_to_bridge(&other_bridge).await;
-        conn.viewer_only = true;
-
-        // Try to send a message.
-        conn.handle_send_message("hello", vec![], None, vec![])
-            .await;
-
-        let msgs = collect_messages(&mut ws_rx).await;
-        // Should get AppBusy (which shows the steal button), not a raw Error.
-        let has_app_busy = msgs
-            .iter()
-            .any(|m| matches!(m, WsServerMessage::AppBusy { .. }));
-        assert!(has_app_busy, "expected AppBusy, got: {msgs:?}");
-        // Should NOT get a spawn attempt or security event.
-        let has_switched = msgs
-            .iter()
-            .any(|m| matches!(m, WsServerMessage::ConversationSwitched { .. }));
-        assert!(!has_switched, "should not spawn, got: {msgs:?}");
-    }
 
     /// The send-message create path (`resolve_bridge` case 3) is a conversation
     /// creation site, so it owes the bus both halves: the chat channel family
@@ -1911,14 +1873,10 @@ mod tests {
         );
     }
 
-    /// Unassigned device: the first user message emits a slug reminder. The
-    /// reminder is persisted to DB (observable by querying the messages table)
-    /// and the user message itself is also persisted.
     #[tokio::test]
     async fn unassigned_device_first_message_emits_reminder() {
         let (mut conn, _ws_rx, db, _uid, conv_id) = test_ws_conn_with_resume_conv().await;
 
-        // Verify device has no assigned slug initially.
         {
             let db_conn = db.lock().await;
             let du =
@@ -1932,7 +1890,6 @@ mod tests {
         conn.handle_send_message("first message", vec![], None, vec![])
             .await;
 
-        // Verify slug_prompted_at was updated.
         {
             let db_conn = db.lock().await;
             let du =
@@ -1943,21 +1900,59 @@ mod tests {
             );
         }
 
-        // The reminder should be persisted as a separate system message row.
-        let db_conn = db.lock().await;
-        let reminder_count: i64 = db_conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 \
-                 AND direction = 'outgoing' AND msg_type = 'user' \
-                 AND payload LIKE '%DeviceSlugReminder%'",
-                rusqlite::params![conv_id],
-                |row| row.get(0),
-            )
-            .expect("count query");
-        assert_eq!(
-            reminder_count, 1,
-            "one DeviceSlugReminder message must be persisted"
+        let reminders = stored_device_reminders(&db, conv_id).await;
+        let [reminder] = reminders.as_slice() else {
+            panic!("expected one device reminder, got: {reminders:?}");
+        };
+        assert!(
+            reminder.contains("The user just sent a message"),
+            "{reminder}"
         );
+        assert!(!reminder.contains("username"), "{reminder}");
+    }
+
+    /// Whether the reminder names the sender follows from the conversation being
+    /// shared, not from the agent's `multiuser` or `prefix_username`.
+    #[tokio::test]
+    async fn device_reminder_names_the_sender_only_in_a_shared_conversation() {
+        for shared in [false, true] {
+            let mut apps = test_apps_multiuser();
+            std::sync::Arc::get_mut(&mut apps)
+                .expect("the only handle")
+                .get_mut(TEST_APP_SLUG)
+                .expect("the test agent")
+                .prefix_username = !shared;
+            let (mut conn, _ws_rx, db, _uid, conv_id) =
+                test_ws_conn_with_resume_conv_and_apps(apps).await;
+            conn.test_bridge
+                .as_ref()
+                .expect("test bridge")
+                .shared
+                .store(shared, std::sync::atomic::Ordering::Relaxed);
+
+            conn.handle_send_message("first message", vec![], None, vec![])
+                .await;
+
+            let reminders = stored_device_reminders(&db, conv_id).await;
+            let [reminder] = reminders.as_slice() else {
+                panic!("shared={shared}: expected one device reminder, got: {reminders:?}");
+            };
+            let sender = if shared { TEST_USERNAME } else { "The user" };
+            assert!(
+                reminder.contains(&format!("{sender} just sent a message")),
+                "shared={shared}: {reminder}"
+            );
+            assert_eq!(
+                reminder.contains(&format!("`username` set to \"{TEST_USERNAME}\"")),
+                shared,
+                "{reminder}"
+            );
+            assert_eq!(
+                reminder.contains("Several users share this conversation"),
+                shared,
+                "{reminder}"
+            );
+        }
     }
 
     /// Unassigned device: the second message within 24h must NOT emit another reminder.
@@ -1965,27 +1960,17 @@ mod tests {
     async fn unassigned_device_second_message_within_24h_no_reminder() {
         let (mut conn, _ws_rx, db, _uid, conv_id) = test_ws_conn_with_resume_conv().await;
 
-        // First message — emits reminder, sets slug_prompted_at.
         conn.handle_send_message("first", vec![], None, vec![])
             .await;
 
-        // Second message within the same second — should not emit reminder.
         conn.handle_send_message("second", vec![], None, vec![])
             .await;
 
-        let db_conn = db.lock().await;
-        let reminder_count: i64 = db_conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 \
-                 AND direction = 'outgoing' AND msg_type = 'user' \
-                 AND payload LIKE '%DeviceSlugReminder%'",
-                rusqlite::params![conv_id],
-                |row| row.get(0),
-            )
-            .expect("count query");
+        let reminders = stored_device_reminders(&db, conv_id).await;
         assert_eq!(
-            reminder_count, 1,
-            "24h rate-limit must suppress second reminder"
+            reminders.len(),
+            1,
+            "24h rate-limit must suppress second reminder: {reminders:?}"
         );
     }
 
@@ -1996,7 +1981,6 @@ mod tests {
         let (mut conn, _ws_rx, db, uid, conv_id) = test_ws_conn_with_resume_conv().await;
         let device_id = conn.device_id;
 
-        // Assign a slug directly.
         {
             let db_conn = db.lock().await;
             brenn_db::auth::device::assign_device_slug(&db_conn, device_id, "my-device", uid);
@@ -2005,19 +1989,10 @@ mod tests {
         conn.handle_send_message("message with assigned device", vec![], None, vec![])
             .await;
 
-        let db_conn = db.lock().await;
-        let reminder_count: i64 = db_conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 \
-                 AND direction = 'outgoing' AND msg_type = 'user' \
-                 AND payload LIKE '%DeviceSlugReminder%'",
-                rusqlite::params![conv_id],
-                |row| row.get(0),
-            )
-            .expect("count query");
-        assert_eq!(
-            reminder_count, 0,
-            "assigned device must not trigger reminder"
+        let reminders = stored_device_reminders(&db, conv_id).await;
+        assert!(
+            reminders.is_empty(),
+            "assigned device must not trigger reminder: {reminders:?}"
         );
     }
 
@@ -2077,46 +2052,6 @@ mod tests {
             render.text.contains("renamed-for-error"),
             "UI error must reflect renamed slug: {}",
             render.text
-        );
-    }
-
-    // --- send-message-reject-guard: handle_send_message returns false on rejection ---
-
-    /// Viewer-only rejection returns false (message not dispatched).
-    #[tokio::test]
-    async fn handle_send_message_returns_false_on_viewer_only_rejection() {
-        let (mut conn, _ws_rx, db, _user_id) =
-            test_ws_conn_for_app(test_apps_single_instance()).await;
-
-        let other_user_id = {
-            let c = db.lock().await;
-            create_user(&c, "otheruser2", "$argon2id$fake")
-        };
-        let other_conv_id = {
-            let c = db.lock().await;
-            conversation::create_conversation(&c, other_user_id, "test", false)
-        };
-        let (broadcast_tx, _) = broadcast::channel(64);
-        let other_bridge = ActiveBridge::inject_for_test(
-            other_user_id,
-            other_conv_id,
-            "test",
-            db.clone(),
-            broadcast_tx,
-        );
-        conn.state
-            .active_bridges
-            .insert(other_conv_id, other_bridge.clone())
-            .await;
-        conn.attach_to_bridge(&other_bridge).await;
-        conn.viewer_only = true;
-
-        let dispatched = conn
-            .handle_send_message("hello", vec![], None, vec![])
-            .await;
-        assert!(
-            !dispatched,
-            "viewer-only rejection must return false (not dispatched)"
         );
     }
 

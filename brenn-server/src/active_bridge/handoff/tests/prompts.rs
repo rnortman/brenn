@@ -22,7 +22,7 @@ async fn prompted() -> Handoff {
 
 impl Handoff {
     /// The one message written since the last look.
-    fn prompt(&mut self) -> String {
+    pub(super) fn prompt(&mut self) -> String {
         let sent = self.rig.sent().concat();
         assert_eq!(sent.len(), 1, "{sent:?}");
         sent[0].clone()
@@ -33,7 +33,7 @@ impl Handoff {
     }
 
     /// Lets the idle timer run out, if it runs.
-    async fn idle_time_passes(&self) {
+    pub(super) async fn idle_time_passes(&self) {
         tokio::time::sleep(Duration::from_secs(301)).await;
         // The prompt is composed off the runtime's threads.
         for _ in 0..20 {
@@ -214,7 +214,7 @@ async fn the_list_in_a_prompt_does_not_count_as_giving_the_facts() {
         // The record names neither the current session nor none, so both setting
         // and clearing it would show.
         let conn = bridge.db.lock().await;
-        conversation::mark_facts_in_session(&conn, bridge.conversation_id);
+        conversation::mark_facts_in_session(&conn, bridge.conversation_id, "brenn");
         conversation::set_cc_session_id(&conn, bridge.conversation_id, "current", false);
     }
     user_asks(&bridge).await;

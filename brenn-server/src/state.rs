@@ -133,9 +133,8 @@ pub struct AppState {
     #[cfg_attr(test, allow(dead_code))]
     pub spawn_backoff: SpawnBackoff,
     /// Process-wide flag set by `serve_until_shutdown` when SIGTERM / SIGINT
-    /// arrives. Bridges' `SessionEvent::Died` handler consults it (alongside
-    /// `drain_on_idle`) to suppress the "CC session died" warning alert
-    /// during intentional server teardown. Independent from the per-session
+    /// arrives. While it is set, a CC death is expected and raises no "CC
+    /// session died" alert. Independent from the per-session
     /// `shutting_down` flag: that one gates the reader-task EOF alert in
     /// `brenn-cc`; this one gates the event-loop's Died handler.
     ///
@@ -699,6 +698,8 @@ impl AppState {
     /// the `SpawnContext`, spawns CC, and logs start-hook warnings.
     /// The only difference between the two public entrypoints is whether the
     /// caller has already fetched the `Conversation` row from the DB.
+    // TODO(correctness-single-instance-not-checked-on-wake): this looks only for
+    // a process of the same conversation.
     #[cfg(not(test))]
     async fn spawn_if_absent(
         &self,

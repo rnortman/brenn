@@ -3,7 +3,7 @@
 //! Idle broadcast.
 
 use super::super::super::test_support::{
-    await_fence, drain_broadcast, event_fence, recv_broadcast, test_bridge, test_bridge_singleton,
+    await_fence, drain_broadcast, event_fence, recv_broadcast, test_bridge,
 };
 use super::super::*;
 use brenn_ws_types::CcState;
@@ -360,7 +360,7 @@ async fn compact_boundary_persists_marker() {
 /// `compact_boundary_seen = true`.
 #[tokio::test]
 async fn compact_boundary_sets_flag_during_compacting() {
-    let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+    let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge().await;
     bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
 
     let fence = event_fence(&bridge);
@@ -382,7 +382,7 @@ async fn compact_boundary_sets_flag_during_compacting() {
 /// the flag (anomalous — ignored for flag purposes).
 #[tokio::test]
 async fn compact_boundary_ignored_when_not_compacting() {
-    let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+    let (bridge, event_tx, _broadcast_rx, _ab) = test_bridge().await;
     // Phase defaults to Normal.
 
     let fence = event_fence(&bridge);

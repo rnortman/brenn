@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContextHandoffRaw {
     /// The agent's own facts file, relative to its working directory or to
-    /// `mount`. `None`: Brenn keeps the list.
+    /// `mount`, which can contain [`CONVERSATION_PLACEHOLDER`]. `None`: Brenn
+    /// keeps the list.
     pub file: Option<PathBuf>,
     /// Repo slug of the mount that `file` is in.
     pub mount: Option<String>,
@@ -13,6 +14,9 @@ pub struct ContextHandoffRaw {
     /// Defaults to [`ContextHandoff::DEFAULT_CHAT_HISTORY_TOKENS`].
     pub chat_history_tokens: Option<usize>,
 }
+
+/// Stands for the conversation's id in the path of an agent's facts file.
+pub const CONVERSATION_PLACEHOLDER: &str = "{conversation}";
 
 /// How an agent's context facts are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,34 @@ impl ContextHandoff {
             chat_history_tokens: Self::DEFAULT_CHAT_HISTORY_TOKENS,
             store,
         }
+    }
+
+    /// The block for one conversation: its id in place of every
+    /// [`CONVERSATION_PLACEHOLDER`] in the path of the list.
+    pub fn for_conversation(&self, conversation_id: i64) -> Self {
+        let mut handoff = self.clone();
+        if let FactsStore::AgentFile {
+            relative,
+            agent_path,
+            ..
+        } = &mut handoff.store
+        {
+            let filled = PathBuf::from(
+                relative
+                    .to_str()
+                    .expect("BUG: a facts file path from the config is not UTF-8")
+                    .replace(CONVERSATION_PLACEHOLDER, &conversation_id.to_string()),
+            );
+            // Only the operator's `file` has placeholders, not the directory it
+            // is beneath.
+            let visible_root = agent_path
+                .ancestors()
+                .nth(relative.components().count())
+                .expect("BUG: a facts file's agent path does not end in its relative path");
+            *agent_path = visible_root.join(&filled);
+            *relative = filled;
+        }
+        handoff
     }
 
     /// Whether a new session is given any of the chat.
@@ -82,7 +114,8 @@ impl ContextHandoff {
 pub enum FactsStore {
     /// One file per conversation, kept by Brenn. The agent is given no path.
     Brenn,
-    /// A file the agent edits itself, shared by all of its conversations.
+    /// A file the agent edits itself. All of its conversations share it, unless
+    /// `relative` contains [`CONVERSATION_PLACEHOLDER`].
     AgentFile {
         /// Host path of the mount or working directory the file is beneath.
         host_root: PathBuf,
@@ -115,16 +148,54 @@ pub const ITEM_FORMAT: &str = "Each item: ID, date last written or confirmed (YY
      expiry date (good through that day, then review), text. A line starting with a space \
      continues the item above.";
 
+/// A list with two items as it is written in a file, for an agent whose list has
+/// none yet. `YYYYMMDD` and `TEXT` are placeholders.
+pub const LIST_EXAMPLE: &str = "// Next ID: 3\n1 YYYYMMDD TEXT\n2 YYYYMMDD TEXT";
+
+/// The graf edit that adds an item, for an agent whose list has none yet. `TEXT`
+/// is a placeholder.
+pub const ADD_EDIT: &str = "+ TEXT";
+
 impl FactsStore {
     /// How the agent edits its list, for what the agent is told: a phrase that
     /// follows "update them" or the like.
     pub fn edit_means(&self) -> String {
         match self {
             Self::Brenn => "with the ContextFacts tool".to_string(),
-            Self::AgentFile { agent_path, .. } => format!(
-                "in the file {}, with `graf_facts_apply` or `graf facts apply`, or directly if \
-                 you do not have graf",
-                agent_path.display()
+            Self::AgentFile {
+                relative,
+                agent_path,
+                ..
+            } => {
+                let place = if has_conversation_placeholder(relative) {
+                    "in this conversation's own facts file, whose path you were last given with \
+                     the facts"
+                        .to_string()
+                } else {
+                    format!("in the file {}", agent_path.display())
+                };
+                format!(
+                    "{place}, with `graf_facts_apply` or `graf facts apply`, or directly if you \
+                     do not have graf"
+                )
+            }
+        }
+    }
+
+    /// The list as a conversation's row records it: `brenn` for a list that Brenn
+    /// keeps, else the path the agent is given and the file on the host. The
+    /// agent's path alone can stay the same when the directory behind it changes.
+    pub fn recorded_as(&self) -> String {
+        match self {
+            Self::Brenn => "brenn".to_string(),
+            Self::AgentFile {
+                host_root,
+                relative,
+                agent_path,
+            } => format!(
+                "{} at {}",
+                agent_path.display(),
+                host_root.join(relative).display()
             ),
         }
     }
@@ -155,4 +226,48 @@ impl FactsStore {
 pub(super) fn is_plain_relative(path: &Path) -> bool {
     let mut components = path.components().peekable();
     components.peek().is_some() && components.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Whether each conversation has a file of its own at `path`.
+pub(super) fn has_conversation_placeholder(path: &Path) -> bool {
+    path.to_string_lossy().contains(CONVERSATION_PLACEHOLDER)
+}
+
+/// Whether `path` has a brace outside of [`CONVERSATION_PLACEHOLDER`].
+pub(super) fn has_stray_brace(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(CONVERSATION_PLACEHOLDER)
+        .any(|part| part.contains(['{', '}']))
+}
+
+#[cfg(test)]
+mod tests {
+    use graf_facts::Facts;
+    use graf_facts::markdown::Document;
+
+    use super::{ADD_EDIT, LIST_EXAMPLE};
+
+    #[test]
+    fn the_example_is_a_valid_list() {
+        let list = LIST_EXAMPLE.replace("YYYYMMDD", "20261223");
+        let bare = Facts::parse(&list).expect("a valid bare list");
+        let text = format!("# Notes\n\n```facts\n{list}\n```\n");
+        let (_, in_block) = Document::new(&text)
+            .choose(None)
+            .expect("a valid list in a block");
+        for facts in [bare, in_block] {
+            let items: Vec<(u32, &str)> = facts
+                .items()
+                .iter()
+                .map(|item| (item.id, item.text.as_str()))
+                .collect();
+            assert_eq!(items, [(1, "TEXT"), (2, "TEXT")]);
+            assert_eq!(facts.next_id(), 3);
+        }
+    }
+
+    #[test]
+    fn the_edit_that_adds_an_item_is_the_first_in_grafs_syntax() {
+        assert!(graf_facts::EDIT_SYNTAX.starts_with(&format!("{ADD_EDIT} ")));
+    }
 }

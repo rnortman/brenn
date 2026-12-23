@@ -59,10 +59,11 @@ pub struct ControlResponsePayload {
 
 /// System messages from CC, discriminated by `subtype`.
 ///
-/// `Init` is the only subtype we actively handle. Unknown subtypes deserialize
-/// into `Unknown` via `#[serde(other)]` — these are fire-and-forget from CC's
-/// side (no response expected), so it's safe to accept and alert on them rather
-/// than failing to parse.
+/// Unknown subtypes deserialize into `Unknown` rather than failing to parse:
+/// system messages are fire-and-forget from CC's side (no response expected),
+/// so it's safe to accept and alert on them.
+// TODO(cc-tools-and-messages-unvetted): newer CC versions send subtypes that
+// have no variant here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "subtype")]
 pub enum SystemMessage {

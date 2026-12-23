@@ -259,7 +259,7 @@ pub fn resolve_apps(
             });
     }
 
-    if let Some(refusal) = singleton_without_compaction(config) {
+    if let Some(refusal) = missing_compaction_settings(config) {
         panic!("{refusal}");
     }
 
@@ -404,14 +404,7 @@ pub fn resolve_apps(
             );
         }
 
-        // Compaction settings require singleton (one conversation that never
-        // ends = context grows without bound = needs compaction).
         let has_compact_settings = raw.has_compact_settings();
-        assert!(
-            !has_compact_settings || raw.singleton,
-            "app {:?}: compaction settings require `singleton = true`",
-            raw.slug,
-        );
 
         assert!(
             raw.conversation_epoch.is_none() || raw.singleton,
@@ -1094,21 +1087,31 @@ pub fn resolve_apps(
     apps
 }
 
-/// The refusal a singleton agent without any `compact_*` attribute earns, or
-/// `None` when there is no such agent. Its one conversation would grow without
-/// bound, and it has no button for a new one.
+/// The refusal earned by an agent that needs `compact_*` settings and has none,
+/// or `None` when there is no such agent. A singleton's one conversation would
+/// grow without bound, and it has no button for a new one. An agent with
+/// `context_handoff` would never be asked to hand off.
 ///
 /// Reads only the document, never the environment. Returns the first offending
 /// agent in document order.
-pub fn singleton_without_compaction(config: &BrennConfig) -> Option<String> {
-    let raw = config
-        .apps
-        .iter()
-        .find(|raw| raw.singleton && !raw.has_compact_settings())?;
+pub fn missing_compaction_settings(config: &BrennConfig) -> Option<String> {
+    let raw = config.apps.iter().find(|raw| {
+        (raw.singleton || raw.context_handoff.is_some()) && !raw.has_compact_settings()
+    })?;
+    let (who, why) = if raw.singleton {
+        (
+            "singleton apps require",
+            "the conversation never ends, and they decide when it is compacted or, with \
+             `context_handoff`, handed off",
+        )
+    } else {
+        (
+            "`context_handoff` requires",
+            "a handoff needs a threshold to start",
+        )
+    };
     Some(format!(
-        "app {:?}: singleton apps require compaction settings (at minimum, set \
-         `compact_soft_pct`): they decide when the conversation is compacted or, with \
-         `context_handoff`, handed off",
+        "app {:?}: {who} compaction settings (at minimum, set `compact_soft_pct`): {why}",
         raw.slug,
     ))
 }
@@ -1520,10 +1523,6 @@ fn resolve_context_handoff(
     container_working_dir: Option<&std::path::Path>,
 ) -> ContextHandoff {
     let slug = &app.slug;
-    assert!(
-        app.singleton,
-        "BUG: app {slug:?} has a context_handoff block without `singleton = true`"
-    );
     let store = match (&handoff.file, &handoff.mount) {
         (None, None) => FactsStore::Brenn,
         (None, Some(mount)) => {
@@ -1533,6 +1532,15 @@ fn resolve_context_handoff(
             assert!(
                 context_handoff::is_plain_relative(file),
                 "BUG: app {slug:?}: context_handoff file {file:?} is not a plain relative path"
+            );
+            assert!(
+                !context_handoff::has_stray_brace(file),
+                "BUG: app {slug:?}: context_handoff file {file:?} has a stray brace"
+            );
+            assert!(
+                app.singleton || context_handoff::has_conversation_placeholder(file),
+                "BUG: app {slug:?}: context_handoff file {file:?} is shared by the \
+                 conversations of an app that is not a singleton"
             );
             let (host_root, visible_root) = match mount {
                 Some(mount) => {
