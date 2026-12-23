@@ -24,15 +24,21 @@ pub(super) async fn mark_conversation_error(bridge: &ActiveBridge) {
 /// no stale fill or model slug.
 ///
 /// Shared by every death/wedge path (intentional shutdown, unexpected death,
-/// watchdog-detected wedge).
-pub(in crate::active_bridge) async fn reset_session_runtime_state(bridge: &ActiveBridge) {
+/// watchdog-detected wedge), which leave `Normal`, and by a handoff, which is
+/// not over yet.
+pub(in crate::active_bridge) async fn reset_session_runtime_state(
+    bridge: &ActiveBridge,
+    phase: CompactionPhase,
+) {
     {
         let mut state = bridge.compaction.lock().await;
-        state.phase = CompactionPhase::Normal;
+        state.phase = phase;
         state.cancel_idle_timer();
         state.reminder_sent = false;
         state.compact_boundary_seen = false;
         state.background_holds = 0;
+        state.prompts_paused = false;
+        state.forget_unanswered_prompts();
     }
     // Null out context fill so a reconnecting CC sees a clean slate.
     //
@@ -63,6 +69,7 @@ pub(in crate::active_bridge) async fn reset_session_runtime_state(bridge: &Activ
         .clear();
     bridge.follow_up_turn_due.store(false, Ordering::SeqCst);
     bridge.interrupt_sent.store(false, Ordering::SeqCst);
+    bridge.command_queued.store(false, Ordering::SeqCst);
 }
 
 /// What CC last wrote to stderr, for the death log and alert at the site that
@@ -103,7 +110,7 @@ pub(in crate::active_bridge) async fn reset_dead_session(
     bridge: &ActiveBridge,
     error_message: String,
 ) {
-    reset_session_runtime_state(bridge).await;
+    reset_session_runtime_state(bridge, CompactionPhase::Normal).await;
     mark_conversation_error(bridge).await;
     bridge.broadcast(WsServerMessage::Error {
         message: error_message,

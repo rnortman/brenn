@@ -291,7 +291,7 @@ A Brenn-generated message in the conversation thread.
 Categories: `messages_received`, `event_drain`, `compaction_reminder`,
 `compaction_hard_trigger`, `compaction_idle_prompt`, `idle_hook`,
 `compaction_user_request`, `ui_error`, `device_slug_reminder`, `graf_error`,
-`compaction_failed`, `debug_snapshot`.
+`compaction_failed`, `debug_snapshot`, `context_facts`.
 
 ### `status`
 

@@ -15,6 +15,8 @@ pub mod agent_status;
 mod automation_intercept;
 mod cc_schema_drift;
 mod client_ip;
+mod confined_open;
+mod context_facts;
 pub mod conversation_epoch;
 pub mod db;
 mod dynamic_subscribe;

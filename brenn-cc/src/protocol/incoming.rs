@@ -530,6 +530,14 @@ pub struct ResultMessage {
     /// (e.g. `task-notification`) from the foreground turn it is waiting on.
     #[serde(default)]
     pub origin: Option<ResultOrigin>,
+    /// Why the API refused the turn, e.g. `prompt_too_long`. Not sent by every
+    /// CC version.
+    #[serde(default)]
+    pub api_error: Option<String>,
+    /// The CC command this is the result of, e.g. `compact`. Absent for a
+    /// message, and not sent by every CC version.
+    #[serde(default)]
+    pub local_command: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Value,
 }
@@ -1489,6 +1497,8 @@ mod tests {
                 kind: "task-notification".into(),
                 extra: serde_json::json!({"task_id": "abc123"}),
             }),
+            api_error: None,
+            local_command: None,
             extra: serde_json::json!({}),
         };
         let wire = serde_json::to_string(&original).expect("serialize");

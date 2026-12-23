@@ -73,6 +73,7 @@ agent PersonalAssistant(slug: String) {
     tool git-repo-pull {
         allow { repo = "ws"; }
     }
+    context_handoff { file = "notes/context.facts"; mount = "ws"; target_tokens = 6000; }
 }
 
 // An instance body admits sections too. A `tool` grant is one named registry

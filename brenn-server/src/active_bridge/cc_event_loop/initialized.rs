@@ -6,6 +6,7 @@ use std::path::Path;
 use brenn_cc::session::SessionInfo;
 use brenn_db::{cc_profile_events, conversation};
 use brenn_obs::alerting::AlertDispatcher;
+use brenn_render::context_facts::FactsRecipient;
 use brenn_ws_types::{PermissionModeValue, WsServerMessage};
 use chrono::Utc;
 use tracing::{error, info, warn};
@@ -110,6 +111,13 @@ pub(in crate::active_bridge) async fn handle_initialized(
     );
 
     let conn = bridge.db.lock().await;
+    // Another id than the stored one is a session that has replaced the
+    // conversation's, as after `/clear` or a resume CC could not honor.
+    let stored = conversation::get_conversation_opt(&conn, bridge.conversation_id)
+        .and_then(|stored| stored.cc_session_id);
+    if stored.is_some_and(|stored| stored != info.session_id) {
+        bridge.set_facts_due(FactsRecipient::NewSession);
+    }
     conversation::set_cc_session_id(&conn, bridge.conversation_id, &info.session_id);
     cc_profile_events::record(
         &conn,

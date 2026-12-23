@@ -164,6 +164,10 @@ pub(crate) async fn accept_user_send(
         bridge.refill_impetus_pool().await;
     }
 
+    // Somebody is there: an agent that ignored earlier prompts may be asked
+    // again.
+    bridge.compaction.lock().await.forget_unanswered_prompts();
+
     if let Some(interstitial) = send.interstitial {
         bridge
             .persist_and_broadcast_system_message(

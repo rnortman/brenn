@@ -1,5 +1,5 @@
 {
-  "checksum": "490c0a9d52be10d77e9175f4f03d91b5cda66e8753d0f4751e3e8283fa092e26",
+  "checksum": "e4ab662a4f97489b1d7b0210e4a3a9ff579a275854ae1b2d4f82917083f7a1ba",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -4149,6 +4149,10 @@
               "target": "gethostname"
             },
             {
+              "id": "graf-facts 0.1.0",
+              "target": "graf_facts"
+            },
+            {
               "id": "hex 0.4.3",
               "target": "hex"
             },
@@ -5639,6 +5643,10 @@
             {
               "id": "futures 0.3.32",
               "target": "futures"
+            },
+            {
+              "id": "graf-facts 0.1.0",
+              "target": "graf_facts"
             },
             {
               "id": "helmet-core 1.0.1",
@@ -13691,7 +13699,7 @@
         "Git": {
           "remote": "https://github.com/rnortman/graf.git",
           "commitish": {
-            "Rev": "ee7f37de78089ccb356ae74973f18d0d84560edf"
+            "Rev": "e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
           }
         }
       },
@@ -13735,6 +13743,10 @@
             {
               "id": "clap 4.6.1",
               "target": "clap"
+            },
+            {
+              "id": "graf-facts 0.1.0",
+              "target": "graf_facts"
             },
             {
               "id": "iana-time-zone 0.1.65",
@@ -13783,6 +13795,71 @@
         "Apache-2.0"
       ],
       "license_file": "LICENSE"
+    },
+    "graf-facts 0.1.0": {
+      "name": "graf-facts",
+      "version": "0.1.0",
+      "package_url": "https://github.com/rnortman/graf",
+      "repository": {
+        "Git": {
+          "remote": "https://github.com/rnortman/graf.git",
+          "commitish": {
+            "Rev": "e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
+          },
+          "strip_prefix": "crates/graf-facts"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "graf_facts",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "graf_facts",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "chrono 0.4.45",
+              "target": "chrono"
+            },
+            {
+              "id": "pulldown-cmark 0.13.6",
+              "target": "pulldown_cmark"
+            },
+            {
+              "id": "tempfile 3.27.0",
+              "target": "tempfile"
+            }
+          ],
+          "selects": {
+            "cfg(target_os = \"linux\")": [
+              {
+                "id": "rustix 1.1.4",
+                "target": "rustix"
+              }
+            ]
+          }
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
     },
     "granit-parser 2.0.0": {
       "name": "granit-parser",
@@ -38282,6 +38359,11 @@
     "cfg(target_os = \"android\")": [],
     "cfg(target_os = \"haiku\")": [],
     "cfg(target_os = \"hermit\")": [],
+    "cfg(target_os = \"linux\")": [
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-nixos-gnu"
+    ],
     "cfg(target_os = \"macos\")": [
       "aarch64-apple-darwin"
     ],
@@ -38346,6 +38428,7 @@
     "futures-util 0.3.32",
     "gethostname 1.1.0",
     "graf 0.5.0",
+    "graf-facts 0.1.0",
     "helmet-core 1.0.1",
     "hex 0.4.3",
     "hkdf 0.13.0",

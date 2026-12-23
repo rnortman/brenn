@@ -56,10 +56,10 @@ use crate::resolved::scheme::{spellable_list, split_spellable};
 use crate::resolved::{
     Abi, ChanId, ClassRef, HandlePath, LinkId, MatcherKind, McpId, PortDir, RAcl, RAgent,
     RAttachmentTarget, RBinding, RCall, RChanRef, RChannel, RComponentInst, RConsumer,
-    RContribution, RFuel, RGrant, RHooks, RLink, RMatcher, RMatcherVal, RMcp, RMount, RNamed, RPin,
-    RPort, RPrincipal, RProvidedTool, RRateLimit, RRemote, RRepoMount, RSection, RStamp,
-    RSubscribe, RSurface, RSurfaceExt, RTail, RToolGrant, RTuning, RVal, RValue, RWebhook,
-    RWebhookBlock, RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
+    RContextHandoff, RContribution, RFuel, RGrant, RHooks, RLink, RMatcher, RMatcherVal, RMcp,
+    RMount, RNamed, RPin, RPort, RPrincipal, RProvidedTool, RRateLimit, RRemote, RRepoMount,
+    RSection, RStamp, RSubscribe, RSurface, RSurfaceExt, RTail, RToolGrant, RTuning, RVal, RValue,
+    RWebhook, RWebhookBlock, RWordList, ResolvedConfig, StampId, StampOrigin, str_value,
 };
 use crate::roots::{RootList, RootSource, scan_roots};
 use crate::source::SourceFile;
@@ -6754,6 +6754,7 @@ fn emit_agent(
         subs,
         acls,
         hooks: blocks.hooks,
+        context_handoff: blocks.context_handoff,
         attachment_targets: blocks.attachment_targets,
         integration_configs: blocks.integration_configs,
         tools: blocks.tools,
@@ -7382,6 +7383,7 @@ fn emit_subs(
 /// What an agent body's sub-blocks say, gathered by kindword.
 struct AgentBlocks {
     hooks: Vec<RHooks>,
+    context_handoff: Option<RContextHandoff>,
     attachment_targets: Vec<RAttachmentTarget>,
     integration_configs: Vec<RSection>,
     tools: Vec<RToolGrant>,
@@ -7402,6 +7404,7 @@ fn emit_blocks(
 ) -> AgentBlocks {
     let mut resolved = AgentBlocks {
         hooks: Vec::new(),
+        context_handoff: None,
         attachment_targets: Vec::new(),
         integration_configs: Vec::new(),
         tools: Vec::new(),
@@ -7443,6 +7446,20 @@ fn emit_blocks(
                         host: attrs.host.map(|attr| attr.value),
                         container: attrs.container.map(|attr| attr.value),
                     }),
+                }
+            }
+            AgentBlock::ContextHandoff(block) => {
+                let block = *block;
+                refuse_subs(block.kindword.value(), &block.subs, errors);
+                let (attrs, refused) = resolve_attrs(block.attrs, scope, errors);
+                match refused.any() {
+                    true => withhold.drop_part(),
+                    false => {
+                        resolved.context_handoff = Some(RContextHandoff {
+                            kindword: block.kindword,
+                            attrs,
+                        });
+                    }
                 }
             }
             // Two `tool` blocks under one name are already refused above, by

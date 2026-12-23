@@ -320,12 +320,11 @@ impl WsConnection {
     /// Handle user-initiated compaction request (click-to-compact UI).
     ///
     /// Sends a message to CC asking it to persist state and call RequestCompaction.
-    /// Uses the normal message flow (persist to DB, echo to browsers, send to CC).
     ///
-    /// Note: there's a benign TOCTOU between `can_start_compaction()` and the
-    /// actual `send_message` inside `persist_and_send`. If the phase changes in
-    /// between (e.g., a hard trigger fires), the message gets queued and delivered
-    /// after compaction — slightly confusing UX but harmless.
+    /// The phase can change between `can_start_compaction()` and the send. If
+    /// messages are held by then, `send_compaction_request` fails. Otherwise the
+    /// running session gets the request, perhaps just after a compaction, which
+    /// is harmless.
     pub(super) async fn handle_request_compaction(&mut self) {
         let Some(conv_id) = self.current_conversation_id else {
             return;
@@ -337,7 +336,6 @@ impl WsConnection {
             return;
         };
 
-        // Check compaction state — reject if already in progress.
         if !bridge.can_start_compaction().await {
             let _ = self.send_ws(WsServerMessage::Error {
                 message: "Compaction already in progress".to_string(),
@@ -355,12 +353,13 @@ impl WsConnection {
             app_config.prefix_username,
             app_config.prefix_timestamp,
             app_config.prefix_device,
+            bridge.facts_to_update().await.as_ref(),
         );
         // attribute_to_user_id = Some(self.user_id) keeps the DB row attributed
         // to the requesting human (for multi-user joins), while the broadcast
         // username is "[system]".
         if let Err(e) = bridge
-            .send_system_message(rendered, Some(self.user_id))
+            .send_compaction_request(rendered, Some(self.user_id))
             .await
         {
             let _ = self.send_ws(WsServerMessage::Error {
@@ -1528,7 +1527,7 @@ mod tests {
         );
     }
 
-    /// Steady state emits nothing: the spawn seeds `last_set_model`, so a
+    /// Steady state emits nothing: the spawn records its model as asserted, so a
     /// default-model send dedups away rather than costing an NDJSON frame.
     #[tokio::test]
     async fn send_message_at_the_app_default_emits_no_set_model() {
@@ -2449,6 +2448,25 @@ mod tests {
         assert!(
             payload.contains("Asia/Tokyo"),
             "compaction system-message text must include the override zone 'Asia/Tokyo'; payload: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_compaction_asks_for_the_facts_of_an_agent_that_hands_off() {
+        let mut cfg = crate::test_support::app_config::default_test_app_config("test", "Test App");
+        cfg.context_handoff = Some(brenn_lib::config::ContextHandoff {
+            target_tokens: 8000,
+            store: brenn_lib::config::FactsStore::Brenn,
+        });
+        let apps = std::sync::Arc::new(indexmap::IndexMap::from([("test".to_string(), cfg)]));
+        let (mut conn, _ws_rx, db, _user_id, conv_id) =
+            test_ws_conn_with_active_bridge_and_apps(apps).await;
+        conn.handle_request_compaction().await;
+        let rows = brenn_db::conversation::get_messages(&*db.lock().await, conv_id);
+        assert!(
+            rows.iter()
+                .any(|row| row.payload.contains("with the ContextFacts tool")),
+            "{rows:?}"
         );
     }
 

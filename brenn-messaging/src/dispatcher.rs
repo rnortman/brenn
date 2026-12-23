@@ -52,7 +52,7 @@ const PAST_DEADLINE_DEBOUNCE: Duration = Duration::from_secs(5);
 /// The row's registration key ([`registration_key`]) selects the subscriber's
 /// [`DeliveryShape`] from the router's binding:
 /// - `Inline` → inject via `router.deliver_ingress()`. `Ok(true)` ⇒ `Delivered`;
-///   no bridge / bridge-died-mid-send → eager-wake if the row asks for one, then
+///   not sent, for whatever reason → eager-wake if the row asks for one, then
 ///   `Parked`.
 /// - `ParkedWake` → the row's own eager wake, and nothing else.
 ///
@@ -97,8 +97,6 @@ pub async fn dispatch_row(
     {
         Ok(true) => DispatchOutcome::Delivered(row.push_id),
         Ok(false) => {
-            // No active bridge. Eager-wake if this row demands it and the wake
-            // is loud enough to buy one.
             if should_wake {
                 router.spawn_eager_wake(&key, &row.target_subscriber);
             }

@@ -8,11 +8,14 @@ mod state;
 mod triggers;
 
 use self::context::{broadcast_context_usage, update_max_tokens_from_result_sync};
+use self::idle::{deliver_or_act_on_idle, resume_after_hold};
 use self::origin::{MAX_ORIGIN_KIND_BYTES, TurnOrigin, classify_turn_origin};
+use self::state::MAX_UNANSWERED_PROMPTS;
 use self::triggers::evaluate_compaction_triggers;
 pub(in crate::active_bridge) use context::update_context_from_assistant;
-pub(in crate::active_bridge) use idle::set_idle_and_drain;
+pub(in crate::active_bridge) use idle::{release_and_go_on, set_idle_and_drain};
 pub(in crate::active_bridge) use state::{CompactionPhase, CompactionState, ContextUsage};
+pub(in crate::active_bridge) use triggers::is_context_nearly_full;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -75,8 +78,63 @@ fn note_background_hold(
     }
 }
 
+/// Counts a prompt whose turn ended well without a request for a new session.
+/// Alerts once, when Brenn stops prompting.
+fn note_unanswered_prompt(
+    state: &mut CompactionState,
+    bridge: &ActiveBridge,
+    alert_dispatcher: &AlertDispatcher,
+) {
+    state.unanswered_prompts += 1;
+    warn!(
+        conversation_id = bridge.conversation_id,
+        unanswered = state.unanswered_prompts,
+        last_refusal = state.last_refusal.as_deref(),
+        "the agent was asked to hand off, and no handoff was started"
+    );
+    if state.unanswered_prompts == MAX_UNANSWERED_PROMPTS {
+        let refusal = match &state.last_refusal {
+            Some(reason) => format!("\n\nBrenn last refused a call of it with: {reason}"),
+            None => String::new(),
+        };
+        alert_dispatcher.alert(
+            AlertSeverity::Warning,
+            "No handoff after repeated prompts".to_string(),
+            format!(
+                "Brenn asked the agent of conversation {} ({}) {MAX_UNANSWERED_PROMPTS} times to \
+                 update its context facts and call RequestCompaction, and no handoff was started. \
+                 Its context keeps growing. Brenn asks again after a message from the user or a \
+                 compaction.{refusal}",
+                bridge.conversation_id, bridge.app_slug
+            ),
+        );
+    }
+}
+
 use super::ActiveBridge;
 use super::bridge_io::persist_incoming_message_sync;
+use super::handoff::{Obstacle, start_handoff};
+
+/// Whether a turn failed because the context is full. CC versions that do not
+/// send `api_error` have only the text.
+fn failed_on_full_context(result: &ResultMessage) -> bool {
+    result.is_error == Some(true)
+        && (result.api_error.as_deref() == Some("prompt_too_long")
+            || result
+                .result
+                .as_deref()
+                .is_some_and(|text| text.contains("Prompt is too long")))
+}
+
+/// Whether this is the `result` of a `/compact` and not of a message. CC
+/// versions that do not send `local_command` leave only that no model turn
+/// ran, which another command shares.
+fn ends_compact_command(result: &ResultMessage) -> bool {
+    match result.local_command.as_deref() {
+        Some(command) => command == "compact",
+        None => result.num_turns == Some(0),
+    }
+}
 
 /// Report a `result` frame to the agent-status reporter when it is a turn: it
 /// carries `total_cost_usd`, states a cost, or is an API key's refusal. Any
@@ -128,6 +186,225 @@ fn report_turn(bridge: &ActiveBridge, result: &ResultMessage, stated_cost: Optio
         },
         model,
     );
+}
+
+/// What the end of a turn leads to.
+enum CompactionAction {
+    SendCompact {
+        hints: Option<String>,
+        /// The turn failed for want of room, which the operator is told.
+        because_full: bool,
+    },
+    Nothing,
+    /// A `TurnCompleted` arrived while phase is `Compacting` but it does not end
+    /// the `/compact` — this is a user-turn completing before `/compact`
+    /// finishes. Stay in `Compacting` and skip idle broadcast. The same for a
+    /// turn CC ran while its process was about to be replaced.
+    StayCompacting,
+    /// A background (CC-autonomous) turn completed while a mid-compaction
+    /// arm was waiting on a foreground turn. Hold the current phase and skip
+    /// the idle broadcast — CC is still working on the awaited turn.
+    HoldForBackgroundTurn,
+    /// Brenn's `/compact` ended, whether it succeeded or not, and messages
+    /// were held for it. Or a turn ended while some were still held.
+    EndHold {
+        failed: bool,
+    },
+    /// The turn in which the agent requested a new session ended well.
+    HandOff,
+    /// That turn ended in a way that would lose something.
+    CallOff(Obstacle),
+}
+
+/// How a turn ended.
+struct TurnEnd<'a> {
+    result: &'a ResultMessage,
+    /// It failed because the context is full, and the agent has compaction
+    /// thresholds.
+    context_full: bool,
+    interrupt_sent: bool,
+    /// A message starting with `/` was written while the turn ran.
+    command_queued: bool,
+    /// CC is about to run a turn about finished background work.
+    hold_for_follow_up: bool,
+}
+
+impl TurnEnd<'_> {
+    fn failed(&self) -> bool {
+        self.result.is_error == Some(true)
+    }
+
+    /// What stands in the way of a new session after this turn.
+    fn obstacle(&self, bridge: &ActiveBridge) -> Option<Obstacle> {
+        if self.interrupt_sent {
+            Some(Obstacle::Interrupted)
+        } else if self.failed() {
+            Some(Obstacle::Failed)
+        } else if bridge.facts_list_moved() {
+            Some(Obstacle::ListMoved)
+        } else if self.command_queued {
+            Some(Obstacle::CommandQueued)
+        } else if self.hold_for_follow_up || bridge.has_background_work() {
+            Some(Obstacle::BackgroundWork)
+        } else {
+            None
+        }
+    }
+}
+
+/// Moves the compaction phase on at the end of a turn, and says what the caller
+/// has to do once it has released the lock on `state`. Sends nothing to CC.
+///
+/// Lock order: compaction tokio-mutex (held by the caller) → `context_usage`
+/// std-mutex.
+fn decide_at_turn_end(
+    bridge: &ActiveBridge,
+    state: &mut CompactionState,
+    turn: &TurnEnd<'_>,
+    alert_dispatcher: &AlertDispatcher,
+) -> CompactionAction {
+    let result = turn.result;
+    let handoff = bridge.context_handoff.is_some();
+    if !turn.failed() && !turn.interrupt_sent && result.num_turns != Some(0) {
+        state.prompts_paused = false;
+    }
+    // In the other phases a `/compact` follows anyway or is on its way.
+    let recovers = match state.phase {
+        CompactionPhase::Normal | CompactionPhase::WaitingForIdle => true,
+        CompactionPhase::PendingTurnCompletion { .. } | CompactionPhase::PersistingState => handoff,
+        _ => false,
+    };
+    if turn.context_full && recovers {
+        state.cancel_idle_timer();
+        state.background_holds = 0;
+        state.phase = CompactionPhase::Compacting;
+        return CompactionAction::SendCompact {
+            hints: None,
+            because_full: true,
+        };
+    }
+    match &state.phase {
+        CompactionPhase::PendingTurnCompletion { .. } if handoff => {
+            state.background_holds = 0;
+            match turn.obstacle(bridge) {
+                Some(obstacle) => {
+                    state.phase = CompactionPhase::Normal;
+                    state.prompts_paused = obstacle.pauses_prompts();
+                    CompactionAction::CallOff(obstacle)
+                }
+                None => {
+                    state.phase = CompactionPhase::HandingOff;
+                    CompactionAction::HandOff
+                }
+            }
+        }
+        CompactionPhase::HandingOff => CompactionAction::StayCompacting,
+        CompactionPhase::PendingTurnCompletion { .. } => {
+            // The phase is entered from the RequestCompaction PostToolUse,
+            // inside the turn that called the tool, and CC runs one turn at
+            // a time: this result is that turn's, whatever its origin.
+            state.background_holds = 0;
+            let hints = match std::mem::take(&mut state.phase) {
+                CompactionPhase::PendingTurnCompletion { hints } => hints,
+                _ => unreachable!(),
+            };
+            state.phase = CompactionPhase::Compacting;
+            CompactionAction::SendCompact {
+                hints,
+                because_full: false,
+            }
+        }
+        CompactionPhase::PersistingState => {
+            // Only the foreground persist turn's completion confirms CC is
+            // ready to /compact. A background turn can arrive first (the idle
+            // timer fires regardless of background activity) — hold for it.
+            match classify_turn_origin(result, alert_dispatcher) {
+                TurnOrigin::Background => {
+                    note_background_hold(
+                        state,
+                        bridge,
+                        "PersistingState",
+                        result,
+                        alert_dispatcher,
+                    );
+                    CompactionAction::HoldForBackgroundTurn
+                }
+                // There is no summary to make up for facts that were not
+                // updated, so only the agent's call starts a handoff.
+                TurnOrigin::Foreground if handoff => {
+                    state.background_holds = 0;
+                    state.phase = CompactionPhase::Normal;
+                    if turn.failed() || turn.interrupt_sent {
+                        state.prompts_paused = true;
+                    } else {
+                        note_unanswered_prompt(state, bridge, alert_dispatcher);
+                    }
+                    CompactionAction::Nothing
+                }
+                TurnOrigin::Foreground => {
+                    state.background_holds = 0;
+                    state.phase = CompactionPhase::Compacting;
+                    CompactionAction::SendCompact {
+                        hints: None,
+                        because_full: false,
+                    }
+                }
+            }
+        }
+        // TODO(quality-compact-end-detected-two-ways): only an agent with
+        // `context_handoff` ends the phase at the `/compact`'s own result.
+        CompactionPhase::Compacting if handoff => {
+            // A boundary before the result of a message that was ahead of
+            // the `/compact` was CC's own compaction.
+            let compacted = std::mem::take(&mut state.compact_boundary_seen);
+            if ends_compact_command(result) {
+                state.phase = CompactionPhase::Normal;
+                *bridge.context_usage.lock().expect("context_usage lock") = None;
+                CompactionAction::EndHold { failed: !compacted }
+            } else {
+                CompactionAction::StayCompacting
+            }
+        }
+        CompactionPhase::Compacting => {
+            if state.compact_boundary_seen {
+                state.phase = CompactionPhase::Normal;
+                state.compact_boundary_seen = false;
+                // Null out context_usage so evaluate_compaction_triggers does
+                // not re-fire the hard trigger against stale pre-compaction
+                // fill. The next assistant message will repopulate with
+                // post-compaction token counts.
+                *bridge.context_usage.lock().expect("context_usage lock") = None;
+                CompactionAction::Nothing
+            } else {
+                CompactionAction::StayCompacting
+            }
+        }
+        CompactionPhase::Normal | CompactionPhase::WaitingForIdle
+            if bridge.is_holding_messages() =>
+        {
+            CompactionAction::EndHold { failed: false }
+        }
+        CompactionPhase::Normal => CompactionAction::Nothing,
+        CompactionPhase::WaitingForIdle => {
+            // A user turn must cancel the idle timer before it starts, so a
+            // TurnCompleted here is a CC-autonomous/background turn (e.g.
+            // task-notification). Background turns deliberately do not reset
+            // the idle clock — cancel-and-reset would starve soft compaction
+            // in busy multi-agent sessions. The caller must re-check the
+            // thresholds against the still-armed state. This arm is correct
+            // for any origin; the kind is logged only for diagnosability.
+            debug!(
+                conversation_id = bridge.conversation_id,
+                origin_kind = result
+                    .origin
+                    .as_ref()
+                    .map(|o| sanitize_untrusted_str(&o.kind, MAX_ORIGIN_KIND_BYTES))
+                    .as_deref(),
+                "TurnCompleted during WaitingForIdle — background turn, idle timer preserved"
+            );
+            CompactionAction::Nothing
+        }
+    }
 }
 
 pub(in crate::active_bridge) async fn handle_turn_completed(
@@ -189,6 +466,9 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
 
         // Region 1: persist the CC result row.
         persist_incoming_message_sync(&conn, bridge.conversation_id, "result", None, None, result);
+
+        // The turn that took the context facts up has ended.
+        bridge.confirm_facts(&conn);
 
         // Region 2: model window cache upsert (returns whether to broadcast).
         model_window_updated =
@@ -268,114 +548,79 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
 
     // Whether CC runs a turn of its own after this one: a background task left
     // the set during this turn, no primary-agent tool result absorbed it, and
-    // Brenn did not interrupt the turn. Both flags belong to this turn.
+    // Brenn did not interrupt the turn. The flags belong to this turn.
     let follow_up_turn_due = bridge.follow_up_turn_due.swap(false, Ordering::SeqCst);
     let interrupt_sent = bridge.interrupt_sent.swap(false, Ordering::SeqCst);
+    let command_queued = bridge.command_queued.swap(false, Ordering::SeqCst);
     let hold_for_follow_up = follow_up_turn_due && !interrupt_sent;
 
-    // --- Compaction phase handling ---
-    // Determine action under lock, then execute after dropping it.
-    enum CompactionAction {
-        SendCompact {
-            hints: Option<String>,
-        },
-        Nothing,
-        /// A `TurnCompleted` arrived while phase is `Compacting` but
-        /// `compact_boundary_seen` is not set — this is a user-turn completing
-        /// before `/compact` finishes. Stay in `Compacting` and skip idle
-        /// broadcast.
-        StayCompacting,
-        /// A background (CC-autonomous) turn completed while a mid-compaction
-        /// arm was waiting on a foreground turn. Hold the current phase and skip
-        /// the idle broadcast — CC is still working on the awaited turn.
-        HoldForBackgroundTurn,
-    }
+    let turn = TurnEnd {
+        result,
+        // Without automatic compaction in CC, every later message fails the
+        // same way until something compacts.
+        context_full: bridge.compaction_config.is_some() && failed_on_full_context(result),
+        interrupt_sent,
+        command_queued,
+        hold_for_follow_up,
+    };
     let compaction_action = {
         let mut state = bridge.compaction.lock().await;
-        match &state.phase {
-            CompactionPhase::PendingTurnCompletion { .. } => {
-                // The phase is entered from the RequestCompaction PostToolUse,
-                // inside the turn that called the tool, and CC runs one turn at
-                // a time: this result is that turn's, whatever its origin.
-                state.background_holds = 0;
-                let hints = match std::mem::take(&mut state.phase) {
-                    CompactionPhase::PendingTurnCompletion { hints } => hints,
-                    _ => unreachable!(),
-                };
-                state.phase = CompactionPhase::Compacting;
-                CompactionAction::SendCompact { hints }
-            }
-            CompactionPhase::PersistingState => {
-                // Only the foreground persist turn's completion confirms CC is
-                // ready to /compact. A background turn can arrive first (the idle
-                // timer fires regardless of background activity) — hold for it.
-                match classify_turn_origin(result, alert_dispatcher) {
-                    TurnOrigin::Background => {
-                        note_background_hold(
-                            &mut state,
-                            bridge,
-                            "PersistingState",
-                            result,
-                            alert_dispatcher,
-                        );
-                        CompactionAction::HoldForBackgroundTurn
-                    }
-                    TurnOrigin::Foreground => {
-                        state.background_holds = 0;
-                        state.phase = CompactionPhase::Compacting;
-                        CompactionAction::SendCompact { hints: None }
-                    }
-                }
-            }
-            CompactionPhase::Compacting => {
-                if state.compact_boundary_seen {
-                    state.phase = CompactionPhase::Normal;
-                    state.compact_boundary_seen = false;
-                    // Null out context_usage so evaluate_compaction_triggers does
-                    // not re-fire the hard trigger against stale pre-compaction fill
-                    // (correctness-11). The next assistant message will repopulate
-                    // with post-compaction token counts.
-                    // Preserves existing nested lock order: compaction tokio-mutex
-                    // (held) → context_usage std-mutex (acquired here).
-                    *bridge.context_usage.lock().expect("context_usage lock") = None;
-                    CompactionAction::Nothing
-                } else {
-                    // User-turn TurnCompleted during compaction — /compact is still
-                    // in flight. Skip idle broadcast and compaction trigger evaluation.
-                    CompactionAction::StayCompacting
-                }
-            }
-            CompactionPhase::Normal => CompactionAction::Nothing,
-            CompactionPhase::WaitingForIdle => {
-                // A TurnCompleted here is a CC-autonomous/background turn (e.g.
-                // task-notification): a user turn cancels the timer in
-                // send_outgoing before starting. Background turns deliberately do
-                // not reset the idle clock — cancel-and-reset would starve soft
-                // compaction in busy multi-agent sessions. Do nothing; the
-                // trailing evaluate_compaction_triggers re-checks thresholds
-                // against the still-armed WaitingForIdle state (escalating to the
-                // hard trigger or cancelling if fill moved). This arm is
-                // origin-agnostic — the fall-through is correct for any origin —
-                // so the kind is logged only for diagnosability.
-                debug!(
-                    conversation_id = bridge.conversation_id,
-                    origin_kind = result
-                        .origin
-                        .as_ref()
-                        .map(|o| sanitize_untrusted_str(&o.kind, MAX_ORIGIN_KIND_BYTES))
-                        .as_deref(),
-                    "TurnCompleted during WaitingForIdle — background turn, idle timer preserved"
-                );
-                CompactionAction::Nothing
-            }
-        }
+        decide_at_turn_end(bridge, &mut state, &turn, alert_dispatcher)
     };
 
     match compaction_action {
+        CompactionAction::EndHold { failed } => {
+            if failed {
+                warn!(
+                    conversation_id = bridge.conversation_id,
+                    "CC compaction failed"
+                );
+                bridge
+                    .persist_and_broadcast_system_message(
+                        brenn_render::system_message::render_compaction_failed(),
+                        None,
+                    )
+                    .await;
+            }
+            resume_after_hold(bridge, hold_for_follow_up, None).await;
+            return;
+        }
+        CompactionAction::HandOff => {
+            start_handoff(bridge);
+            return;
+        }
+        CompactionAction::CallOff(obstacle) => {
+            info!(
+                conversation_id = bridge.conversation_id,
+                ?obstacle,
+                "handoff called off; the running session goes on"
+            );
+            resume_after_hold(bridge, hold_for_follow_up, obstacle.notice()).await;
+            return;
+        }
         CompactionAction::StayCompacting | CompactionAction::HoldForBackgroundTurn => {
             return;
         }
-        CompactionAction::SendCompact { hints } => {
+        CompactionAction::SendCompact {
+            hints,
+            because_full,
+        } => {
+            if because_full {
+                warn!(
+                    conversation_id = bridge.conversation_id,
+                    app_slug = %bridge.app_slug,
+                    "a turn failed because the context is full; sending /compact"
+                );
+                alert_dispatcher.alert(
+                    AlertSeverity::Warning,
+                    "Context full".to_string(),
+                    format!(
+                        "A turn of conversation {} ({}) failed because the context is full, and \
+                         its message was not answered. Brenn is compacting the session.",
+                        bridge.conversation_id, bridge.app_slug
+                    ),
+                );
+            }
             let compact_cmd = match hints {
                 Some(h) => format!("/compact {h}"),
                 None => "/compact".to_string(),
@@ -384,6 +629,11 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
                 conversation_id = bridge.conversation_id,
                 "sending {compact_cmd}"
             );
+            // Before the write, so that no message lands behind the /compact:
+            // it would go without the facts, which are due only at the boundary.
+            if bridge.context_handoff.is_some() {
+                bridge.hold_messages();
+            }
             // Bypasses DB persistence — /compact is sent from the event loop,
             // not from a WS handler, so no persist_and_send wrapper.
             let session = bridge.session.lock().await;
@@ -430,6 +680,7 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
             conversation_id = bridge.conversation_id,
             "background work finished during this turn; staying busy for CC's own turn about it"
         );
+        deliver_or_act_on_idle(bridge, true).await;
         return;
     }
 
@@ -446,7 +697,7 @@ pub(super) mod tests {
     use super::super::test_support::{
         await_fence, drain_broadcast, event_fence, install_failing_session,
         install_recording_session, recv_broadcast, set_context_usage, set_waiting_for_idle,
-        stated_cost_map, test_bridge, test_bridge_singleton, user_text,
+        stated_cost_map, test_bridge, test_bridge_singleton, thresholds, user_text,
     };
     use super::*;
     use brenn_cc::protocol::incoming::{ResultMessage, ResultOrigin};
@@ -455,7 +706,6 @@ pub(super) mod tests {
     use brenn_ws_types::CcState;
 
     use crate::active_bridge::test_fixtures::TestBridgeConfig;
-    use std::time::Duration;
     use tokio::sync::{broadcast, mpsc, oneshot};
 
     use super::super::cc_event_loop::cc_event_loop;
@@ -476,6 +726,8 @@ pub(super) mod tests {
             stop_reason: None,
             model_usage: None,
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::json!({}),
         }
     }
@@ -498,6 +750,24 @@ pub(super) mod tests {
                 extra: serde_json::Value::Null,
             }),
             ..stub_result()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_alert_about_unanswered_prompts_gives_the_last_refusal() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
+        let (alerts, captured, _drainer) = brenn_obs::alerting::make_capturing_alerter();
+        for last_refusal in [Some("Background tasks are running: bash-7"), None] {
+            let mut state = CompactionState {
+                unanswered_prompts: MAX_UNANSWERED_PROMPTS - 1,
+                last_refusal: last_refusal.map(str::to_string),
+                ..Default::default()
+            };
+            note_unanswered_prompt(&mut state, &bridge, &alerts);
+            alerts.flush().await;
+            let (_title, body) = captured.lock().unwrap().pop().expect("an alert");
+            assert_eq!(body.contains("bash-7"), last_refusal.is_some(), "{body}");
+            assert_eq!(body.contains("refused"), last_refusal.is_some(), "{body}");
         }
     }
 
@@ -1715,6 +1985,8 @@ pub(super) mod tests {
             stop_reason: None,
             model_usage: Some(model_usage_map),
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::json!({}),
         };
 
@@ -1821,17 +2093,6 @@ pub(super) mod tests {
         };
 
         let (broadcast_tx, broadcast_rx) = broadcast::channel(64);
-        let config = brenn_lib::config::CompactionConfig {
-            reminder_pct: 60,
-            soft_pct: 75,
-            red_pct: 80,
-            hard_pct: 95,
-            reminder_tokens: None,
-            soft_tokens: None,
-            red_tokens: None,
-            hard_tokens: None,
-            idle_duration: Duration::from_secs(300),
-        };
         let bridge = ActiveBridge::inject_for_test_full(
             user_id,
             conv_id,
@@ -1842,7 +2103,7 @@ pub(super) mod tests {
             TestBridgeConfig {
                 active_bridges: Some(active_bridges.clone()),
                 singleton: true,
-                compaction_config: Some(config),
+                compaction_config: Some(thresholds()),
                 ..Default::default()
             },
         );

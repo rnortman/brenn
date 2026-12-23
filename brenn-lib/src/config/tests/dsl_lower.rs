@@ -1984,7 +1984,7 @@ const MINIMAL_OBSERVABILITY_BLOCKS: [(&str, &str, BlockWitness); 1] = [(
     |config| config.observability.usage.session_gap_minutes == 45,
 )];
 
-const MINIMAL_AGENT_BLOCKS: [(&str, &str, BlockWitness); 6] = [
+const MINIMAL_AGENT_BLOCKS: [(&str, &str, BlockWitness); 7] = [
     (
         "start_hooks",
         r#"agent A() { start_hooks { host = ["git fetch"]; } }
@@ -2002,6 +2002,17 @@ const MINIMAL_AGENT_BLOCKS: [(&str, &str, BlockWitness); 6] = [
         r#"agent A() { startup_hooks { host = ["pf migrate"]; } }
            new alice: A();"#,
         |config| only_app(config).startup_hooks.is_some(),
+    ),
+    (
+        "context_handoff",
+        r#"agent A() { singleton = true; context_handoff { target_tokens = 5000; } }
+           new alice: A();"#,
+        |config| {
+            only_app(config)
+                .context_handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.target_tokens == Some(5000))
+        },
     ),
     (
         "attachment_target",
@@ -2224,17 +2235,13 @@ fn the_blob_keys_default_and_the_directory_sits_beside_the_database() {
     assert_eq!(config.messaging.blob_budget_bytes, 1024 * 1024 * 1024);
     assert_eq!(config.messaging.blob_dir, None);
     assert_eq!(
-        config
-            .messaging
-            .blob_dir_beside(std::path::Path::new("/var/lib/brenn/brenn.db")),
+        config.messaging.blob_dir_beside(&DatabaseConfig::default()),
         PathBuf::from("/var/lib/brenn/brenn.db.blobs")
     );
 
     let stated = config_from_dsl(r#"messaging { blob_dir = "/srv/blobs"; }"#);
     assert_eq!(
-        stated
-            .messaging
-            .blob_dir_beside(std::path::Path::new("/var/lib/brenn/brenn.db")),
+        stated.messaging.blob_dir_beside(&DatabaseConfig::default()),
         PathBuf::from("/srv/blobs")
     );
 }

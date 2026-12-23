@@ -743,9 +743,6 @@ async fn d1_real_window_broken_pipe_leaves_push_row_undelivered() {
         *guard = Some(session);
     }
 
-    // Drain: send_system_message → persist_broadcast_send → send_message_acked
-    // → writer picks up envelope → write to broken pipe → Err ack →
-    // persist_broadcast_send returns Err → drain_pending_events returns early.
     drain_pending_events(&bridge).await;
 
     // The message must still be owed: the broken-pipe error left the position
@@ -901,7 +898,7 @@ async fn seed_mqtt_then_brenn(bridge: &ActiveBridge) {
         brenn_messaging::testutils::mqtt_transport(DRAIN_TEST_MQTT_CLIENT, DRAIN_TEST_MQTT_TOPIC);
     brenn_messaging::testutils::insert_ingress_message(
         messenger.as_ref(),
-        &drain_mqtt_channel(),
+        &drain_mqtt_channel("testapp"),
         &brenn_lib::messaging::MessageBody::text("mqtt-body"),
         &transport,
     )
@@ -934,7 +931,7 @@ async fn assert_one_mixed_delivery(
     assert_eq!(array[0]["envelope_type"], "mqtt", "{text}");
     assert_eq!(
         array[0]["channel"],
-        drain_mqtt_channel().address.as_str(),
+        drain_mqtt_channel("testapp").address.as_str(),
         "{text}"
     );
     assert_eq!(
@@ -1464,4 +1461,28 @@ async fn a_message_live_delivery_hands_over_is_nameable() {
         "the delivery advanced the position"
     );
     assert_pushed_attachment_nameable(&bridge, message_id).await;
+}
+
+/// While messages for CC are held, a bus batch stays owed and shows no card.
+#[tokio::test]
+async fn a_bus_batch_waits_for_the_end_of_a_hold() {
+    let (bridge, mut broadcast_rx) = bridge_with_messenger_for_drain().await;
+    let mut cc_rx = bridge.install_recording_session_for_test().await;
+    seed_pending_push(&bridge, "held body").await;
+    bridge.hold_messages();
+    drain::deliver_conversation_backlog(&bridge).await.unwrap();
+    drain_pending_events(&bridge).await;
+    assert!(cc_rx.try_recv().is_err());
+    assert!(drain_broadcast(&mut broadcast_rx).is_empty());
+    assert!(owed_on_the_bus(&bridge).await);
+
+    let session = bridge.session.lock().await;
+    assert!(!bridge.release_held_messages(session, false).await.unwrap());
+    drain_pending_events(&bridge).await;
+    assert!(cc_rx.try_recv().is_err(), "only the look may send it");
+    let look = bridge.begin_look_delivery().await.unwrap();
+    assert!(send_pending_events(&bridge, &look).await);
+    drop(look);
+    assert!(cc_rx.try_recv().is_ok());
+    assert!(!owed_on_the_bus(&bridge).await);
 }

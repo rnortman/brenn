@@ -115,7 +115,7 @@ impl Watchdog {
 
             // A live event loop will still carry a deferred drain to completion,
             // so an intentional drain does suppress the busy-I/O predicate below.
-            // So does a profile swap: it is between two processes on purpose,
+            // So does a profile swap or a handoff: it is between two processes on purpose,
             // and it holds the session lock the reaping below would need.
             if reason.is_intentional() || bridge.swapping.load(Ordering::SeqCst) {
                 continue;
@@ -194,7 +194,7 @@ impl Watchdog {
         // the error events that reset just broadcast are still in the buffer the
         // adapter flushes on its way out, and before the deregistration so the
         // conversation's next spawn finds the socket directory free.
-        bridge.release_host_resources();
+        bridge.release_host_resources().await;
 
         // Deregister so each wedge fires exactly once and the next user message
         // spawns a fresh bridge. No auto-respawn: recovery is on user demand.

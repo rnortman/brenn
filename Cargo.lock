@@ -877,6 +877,7 @@ dependencies = [
  "croner",
  "csv",
  "gethostname",
+ "graf-facts",
  "hex",
  "hmac 0.13.0",
  "http",
@@ -1283,6 +1284,7 @@ dependencies = [
  "clap",
  "futures",
  "git-fixture",
+ "graf-facts",
  "helmet-core",
  "hex",
  "hmac 0.13.0",
@@ -2666,13 +2668,14 @@ dependencies = [
 [[package]]
 name = "graf"
 version = "0.5.0"
-source = "git+https://github.com/rnortman/graf.git?branch=main#ee7f37de78089ccb356ae74973f18d0d84560edf"
+source = "git+https://github.com/rnortman/graf.git?rev=e2ba2aa114aa62963d0cb63e8a2d76c74564902c#e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
 dependencies = [
  "anyhow",
  "brenn-mcp",
  "chrono",
  "chrono-tz",
  "clap",
+ "graf-facts",
  "iana-time-zone",
  "ordered-float",
  "rrule",
@@ -2682,6 +2685,17 @@ dependencies = [
  "serde_json",
  "toml",
  "walkdir",
+]
+
+[[package]]
+name = "graf-facts"
+version = "0.1.0"
+source = "git+https://github.com/rnortman/graf.git?rev=e2ba2aa114aa62963d0cb63e8a2d76c74564902c#e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
+dependencies = [
+ "chrono",
+ "pulldown-cmark",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

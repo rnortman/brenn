@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use brenn_cc::session::SessionEvent;
 use brenn_cc::session::{ApprovalKind, ApprovalRequest};
-use brenn_lib::config::PathMapper;
+use brenn_lib::config::{CompactionConfig, PathMapper};
 
 use crate::active_bridge::test_fixtures::TestBridgeConfig;
 use brenn_db::conversation;
@@ -601,6 +601,21 @@ pub(in crate::active_bridge) async fn test_bridge_with_cwd_and_mounts_and_mapper
     }
 
     (bridge, event_tx, broadcast_rx)
+}
+
+/// The standard compaction thresholds of the tests: percentages only.
+pub(in crate::active_bridge) fn thresholds() -> CompactionConfig {
+    CompactionConfig {
+        reminder_pct: 60,
+        soft_pct: 75,
+        red_pct: 80,
+        hard_pct: 95,
+        reminder_tokens: None,
+        soft_tokens: None,
+        red_tokens: None,
+        hard_tokens: None,
+        idle_duration: Duration::from_secs(300),
+    }
 }
 
 /// Set `bridge.context_usage` to a synthetic fill at `pct` percent

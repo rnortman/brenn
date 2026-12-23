@@ -1436,13 +1436,13 @@ mod tests {
             _transcript_dir,
         } = setup_reader_test();
 
-        // Two status:null messages: one with compact_result:"success", one with "failure".
+        // Two status:null messages: one with compact_result:"success", one with "failed".
         let input = concat!(
             r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_0"}}"#,
             "\n",
             r#"{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"sess-cr"}"#,
             "\n",
-            r#"{"type":"system","subtype":"status","status":null,"compact_result":"failure","session_id":"sess-cr"}"#,
+            r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed","session_id":"sess-cr"}"#,
             "\n",
         );
 
@@ -1478,7 +1478,7 @@ mod tests {
             other => panic!("expected StatusChange with compact_result=success, got {other:?}"),
         }
 
-        // Second event: compact_result == "failure"
+        // Second event: compact_result == "failed"
         let event = tokio::time::timeout(tokio::time::Duration::from_secs(1), event_rx.recv())
             .await
             .expect("no timeout")
@@ -1491,11 +1491,11 @@ mod tests {
                 assert!(status.is_none(), "status should be None");
                 assert_eq!(
                     compact_result.as_deref(),
-                    Some("failure"),
-                    "compact_result should be 'failure'"
+                    Some("failed"),
+                    "compact_result should be 'failed'"
                 );
             }
-            other => panic!("expected StatusChange with compact_result=failure, got {other:?}"),
+            other => panic!("expected StatusChange with compact_result=failed, got {other:?}"),
         }
     }
 

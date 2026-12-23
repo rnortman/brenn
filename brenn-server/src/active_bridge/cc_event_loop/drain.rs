@@ -3,14 +3,14 @@
 
 use tracing::{info, warn};
 
+use super::super::hold::StoreDelivery;
 use super::super::{ActiveBridge, emit_prerendered_summary};
 
 /// Drain pending events from the event queue and deliver as a batch message.
 ///
-/// Called at the start of cc_event_loop for every bridge. Events are
-/// formatted as a single internal user message, delivered to CC, then marked
-/// delivered in the DB. At-least-once: if the send fails or the process
-/// crashes before marking, events stay pending for next wake.
+/// At-least-once: if the send fails or the process crashes before the events are
+/// marked delivered, they stay pending for the next drain. While the stores are
+/// closed it sends nothing, and the next look at them finds the events.
 ///
 /// Extensions for repo-sync:
 /// - **Staleness filter**: `repo_sync:*` events for conversations whose
@@ -25,8 +25,18 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
     // Held until this drain has advanced past what it sent: a concurrent
     // backlog delivery would otherwise read the same unseen suffix and send it
     // a second time.
-    let _delivering = bridge.bus_delivery.lock().await;
+    if let Some(delivery) = bridge.begin_store_delivery().await {
+        send_pending_events(bridge, &delivery).await;
+    }
+}
 
+/// [`drain_pending_events`] for a caller that has leave to deliver.
+/// Returns whether there was something to send, also if the send failed. A bus
+/// batch that the impetus pool holds back does not count: the refill delivers it.
+pub(in crate::active_bridge) async fn send_pending_events(
+    bridge: &ActiveBridge,
+    delivery: &StoreDelivery<'_>,
+) -> bool {
     // Two sources, two delivery models. Ingress events are channel-less rows
     // handed to this conversation directly; bus messages are what the
     // conversation's positions on its subscribed channels are holding for it.
@@ -63,7 +73,7 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
     };
 
     if ingress_events.is_empty() && bus_delivery.is_empty() {
-        return;
+        return false;
     }
 
     // Staleness filter — drain-time, not enqueue-time. We only
@@ -94,7 +104,7 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
         (ingress_events, Vec::new())
     };
     if kept.is_empty() && stale.is_empty() && bus_delivery.is_empty() {
-        return;
+        return false;
     }
 
     // Stale rows get marked delivered immediately (drop-silently
@@ -171,7 +181,7 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
                 .advance_conversation(bridge.conversation_id, bus_delivery)
                 .await;
         }
-        return;
+        return false;
     };
 
     // Ingress push IDs to mark delivered (survived staleness filter).
@@ -200,28 +210,20 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
         "draining queued events into CC"
     );
 
-    // Take the messaging-card HTML out of the render before consuming it
-    // by `send_system_message`; we still need it for the dual
-    // `ToolUseSummary` broadcast below. `Option::take` avoids cloning.
+    // The send consumes the render; the `ToolUseSummary` card below needs this.
     let mut system_render = system_render;
     let messaging_card_html = system_render.messaging_card_html.take();
 
     // Deliver the batch. If send fails (CC died between init and now),
     // events stay pending — at-least-once semantics. Stale rows stay too,
     // but split_stale_repo_sync is idempotent so the next drain re-filters.
-    //
-    // send_system_message awaits a flush ack:
-    // it returns Ok only after the message has been flushed to CC's stdin.
-    // A failure (broken pipe, writer exited) leaves rows delivered_at IS NULL
-    // so the next drain will retry. Without the flush ack, rows could be
-    // marked delivered after mpsc-enqueue but before the OS-pipe flush.
-    if let Err(e) = bridge.send_system_message(system_render, None).await {
+    if let Err(e) = delivery.send(system_render).await {
         warn!(
             conversation_id = bridge.conversation_id,
             error = %e,
             "failed to drain events — will retry on next wake"
         );
-        return;
+        return true;
     }
 
     // A flush failure leaves both untouched; the batch re-serves next wake.
@@ -252,6 +254,7 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
         )
         .await;
     }
+    true
 }
 
 /// Deliver whatever this conversation's channels are holding for it into a live
@@ -273,11 +276,15 @@ pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge
 /// impetus has restored it. An empty pool holds the batch: nothing is injected,
 /// the positions stay owed, and this still reports `Ok` — "served for now", so
 /// the wake record retires instead of spinning. The next refill delivers it.
+/// While the stores are closed it reports `Ok` in the same sense, and the next
+/// look at them delivers.
 pub(crate) async fn deliver_conversation_backlog(bridge: &ActiveBridge) -> Result<(), String> {
     let Some(messenger) = &bridge.messenger else {
         return Ok(());
     };
-    let _delivering = bridge.bus_delivery.lock().await;
+    let Some(store) = bridge.begin_store_delivery().await else {
+        return Ok(());
+    };
     let delivery = messenger
         .conversation_delivery(bridge.conversation_id)
         .await;
@@ -307,7 +314,7 @@ pub(crate) async fn deliver_conversation_backlog(bridge: &ActiveBridge) -> Resul
     let mut render = brenn_render::system_message::render_combined_drain(&[], &delivery.messages)
         .expect("non-empty messages: render_combined_drain must produce a render");
     render.messaging_card_html = None;
-    bridge.send_system_message(render, None).await?;
+    store.send(render).await?;
     messenger
         .advance_conversation(bridge.conversation_id, delivery)
         .await;

@@ -22,6 +22,7 @@ pub mod approval_formatter;
 pub mod artifact;
 pub mod artifact_snapshot;
 pub mod cc_message_prefix;
+pub mod context_facts;
 pub mod frontmatter;
 pub mod history;
 pub mod markdown;

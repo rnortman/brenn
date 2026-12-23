@@ -746,8 +746,7 @@ mod tests {
     // Idle-hook timer plumbing through the WS dispatch
     //
     // Verifies the contract: UI-channel handlers cancel-and-rearm the bridge's idle-hook
-    // timer; non-UI messages don't touch it; ToolCardResponse routes via
-    // `inject_tool_result_to_cc` (CC-channel), no separate UI touch.
+    // timer; non-UI messages, ToolCardResponse among them, don't touch it.
     //
     // Approach: arm the bridge's hook timer, snapshot the JoinHandle id,
     // dispatch a message, then snapshot again. Cancel-and-rearm produces a
@@ -959,12 +958,8 @@ mod tests {
 
     #[tokio::test]
     async fn tool_card_response_unknown_request_does_not_touch_timer() {
-        // `ToolCardResponse` reaches the bridge via `inject_tool_result_to_cc`
-        // (CC-channel) and trips `set_cc_busy` only when there is a real
-        // pending request. With an unknown request_id, the bridge early-
-        // returns without `set_cc_busy`. The dispatch arm itself does not
-        // call `touch_ui_activity` (this is the contract under test):
-        // observed by the timer state being unchanged.
+        // The request is unknown so that nothing is sent to CC, which could
+        // touch the timer: only the dispatch arm is under test.
         assert_does_not_touch_timer(
             r#"{"type":"ToolCardResponse","request_id":"unknown","decision":{"type":"Allow"}}"#,
         )

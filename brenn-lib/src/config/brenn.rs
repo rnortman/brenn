@@ -234,6 +234,7 @@ pub fn sort_order_dead_collections(config: &mut BrennConfig) {
             env: _,
             claude_profiles: _,
             conversation_epoch: _,
+            context_handoff: _,
             approval_rules: _,
             attachment_targets: _,
             integrations: _,

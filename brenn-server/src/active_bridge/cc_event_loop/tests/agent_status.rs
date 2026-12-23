@@ -112,6 +112,8 @@ fn result(
         stop_reason: None,
         model_usage: None,
         origin: None,
+        api_error: None,
+        local_command: None,
         extra: serde_json::Value::Object(Default::default()),
     }))
 }

@@ -115,7 +115,7 @@ pub use bus::{
     BusGcEviction, EditFieldsApplied, InsertedMessage, MessageLookup, MessageRow,
     RETAINED_REPLAY_SCAN_ROWS, RetainedByUuid, bus_gc_evict_channel, channel_last_retained_seq,
     channel_resume_epoch, channel_retained_count_after_seq, channel_retention_frontier,
-    insert_message, insert_message_in_tx, list_pending_messages_for_sender,
+    insert_message, insert_message_in_tx, is_push_delivered, list_pending_messages_for_sender,
     load_channel_messages_after_seq, load_channel_retained_from_seq, load_channel_retained_tail,
     load_channel_retained_window_seq, load_dispatchable_ingress_pushes, load_envelope_by_uuid,
     lookup_message_for_authorship, mark_pending_pushes_delivered, message_uuid_exists,

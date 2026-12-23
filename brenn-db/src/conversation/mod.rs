@@ -249,6 +249,49 @@ pub fn set_cc_session_id(conn: &Connection, conversation_id: i64, cc_session_id:
     assert!(rows == 1, "conversation {conversation_id} not found");
 }
 
+/// Forget the conversation's CC session: its next process starts a new one.
+pub fn clear_cc_session_id(conn: &Connection, conversation_id: i64) {
+    let rows = conn
+        .execute(
+            "UPDATE conversations SET cc_session_id = NULL, updated_at = ?1 WHERE id = ?2",
+            (format_ts_for_db(Utc::now()), conversation_id),
+        )
+        .expect("failed to clear cc_session_id");
+    assert!(rows == 1, "conversation {conversation_id} not found");
+}
+
+/// The CC session that has the conversation's context facts in its context.
+pub fn get_facts_session_id(conn: &Connection, conversation_id: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT facts_session_id FROM conversations WHERE id = ?1",
+        [conversation_id],
+        |row| row.get(0),
+    )
+    .expect("failed to read facts_session_id")
+}
+
+/// Record that the conversation's current CC session has the context facts.
+pub fn mark_facts_in_session(conn: &Connection, conversation_id: i64) {
+    let rows = conn
+        .execute(
+            "UPDATE conversations SET facts_session_id = cc_session_id WHERE id = ?1",
+            [conversation_id],
+        )
+        .expect("failed to set facts_session_id");
+    assert!(rows == 1, "conversation {conversation_id} not found");
+}
+
+/// Record that no CC session has the conversation's context facts.
+pub fn clear_facts_session_id(conn: &Connection, conversation_id: i64) {
+    let rows = conn
+        .execute(
+            "UPDATE conversations SET facts_session_id = NULL WHERE id = ?1",
+            [conversation_id],
+        )
+        .expect("failed to clear facts_session_id");
+    assert!(rows == 1, "conversation {conversation_id} not found");
+}
+
 /// Set or update the conversation title.
 pub fn set_title(conn: &Connection, conversation_id: i64, title: &str) {
     let now = format_ts_for_db(Utc::now());
@@ -1144,6 +1187,27 @@ mod tests {
         assert!(conv.total_cost_usd.is_none());
         assert!(!conv.created_at.is_empty());
         assert!(!conv.updated_at.is_empty());
+    }
+
+    #[test]
+    fn the_facts_session_is_the_current_one_until_cleared() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = setup_user(&conn);
+        let conv_id = create_conversation(&conn, user_id, "test", false);
+        assert_eq!(get_facts_session_id(&conn, conv_id), None);
+        mark_facts_in_session(&conn, conv_id);
+        assert_eq!(get_facts_session_id(&conn, conv_id), None, "no session yet");
+
+        set_cc_session_id(&conn, conv_id, "sess-1");
+        mark_facts_in_session(&conn, conv_id);
+        set_cc_session_id(&conn, conv_id, "sess-2");
+        assert_eq!(
+            get_facts_session_id(&conn, conv_id).as_deref(),
+            Some("sess-1")
+        );
+        clear_facts_session_id(&conn, conv_id);
+        assert_eq!(get_facts_session_id(&conn, conv_id), None);
     }
 
     #[test]

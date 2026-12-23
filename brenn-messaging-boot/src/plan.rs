@@ -970,7 +970,7 @@ pub fn plan_messaging(inputs: &PlanInputs) -> Option<MessagingPlan> {
         registrations,
         attach_send_budgets,
         messaging_globals: config.messaging.clone(),
-        blob_dir: config.messaging.blob_dir_beside(&config.database.path),
+        blob_dir: config.messaging.blob_dir_beside(&config.database),
         llm_chat: config.llm_chat.clone(),
         tool_caller_grants,
         surface_error_advisory,

@@ -3,90 +3,12 @@
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use tracing::{error, info, warn};
 
-// ────────────────────────────────────────────────────────────────────────────
-// openat2 wrapper
-// ────────────────────────────────────────────────────────────────────────────
-
-mod openat2_sys {
-    use std::ffi::CStr;
-    use std::mem::size_of;
-    use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
-
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-
-    pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    pub const RESOLVE_BENEATH: u64 = 0x08;
-
-    /// Errors from `openat2_beneath_no_symlinks`.
-    pub enum Openat2Error {
-        /// `ENOSYS` — kernel or seccomp doesn't support `openat2`. Surface to model.
-        Unsupported,
-        /// Caller-correctable I/O error.
-        Io(std::io::Error),
-    }
-
-    /// Call `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
-    ///
-    /// * `dirfd` — containment anchor opened with `O_DIRECTORY | O_RDONLY | O_CLOEXEC`.
-    /// * `relative` — path relative to `dirfd`, no leading `/`, no `..` components.
-    /// * `flags` — taken as `u32` to avoid sign-extension on high bits; internally
-    ///   widened to `u64` via `as u64` (safe because the value was already u32).
-    /// * `mode` — file creation mode (e.g. `0o600`).
-    ///
-    /// # Panics
-    ///
-    /// Panics on `EFAULT` or `EINVAL` because those indicate a Brenn bug (we
-    /// constructed the struct; the kernel should never fault or reject it).
-    pub fn openat2_beneath_no_symlinks(
-        dirfd: RawFd,
-        relative: &CStr,
-        flags: u32,
-        mode: u32,
-        resolve: u64,
-    ) -> Result<OwnedFd, Openat2Error> {
-        let how = OpenHow {
-            flags: flags as u64, // u32 → u64: safe, no sign extension
-            mode: mode as u64,
-            resolve,
-        };
-        // SAFETY: `how` is a valid `OpenHow` with `repr(C)`; `relative.as_ptr()`
-        // is a valid NUL-terminated C string; `dirfd` is a live fd owned by the
-        // caller. The syscall number is the correct x86-64 value (437) exposed
-        // by libc as `SYS_openat2`.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                dirfd as libc::c_long,
-                relative.as_ptr(),
-                &how as *const OpenHow,
-                size_of::<OpenHow>(),
-            )
-        };
-        if ret >= 0 {
-            // SAFETY: `ret` is a non-negative file descriptor returned by the
-            // kernel; we own it exclusively from this point.
-            let fd = unsafe { OwnedFd::from_raw_fd(ret as libc::c_int) };
-            return Ok(fd);
-        }
-        let errno = std::io::Error::last_os_error();
-        match errno.raw_os_error() {
-            Some(libc::ENOSYS) => Err(Openat2Error::Unsupported),
-            Some(libc::EFAULT) | Some(libc::EINVAL) => {
-                panic!("openat2: BUG — kernel rejected our open_how struct: {errno}");
-            }
-            _ => Err(Openat2Error::Io(errno)),
-        }
-    }
-}
-
 use super::super::ActiveBridge;
 use super::super::mcp_constants::MCP_EXPORT_USAGE_TOOL;
 use super::super::tool_summary::{FamilyCard, HandleBrennToolResult, mark_tool_handled};
+use crate::confined_open::{
+    Openat2Error, RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS, openat2_beneath_no_symlinks,
+};
 
 /// Handle PostToolUse for `MCP_EXPORT_USAGE_TOOL`.
 ///
@@ -471,15 +393,15 @@ fn open_export_target(
             }));
         }
     };
-    let dirfd_owned = match openat2_sys::openat2_beneath_no_symlinks(
+    let dirfd_owned = match openat2_beneath_no_symlinks(
         libc::AT_FDCWD,
         &canon_root_cstring,
         (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u32,
         0,
-        openat2_sys::RESOLVE_NO_SYMLINKS,
+        RESOLVE_NO_SYMLINKS,
     ) {
         Ok(fd) => fd,
-        Err(openat2_sys::Openat2Error::Unsupported) => {
+        Err(Openat2Error::Unsupported) => {
             error!(
                 user_id = bridge.user_id,
                 conversation_id = bridge.conversation_id,
@@ -491,7 +413,7 @@ fn open_export_target(
                 "error": "openat2 unavailable on this host (kernel too old or syscall blocked)"
             }));
         }
-        Err(openat2_sys::Openat2Error::Io(e)) => {
+        Err(Openat2Error::Io(e)) => {
             warn!(
                 user_id = bridge.user_id,
                 conversation_id = bridge.conversation_id,
@@ -581,12 +503,12 @@ fn open_export_target(
     // outside the mount) has already been zeroed.  We truncate explicitly
     // via ftruncate(2) *after* the nlink check confirms the file is safe.
     let open_flags = (libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC) as u32;
-    let result = openat2_sys::openat2_beneath_no_symlinks(
+    let result = openat2_beneath_no_symlinks(
         dirfd_raw,
         &rel_cstring,
         open_flags,
         0o600,
-        openat2_sys::RESOLVE_BENEATH | openat2_sys::RESOLVE_NO_SYMLINKS,
+        RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
     );
 
     // dirfd_owned is dropped here, closing the directory fd.
@@ -685,7 +607,7 @@ fn open_export_target(
             let file = std::fs::File::from(owned_fd);
             Ok(file)
         }
-        Err(openat2_sys::Openat2Error::Unsupported) => {
+        Err(Openat2Error::Unsupported) => {
             error!(
                 user_id = bridge.user_id,
                 conversation_id = bridge.conversation_id,
@@ -697,7 +619,7 @@ fn open_export_target(
                 "error": "openat2 unavailable on this host (kernel too old or syscall blocked)"
             }))
         }
-        Err(openat2_sys::Openat2Error::Io(e)) => {
+        Err(Openat2Error::Io(e)) => {
             let raw = e.raw_os_error();
             if raw == Some(libc::ELOOP) || raw == Some(libc::EXDEV) {
                 warn!(

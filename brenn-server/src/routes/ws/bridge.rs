@@ -196,6 +196,7 @@ impl WsConnection {
                     active_bridges: self.state.active_bridges.clone(),
                     resume_session_id,
                     log_dir: &self.state.log_dir,
+                    context_facts_dir: &self.state.context_facts_dir,
                     mcp_script_path: &self.state.mcp_script_path,
                     tool_cli_path: &self.state.tool_cli_path,
                     app_config: &app_config,
@@ -509,14 +510,10 @@ mod tests {
 
     /// `deliver_pending_results` success path: an undelivered resolved tool result
     /// is injected to CC and marked `delivered_to_cc = 1` in the DB.
-    ///
-    /// Exercises the path that was previously dead due to `session = None` in the
-    /// test arm: `inject_tool_result_to_cc` → `sent = true` → `mark_delivered_to_cc`.
     #[tokio::test]
     async fn deliver_pending_results_marks_delivered_and_sends_to_cc() {
         let (mut conn, _ws_rx, db, _user_id, conv_id) = test_ws_conn_with_resume_conv().await;
 
-        // Install a recording session on the bridge before spawn_bridge consumes it.
         // Must happen before spawn_bridge calls deliver_pending_results.
         let bridge_ref = conn
             .test_bridge
@@ -525,7 +522,6 @@ mod tests {
             .clone();
         let mut cc_rx = bridge_ref.install_recording_session_for_test().await;
 
-        // Seed a resolved-but-undelivered tool result row.
         {
             let db_conn = db.lock().await;
             insert_pending_tool_request(
@@ -571,8 +567,6 @@ mod tests {
             .expect("CC channel must have exactly one message");
         match &envelope.msg {
             CcOutgoing::User { message } => {
-                // inject_tool_result_to_cc calls session.send_message(result),
-                // which wraps the text in a UserContentBlock::Text.
                 assert!(
                     message.content.iter().any(|block| match block {
                         brenn_cc::protocol::UserContentBlock::Text { text } =>

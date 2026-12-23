@@ -2,6 +2,9 @@
 
 use std::sync::atomic::Ordering;
 
+use brenn_cc::protocol::CcOutgoing;
+use brenn_cc::protocol::outgoing::UserContentBlock;
+use brenn_cc::session::CcSession;
 use brenn_db::conversation::{self, MessageDirection};
 use brenn_ws_types::{SystemMessageCategory, ViewportClass, WsServerMessage};
 use tokio::sync::broadcast;
@@ -9,13 +12,60 @@ use tracing::info;
 
 use super::ActiveBridge;
 use super::compaction::CompactionPhase;
+use super::facts_delivery::{FactsBlock, WrittenFacts};
+use super::hold::{Sent, WhenHeld};
+
+/// The model of a conversation.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(super) struct ConversationModel {
+    /// What it is on, and what a replacement process starts on.
+    pub(super) name: Option<String>,
+    /// Whether the running process is known to be on it.
+    pub(super) asserted: bool,
+}
+
+/// Who writes a user message to CC.
+#[derive(Clone, Copy)]
+pub(super) enum Write {
+    /// A sender, whose message is subject to the hold.
+    Send(WhenHeld),
+    /// The hold itself, with no turn running. `turn_follows`: CC is about to
+    /// begin one of its own.
+    Release { turn_follows: bool },
+}
+
+/// Whether CC may act on a message as a command. It then runs alone, and may
+/// empty the context.
+pub(super) fn is_command(msg: &CcOutgoing) -> bool {
+    matches!(
+        msg,
+        CcOutgoing::User { message } if matches!(
+            message.content.first(),
+            Some(UserContentBlock::Text { text }) if text.trim_start().starts_with('/')
+        )
+    )
+}
 
 impl ActiveBridge {
     pub async fn set_model(&self, model: &str) -> Result<(), String> {
-        // Skip if we already sent this model to CC.
         {
-            let last = self.last_set_model.lock().await;
-            if last.as_deref() == Some(model) {
+            // The session lock is taken until the new process is installed, and
+            // no sender waits for that: `assert_model` follows then.
+            let state = self.compaction.lock().await;
+            if matches!(state.phase, CompactionPhase::HandingOff) {
+                let mut current = self.model.lock().await;
+                if current.name.as_deref() != Some(model) {
+                    *current = ConversationModel {
+                        name: Some(model.to_string()),
+                        asserted: false,
+                    };
+                }
+                return Ok(());
+            }
+        }
+        {
+            let current = self.model.lock().await;
+            if current.asserted && current.name.as_deref() == Some(model) {
                 return Ok(());
             }
         }
@@ -27,8 +77,28 @@ impl ActiveBridge {
             .set_model(model)
             .await
             .map_err(|e| format!("failed to send set_model to CC: {e}"))?;
-        // Update tracking after successful send.
-        *self.last_set_model.lock().await = Some(model.to_string());
+        *self.model.lock().await = ConversationModel {
+            name: Some(model.to_string()),
+            asserted: true,
+        };
+        Ok(())
+    }
+
+    /// Puts `session`, which has just been installed, on the conversation's
+    /// model if that changed while it started.
+    pub(super) async fn assert_model(&self, session: &CcSession) -> Result<(), String> {
+        let mut current = self.model.lock().await;
+        if current.asserted {
+            return Ok(());
+        }
+        let Some(model) = current.name.clone() else {
+            return Ok(());
+        };
+        session
+            .set_model(&model)
+            .await
+            .map_err(|e| format!("failed to send set_model to CC: {e}"))?;
+        current.asserted = true;
         Ok(())
     }
 
@@ -50,29 +120,117 @@ impl ActiveBridge {
     /// so message loss on a dead/compacting session is acceptable — the
     /// caller's dedup logic will suppress a repeat inject on the next query.
     pub async fn send_cc_only_system_text(&self, text: &str) -> Result<(), String> {
-        let session = self.session.lock().await;
-        let session = session
-            .as_ref()
-            .ok_or_else(|| "CC session is not running".to_string())?;
-
-        if !session.is_alive() {
-            return Err("CC session has died".to_string());
-        }
-
-        session
-            .send_message(text)
-            .await
-            .map_err(|e| format!("failed to send cc-only system text to CC: {e}"))
-            .inspect(|_| self.set_cc_busy("send_cc_only_system_text"))
+        let msg = brenn_cc::protocol::user_message(text);
+        let _sent = self
+            .write_user_message(msg, "send_cc_only_system_text", WhenHeld::Queue)
+            .await?;
+        Ok(())
     }
 
-    /// Send a pre-built outgoing message to CC.
+    /// Send a user message to CC, with the context facts ahead of it if they
+    /// are due. Every user message except Brenn's own `/compact` goes through
+    /// here. While messages are held, `when_held` decides.
+    ///
+    /// The session lock is held only until the message has its place in the
+    /// stdin order. A caller that does not care about the flush may drop the
+    /// receiver in [`Sent::Written`].
+    ///
+    /// Marks CC busy on success only: a failed send must not leave
+    /// `cc_idle = false` with no turn in flight.
+    pub(super) async fn write_user_message(
+        &self,
+        msg: CcOutgoing,
+        cc_busy_reason: &'static str,
+        when_held: WhenHeld,
+    ) -> Result<Sent, String> {
+        // Before the session lock, so that a held sender does not wait for it.
+        let admitted = self.hold().admit(msg, cc_busy_reason, when_held)?;
+        let Some(msg) = admitted else {
+            return Ok(Sent::Held);
+        };
+        let (sent, facts) = {
+            let session = self.session.lock().await;
+            let session = session
+                .as_ref()
+                .ok_or_else(|| "CC session is not running".to_string())?;
+            if !session.is_alive() {
+                return Err("CC session has died".to_string());
+            }
+            self.write_to_session(session, msg, cc_busy_reason, Write::Send(when_held))
+                .await?
+        };
+        if let Some(facts) = facts {
+            self.show_written_facts(facts).await;
+        }
+        Ok(sent)
+    }
+
+    /// Write a user message to `session`, whose lock the caller holds.
+    pub(super) async fn write_to_session(
+        &self,
+        session: &CcSession,
+        msg: CcOutgoing,
+        cc_busy_reason: &'static str,
+        write: Write,
+    ) -> Result<(Sent, Option<WrittenFacts>), String> {
+        assert!(
+            matches!(msg, CcOutgoing::User { .. }),
+            "BUG: write_to_session was given {msg:?}"
+        );
+        // A command that empties the context would take the facts with it.
+        let is_command = is_command(&msg);
+        let facts = if is_command {
+            None
+        } else {
+            self.take_due_facts().await
+        };
+        let slot = session
+            .reserve_outgoing()
+            .await
+            .map_err(|e| format!("failed to send to CC: {e}"))?;
+
+        let flushed = {
+            // One step with the write: a message is in the stdin queue before a
+            // hold begins, or it is held.
+            let mut hold = self.hold();
+            let mut msg = match write {
+                Write::Release { .. } => msg,
+                Write::Send(when_held) => match hold.admit(msg, cc_busy_reason, when_held)? {
+                    Some(msg) => msg,
+                    None => return Ok((Sent::Held, None)),
+                },
+            };
+            if let (Some(facts), CcOutgoing::User { message }) = (&facts, &mut msg) {
+                message.content.insert(
+                    0,
+                    UserContentBlock::Text {
+                        text: facts.text().to_string(),
+                    },
+                );
+            }
+            // Before the write, and so before the end of the turn it joins.
+            let joins_a_turn = match write {
+                Write::Release { turn_follows } => turn_follows,
+                Write::Send(_) => !self.is_cc_idle(),
+            };
+            if is_command && joins_a_turn {
+                self.command_queued.store(true, Ordering::SeqCst);
+            }
+            slot.send(msg)
+        };
+        self.set_cc_busy(cc_busy_reason);
+        let is_first = self.note_message_given();
+        let facts = facts.map(|facts: FactsBlock<'_>| facts.written(is_first));
+        Ok((Sent::Written(flushed), facts))
+    }
+
+    /// Send a pre-built user message to CC.
     ///
     /// Side effect: if the current compaction phase is `WaitingForIdle`, this
     /// call cancels the idle timer and resets phase to `Normal` before sending.
     /// Any caller that must send without cancelling the timer should avoid this
     /// path and acquire the session directly.
-    pub async fn send_outgoing(&self, msg: brenn_cc::protocol::CcOutgoing) -> Result<(), String> {
+    pub async fn send_outgoing(&self, msg: CcOutgoing) -> Result<(), String> {
         {
             let mut state = self.compaction.lock().await;
             match &state.phase {
@@ -87,29 +245,18 @@ impl ActiveBridge {
                 }
                 phase => {
                     // PendingTurnCompletion, PersistingState, Compacting:
-                    // send directly into the NDJSON stream — CC picks up
-                    // messages written during compaction after it completes.
+                    // unless messages are held, send directly into the NDJSON
+                    // stream — CC picks up messages written during compaction
+                    // after it completes.
                     info!("sending message during compaction ({:?})", phase);
                 }
             }
         }
 
-        let session = self.session.lock().await;
-        let session = session
-            .as_ref()
-            .ok_or_else(|| "CC session is not running".to_string())?;
-
-        if !session.is_alive() {
-            return Err("CC session has died".to_string());
-        }
-
-        // Set busy only after the send succeeds — a failed send must not leave
-        // cc_idle=false with no turn in flight (UI stuck on "Thinking").
-        session
-            .send_outgoing(msg)
-            .await
-            .map_err(|e| format!("failed to send outgoing to CC: {e}"))
-            .inspect(|_| self.set_cc_busy("send_outgoing"))
+        let _sent = self
+            .write_user_message(msg, "send_outgoing", WhenHeld::Queue)
+            .await?;
+        Ok(())
     }
 
     /// Subscribe to this bridge's broadcast channel.
@@ -177,6 +324,33 @@ impl ActiveBridge {
         rendered: brenn_render::system_message::SystemMessageRender,
         attribute_to_user_id: Option<i64>,
     ) -> Result<(), String> {
+        self.send_rendered(rendered, attribute_to_user_id, WhenHeld::Queue)
+            .await
+    }
+
+    /// [`ActiveBridge::send_system_message`] for a request to the agent to call
+    /// RequestCompaction. Fails while messages are held: the session it is meant
+    /// for is already being compacted or replaced, and a new one would be asked
+    /// to hand off at once.
+    pub async fn send_compaction_request(
+        &self,
+        rendered: brenn_render::system_message::SystemMessageRender,
+        attribute_to_user_id: Option<i64>,
+    ) -> Result<(), String> {
+        // Ahead of the card in the chat; the write asks again.
+        if self.is_holding_messages() {
+            return Err("compaction is already in progress".to_string());
+        }
+        self.send_rendered(rendered, attribute_to_user_id, WhenHeld::RefuseHolding)
+            .await
+    }
+
+    pub(super) async fn send_rendered(
+        &self,
+        rendered: brenn_render::system_message::SystemMessageRender,
+        attribute_to_user_id: Option<i64>,
+        when_held: WhenHeld,
+    ) -> Result<(), String> {
         let user_id_for_db = attribute_to_user_id.unwrap_or(self.user_id);
         let payload = serde_json::json!({
             "type": "user",
@@ -192,6 +366,7 @@ impl ActiveBridge {
             rendered.category,
             "send_system_message",
             "failed to send system message to CC",
+            when_held,
         )
         .await
     }
@@ -213,6 +388,7 @@ impl ActiveBridge {
         category: SystemMessageCategory,
         cc_busy_reason: &'static str,
         cc_send_err_prefix: &'static str,
+        when_held: WhenHeld,
     ) -> Result<(), String> {
         // 1. Persist and capture the DB seq for live-broadcast dedup.
         let db_seq = {
@@ -233,7 +409,7 @@ impl ActiveBridge {
         };
 
         // 2. Broadcast with the DB seq so attached tabs can deduplicate
-        //    against history replay (B.2).
+        //    against history replay.
         let timestamp = brenn_db::format_ts_for_db(chrono::Utc::now());
         self.broadcast(WsServerMessage::SystemMessageBroadcast {
             rendered_html,
@@ -243,34 +419,19 @@ impl ActiveBridge {
             text: Some(cc_text.to_string()),
         });
 
-        // 3. Enqueue to CC and acquire the flush-ack receiver.
-        //    Acquire session lock, enqueue (fixing FIFO position in the writer),
-        //    then DROP the lock before awaiting the ack. This ensures concurrent
-        //    callers (user chat, approvals, compaction) on this bridge are not
-        //    blocked while CC processes the stdin bytes.
-        let ack_rx = {
-            let session = self.session.lock().await;
-            let session = session
-                .as_ref()
-                .ok_or_else(|| "CC session is not running".to_string())?;
-            if !session.is_alive() {
-                return Err("CC session has died".to_string());
-            }
-            // Enqueue and capture the ack receiver before releasing the lock.
-            // Set busy on successful enqueue: the message is FIFO-positioned in the
-            // writer queue and CC will process it (or the session will die, resetting
-            // cc_idle via the session-death path). If the flush later fails, the push
-            // row stays delivered_at IS NULL (R3) — a redelivery may come in a future
-            // session. Setting busy here is safe: cc_idle is always reset by session
-            // death before a new session starts, so a flush failure does not leave
-            // cc_idle permanently stuck.
-            let rx = session
-                .send_message_acked(cc_text)
-                .await
-                .map_err(|e| format!("{cc_send_err_prefix}: {e}"))?;
-            self.set_cc_busy(cc_busy_reason);
-            rx
-            // session guard drops here — lock released before the flush await.
+        // 3. Enqueue to CC.
+        //    CC counts as busy from here: if the flush fails, the row stays
+        //    delivered_at IS NULL for a future session, and session death
+        //    resets cc_idle before one starts.
+        let sent = self
+            .write_user_message(
+                brenn_cc::protocol::user_message(cc_text),
+                cc_busy_reason,
+                when_held,
+            )
+            .await?;
+        let Sent::Written(ack_rx) = sent else {
+            return Ok(());
         };
 
         // 4. Await the flush ack with no timeout.
@@ -334,6 +495,14 @@ impl ActiveBridge {
     /// `interrupt_sent` records that the running turn is followed by no turn of
     /// CC's own.
     pub async fn interrupt(&self) -> Result<(), String> {
+        // No turn runs while the process is replaced, and the session lock is
+        // taken until it is.
+        if matches!(
+            self.compaction.lock().await.phase,
+            CompactionPhase::HandingOff
+        ) {
+            return Ok(());
+        }
         let session = self.session.lock().await;
         let session = session
             .as_ref()
@@ -471,39 +640,30 @@ mod tests {
 
     #[tokio::test]
     async fn set_model_dedup_skips_redundant_calls() {
-        // When last_set_model matches the requested model, set_model should
-        // return Ok without touching the CC session.
         let (_bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
 
-        // First call fails because test bridge has no CC session.
         let result = _bridge.set_model("sonnet").await;
         assert!(result.is_err(), "should fail with no CC session");
 
-        // Manually set last_set_model to simulate a previous successful call.
-        *_bridge.last_set_model.lock().await = Some("sonnet".to_string());
+        // Simulate a previous successful call.
+        _bridge.set_last_set_model_for_test(Some("sonnet")).await;
 
-        // Now the same model should return Ok (skipped, no session access).
         let result = _bridge.set_model("sonnet").await;
         assert!(result.is_ok(), "should skip redundant set_model");
 
-        // A different model should try to call CC and fail (no session).
         let result = _bridge.set_model("opus").await;
         assert!(result.is_err(), "different model should attempt CC call");
 
-        // last_set_model should still be "sonnet" since the opus call failed.
         assert_eq!(
-            _bridge.last_set_model.lock().await.as_deref(),
+            _bridge.last_set_model_for_test().await.as_deref(),
             Some("sonnet"),
-            "failed set_model should not update last_set_model"
+            "failed set_model should not update the model"
         );
     }
 
     #[tokio::test]
     async fn send_message_does_not_set_busy_when_send_fails() {
-        // Covers the `.inspect(|_| self.set_cc_busy("send_outgoing"))` guard at
-        // bridge_io.rs:99 — the closure must not fire when send_outgoing returns Err.
-        // The dummy session has is_alive()=true but a closed channel, so it hits the
-        // exact race the guard protects against.
+        // The session is alive but its channel is closed.
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_failing_session().await;
         bridge.cc_idle.store(true, Ordering::SeqCst);
         let result = bridge.send_message("hello").await;
@@ -536,7 +696,7 @@ mod tests {
     async fn send_system_message_persists_rendered_html_and_category() {
         let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
 
-        let render = brenn_render::system_message::render_compaction_reminder(75);
+        let render = brenn_render::system_message::render_compaction_reminder(75, None);
         // Test bridge has no real CC session so the send to CC fails, but
         // persistence + broadcast happen first.
         let _ = bridge.send_system_message(render, None).await;
@@ -606,7 +766,7 @@ mod tests {
             brenn_db::auth::user::create_user(&conn, "other", "$argon2id$fake")
         };
 
-        let render = brenn_render::system_message::render_compaction_reminder(80);
+        let render = brenn_render::system_message::render_compaction_reminder(80, None);
         let _ = bridge.send_system_message(render, Some(other_uid)).await;
 
         // Persisted row attributed to the specified user, NOT the owner.
@@ -654,12 +814,12 @@ mod tests {
     }
 
     /// Live `SystemMessageBroadcast` broadcasts carry `seq: Some(_)` so that
-    /// attached tabs can deduplicate against history replay (B.2).
+    /// attached tabs can deduplicate against history replay.
     #[tokio::test]
     async fn persist_broadcast_send_emits_some_seq() {
         let (bridge, _event_tx, mut broadcast_rx, _ab) = test_bridge_singleton().await;
 
-        let render = brenn_render::system_message::render_compaction_reminder(75);
+        let render = brenn_render::system_message::render_compaction_reminder(75, None);
         let _ = bridge.send_system_message(render, None).await;
 
         let mut found_seq: Option<Option<i64>> = None;
@@ -690,7 +850,7 @@ mod tests {
     async fn send_system_message_attributes_to_owner_when_none() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_singleton().await;
 
-        let render = brenn_render::system_message::render_compaction_reminder(82);
+        let render = brenn_render::system_message::render_compaction_reminder(82, None);
         let _ = bridge.send_system_message(render, None).await;
 
         let conn = bridge.db.lock().await;
@@ -875,7 +1035,7 @@ mod tests {
         // enqueues, drops the lock, then awaits the ack (will block until we fire it).
         let bridge_clone = bridge.clone();
         let task_a = tokio::spawn(async move {
-            let render = brenn_render::system_message::render_compaction_reminder(50);
+            let render = brenn_render::system_message::render_compaction_reminder(50, None);
             bridge_clone.send_system_message(render, None).await
         });
 

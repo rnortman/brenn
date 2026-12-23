@@ -102,8 +102,8 @@ pub(in crate::active_bridge) struct TestBridgeConfig {
     /// profiles of `cc_profiles` (none when that is `None`) that publishes
     /// nothing.
     pub agent_status: Option<crate::agent_status::AgentStatusReporter>,
-    /// The swap's contact with the world. `None` (default) is right for every
-    /// bridge that never swaps — any app with no `claude_profiles`.
+    /// The contact with the world of whatever replaces the CC process. `None`
+    /// (default) is a host that panics when it is asked for a process.
     pub swap_host: Option<Arc<dyn super::profile_swap::ProfileSwapHost>>,
     /// The conversation-epoch reconciler. `None` (default) makes the bridge
     /// epoch-blind: never condemned at registration, never reconciling at an
@@ -112,6 +112,31 @@ pub(in crate::active_bridge) struct TestBridgeConfig {
     /// The epoch the conversation row carried at spawn. `None` (default) is a
     /// row born before any epoch.
     pub spawned_epoch: Option<String>,
+    /// Where the bridge keeps context facts. The default does not exist.
+    pub context_facts_dir: PathBuf,
+}
+
+/// The host of a bridge whose CC process is never replaced.
+struct NoReplacement;
+
+#[async_trait::async_trait]
+impl super::profile_swap::ProfileSwapHost for NoReplacement {
+    async fn respawn(
+        &self,
+        _req: super::profile_swap::RespawnRequest,
+    ) -> Result<
+        (brenn_cc::session::CcSession, brenn_cc::session::InitAckInfo),
+        brenn_cc::error::CcError,
+    > {
+        panic!("this test bridge was given no `swap_host`")
+    }
+
+    async fn record_models(
+        &self,
+        _models: &[brenn_cc::session::ModelOption],
+    ) -> Vec<brenn_ws_types::ModelInfo> {
+        panic!("this test bridge was given no `swap_host`")
+    }
 }
 
 impl Default for TestBridgeConfig {
@@ -143,6 +168,7 @@ impl Default for TestBridgeConfig {
             swap_host: None,
             epoch_reconciler: None,
             spawned_epoch: None,
+            context_facts_dir: PathBuf::from("/nonexistent/brenn.db.context"),
         }
     }
 }
@@ -309,6 +335,11 @@ fn fixture_tool_socket(app_slug: &str, conversation_id: i64) -> super::tool_sock
 }
 
 impl ActiveBridge {
+    /// Hold back messages for CC, as during Brenn's own `/compact`.
+    pub(crate) fn hold_messages_for_test(&self) {
+        self.hold_messages();
+    }
+
     /// Whether this bridge's CC is between turns, as a test wants to state it.
     /// A busy bridge is one a reload may not retire until its turn ends.
     pub fn set_cc_idle_for_test(&self, idle: bool) {
@@ -334,13 +365,17 @@ impl ActiveBridge {
 
     /// Test-only: read the model last asserted to CC.
     pub(crate) async fn last_set_model_for_test(&self) -> Option<String> {
-        self.last_set_model.lock().await.clone()
+        let model = self.model.lock().await.clone();
+        model.name.filter(|_| model.asserted)
     }
 
     /// Test-only: pretend a previous call put CC on `model`, so a test can set
     /// up a session that has drifted off the app's default.
     pub(crate) async fn set_last_set_model_for_test(&self, model: Option<&str>) {
-        *self.last_set_model.lock().await = model.map(str::to_string);
+        *self.model.lock().await = super::bridge_io::ConversationModel {
+            name: model.map(str::to_string),
+            asserted: model.is_some(),
+        };
     }
 
     /// Test-only: insert a pending synchronous permission into the bridge's
@@ -414,6 +449,29 @@ impl ActiveBridge {
             brenn_obs::alerting::noop_alert_dispatcher().0,
             TestBridgeConfig {
                 messenger: Some(messenger),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Test-only: [`Self::inject_for_test`] for an agent configured in `apps`.
+    pub(crate) fn inject_for_test_with_apps(
+        user_id: i64,
+        conversation_id: i64,
+        app_slug: &str,
+        db: Db,
+        broadcast_tx: broadcast::Sender<WsServerMessage>,
+        apps: brenn_lib::config::AppTable,
+    ) -> Arc<Self> {
+        Self::inject_for_test_full(
+            user_id,
+            conversation_id,
+            app_slug,
+            db,
+            broadcast_tx,
+            brenn_obs::alerting::noop_alert_dispatcher().0,
+            TestBridgeConfig {
+                apps: Some(apps),
                 ..Default::default()
             },
         )
@@ -575,6 +633,7 @@ impl ActiveBridge {
             swap_host,
             epoch_reconciler,
             spawned_epoch,
+            context_facts_dir,
         } = cfg;
         // Resolve: None → fresh per-bridge registry; Some → caller-supplied shared registry.
         let active_bridges = active_bridges_opt.unwrap_or_else(ActiveBridges::new);
@@ -600,6 +659,9 @@ impl ActiveBridge {
         // spawn read: this fixture's table is that map.
         let spawned_persistent = apps.get(app_slug).is_some_and(|app| app.persistent);
         let spawned_generation = apps.generation();
+        let context_handoff = apps
+            .get(app_slug)
+            .and_then(|app| app.context_handoff.clone());
         #[cfg(test)]
         let (epoch_tx, _epoch_rx) = watch::channel(0u64);
         // Same rule as production: the bus door exists exactly where a messenger
@@ -625,6 +687,7 @@ impl ActiveBridge {
             cc_idle: AtomicBool::new(true),
             background_task_ids: std::sync::Mutex::new(Vec::new()),
             follow_up_turn_due: AtomicBool::new(false),
+            command_queued: AtomicBool::new(false),
             interrupt_sent: AtomicBool::new(false),
             lifetime: super::lifetime::LifetimeArbiter::new(idle_timeout, bus_idle_timeout),
             lifetime_timer: std::sync::Mutex::new(None),
@@ -645,11 +708,16 @@ impl ActiveBridge {
             approval_outcomes: tokio::sync::Mutex::new(HashMap::new()),
             pending_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
             handled_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
-            last_set_model: tokio::sync::Mutex::new(None),
+            model: Default::default(),
             integrations,
             container_spawn: None,
             mounts,
             idle_hook_secs,
+            context_facts_dir,
+            context_handoff,
+            facts_delivery: std::sync::Mutex::default(),
+            hold: std::sync::Mutex::default(),
+            card_delivery: tokio::sync::Mutex::default(),
             idle_hooks: std::sync::Mutex::new(Vec::new()),
             idle_hook_timer: std::sync::Mutex::new(None),
             frontmatter: brenn_lib::config::FrontmatterRenderConfig::default(),
@@ -689,7 +757,7 @@ impl ActiveBridge {
                 })
                 .for_bridge(),
             cc_profiles,
-            swap_host,
+            swap_host: swap_host.unwrap_or_else(|| Arc::new(NoReplacement)),
             reload_stale: AtomicBool::new(false),
             reload_killing: AtomicBool::new(false),
             spawned_generation,
@@ -700,6 +768,7 @@ impl ActiveBridge {
             superseded_killing: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_ack: std::sync::Mutex::new(None),
+            handoff_failure: std::sync::Mutex::new(None),
             cc_event_tx: cc_event_tx.unwrap_or_else(|| tokio::sync::mpsc::channel(1).0),
             tool_socket: fixture_tool_socket(app_slug, conversation_id),
             #[cfg(test)]

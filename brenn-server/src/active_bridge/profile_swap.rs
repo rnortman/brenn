@@ -1,4 +1,5 @@
-//! Swapping a live conversation onto a different Claude account.
+//! Replacing the CC process of a live conversation, and doing so to move it onto
+//! a different Claude account.
 //!
 //! An account is `CLAUDE_CODE_OAUTH_TOKEN`, fixed at spawn, so moving a
 //! conversation to another account means replacing its CC process. The
@@ -25,6 +26,7 @@ use super::ActiveBridge;
 use super::cc_spawn_config::{
     CcSpawnInputs, SessionStart, build_cc_session_config, conversation_container_suffix,
 };
+use super::facts_delivery::due_at_start;
 use crate::model_cache::ModelCache;
 
 /// How long the swap waits for the old process's `Died` acknowledgement before
@@ -39,8 +41,9 @@ const DIED_ACK_POLL: Duration = Duration::from_millis(100);
 /// What a replacement spawn needs to know that the host does not already hold.
 pub(in crate::active_bridge) struct RespawnRequest {
     pub conversation_id: i64,
-    /// The account the replacement runs under.
-    pub profile: ResolvedProfile,
+    /// The account the replacement runs under. `None` for an app without
+    /// `claude_profiles`.
+    pub profile: Option<ResolvedProfile>,
     /// The model the conversation is on, when the bridge has asserted one. The
     /// replacement starts on it rather than reverting to the app default.
     pub model: Option<String>,
@@ -110,7 +113,7 @@ impl ServerSwapHost {
             alert_dispatcher: self.alert_dispatcher.clone(),
             user_tz: self.user_tz,
             server_shutting_down: self.server_shutting_down.clone(),
-            cc_profile: Some(req.profile.clone()),
+            cc_profile: req.profile.clone(),
         })
     }
 }
@@ -163,6 +166,26 @@ impl ActiveBridge {
         goals.resolve(&self.app_slug)
     }
 
+    /// Whether a swap may begin now.
+    ///
+    /// A draining bridge is skipped on purpose — the drain kills the process
+    /// anyway, and the next wake spawns under the goal. So is a bridge already
+    /// mid-swap, and one whose server is going down: nothing may start a CC
+    /// process, or a podman container, that the shutdown path has already
+    /// walked past.
+    ///
+    /// While a look at the stores is due, CC can count as idle although the
+    /// event loop is about to write to it. The loop would wait for the session
+    /// lock, which a swap keeps until the loop has handled the old process's
+    /// death. The turn end that opens the stores asks again.
+    fn may_swap(&self) -> bool {
+        self.is_quiescent()
+            && !self.is_look_due()
+            && !self.drain_on_idle.load(Ordering::SeqCst)
+            && !self.swapping.load(Ordering::SeqCst)
+            && !self.server_shutting_down.load(Ordering::SeqCst)
+    }
+
     /// Swap this bridge's CC process onto its goal profile, if it is on the
     /// wrong one and this is a moment where that is allowed.
     ///
@@ -170,18 +193,8 @@ impl ActiveBridge {
     /// drain task, and every turn end. Returns immediately in the common case;
     /// an actual swap runs as its own task so neither caller waits on a CC
     /// startup.
-    ///
-    /// A draining bridge is skipped on purpose — the drain kills the process
-    /// anyway, and the next wake spawns under the goal. So is a bridge already
-    /// mid-swap, and one whose server is going down: nothing may start a CC
-    /// process, or a podman container, that the shutdown path has already
-    /// walked past.
     pub fn reconsider_profile(self: &Arc<Self>) {
-        if !self.is_quiescent()
-            || self.drain_on_idle.load(Ordering::SeqCst)
-            || self.swapping.load(Ordering::SeqCst)
-            || self.server_shutting_down.load(Ordering::SeqCst)
-        {
+        if !self.may_swap() {
             return;
         }
         let Some(target) = self.stale_target() else {
@@ -209,14 +222,10 @@ impl ActiveBridge {
 /// issued during the swap lands on the new process" true is that the sender is
 /// parked on this mutex for the duration.
 async fn swap_session(bridge: &Arc<ActiveBridge>, target: ResolvedProfile) {
-    let mut guard = bridge.session.lock().await;
+    let guard = bridge.session.lock().await;
 
     // Re-check everything under the lock: the caller's read was outside it.
-    if !bridge.is_quiescent()
-        || bridge.drain_on_idle.load(Ordering::SeqCst)
-        || bridge.swapping.load(Ordering::SeqCst)
-        || bridge.server_shutting_down.load(Ordering::SeqCst)
-    {
+    if !bridge.may_swap() {
         return;
     }
     // Outstanding tool cards are safe across a swap: no CC-side state is held
@@ -234,20 +243,78 @@ async fn swap_session(bridge: &Arc<ActiveBridge>, target: ResolvedProfile) {
         return;
     }
 
-    let previous = bridge.cc_profile_name();
     info!(
         conversation_id = bridge.conversation_id,
         app_slug = %bridge.app_slug,
-        from = ?previous,
+        from = ?bridge.cc_profile_name(),
         to = %target.name,
         "swapping CC session onto a new Claude profile"
     );
     bridge.broadcast(WsServerMessage::Status {
         state: CcState::Connecting,
     });
-    // Cleared when this guard drops, so no exit from here on — including a
-    // panic in a detached task — can leave the bridge marked as swapping.
-    let _swapping = SwappingFlag::set(bridge);
+    let replaced = match retire_process(bridge, guard).await {
+        Ok(retired) => retired.install(Some(target)).await,
+        Err(not_replaced) => Err(not_replaced),
+    };
+    let _guard = match replaced {
+        Ok(guard) => guard,
+        Err(NotReplaced::Settled) => return,
+        Err(NotReplaced::Failed(failure)) => {
+            failure.hand_to_death_path().await;
+            return;
+        }
+    };
+    // Whether `--resume` restores the session's own model is unverified, so
+    // the first send's unconditional `set_model` stays as the re-assertion.
+    bridge.model.lock().await.asserted = false;
+    bridge.broadcast(WsServerMessage::Status {
+        state: CcState::Idle,
+    });
+}
+
+/// A bridge whose CC process has been retired, until the replacement is
+/// installed. The session lock is held throughout.
+pub(super) struct Retired<'a> {
+    bridge: &'a Arc<ActiveBridge>,
+    guard: tokio::sync::MutexGuard<'a, Option<CcSession>>,
+    /// The profile the retired process ran under.
+    previous: Option<String>,
+    /// Cleared when this drops, so no exit — including a panic in a detached
+    /// task — can leave the bridge marked as swapping.
+    _swapping: SwappingFlag<'a>,
+}
+
+/// Why a CC process has no replacement.
+pub(super) enum NotReplaced<'a> {
+    /// The bridge already belongs to the death path or to the server's
+    /// shutdown.
+    Settled,
+    /// The bridge has no process, and nobody knows yet. The caller must give it
+    /// to the death path.
+    Failed(FailedReplacement<'a>),
+}
+
+/// A replacement that failed after the old process was retired. It keeps the
+/// session lock until [`Self::hand_to_death_path`].
+pub(super) struct FailedReplacement<'a> {
+    retired: Retired<'a>,
+    err: CcError,
+    what_happened: String,
+}
+
+/// Retire the bridge's CC process. The caller has checked that it is alive and
+/// may be replaced.
+pub(super) async fn retire_process<'a>(
+    bridge: &'a Arc<ActiveBridge>,
+    guard: tokio::sync::MutexGuard<'a, Option<CcSession>>,
+) -> Result<Retired<'a>, NotReplaced<'a>> {
+    let mut retired = Retired {
+        bridge,
+        guard,
+        previous: bridge.cc_profile_name(),
+        _swapping: SwappingFlag::set(bridge),
+    };
 
     // Claim the retired process's death *before* tearing it down. The claim,
     // not the flag, is what tells the event loop that one `Died` is the swap's:
@@ -259,129 +326,138 @@ async fn swap_session(bridge: &Arc<ActiveBridge>, target: ResolvedProfile) {
     // Tear the old process down and wait for the event loop to acknowledge its
     // `Died`. A new process cannot exist until that acknowledgement, so a late
     // `Died` can never be misattributed to the new one.
-    if let Some(old) = guard.take() {
+    if let Some(old) = retired.guard.take() {
         old.mark_shutting_down();
         drop(old);
     }
     match await_died_ack(bridge, ack_rx).await {
-        DiedAck::Acked => {}
+        DiedAck::Acked => Ok(retired),
         DiedAck::DeathPathTookIt => {
             // The old process died on its own in the instant before the claim
             // went in, so the ordinary death arm consumed that `Died`: it has
             // alerted, marked the conversation Error and is tearing this bridge
             // down. One death path, and this is not it.
             drop(bridge.take_swap_ack());
-            *bridge.cc_profile.lock().expect("cc_profile lock poisoned") = previous;
             info!(
                 conversation_id = bridge.conversation_id,
                 app_slug = %bridge.app_slug,
-                "the old CC process died on its own as the swap began; abandoning the swap"
+                "the old CC process died on its own as its replacement began; abandoning that"
             );
-            return;
+            Err(NotReplaced::Settled)
         }
-        DiedAck::TimedOut => {
-            // The reader emits `Died` on EOF unconditionally, so nothing
-            // consuming it within the timeout means the event loop is stuck.
-            // The bridge holds no process and must not stay registered holding
-            // one that never comes: hand it to the death path.
-            hand_to_death_path(
-                bridge,
-                previous,
-                CcError::ProcessDied { exit_status: None },
-                guard,
-                &format!(
-                    "waited {DIED_ACK_TIMEOUT:?} for the retired CC process's Died \
-                     acknowledgement and never got it"
-                ),
-            )
-            .await;
-            return;
-        }
+        // The reader emits `Died` on EOF unconditionally, so nothing consuming
+        // it within the timeout means the event loop is stuck. The bridge holds
+        // no process and must not stay registered holding one that never comes.
+        DiedAck::TimedOut => Err(NotReplaced::Failed(FailedReplacement {
+            retired,
+            err: CcError::ProcessDied { exit_status: None },
+            what_happened: format!(
+                "waited {DIED_ACK_TIMEOUT:?} for the retired CC process's Died \
+                 acknowledgement and never got it"
+            ),
+        })),
     }
+}
 
-    // The old process is gone and the lock is still held, but a SIGTERM may
-    // have landed while we waited. Spawning now would put a fresh CC process —
-    // and a fresh podman container — behind a shutdown path that has already
-    // walked past this bridge, with nothing left to reap it.
-    if bridge.server_shutting_down.load(Ordering::SeqCst) {
+impl<'a> Retired<'a> {
+    /// Start a process under `profile` that resumes the conversation's stored
+    /// session, or a new session if none is stored, on the model the
+    /// conversation is on. Returns the session lock.
+    pub(super) async fn install(
+        mut self,
+        profile: Option<ResolvedProfile>,
+    ) -> Result<tokio::sync::MutexGuard<'a, Option<CcSession>>, NotReplaced<'a>> {
+        let bridge = self.bridge;
+        // The old process is gone and the lock is still held, but a SIGTERM may
+        // have landed while we waited. Spawning now would put a fresh CC process —
+        // and a fresh podman container — behind a shutdown path that has already
+        // walked past this bridge, with nothing left to reap it.
+        if bridge.server_shutting_down.load(Ordering::SeqCst) {
+            info!(
+                conversation_id = bridge.conversation_id,
+                "server shutdown began while the CC process was replaced; leaving the bridge \
+                 without one"
+            );
+            return Err(NotReplaced::Settled);
+        }
+
+        let profile_name = profile.as_ref().map(|profile| profile.name.clone());
+        // Set the name before the spawn: the new process's init frame can be
+        // handled before `spawn` returns.
+        *bridge.cc_profile.lock().expect("cc_profile lock poisoned") = profile_name.clone();
+
+        let resume_session_id = {
+            let conn = bridge.db.lock().await;
+            let resumed =
+                brenn_db::conversation::get_conversation_opt(&conn, bridge.conversation_id)
+                    .and_then(|c| c.cc_session_id);
+            bridge.restart_facts_delivery(due_at_start(
+                bridge.context_handoff.as_ref(),
+                &conn,
+                bridge.conversation_id,
+                resumed.as_deref(),
+            ));
+            resumed
+        };
+        let session_start = SessionStart::begin(
+            bridge.messenger().map(Arc::as_ref),
+            bridge.conversation_id,
+            resume_session_id,
+        );
+        // The model the conversation is actually on. Without it the replacement's
+        // `--model` flag would be the app default, silently discarding a
+        // `model_override` the conversation was spawned with. One that is set
+        // from here on is not asserted.
+        let model = {
+            let mut model = bridge.model.lock().await;
+            model.asserted = true;
+            model.name.clone()
+        };
+        let spawned = bridge
+            .swap_host
+            .respawn(RespawnRequest {
+                conversation_id: bridge.conversation_id,
+                profile,
+                model,
+                session_start,
+                events: bridge.cc_event_tx.clone(),
+            })
+            .await;
+
+        let (session, ack) = match spawned {
+            Ok(pair) => pair,
+            Err(err) => {
+                let what_happened = match &profile_name {
+                    Some(name) => format!("the respawn onto profile {name} failed"),
+                    None => "the respawn failed".to_string(),
+                };
+                return Err(NotReplaced::Failed(FailedReplacement {
+                    retired: self,
+                    err,
+                    what_happened,
+                }));
+            }
+        };
+
+        *self.guard = Some(session);
+        *bridge
+            .spawn_instant
+            .lock()
+            .expect("spawn_instant lock poisoned") = Instant::now();
+
+        // Which models are offered is a property of the account, which may have
+        // changed.
+        let available_models = bridge.swap_host.record_models(&ack.models).await;
+        if !available_models.is_empty() {
+            bridge.broadcast(WsServerMessage::ModelsAvailable { available_models });
+        }
         info!(
             conversation_id = bridge.conversation_id,
-            "server shutdown began during a profile swap; leaving the bridge without a process"
+            profile = ?profile_name,
+            "CC process replaced"
         );
-        return;
+        Ok(self.guard)
     }
-
-    // Set the name before the spawn: the new process's init frame can be
-    // handled before `spawn` returns.
-    *bridge.cc_profile.lock().expect("cc_profile lock poisoned") = Some(target.name.clone());
-
-    let resume_session_id = {
-        let conn = bridge.db.lock().await;
-        brenn_db::conversation::get_conversation_opt(&conn, bridge.conversation_id)
-            .and_then(|c| c.cc_session_id)
-    };
-    let session_start = SessionStart::begin(
-        bridge.messenger().map(Arc::as_ref),
-        bridge.conversation_id,
-        resume_session_id,
-    );
-    // The model the conversation is actually on. Without it the replacement's
-    // `--model` flag would be the app default, silently discarding a
-    // `model_override` the conversation was spawned with.
-    let model = bridge.last_set_model.lock().await.clone();
-    let host = bridge
-        .swap_host
-        .as_ref()
-        .expect("BUG: a bridge that can be stale was spawned with a swap host");
-    let spawned = host
-        .respawn(RespawnRequest {
-            conversation_id: bridge.conversation_id,
-            profile: target.clone(),
-            model,
-            session_start,
-            events: bridge.cc_event_tx.clone(),
-        })
-        .await;
-
-    let (session, ack) = match spawned {
-        Ok(pair) => pair,
-        Err(err) => {
-            hand_to_death_path(
-                bridge,
-                previous,
-                err,
-                guard,
-                &format!("the respawn onto profile {} failed", target.name),
-            )
-            .await;
-            return;
-        }
-    };
-
-    *guard = Some(session);
-    // A resumed session is deliberately unseeded: whether `--resume` restores
-    // the session's own model is unverified, so the first send's unconditional
-    // `set_model` stays as the re-assertion.
-    *bridge.last_set_model.lock().await = None;
-    *bridge
-        .spawn_instant
-        .lock()
-        .expect("spawn_instant lock poisoned") = Instant::now();
-
-    // Which models are offered is a property of the account, which is exactly
-    // what changed.
-    let available_models = host.record_models(&ack.models).await;
-    if !available_models.is_empty() {
-        bridge.broadcast(WsServerMessage::ModelsAvailable { available_models });
-    }
-    bridge.broadcast(WsServerMessage::Status {
-        state: CcState::Idle,
-    });
-    info!(
-        conversation_id = bridge.conversation_id,
-        profile = %target.name,
-        "CC session swapped"
-    );
 }
 
 /// Sets `bridge.swapping` for as long as it lives.
@@ -451,39 +527,49 @@ async fn await_died_ack(
     }
 }
 
-/// Give up on a swap that has already retired the old process, leaving the
-/// bridge with none, and let the ordinary death path own what follows.
-///
-/// The bridge holds no process, and the loop ends on any `Died` that is not a
-/// swap's — so the failure has to *produce* one, or the loop parks forever
-/// holding this bridge, deregistered and invisible to the watchdog. The
-/// ordinary death arm then alerts, marks the conversation Error and tears the
-/// bridge down; the swap raises no alert of its own. Dropping the outstanding
-/// claim first is what keeps that synthetic `Died` from being read as this
-/// swap's own acknowledgement.
-async fn hand_to_death_path(
-    bridge: &Arc<ActiveBridge>,
-    previous: Option<String>,
-    err: CcError,
-    guard: tokio::sync::MutexGuard<'_, Option<CcSession>>,
-    what_happened: &str,
-) {
-    drop(bridge.take_swap_ack());
-    *bridge.cc_profile.lock().expect("cc_profile lock poisoned") = previous;
-    error!(
-        conversation_id = bridge.conversation_id,
-        app_slug = %bridge.app_slug,
-        "abandoning a Claude profile swap: {what_happened} ({err})"
-    );
-    let events = bridge.cc_event_tx.clone();
-    drop(guard);
-    if events.send(SessionEvent::Died(err)).await.is_err() {
+impl FailedReplacement<'_> {
+    /// How far the replacement got, for the operator.
+    pub(super) fn what_happened(&self) -> &str {
+        &self.what_happened
+    }
+
+    /// Let the ordinary death path own what follows, alerts and teardown
+    /// included. Raises no alert itself.
+    pub(super) async fn hand_to_death_path(self) {
+        let Self {
+            retired:
+                Retired {
+                    bridge,
+                    guard,
+                    previous,
+                    _swapping,
+                },
+            err,
+            what_happened,
+        } = self;
+        // Dropping the outstanding claim first keeps the synthetic `Died` below
+        // from being read as this swap's own acknowledgement.
+        drop(bridge.take_swap_ack());
+        *bridge.cc_profile.lock().expect("cc_profile lock poisoned") = previous;
         error!(
             conversation_id = bridge.conversation_id,
-            "CC event loop is gone; the abandoned swap has nothing to report to"
+            app_slug = %bridge.app_slug,
+            "abandoning the replacement of a CC process: {what_happened} ({err})"
         );
+        let events = bridge.cc_event_tx.clone();
+        drop(guard);
+        // The bridge holds no process, and the loop ends on any `Died` that is
+        // not a swap's — so the failure has to *produce* one, or the loop parks
+        // forever holding this bridge, deregistered and invisible to the
+        // watchdog.
+        if events.send(SessionEvent::Died(err)).await.is_err() {
+            error!(
+                conversation_id = bridge.conversation_id,
+                "CC event loop is gone; the abandoned replacement has nothing to report to"
+            );
+        }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

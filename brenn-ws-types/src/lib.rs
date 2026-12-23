@@ -1278,6 +1278,9 @@ pub enum SystemMessageCategory {
     /// collapsed card — not an error, not expanded. The LLM receives the full
     /// blob via the `<brenn-debug-snapshot>` envelope.
     DebugSnapshot,
+    /// The conversation's context facts, given to a CC session. Neutral
+    /// collapsed card.
+    ContextFacts,
 }
 
 /// Viewport class reported by the browser. The backend uses this to select

@@ -128,7 +128,7 @@ fn the_bearer_endpoint_writes_a_token_where_the_hmac_one_writes_a_key() {
 fn an_agent_body_types_each_of_its_hook_blocks() {
     let file = sections();
     let class = agent(&file, "PersonalAssistant");
-    assert_eq!(class.blocks.len(), 7);
+    assert_eq!(class.blocks.len(), 8);
 
     let typed: Vec<_> = class
         .blocks

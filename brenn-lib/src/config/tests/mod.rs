@@ -27,6 +27,7 @@ mod app_parse;
 mod attachment;
 mod config_files;
 mod container;
+mod context_handoff;
 mod dsl_fetch_bytes;
 mod dsl_key_parity;
 mod dsl_lower;
@@ -136,6 +137,7 @@ fn minimal_app_config_for_budget_test(
         env: BTreeMap::new(),
         claude_profiles: None,
         conversation_epoch: None,
+        context_handoff: None,
         approval_rules: vec![],
         attachment_targets: vec![],
         integrations: HashMap::new(),

@@ -864,7 +864,7 @@ async fn handle_conflict(
 /// a live bridge if one exists. The durable enqueue happened atomically
 /// in `upsert_and_enqueue` / `enqueue_batch` before this runs.
 ///
-/// **At-least-once semantics (design H3):** the inject rebuilds a
+/// **At-least-once semantics:** the inject rebuilds a
 /// *collapsed* message from all of the conversation's currently-pending
 /// `repo_sync:*` rows — not just the one this cycle produced. That way:
 /// - Prior rows that failed to inject on an earlier cycle get re-attempted
@@ -876,16 +876,8 @@ async fn handle_conflict(
 /// path — those sources have their own submit_event path. We only pull
 /// repo_sync:* rows into this inject.
 ///
-/// **Known limitation (cross-remote inject race):** the per-remote Mutex
-/// serializes cycles on the *same* remote, but cycles on *different*
-/// remotes that happen to fan out to the same consumer conversation can
-/// both interleave through fetch→send→mark. The worst case is a duplicate
-/// summary inject (no data corruption — `mark_events_delivered` is
-/// idempotent, and rows only leave the queue after a successful send).
-/// Acceptable for MVP: the duplicate carries identical information, and
-/// the operator sees it only when two unrelated remotes advance within
-/// the bridge-inject window. If this shows up as a UX problem, add a
-/// per-conversation inject mutex around the fetch→send→mark sequence.
+/// Fetch, send and mark run under the bridge's bus-delivery lock, so two
+/// cycles, or a cycle and a drain, never send the same rows twice.
 async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &str) {
     // `repo_sync::deliver` observability span. Records the
     // conversation, whether a live bridge was present, and the counts of
@@ -906,12 +898,11 @@ async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &
     // each poll and exits it before the task yields, so the span never stays
     // on a worker's span stack across a suspension.
     async {
-        // Fetch pending repo_sync rows (the just-committed one plus any
-        // stragglers from earlier cycles that failed to inject). The rows
-        // are already persisted — we did NOT just enqueue here.
-        // Load from the unified ingress store via load_pending_ingress_for_drain,
-        // filtering to repo_sync:* ingress events.
-        // `Event.id` is the push_id — used for marking delivered.
+        let bridge_alive = ctx.active_bridges.get(conversation_id).await;
+        let delivery = match &bridge_alive {
+            Some(bridge) => bridge.begin_store_delivery().await,
+            None => None,
+        };
         let repo_sync_pending: Vec<brenn_messaging::IngressEvent> = {
             let conn = ctx.db.lock().await;
             let subscriber = brenn_lib::messaging::ParticipantId::for_conversation(conversation_id);
@@ -923,12 +914,14 @@ async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &
         };
         span.record("pending_count", repo_sync_pending.len());
 
-        // Step 2: if a bridge is alive, collapse and inject. Rows marked
-        // delivered only on successful send (at-least-once).
-        let bridge_alive = ctx.active_bridges.get(conversation_id).await;
         span.record("bridge_alive", bridge_alive.is_some());
-        let Some(bridge) = bridge_alive else {
+        if bridge_alive.is_none() {
             span.record("outcome", "queued_no_bridge");
+            return;
+        }
+        let Some(delivery) = delivery else {
+            // The next look at the stores drains these rows.
+            span.record("outcome", "queued_stores_closed");
             return;
         };
 
@@ -957,7 +950,7 @@ async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &
             }
         };
 
-        match bridge.send_system_message(rendered, None).await {
+        match delivery.send(rendered).await {
             Ok(()) => {
                 // Mark the synthesized summary's subsumed originals delivered,
                 // plus any non-synthesized events the collapser passed through
@@ -1013,7 +1006,7 @@ async fn consumer_conversations(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Integration-style tests for the reaction pipeline.
     //!
     //! Each test builds a scratch git remote + one or more clones, a
@@ -1043,6 +1036,21 @@ mod tests {
         let (ctx, remote_url, _info) =
             build_ctx_with_dispatcher(db, clone_path, slug, app_slugs, dispatcher);
         (ctx, remote_url)
+    }
+
+    /// Runs the live inject of the conversation's pending rows.
+    pub(crate) async fn inject_pending(
+        db: brenn_db::Db,
+        active_bridges: ActiveBridges,
+        conversation_id: i64,
+    ) {
+        let (ctx, _remote_url) = build_ctx(db, PathBuf::new(), "src-x", &["test"]);
+        let ctx = RepoSyncCtx {
+            active_bridges,
+            ..ctx
+        };
+        let source = brenn_messaging::REPO_SYNC_SOURCE_PULLED;
+        maybe_inject_pending(&ctx, conversation_id, source).await;
     }
 
     /// Shared construction path for the test-scoped `RepoSyncCtx`. Callers
@@ -2784,6 +2792,46 @@ mod tests {
             seen.len(),
             seen.first(),
         );
+    }
+
+    #[tokio::test]
+    async fn repo_sync_rows_stay_queued_while_messages_are_held() {
+        let (_remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let id = mk_conv(&db, "appa").await;
+        let (ctx, _remote_url) =
+            build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+        let source = brenn_messaging::REPO_SYNC_SOURCE_PULLED;
+        let user_id = {
+            let mut conn = db.lock().await;
+            let row = EnqueueRow {
+                conversation_id: id,
+                app_slug: "appa",
+                source,
+                summary: "advanced",
+                payload: "{}",
+            };
+            repo_sync_cursor::enqueue_batch(&mut conn, &[row]);
+            brenn_db::conversation::get_conversation(&conn, id).user_id
+        };
+        let bridge = crate::active_bridge::ActiveBridge::inject_for_test(
+            user_id,
+            id,
+            "appa",
+            db.clone(),
+            tokio::sync::broadcast::channel(16).0,
+        );
+        let mut sent = bridge.install_recording_session_for_test().await;
+        ctx.active_bridges.insert(id, bridge.clone()).await;
+        bridge.hold_messages_for_test();
+
+        maybe_inject_pending(&ctx, id, source).await;
+
+        assert!(sent.try_recv().is_err());
+        let subscriber = brenn_lib::messaging::ParticipantId::for_conversation(id);
+        let conn = db.lock().await;
+        let pending = brenn_messaging_store::db::load_pending_ingress_for_drain(&conn, &subscriber);
+        assert_eq!(pending.len(), 1);
     }
 
     #[tokio::test]

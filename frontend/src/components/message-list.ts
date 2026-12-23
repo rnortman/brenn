@@ -1403,6 +1403,7 @@ const categoryClassMap: Record<SystemMessageCategory, string> = {
   GrafError: "graf-error",
   CompactionFailed: "compaction-failed",
   DebugSnapshot: "debug-snapshot",
+  ContextFacts: "context-facts",
 };
 
 declare global {

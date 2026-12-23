@@ -9,6 +9,7 @@ use brenn_ws_types::{CcState, PresenceUser, WsServerMessage};
 use tracing::{debug, info, warn};
 
 use super::ActiveBridge;
+use super::compaction::CompactionPhase;
 use super::lifetime::Verdict;
 use super::registry::ActiveBridges;
 
@@ -436,11 +437,28 @@ impl ActiveBridge {
 
     /// Snapshot the CC state for an attach-site `ConversationSwitched` message.
     ///
-    /// Priority: pending permissions → active turn → idle.
+    /// Priority: handoff → pending permissions → compaction → active turn → idle.
+    ///
+    /// An idle CC is not asked whether it is alive: that takes the session lock,
+    /// which a profile change can hold until the event loop, a caller of this,
+    /// has handled the old process's death.
     pub(crate) async fn resolve_cc_state(&self) -> CcState {
-        if self.has_pending_permissions().await {
+        let (handing_off, compacting) = {
+            let phase = &self.compaction.lock().await.phase;
+            (
+                matches!(phase, CompactionPhase::HandingOff),
+                matches!(phase, CompactionPhase::Compacting),
+            )
+        };
+        // The session lock is taken until the process is replaced, and a tab
+        // that attaches meanwhile must not wait for that.
+        if handing_off {
+            CcState::Compacting
+        } else if self.has_pending_permissions().await {
             CcState::AwaitingApproval
-        } else if self.is_alive().await && !self.is_cc_idle() {
+        } else if compacting && !self.is_cc_idle() {
+            CcState::Compacting
+        } else if !self.is_cc_idle() && self.is_alive().await {
             CcState::Thinking
         } else {
             CcState::Idle
@@ -469,6 +487,15 @@ impl ActiveBridge {
         // timer; the next turn end (`set_idle_and_drain`) will arm a fresh
         // one with `delay` measured from that moment.
         self.cancel_idle_hook_timer();
+    }
+
+    /// Mark CC as idle: no turn runs. The caller broadcasts the state.
+    pub(super) fn mark_cc_idle(&self) {
+        self.cc_idle.store(true, Ordering::SeqCst);
+        // An `interrupt` written while the turn was ending may have set the
+        // flag after the turn end read it.
+        self.interrupt_sent.store(false, Ordering::SeqCst);
+        debug!(conversation_id = self.conversation_id, "cc_idle → true");
     }
 
     /// Kill the CC subprocess and remove this bridge from the registry.
@@ -509,7 +536,7 @@ impl ActiveBridge {
         // and its adapter and tool socket would otherwise outlive it. Before the
         // deregistration: the conversation's next spawn binds the same socket
         // directory.
-        self.release_host_resources();
+        self.release_host_resources().await;
         // Identity-checked: if a replacement bridge has already taken this
         // conversation_id slot (this bridge was deregistered by the watchdog and
         // the user reconnected), do not remove the replacement.
@@ -909,6 +936,8 @@ mod tests {
             stop_reason: None,
             model_usage: None,
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::Value::Object(Default::default()),
         };
         event_tx
@@ -987,6 +1016,8 @@ mod tests {
             stop_reason: None,
             model_usage: None,
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::Value::Object(Default::default()),
         };
         let fence = event_fence(&bridge);
@@ -1378,6 +1409,30 @@ mod tests {
                 CcState::Thinking,
                 "alive && !idle must yield Thinking"
             );
+        }
+
+        // Idle, while a profile change holds the session lock.
+        {
+            let bridge =
+                ActiveBridge::inject_for_test(1, 1, "test", db.clone(), broadcast_tx.clone());
+            let _session = bridge.session.lock().await;
+            let state = tokio::time::timeout(Duration::from_secs(5), bridge.resolve_cc_state());
+            assert_eq!(state.await.expect("no wait for the lock"), CcState::Idle);
+        }
+
+        // A tab that attaches during a compaction is told so, unless a dialog
+        // waits for the user.
+        {
+            let bridge =
+                ActiveBridge::inject_for_test(1, 1, "test", db.clone(), broadcast_tx.clone());
+            install_failing_session(&bridge).await;
+            bridge.set_cc_busy("test");
+            bridge.compaction.lock().await.phase = CompactionPhase::Compacting;
+            assert_eq!(bridge.resolve_cc_state().await, CcState::Compacting);
+            bridge
+                .insert_pending_permission_for_test("req1", "bash", serde_json::json!({}), None)
+                .await;
+            assert_eq!(bridge.resolve_cc_state().await, CcState::AwaitingApproval);
         }
 
         // Branch 3 (alive-and-idle sub-case): alive && idle → Idle.

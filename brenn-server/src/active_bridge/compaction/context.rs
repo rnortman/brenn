@@ -696,6 +696,8 @@ mod tests {
             stop_reason: None,
             model_usage: Some(map),
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::Value::Null,
         };
 
@@ -781,6 +783,8 @@ mod tests {
             stop_reason: None,
             model_usage: None, // <-- absent
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::Value::Null,
         };
 
@@ -862,6 +866,8 @@ mod tests {
             stop_reason: None,
             model_usage: Some(map),
             origin: None,
+            api_error: None,
+            local_command: None,
             extra: serde_json::Value::Null,
         };
 

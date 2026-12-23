@@ -650,6 +650,17 @@ pub fn mark_pending_pushes_delivered(conn: &Connection, push_ids: &[i64]) {
     }
 }
 
+/// Whether this pending push has been delivered. False for an id with no row.
+pub fn is_push_delivered(conn: &Connection, push_id: i64) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messaging_pending_pushes
+         WHERE id = ?1 AND delivered_at IS NOT NULL)",
+        [push_id],
+        |row| row.get(0),
+    )
+    .expect("query is_push_delivered")
+}
+
 /// The retained suffix strictly after retention sequence `after_seq`, oldest
 /// first (seq ascending), capped by `clamp` — the `Exact` branch's re-send set.
 ///

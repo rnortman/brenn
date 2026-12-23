@@ -33,6 +33,7 @@ use super::tool_summary::{
 };
 
 mod compaction_tool;
+mod context_facts_tool;
 mod device;
 mod display_file;
 mod execute;
@@ -131,6 +132,9 @@ async fn dispatch_to_families(
         return Some(HandleBrennToolResult::Respond(decision));
     }
     if let Some(result) = compaction_tool::handle(bridge, req).await {
+        return Some(result);
+    }
+    if let Some(result) = context_facts_tool::handle(bridge, req).await {
         return Some(result);
     }
     if let Some(result) = display_file::handle(bridge, req).await {

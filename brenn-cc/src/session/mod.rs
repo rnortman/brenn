@@ -292,15 +292,45 @@ pub struct CcSession {
     io_tasks: Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>,
     /// Rolling tail of the child's stderr, attached to death reports.
     stderr_tail: tasks::StderrTail,
-    /// Test-only: when true, `send_message_acked` fires the flush-ack with
-    /// `Ok(())` immediately after enqueue (no writer task needed). The ack
-    /// receiver returned to the caller is pre-resolved. This prevents
-    /// `persist_broadcast_send`'s ack await from deadlocking in test harnesses
+    /// Test-only: when true, `OutgoingSlot::send` returns a receiver already
+    /// resolved to `Ok(())`, so awaiting it cannot deadlock in test harnesses
     /// that have no stdin-writer task draining the channel.
     ///
     /// Production sessions always have `auto_ack = false`.
     #[cfg(any(test, feature = "testutils"))]
     auto_ack: bool,
+}
+
+/// A reserved place in CC's stdin queue. Dropping it gives the place back.
+pub struct OutgoingSlot<'a> {
+    permit: mpsc::Permit<'a, OutgoingEnvelope>,
+    #[cfg(any(test, feature = "testutils"))]
+    auto_ack: bool,
+}
+
+impl OutgoingSlot<'_> {
+    /// Queue `msg` and return a receiver that resolves once it has been flushed
+    /// to CC's stdin, or could not be.
+    ///
+    /// The stdin order is fixed when this returns, so await the receiver only
+    /// after dropping any `session.lock()` guard. `RecvError` means the writer
+    /// task exited before the flush: treat it as a flush failure.
+    pub fn send(self, msg: protocol::CcOutgoing) -> oneshot::Receiver<Result<(), TransportError>> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+
+        #[cfg(any(test, feature = "testutils"))]
+        if self.auto_ack {
+            let _ = ack_tx.send(Ok(()));
+            self.permit.send(OutgoingEnvelope { msg, ack: None });
+            return ack_rx;
+        }
+
+        self.permit.send(OutgoingEnvelope {
+            msg,
+            ack: Some(ack_tx),
+        });
+        ack_rx
+    }
 }
 
 /// The resolved command to spawn: either a bare `claude` process or `podman run ... claude`.
@@ -850,59 +880,18 @@ impl CcSession {
             .map_err(|_| CcError::SendFailed)
     }
 
-    /// Send a user message to CC and return a receiver that resolves after the
-    /// message has been flushed to CC's stdin (or on flush failure).
-    ///
-    /// The caller must await the returned `Receiver` **after** dropping any
-    /// `session.lock()` guards it may hold: FIFO order is
-    /// fixed at `outgoing_tx.send` return; releasing the lock before the await
-    /// cannot reorder stdin writes. `RecvError` on the receiver means the
-    /// writer task exited before firing the ack — treat as flush failure (row
-    /// stays parked).
-    ///
-    /// In test sessions with `auto_ack = true` (set by `recording_for_test`), the
-    /// ack is fired immediately after enqueue and the returned receiver is
-    /// pre-resolved. This prevents `persist_broadcast_send`'s ack await from
-    /// deadlocking in harnesses that have no stdin-writer task.
-    pub async fn send_message_acked(
-        &self,
-        text: &str,
-    ) -> Result<oneshot::Receiver<Result<(), TransportError>>, CcError> {
-        let (ack_tx, ack_rx) = oneshot::channel();
-
-        #[cfg(any(test, feature = "testutils"))]
-        if self.auto_ack {
-            // Fire the ack immediately — no writer task in test mode. The envelope
-            // is placed in the channel with ack: None (fire-and-forget) so that
-            // test receivers still see the message without a dangling ack sender.
-            // The receiver is pre-resolved and the caller's ack_rx.await returns
-            // immediately with Ok(()).
-            let _ = ack_tx.send(Ok(()));
-            let msg = protocol::user_message(text);
-            self.outgoing_tx
-                .send(OutgoingEnvelope { msg, ack: None })
-                .await
-                .map_err(|_| CcError::SendFailed)?;
-            return Ok(ack_rx);
-        }
-
-        let msg = protocol::user_message(text);
-        self.outgoing_tx
-            .send(OutgoingEnvelope {
-                msg,
-                ack: Some(ack_tx),
-            })
+    /// Reserve the next place in CC's stdin queue, waiting while it is full.
+    pub async fn reserve_outgoing(&self) -> Result<OutgoingSlot<'_>, CcError> {
+        let permit = self
+            .outgoing_tx
+            .reserve()
             .await
             .map_err(|_| CcError::SendFailed)?;
-        Ok(ack_rx)
-    }
-
-    /// Send a pre-built outgoing message to CC (fire-and-forget; no flush ack).
-    pub async fn send_outgoing(&self, msg: protocol::CcOutgoing) -> Result<(), CcError> {
-        self.outgoing_tx
-            .send(OutgoingEnvelope { msg, ack: None })
-            .await
-            .map_err(|_| CcError::SendFailed)
+        Ok(OutgoingSlot {
+            permit,
+            #[cfg(any(test, feature = "testutils"))]
+            auto_ack: self.auto_ack,
+        })
     }
 
     /// Send an interrupt to CC (stop current generation).
@@ -1029,17 +1018,10 @@ impl CcSession {
     /// Create a `CcSession` with a live outgoing channel for recording sends.
     ///
     /// Returns `(session, rx)` where `rx` receives every `OutgoingEnvelope` sent via
-    /// `send_message` / `send_outgoing` / `send_message_acked`. Use this in tests that
-    /// need to assert on what was delivered to CC on the success path. The `.msg` field
-    /// of each envelope holds the `CcOutgoing` message; `.ack` is always `None` for
-    /// envelopes sent via `send_message_acked` (the ack is pre-fired with `Ok(())` so
-    /// `persist_broadcast_send`'s ack await resolves immediately without a writer task).
-    ///
-    /// Internally sets `auto_ack = true`: `send_message_acked` fires the ack with
-    /// `Ok(())` immediately after enqueue and places the envelope with `ack: None`
-    /// into the channel, so test observers still see all messages without a dangling
-    /// ack sender. This prevents the ack-await in `persist_broadcast_send` from
-    /// deadlocking in test harnesses that have no stdin-writer task.
+    /// `send_message` / `reserve_outgoing`. Use this in tests that
+    /// need to assert on what was delivered to CC on the success path. `.ack` is
+    /// always `None`: the receiver `OutgoingSlot::send` returns is already resolved
+    /// to `Ok(())`, so no writer task is needed.
     ///
     /// Tests that need to exercise the ack-failure path (ack resolves `Err`) should
     /// drive the production `spawn_stdin_writer` instead and inject the failure there.
@@ -1095,7 +1077,7 @@ impl CcSession {
         session
     }
 
-    /// Create a `CcSession` whose `send_message_acked` enqueues messages and places
+    /// Create a `CcSession` whose `OutgoingSlot::send` enqueues messages and places
     /// the ack `Sender` into the channel (`ack: Some(tx)`) without firing it.
     ///
     /// Returns `(session, rx)` where `rx` receives every `OutgoingEnvelope`.

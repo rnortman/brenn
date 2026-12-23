@@ -397,9 +397,7 @@ pub fn registration_key(target: &ParticipantId, target_app_slug: &str) -> Subscr
 /// deliver path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryShape {
-    /// Deliver inline through `deliver`/`deliver_ingress`. The dispatcher owns
-    /// the delivered-mark: no inline binding keeps delivery state of its own in
-    /// the row.
+    /// Deliver inline through `deliver`/`deliver_ingress`.
     Inline,
     /// Never delivered inline: route to the off-loop parked task via
     /// `spawn_eager_wake` and leave the row parked (WASM/system subscribers).
@@ -551,9 +549,16 @@ pub trait WakeRouter: Send + Sync + 'static {
     /// the timestamped batch card renderer (`format_event_batch` / drain card).
     ///
     /// Mirrors the contract of `deliver` but for the ingress-event shape:
-    /// - `Ok(true)` on send success.
-    /// - `Ok(false)` if no bridge is active.
+    /// - `Ok(true)` if the event has been sent, by this call or by another
+    ///   sender of the same row.
+    /// - `Ok(false)` if no bridge is active, or the active one takes no messages
+    ///   now and drains its rows when it does.
     /// - `Err(_)` if the bridge was active but the send failed.
+    ///
+    /// An implementation whose rows have a second sender, such as a drain, must
+    /// mark the row delivered itself, under the lock that keeps the two apart.
+    /// The dispatcher marks every `Ok(true)` row too, but only after the whole
+    /// batch, which is too late to prevent a second send.
     ///
     /// **Invariant:** invoked by `dispatcher::dispatch_row` for ingress-typed rows.
     /// Ingress rows flow through `dispatch_row`, not directly through `WakeRouter::deliver`.
@@ -567,7 +572,8 @@ pub trait WakeRouter: Send + Sync + 'static {
     ) -> Result<bool, String>;
 
     /// Fire-and-forget eager wake. No return value; the next `deliver` call
-    /// after wake completes (asynchronously) will observe the new bridge.
+    /// after wake completes (asynchronously) will observe the new bridge. For a
+    /// conversation that is awake already it changes nothing.
     fn spawn_eager_wake(&self, key: &SubscriberEntryKind, subscriber: &ParticipantId);
 
     /// Wake `subscriber` from the recurring walk over who is owed work.

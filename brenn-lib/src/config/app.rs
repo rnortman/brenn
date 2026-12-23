@@ -7,6 +7,7 @@ use crate::integration::Integration;
 use super::attachment::{AttachmentTarget, AttachmentTargetRaw};
 use super::claude_profile::AppClaudeProfiles;
 use super::container::ContainerSpawnConfig;
+use super::context_handoff::{ContextHandoff, ContextHandoffRaw};
 use super::frontmatter::FrontmatterRenderConfig;
 use super::hooks::{PostPullHooksConfig, StartHooksConfig, StartupHooksConfig};
 use super::mcp::McpServerConfig;
@@ -128,6 +129,9 @@ pub struct AppConfigRaw {
     /// Canonical address of the channel whose latest message is this singleton
     /// agent's conversation epoch. `None` for an agent that names none.
     pub conversation_epoch: Option<String>,
+    /// How this agent's context facts are kept. `None` for an agent without the
+    /// block, which has none.
+    pub context_handoff: Option<ContextHandoffRaw>,
     /// Static auto-approval rules (pattern-based). Checked before DB rules.
     pub approval_rules: Vec<brenn_approval_rules::ApprovalRuleConfig>,
     /// App-defined attachment targets (e.g. "Import bank export").
@@ -188,6 +192,20 @@ pub struct AppConfigRaw {
     /// earns an implicit `git-repo-pull` grant during resolution). Resolved into
     /// the app's `AppPolicy::tool_grants` by the `resolve_access_policies` phase.
     pub tool_grants: Vec<crate::tools::config::ToolGrantRaw>,
+}
+
+impl AppConfigRaw {
+    pub(super) fn has_compact_settings(&self) -> bool {
+        self.compact_reminder_pct.is_some()
+            || self.compact_soft_pct.is_some()
+            || self.compact_red_pct.is_some()
+            || self.compact_hard_pct.is_some()
+            || self.compact_reminder_tokens.is_some()
+            || self.compact_soft_tokens.is_some()
+            || self.compact_red_tokens.is_some()
+            || self.compact_hard_tokens.is_some()
+            || self.compact_idle_secs.is_some()
+    }
 }
 
 /// Resolved per-app configuration with defaults applied.
@@ -270,6 +288,9 @@ pub struct AppConfig {
     /// the epoch the agent's current conversation must carry. `None` for an agent
     /// that names none. Read at boot only.
     pub conversation_epoch: Option<String>,
+    /// How this agent's context facts are kept. `None` for an agent without the
+    /// block, which has none.
+    pub context_handoff: Option<ContextHandoff>,
     /// Static auto-approval rules from the config document.
     pub approval_rules: Vec<brenn_approval_rules::ApprovalRuleConfig>,
     /// App-defined attachment targets.
@@ -403,6 +424,7 @@ pub struct AppSpawn<'a> {
     pub idle_timeout: Option<std::time::Duration>,
     pub idle_hook_secs: u64,
     pub compaction: Option<&'a CompactionConfig>,
+    pub context_handoff: Option<&'a ContextHandoff>,
     pub frontmatter: &'a FrontmatterRenderConfig,
     pub singleton: bool,
 }
@@ -497,6 +519,7 @@ impl AppConfig {
             persistent,
             idle_timeout,
             compaction,
+            context_handoff,
             idle_hook_secs,
             allowed_users,
             disabled_tools,
@@ -550,6 +573,7 @@ impl AppConfig {
                 idle_timeout: *idle_timeout,
                 idle_hook_secs: *idle_hook_secs,
                 compaction: compaction.as_ref(),
+                context_handoff: context_handoff.as_ref(),
                 frontmatter,
                 singleton: *singleton,
             },
@@ -776,6 +800,7 @@ impl Default for AppConfigRaw {
             env: BTreeMap::new(),
             claude_profiles: None,
             conversation_epoch: None,
+            context_handoff: None,
             approval_rules: vec![],
             attachment_targets: vec![],
             integrations: vec![],

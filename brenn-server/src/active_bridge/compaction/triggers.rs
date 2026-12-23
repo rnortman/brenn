@@ -4,7 +4,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::active_bridge::ActiveBridge;
 
-use super::state::{CompactionPhase, ContextUsage, TriggerKind};
+use super::state::{CompactionPhase, ContextUsage, MAX_UNANSWERED_PROMPTS, TriggerKind};
 
 /// Returns `Some(kind)` if either the percentage or the (optional) absolute
 /// token threshold for a stage is exceeded; `None` if both are below
@@ -22,6 +22,20 @@ fn stage_fires(usage: &ContextUsage, pct: u8, tokens: Option<u64>) -> Option<Tri
     None
 }
 
+/// Whether the context has reached a hard threshold, as far as is known.
+pub(in crate::active_bridge) fn is_context_nearly_full(bridge: &ActiveBridge) -> bool {
+    let usage = bridge
+        .context_usage
+        .lock()
+        .expect("context_usage lock poisoned");
+    let (Some(config), Some(usage)) = (&bridge.compaction_config, usage.as_ref()) else {
+        return false;
+    };
+    stage_fires(usage, config.hard_pct, config.hard_tokens).is_some()
+}
+
+/// Prompts the agent or starts the idle timer, if a threshold is exceeded.
+/// Returns whether a prompt was sent, which makes CC busy.
 pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> bool {
     let config = match &bridge.compaction_config {
         Some(c) => c,
@@ -37,30 +51,38 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
         return false; // No usage data yet — skip trigger evaluation.
     };
 
-    // Broadcast is done by the call site in handle_turn_completed (only when
-    // modelUsage was present). evaluate_compaction_triggers is a pure evaluator.
-
     let mut state = bridge.compaction.lock().await;
 
-    // Handle committed phases and WaitingForIdle transitions first.
+    if state.prompts_paused || state.unanswered_prompts >= MAX_UNANSWERED_PROMPTS {
+        return false;
+    }
+
+    let hard = stage_fires(&usage, config.hard_pct, config.hard_tokens);
+    let soft = stage_fires(&usage, config.soft_pct, config.soft_tokens);
+    // After an unanswered prompt the hard trigger waits for the idle timer too,
+    // or it would prompt again at the end of every turn.
+    let (hard, soft) = if state.unanswered_prompts > 0 {
+        (None, soft.or(hard))
+    } else {
+        (hard, soft)
+    };
+
     match &state.phase {
         CompactionPhase::PersistingState
         | CompactionPhase::Compacting
+        | CompactionPhase::HandingOff
         | CompactionPhase::PendingTurnCompletion { .. } => {
             return false; // Already committed.
         }
         CompactionPhase::WaitingForIdle => {
-            if stage_fires(&usage, config.hard_pct, config.hard_tokens).is_some() {
-                // Hard trigger supersedes soft timer. Cancel and fall through
-                // to the shared hard-trigger path below.
+            if hard.is_some() {
                 state.cancel_idle_timer();
                 state.phase = CompactionPhase::Normal;
                 info!(
                     conversation_id = bridge.conversation_id,
                     "hard trigger superseding soft idle timer"
                 );
-            } else if stage_fires(&usage, config.soft_pct, config.soft_tokens).is_none() {
-                // Context dropped below soft threshold — cancel timer.
+            } else if soft.is_none() {
                 state.cancel_idle_timer();
                 state.phase = CompactionPhase::Normal;
                 info!(
@@ -71,17 +93,13 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
                 );
                 // Fall through to check reminder_sent clearing below.
             } else {
-                // Still between soft and hard — let the timer play out.
                 return false;
             }
         }
         CompactionPhase::Normal => {} // Fall through to evaluation.
     }
 
-    // Normal-phase evaluation: check thresholds in descending order.
-
-    if let Some(kind) = stage_fires(&usage, config.hard_pct, config.hard_tokens) {
-        // Hard trigger — immediate.
+    if let Some(kind) = hard {
         warn!(
             conversation_id = bridge.conversation_id,
             usage_pct = usage.usage_pct,
@@ -93,8 +111,10 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
         );
         state.phase = CompactionPhase::PersistingState;
         drop(state);
-        let rendered =
-            brenn_render::system_message::render_compaction_hard_trigger(usage.usage_pct);
+        let rendered = brenn_render::system_message::render_compaction_hard_trigger(
+            usage.usage_pct,
+            bridge.facts_to_update().await.as_ref(),
+        );
         if let Err(e) = bridge.send_system_message(rendered, None).await {
             error!("failed to send hard-trigger persist message: {e}");
             bridge.compaction.lock().await.phase = CompactionPhase::Normal;
@@ -103,8 +123,7 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
         return true;
     }
 
-    if let Some(kind) = stage_fires(&usage, config.soft_pct, config.soft_tokens) {
-        // Soft trigger — start idle timer.
+    if let Some(kind) = soft {
         info!(
             conversation_id = bridge.conversation_id,
             usage_pct = usage.usage_pct,
@@ -133,7 +152,6 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
     if let Some(kind) = stage_fires(&usage, config.reminder_pct, config.reminder_tokens)
         && !state.reminder_sent
     {
-        // LLM nudge — suggest compacting.
         state.reminder_sent = true;
         let pct = usage.usage_pct;
         drop(state);
@@ -144,7 +162,10 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
             trigger = kind.as_str(),
             "sending compaction reminder to LLM"
         );
-        let rendered = brenn_render::system_message::render_compaction_reminder(pct);
+        let rendered = brenn_render::system_message::render_compaction_reminder(
+            pct,
+            bridge.facts_to_update().await.as_ref(),
+        );
         if let Err(e) = bridge.send_system_message(rendered, None).await {
             error!("failed to send compaction reminder: {e}");
             return false;
@@ -155,19 +176,17 @@ pub(super) async fn evaluate_compaction_triggers(bridge: &Arc<ActiveBridge>) -> 
     if stage_fires(&usage, config.reminder_pct, config.reminder_tokens).is_none()
         && state.reminder_sent
     {
-        // Context dropped below reminder threshold — clear flag for next cycle.
         state.reminder_sent = false;
     }
 
     false
 }
 
-/// Callback for the soft-trigger idle timer.
-///
-/// Acquires the compaction lock, verifies we're still in WaitingForIdle,
-/// checks session liveness, sends the persist message, and transitions
-/// to PersistingState.
+/// Callback for the soft-trigger idle timer. Prompts the agent only if the
+/// phase is still `WaitingForIdle` and the session is alive.
 pub(super) async fn compaction_idle_timer_fired(bridge: &ActiveBridge) {
+    // Read ahead of the lock, so that the prompt follows the phase at once.
+    let facts = bridge.facts_to_update().await;
     let mut state = bridge.compaction.lock().await;
     if !matches!(state.phase, CompactionPhase::WaitingForIdle) {
         // Phase changed (user message, LLM-initiated compaction, session death).
@@ -175,7 +194,6 @@ pub(super) async fn compaction_idle_timer_fired(bridge: &ActiveBridge) {
         return;
     }
 
-    // Check session liveness.
     {
         let session = bridge.session.lock().await;
         if session.as_ref().is_none_or(|s| !s.is_alive()) {
@@ -196,7 +214,8 @@ pub(super) async fn compaction_idle_timer_fired(bridge: &ActiveBridge) {
         usage_pct, "soft compaction idle timer fired — sending persist message"
     );
 
-    let rendered = brenn_render::system_message::render_compaction_idle_prompt(usage_pct);
+    let rendered =
+        brenn_render::system_message::render_compaction_idle_prompt(usage_pct, facts.as_ref());
     if let Err(e) = bridge.send_system_message(rendered, None).await {
         error!("failed to send soft-trigger persist message: {e}");
         bridge.compaction.lock().await.phase = CompactionPhase::Normal;
@@ -212,7 +231,7 @@ mod tests {
     use super::super::super::ActiveBridges;
     use super::super::super::test_support::{
         await_fence, drain_broadcast, event_fence, set_context_usage, set_waiting_for_idle,
-        test_bridge_singleton,
+        test_bridge_singleton, thresholds,
     };
     use super::super::context::broadcast_context_usage;
     use super::*;
@@ -526,15 +545,11 @@ mod tests {
 
         let (broadcast_tx, broadcast_rx) = broadcast::channel(64);
         let config = brenn_lib::config::CompactionConfig {
-            reminder_pct: 60,
-            soft_pct: 75,
-            red_pct: 80,
-            hard_pct: 95,
             reminder_tokens,
             soft_tokens,
             red_tokens,
             hard_tokens,
-            idle_duration: Duration::from_secs(300),
+            ..thresholds()
         };
         let bridge = ActiveBridge::inject_for_test_full(
             user_id,
@@ -773,6 +788,22 @@ mod tests {
             Some("tokens"),
             "trigger label must be `tokens` when the tokens gate fires first"
         );
+    }
+
+    /// Only the hard threshold is crossed, and it still leads to a prompt.
+    #[tokio::test]
+    async fn after_an_unanswered_prompt_the_hard_trigger_waits_for_the_idle_timer() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) =
+            test_bridge_with_token_thresholds(None, None, None, Some(200_000)).await;
+        bridge.compaction.lock().await.unanswered_prompts = 1;
+        set_context_usage_explicit(&bridge, 50, 250_000, 1_000_000);
+        for _ in 0..2 {
+            assert!(!evaluate_compaction_triggers(&bridge).await);
+            let state = bridge.compaction.lock().await;
+            assert!(matches!(state.phase, CompactionPhase::WaitingForIdle));
+            assert!(state.idle_timer.is_some());
+        }
+        bridge.compaction.lock().await.cancel_idle_timer();
     }
 
     #[tokio::test]

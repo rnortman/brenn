@@ -62,6 +62,35 @@ does; a retry is not a fix. Code site
 (`TODO(python-bus-server-test-not-attached-after-reattach)`): the publish
 after the reattach in that test.
 
+## `quality-compact-end-detected-two-ways`
+
+Brenn decides in two ways that the `/compact` it sent has ended. For an agent
+with `context_handoff` it is the `/compact`'s own `result`
+(`ends_compact_command` in `brenn-server/src/active_bridge/compaction/mod.rs`).
+For any other agent it is a `compact_result` status, or a `result` after a
+compact boundary (`handle_status_change` in
+`brenn-server/src/active_bridge/cc_event_loop/status.rs`). Claude Code sends the
+same frames in both cases, so each change of its behaviour has to be handled
+twice.
+
+The second way is also incomplete. A `/compact` that finds nothing to compact
+sends neither a status nor a boundary, so the phase stays `Compacting` and the
+bridge never goes idle; this shape was measured on an empty session only.
+Claude Code 2.1.123 reports a failure twice, and the second report raises an
+alert about protocol drift that is none.
+
+Needs a decision, because it changes compaction for agents that do not use
+handoffs. Their messages are written behind the `/compact` and not held. And on
+2.1.123 a `result` does not name its command, so a `/context` typed just ahead
+of the `/compact` would be taken for its end.
+
+Done = the `/compact`'s `result` ends the phase for every agent, the status
+handler changes no state and raises no alert for an expected report, and the
+measured shapes (success, failure reported once and twice, nothing to compact, a
+message ahead and one behind) are tested without `context_handoff` too. Code
+site (`TODO(quality-compact-end-detected-two-ways)`): the first `Compacting` arm
+of `decide_at_turn_end`.
+
 ## `quality-config-mounts-threaded-beside-root-list`
 
 `validate_surface_assets` and `validate_surface_assets_in`
@@ -407,6 +436,33 @@ at boot with the text an agent's subscription gets, the check is one piece
 of code for all of them, and `docs/config-dsl.md` states the rule once for
 every subscriber.
 
+## `context-handoff-non-singleton`
+
+`context_handoff` is refused for an agent without `singleton = true`, so
+Brenn never starts a handoff in such an agent's conversations, however long
+they get. The user's words on what handoffs are for: "long-lived
+conversations (the singletons, though potentially others I guess...
+singletons ar emost important)".
+
+Two older refusals stand in the way besides the block's own. The compaction
+thresholds, which decide when Brenn asks for a handoff, require
+`singleton = true` (`brenn-lib/src/config/resolve.rs`). The
+`RequestCompaction` call, which starts one, is denied
+(`brenn-server/src/active_bridge/brenn_tools/compaction_tool.rs`). A list
+that Brenn keeps is already separate for each conversation. A list in the
+agent's repo is one file, which all of the agent's conversations would share
+and could edit at the same time.
+
+Needs a design: whether `file` is refused for such agents, shared, or
+becomes one file per conversation; and whether the thresholds open only
+together with `context_handoff` or for compaction too.
+
+Done = an agent without `singleton = true` can have a `context_handoff`
+block with thresholds; each of its conversations is prompted and handed off
+on its own, with a test in which two conversations of one agent do so
+without touching each other's list or session; and `docs/config-dsl.md` says
+what `file` means for such an agent.
+
 ## `correctness-await-guard-lint-misses-wrapped-guards`
 
 The `await-holding-invalid-types` entries in `clippy.toml` reject a
@@ -451,6 +507,59 @@ than one activation's whole bound is answered, never requeued. Done = a kit
 test against `MemoryHost::set_write_budget` in which bodies that together pass
 the bound are each issued, and one that alone passes it is answered once. The comment
 sits at `Run::build` in `brenn-provider-kit/src/activation.rs`.
+
+## `correctness-due-stop-kills-unread-message`
+
+When Brenn is due to stop or replace a Claude Code process (the last tab
+closed, a reload, a superseded conversation, an account change), it does so at
+the end of a turn. A message written while that turn ran may still wait unread
+in Claude Code, which would run it as the next turn milliseconds later. It is
+lost with the process. The chat shows it as sent, with no answer and no error,
+and no later session is given it. An answer to a card and a bus message are lost
+in the same way, because their rows are marked delivered when they are written.
+
+The same happens to a message written at the end of a turn when Claude Code is
+about to run another: about a background task that has finished, for a queued
+command, or for a message that an interrupt left unread.
+
+A message released after a hold (`brenn-server/src/active_bridge/hold.rs`) can
+be lost in this way too. After a background subagent, Claude Code 2.1.346 ran
+two such turns, the second an empty one that Brenn does not expect, so more
+than one message can be lost. A released message can also be lost if a message
+that is in no store, such as a typed one, is written while the released
+messages are still being answered: Brenn then takes the end of one turn for the
+answer to the next message. Bus messages, events and answers to cards do not
+add to this: after a hold, Brenn writes one message of them per `result` until
+none is left.
+
+Waiting for one more turn is no fix: the message may have been read in the turn
+that ended, and then no further turn comes and the process is never stopped.
+Claude Code 2.1.356 does say which messages it has read, if each is sent with a
+`uuid`: in `command_lifecycle` frames, and in `user_message_uuids` on the
+`result`. Brenn sends no `uuid`. Version 2.1.123, the oldest that Brenn accepts,
+has neither.
+
+Direction: Brenn sends a `uuid` with every message, stops or replaces a process
+only when none of its messages is unread, and raises `MIN_CC_VERSION`
+(`brenn-server/src/active_bridge/cc_event_loop/initialized.rs`) to a version
+that reports this. Older versions get no second code path and no warning in
+place of the fix.
+
+Needs a design, because it changes when the process of every agent stops: which
+report counts as read (after an interrupt, `command_lifecycle` says `cancelled`
+even for a message that had been read), and what happens if a report never
+comes, since a stop must not wait for ever. To be found out: the oldest version
+that reports it. 2.1.356 is known to work; the names also occur in the program
+file of 2.1.345, which was not run. The same reports could replace the rule in
+`brenn-server/src/active_bridge/facts_delivery.rs` that only the first message
+of a process confirms the context facts.
+
+Done = no due stop or replacement ends a process while a message Brenn wrote to
+it is unread, whatever made the stop due; with tests for a message read in the
+running turn, one waiting behind it, and one waiting behind another turn that
+Claude Code was about to run. Code site
+(`TODO(correctness-due-stop-kills-unread-message)`): `act_on_idle` in
+`brenn-server/src/active_bridge/compaction/idle.rs`.
 
 ## `correctness-panic-hook-tests-count-foreign-thread-panics`
 
@@ -733,6 +842,29 @@ name and type. Done when one new draft and one reply draft, each with a file,
 are created through a deployed brenn against a real account and read back, or
 the form is corrected to what Google takes. The comment sits at the upload
 call in `brenn-wasm/components/google-gmail-compose/src/logic.rs`.
+
+## `graf-pin-follow-main`
+
+`graf` (`brenn-graf/Cargo.toml`) and `graf-facts` (`brenn-lib/Cargo.toml`,
+`brenn-server/Cargo.toml`) name one commit of graf,
+`e2ba2aa114aa62963d0cb63e8a2d76c74564902c`, instead of `branch = "main"`. That
+commit has the fact lists that context handoffs are built on, and graf's `main`
+on GitHub was not at it when the pin was set. An ordinary `cargo update`
+therefore does not bring in newer versions of graf.
+
+GitHub keeps the commit for certain only while a branch or tag of graf contains
+it. It was pushed on the branch
+`context-handoffs/22-context-handoffs--context-handoff`. If no branch or tag
+contains it any more, a fresh build of Brenn may fail. A fast-forward or a merge
+commit brings the commit itself onto `main`. A squash or a rebase does not: it
+gives the same work another hash. Moving the pin helps later commits of Brenn
+only. Those that name this hash go on needing it, and after a squash or a rebase
+a tag on it in graf would keep them buildable.
+
+Done = graf's `main` on GitHub contains the fact lists; `graf` and `graf-facts`
+have `branch = "main"` in all three files; `Cargo.lock` and
+`cargo-bazel-lock.json` name a commit of `main`; `make check` passes; and this
+entry and its comment in `brenn-graf/Cargo.toml` are gone.
 
 ## `guest-memory-and-fuel-fixed-constants`
 
@@ -2959,13 +3091,20 @@ retained on a channel its app may read. The clear therefore holds only while
 `spawn_new` hands `begin` the bridge's `Messenger` and its own conversation
 id. The profile swap makes the same call, and its tests run it.
 
+The same holds for the context facts of an agent with `context_handoff`.
+Unit tests hold what `due_at_start` answers, and the profile swap's use of it is
+tested. If `spawn_new` gave it another session id than the one it resumes, or
+dropped the answer, every wake would send the facts again, or a new session
+would start without them, and no test would fail.
+
 Code site (`TODO(test-spawn-new-unreachable-in-test-build)`):
 `brenn-server/src/active_bridge/bridge.rs`, at the `SessionStart::begin` call
 in `spawn_new`.
 
 Done = a test runs `spawn_new` against a stub program, and fails when the
 `SessionStart::begin` call there is given no `Messenger` or another
-conversation's id.
+conversation's id, and when the first message to a session that lacks the
+context facts goes without them, or one to a session that has them carries them.
 
 ## `harness-flush-on-err`
 

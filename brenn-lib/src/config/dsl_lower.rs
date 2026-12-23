@@ -37,15 +37,16 @@ use brenn_dsl::derived::{
 };
 use brenn_dsl::diag::{Diagnostic, duplicate_statement, or_list};
 use brenn_dsl::model::{
-    AgentAttrs, Attr, ChannelAttrs, DocComment, InTail, IntOrWord, IoTail, McpServerAttrs,
-    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SecsOrForever, SubscribeTail,
-    SurfaceAttrs, WebhookAttrs, Word, section_key,
+    AgentAttrs, Attr, ChannelAttrs, ContextHandoffAttrs, DocComment, InTail, IntOrWord, IoTail,
+    McpServerAttrs, MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SecsOrForever,
+    SubscribeTail, SurfaceAttrs, WebhookAttrs, Word, section_key,
 };
 use brenn_dsl::resolve::SURFACE_CHROME_KEY;
 use brenn_dsl::resolved::{
-    HandlePath, MatcherKind, RAgent, RAttachmentTarget, RChanRef, RComponentInst, RConsumer, RFuel,
-    RHooks, RMatcherVal, RMcp, RNamed, RRemote, RRepoMount, RSection, RSubscribe, RSurface, RTail,
-    RToolGrant, RVal, RValue, RWebhook, RWebhookBlock, ResolvedConfig as DslResolved, scheme,
+    HandlePath, MatcherKind, RAgent, RAttachmentTarget, RChanRef, RComponentInst, RConsumer,
+    RContextHandoff, RFuel, RHooks, RMatcherVal, RMcp, RNamed, RRemote, RRepoMount, RSection,
+    RSubscribe, RSurface, RTail, RToolGrant, RVal, RValue, RWebhook, RWebhookBlock,
+    ResolvedConfig as DslResolved, scheme,
 };
 use brenn_dsl::{Span, Spanned};
 
@@ -90,6 +91,7 @@ use super::claude_profile::{
     default_token_file_name,
 };
 use super::container::{ContainerConfig, default_container_home};
+use super::context_handoff::{ContextHandoffRaw, is_plain_relative};
 use super::events::EventsConfig;
 use super::hooks::{PostPullHooksConfig, StartHooksConfig, StartupHooksConfig};
 use super::llm_chat::LlmChatConfig;
@@ -2618,6 +2620,15 @@ fn app(
             errors,
         )
     });
+    let mounts: Vec<MountConfigRaw> = agent
+        .mounts
+        .iter()
+        .map(|entry| mount(entry, errors))
+        .collect();
+    let context_handoff = agent
+        .context_handoff
+        .as_ref()
+        .and_then(|block| context_handoff(block, singleton_flag, &mounts, errors));
     let send_budget = opt_int(send_budget.as_ref(), "send_budget", errors);
     let subs = subscriptions(resolved, agent, errors);
     // The `messaging` block is present exactly when the agent has something to
@@ -2682,17 +2693,14 @@ fn app(
         env: agent_env,
         claude_profiles: app_profiles,
         conversation_epoch,
+        context_handoff,
         // No attr spelling: a nested table of rule patterns.
         approval_rules: Vec::new(),
         attachment_targets: attachment_targets(&agent.attachment_targets, &label, errors),
         integrations: opt_strings(integrations.as_ref(), "integrations", errors)
             .unwrap_or_default(),
         integration_config: integration_config(&agent.integration_configs, &label, errors),
-        mounts: agent
-            .mounts
-            .iter()
-            .map(|entry| mount(entry, errors))
-            .collect(),
+        mounts,
         extra_mounts: opt_strings(extra_mounts.as_ref(), "extra_mounts", errors)
             .unwrap_or_default(),
         history_replay_limit: opt_int(
@@ -2714,6 +2722,84 @@ fn app(
         acl: app_acl(&authority.acl, &label),
         tool_grants: tool_grants(&agent.tools),
     }
+}
+
+/// The `context_handoff` block, checked against the rest of the agent's body.
+/// `None` where it was refused.
+fn context_handoff(
+    block: &RContextHandoff,
+    singleton: bool,
+    mounts: &[MountConfigRaw],
+    errors: &mut Vec<Diagnostic>,
+) -> Option<ContextHandoffRaw> {
+    let before = errors.len();
+    let ContextHandoffAttrs {
+        file,
+        mount,
+        target_tokens,
+    } = &block.attrs;
+    // TODO(context-handoff-non-singleton): the block is only for singletons.
+    if !singleton {
+        errors.push(Diagnostic::at(
+            "`context_handoff` requires `singleton = true`: it is for a conversation that \
+             never ends"
+                .to_string(),
+            block.kindword.span().clone(),
+        ));
+    }
+    let file_path = opt_path(file.as_ref(), "file", errors);
+    if let (Some(attr), Some(path)) = (file, &file_path)
+        && !is_plain_relative(path)
+    {
+        errors.push(Diagnostic::at(
+            format!(
+                "`file`: {path:?} must be a relative path without `.` or `..`: it is looked up \
+                 beneath the working directory, or beneath `mount`"
+            ),
+            attr.value.span().clone(),
+        ));
+    }
+    let mount_slug = opt_str(mount.as_ref(), "mount", errors);
+    if let (Some(attr), Some(slug)) = (mount, &mount_slug) {
+        let refusal = if file.is_none() {
+            Some("`mount` says where `file` is, and this block names no `file`".to_string())
+        } else {
+            match mounts.iter().find(|entry| entry.repo == *slug) {
+                None => Some(format!("`mount`: this agent has no mount {slug:?}")),
+                Some(entry) => read_only_refusal("mount", entry),
+            }
+        };
+        errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
+    }
+    if let (Some(attr), None) = (file, mount) {
+        let refusal = mounts
+            .iter()
+            .find(|entry| entry.working_dir)
+            .and_then(|entry| read_only_refusal("file", entry));
+        errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
+    }
+    let target = opt_int(target_tokens.as_ref(), "target_tokens", errors);
+    if let (Some(attr), Some(0)) = (target_tokens, target) {
+        errors.push(Diagnostic::at(
+            "`target_tokens` must be at least 1".to_string(),
+            attr.value.span().clone(),
+        ));
+    }
+    (errors.len() == before).then_some(ContextHandoffRaw {
+        file: file_path,
+        mount: mount_slug,
+        target_tokens: target,
+    })
+}
+
+fn read_only_refusal(key: &str, mount: &MountConfigRaw) -> Option<String> {
+    (mount.access == AccessLevel::ReadOnly).then(|| {
+        format!(
+            "`{key}`: the agent keeps this file up to date itself, and its mount {:?} is \
+             read-only",
+            mount.repo
+        )
+    })
 }
 
 /// The `tool` statements a participant holds, one raw grant each.

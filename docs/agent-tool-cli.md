@@ -151,9 +151,10 @@ A name is admitted only if both hold of that one message:
 
 - **you were handed it** — by a push delivery, `MessageChannelGet`,
   `BrennPendingList`, an edit's answer, or the answer to your own send — since
-  your conversation started, since its last compaction, since a user last sent
-  it a turn that began with `/`, and since the server last restarted. "Handed"
-  means the host gave it to you; output you threw away (`> /dev/null`) counts.
+  your conversation started, since its last compaction or context handoff, since
+  a user last sent it a turn that began with `/`, and since the server last
+  restarted. "Handed" means the host gave it to you; output you threw away
+  (`> /dev/null`) counts.
 - **it is still retained** on a channel your app may read: inside the
   channel's window (the whole ring on an `ephemeral:`/`local:` channel; the
   channel's standing retain depth on a durable one), not parked, and not
@@ -176,8 +177,8 @@ and a result without attachments is the tool's value alone, as always. Name
 those attachments by that `message_id`: `brenn-tool save <message_id>
 --attachment <name>`, `BrennSend`'s `attachments`, `MqttSend`'s
 `attachment`, or another tool call. They
-cannot be named after your context is reset — a restart, a compaction, a user
-turn that began with `/` — and the message cannot be read again: call the tool
+cannot be named after your context is reset — a restart, a compaction, a context
+handoff, a user turn that began with `/` — and the message cannot be read again: call the tool
 again.
 
 **Handing a tool attachments.** A tool that accepts attachments has an
@@ -271,8 +272,8 @@ everything. Each is a refusal you can read — nothing waits for room.
 `blobs_unavailable`, `payload_too_large` (an `MqttSend` payload over the
 MQTT client's `outbound_payload_cap_bytes`) and `payload_unstorable` (an
 `MqttSend` payload over the bus's body cap that the blob store could not
-take). `not_read` — after a restart, a compaction, or a user
-turn that began with `/` — is cured by reading the message again
+take). `not_read` — after a restart, a compaction, a context
+handoff, or a user turn that began with `/` — is cured by reading the message again
 (`MessageChannelGet`) and retrying; for a tool result, by calling the tool
 again. `tool_channel_attachment` is final: the message is on a channel of
 the tool substrate (`brenn:tools/…`, `brenn:tool-requests/…`,

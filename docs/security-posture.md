@@ -1067,6 +1067,53 @@ and what the conversation then does with that file is its own business, as
 with a file it downloaded. A *host* path that puts a non-text body's bytes, or
 any encoding of them, in front of a model is a finding.
 
+### 7.5a Context facts
+
+An agent with a `context_handoff` block (`docs/config-dsl.md`, *Context
+handoff*) keeps a list of facts, and Brenn puts that list into the context of
+its later sessions.
+
+- **Text outlives the session that read it.** The agent writes the list, so what
+  it copied there from an email, a web page or a bus message is in front of every
+  later session of the conversation, and an instruction hidden in it is too. Where
+  Brenn gives the agent the list, in a block or as the answer of `ContextFacts`,
+  it calls the list notes and not instructions, which is a hint to the model and
+  no boundary. A list that the agent reads from its own file comes without that
+  hint. The agent edits the list without approval, and the user sees it in the
+  chat as a collapsed card each time a session is given it.
+- **Little limits a session that follows such an instruction.** Do not count on a
+  person to stop it. Claude Code runs in auto permission mode: its own classifier
+  decides which calls run, which is a model's judgement and no boundary, and a
+  person is asked rarely if ever. Section 7.3 describes an approval gate that
+  does not match this; `security-posture-approval-gate-vs-auto-mode` in `TODO.md`
+  tracks the difference. What holds whatever the model does is the authority the
+  operator gave the agent. Brenn checks the agent's grants, ACLs and send budget
+  when it publishes, and a containerized agent reaches only the files mounted
+  into its container. Neither keeps what the agent can read from leaving, because
+  the container shares the host's network. A bare agent can do whatever Brenn's
+  own user can. For an agent that reads text from strangers, such as mail, the
+  effective control is to give it less: fewer tools, mounts and grants.
+- **The exposure is not new, but it lasts longer.** A compaction summary also
+  carries such text forward, and so do memory files that the agent writes and
+  Claude Code loads at the start of a session. A summary is rewritten at every
+  compaction, and text can drop out of it. An item in the list stays word for
+  word until the agent changes it.
+- **A list in the agent's repo is one host-side read in a tree the agent
+  controls.** The path comes from the operator's configuration, and the root it
+  is beneath is trusted. The file is opened with `openat2` beneath that root,
+  with no symlink allowed in any component, and is read only if it is a regular
+  file with one hard link and at most 256 KiB (`read_beneath` in
+  `brenn-server/src/confined_open.rs`). So the agent cannot have Brenn read
+  another host file into its context by planting a link. Brenn never writes the
+  file. A second path that reads agent-controlled files into a context without
+  this confinement is a finding.
+- **A list that Brenn keeps** is in `<database path>.context`, mode 0700, in a
+  file named by the conversation's id. The `ContextFacts` tool takes no path and
+  reaches only its own conversation's list. A containerized agent cannot reach
+  the file any other way, unless the operator mounts that directory into its
+  container. A bare agent runs as Brenn's own user (§9d), so for it the file is
+  out of sight and not out of reach.
+
 ### 7.6 The blob store and attachments
 
 A message may name blobs — immutable byte objects in the host's blob store —

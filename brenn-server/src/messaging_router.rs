@@ -592,10 +592,22 @@ impl WakeRouter for WakeRouterImpl {
                             event.source, event.summary
                         )
                     });
-                match bridge.send_system_message(rendered, None).await {
-                    Ok(()) => Ok(true),
-                    Err(e) => Err(e),
+                // The look at the stores after a hold drains the ingress queue,
+                // and must not send this row a second time. So the row is marked
+                // before the lock is released.
+                let Some(delivery) = bridge.begin_store_delivery().await else {
+                    return Ok(false);
+                };
+                {
+                    let conn = bridge.db().lock().await;
+                    if brenn_messaging_store::db::is_push_delivered(&conn, event.id) {
+                        return Ok(true);
+                    }
                 }
+                delivery.send(rendered).await?;
+                let conn = bridge.db().lock().await;
+                brenn_messaging_store::db::mark_pending_pushes_delivered(&conn, &[event.id]);
+                Ok(true)
             }
             // Ingress is conversation-targeted by invariant: an ingress row is
             // written for one conversation and targets no attacher and no
@@ -1427,6 +1439,46 @@ mod tests {
             parameters: Default::default(),
         };
         let _ = router.deliver(&key, &Arc::new(env), 1).await;
+    }
+
+    /// An ingress row is left to the drain while messages for CC are held, and
+    /// is not sent again once it has been delivered.
+    #[tokio::test]
+    async fn deliver_ingress_leaves_held_and_delivered_rows_alone() {
+        use brenn_messaging_store::db;
+
+        let (active_bridges, conversation_id, _broadcast_rx, mut cc_rx) =
+            owed_conversation_bridge().await;
+        let bridge = active_bridges.get(conversation_id).await.unwrap();
+        let router = WakeRouterImpl::new(active_bridges);
+        router.register_delivery_binding(conv_key(), DeliveryBinding::ConversationBridge);
+        let subscriber = ParticipantId::for_conversation(conversation_id);
+        let event = {
+            let conn = bridge.db().lock().await;
+            db::insert_ingress_message(
+                &conn,
+                &subscriber,
+                "test-app",
+                "cron",
+                "Morning briefing",
+                "{}",
+                brenn_lib::messaging::Urgency::Normal,
+                db::utc_to_ns(chrono::Utc::now()),
+            );
+            db::load_pending_ingress_for_drain(&conn, &subscriber)
+                .remove(0)
+                .1
+        };
+        let key = conv_key();
+        let deliver = || router.deliver_ingress(&key, &subscriber, &event);
+
+        assert_eq!(deliver().await, Ok(true));
+        assert!(cc_rx.try_recv().is_ok());
+        assert_eq!(deliver().await, Ok(true));
+        assert!(cc_rx.try_recv().is_err(), "already delivered");
+        bridge.hold_messages_for_test();
+        assert_eq!(deliver().await, Ok(false));
+        assert!(cc_rx.try_recv().is_err());
     }
 
     /// `deliver_ingress` for a parked (`wasm:`) subscriber panics — ingress rows

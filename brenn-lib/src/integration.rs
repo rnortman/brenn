@@ -426,36 +426,7 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
                 "required": ["file_path"]
             }),
         },
-        VirtualToolDef {
-            name: "RequestCompaction".to_string(),
-            cli: CliAccess::ConversationBound,
-            description: concat!(
-                "Request that your conversation context be compacted. Use this when ",
-                "you've reached a natural break point and want to persist important ",
-                "state before context is summarized. Before calling this tool, save ",
-                "anything important to graf documents or other durable storage and ",
-                "commit any uncommitted work. After this tool returns, compaction ",
-                "will begin — your context will be summarized and shortened.\n\n",
-                "Only call this at natural break points, not mid-task."
-            )
-            .to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "hints": {
-                        "type": "string",
-                        "description": concat!(
-                            "Optional guidance for the compaction summarizer about ",
-                            "what to preserve in the summary. Example: 'Remember ",
-                            "that the user prefers weekly grocery runs on Saturday, ",
-                            "and we are mid-discussion about moving the budget ",
-                            "review to Fridays.' This text influences what the ",
-                            "summary retains."
-                        )
-                    }
-                }
-            }),
-        },
+        request_compaction_tool(app_config.context_handoff.as_ref()),
     ];
     let brenn_send = app_config
         .policy
@@ -478,9 +449,106 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
     ));
     tools.extend(device_virtual_tools());
     tools.extend(usage_virtual_tools());
+    if matches!(
+        app_config.context_handoff,
+        Some(crate::config::ContextHandoff {
+            store: crate::config::FactsStore::Brenn,
+            ..
+        })
+    ) {
+        tools.push(context_facts_virtual_tool());
+    }
     tools.extend(automation_virtual_tools(mqtt));
     tools.extend(mqtt_virtual_tools(mqtt, has_shell));
     tools
+}
+
+/// `RequestCompaction`, which starts a new session for an agent with
+/// `context_handoff`.
+fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> VirtualToolDef {
+    if let Some(handoff) = handoff {
+        return VirtualToolDef {
+            name: "RequestCompaction".to_string(),
+            cli: CliAccess::ConversationBound,
+            description: format!(
+                "Continue this conversation in a new Claude session, which will know only your \
+                 context facts and nothing else of this session. Before calling this tool, bring \
+                 the facts up to date {}: include {}. Unless the list has just been shown to \
+                 you, {} first and take every ID from it, not from memory. {} If Brenn has asked \
+                 you only to add items, do just that, without reading the list first. Commit any \
+                 uncommitted work. The new session starts when the turn of this call ends, and \
+                 messages that arrive after the call go to it.\n\n\
+                 Only call this at natural break points, not mid-task.",
+                handoff.store.edit_means(),
+                crate::config::FACTS_TO_INCLUDE,
+                handoff.store.read_means(),
+                crate::config::HOW_FACTS_AGE
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        };
+    }
+    VirtualToolDef {
+        name: "RequestCompaction".to_string(),
+        cli: CliAccess::ConversationBound,
+        description: concat!(
+            "Request that your conversation context be compacted. Use this when ",
+            "you've reached a natural break point and want to persist important ",
+            "state before context is summarized. Before calling this tool, save ",
+            "anything important to graf documents or other durable storage and ",
+            "commit any uncommitted work. After this tool returns, compaction ",
+            "will begin — your context will be summarized and shortened.\n\n",
+            "Only call this at natural break points, not mid-task."
+        )
+        .to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "hints": {
+                    "type": "string",
+                    "description": concat!(
+                        "Optional guidance for the compaction summarizer about ",
+                        "what to preserve in the summary. Example: 'Remember ",
+                        "that the user prefers weekly grocery runs on Saturday, ",
+                        "and we are mid-discussion about moving the budget ",
+                        "review to Fridays.' This text influences what the ",
+                        "summary retains."
+                    )
+                }
+            }
+        }),
+    }
+}
+
+/// `ContextFacts`, for an agent whose context facts Brenn keeps.
+fn context_facts_virtual_tool() -> VirtualToolDef {
+    VirtualToolDef {
+        name: "ContextFacts".to_string(),
+        cli: CliAccess::ConversationBound,
+        description: format!(
+            "Read or edit this conversation's context facts: a short list of dated facts that \
+             Brenn keeps for you. Without `ops`, returns the list as it is now. With `ops`, \
+             edits it by item ID, all or nothing. Take every ID from the list, not from memory; \
+             if you last saw it long ago, read it first.\n\n\
+             {}\n\n\
+             Edits, for `ops`:\n\n{}\n\
+             With an expiry date: `+ 20270131 Sam can come on Jan 5`.",
+            crate::config::ITEM_FORMAT,
+            graf_facts::EDIT_SYNTAX
+        ),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "ops": {
+                    "type": "string",
+                    "description": "The edits, one after another, each on a new line. Leave out to read the list."
+                },
+                "today": {
+                    "type": "string",
+                    "description": "The user's local date, YYYY-MM-DD. Required with `ops`."
+                }
+            }
+        }),
+    }
 }
 
 /// Messaging virtual tool schemas. `MessageChannelList`, `MessageChannelGet`,
@@ -2837,17 +2905,102 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Every core and repo virtual tool, conditional ones included: every
-    /// send-enabling capability held and one mount.
+    /// send-enabling capability held, one mount and context facts kept by Brenn.
     fn every_core_and_repo_virtual_tool() -> Vec<VirtualToolDef> {
-        let cfg = minimal_app_config_for_tool_test(&[
+        let mut cfg = minimal_app_config_for_tool_test(&[
             AppCapability::MessagingPublish,
             AppCapability::PwaPush,
             AppCapability::MqttPublish,
         ]);
+        cfg.context_handoff = Some(crate::config::ContextHandoff {
+            target_tokens: 8000,
+            store: crate::config::FactsStore::Brenn,
+        });
         core_virtual_tools(&cfg)
             .into_iter()
             .chain(repo_virtual_tools(&[test_mount("notes")]))
             .collect()
+    }
+
+    /// An agent with a facts file of its own edits that one, and an agent
+    /// without the block has no list.
+    #[test]
+    fn context_facts_is_offered_only_for_a_list_kept_by_brenn() {
+        use crate::config::{ContextHandoff, FactsStore};
+        let offered = |store: Option<FactsStore>| {
+            let mut cfg = minimal_app_config_for_tool_test(&[]);
+            cfg.context_handoff = store.map(|store| ContextHandoff {
+                target_tokens: 8000,
+                store,
+            });
+            core_virtual_tools(&cfg)
+                .iter()
+                .any(|def| def.name == "ContextFacts")
+        };
+        assert!(offered(Some(FactsStore::Brenn)));
+        assert!(!offered(None));
+        assert!(!offered(Some(FactsStore::AgentFile {
+            host_root: "/srv/notes".into(),
+            relative: "context.facts".into(),
+            agent_path: "/srv/notes/context.facts".into(),
+        })));
+    }
+
+    #[test]
+    fn context_facts_describes_items_and_then_edits() {
+        let description = context_facts_virtual_tool().description;
+        let (reading, editing) = description
+            .split_once("Edits, for `ops`:\n\n")
+            .expect("a part on edits");
+        assert!(reading.contains("Take every ID from the list"), "{reading}");
+        assert!(reading.contains(crate::config::ITEM_FORMAT), "{reading}");
+        assert!(editing.starts_with(graf_facts::EDIT_SYNTAX), "{editing}");
+    }
+
+    #[test]
+    fn request_compaction_is_about_the_facts_with_a_handoff_block() {
+        use crate::config::{ContextHandoff, FactsStore};
+        let tool = |store: Option<FactsStore>| {
+            let mut cfg = minimal_app_config_for_tool_test(&[]);
+            cfg.context_handoff = store.map(|store| ContextHandoff {
+                target_tokens: 8000,
+                store,
+            });
+            core_virtual_tools(&cfg)
+                .into_iter()
+                .find(|def| def.name == "RequestCompaction")
+                .unwrap()
+        };
+        let plain = tool(None);
+        assert!(plain.input_schema["properties"].get("hints").is_some());
+        assert!(plain.description.contains("summarized"));
+        for (store, place, read_it) in [
+            (
+                FactsStore::Brenn,
+                "with the ContextFacts tool",
+                "call ContextFacts without `ops` first and take every ID",
+            ),
+            (
+                FactsStore::AgentFile {
+                    host_root: "/srv/notes".into(),
+                    relative: "context.facts".into(),
+                    agent_path: "/ws/context.facts".into(),
+                },
+                "in the file /ws/context.facts, with `graf_facts_apply`",
+                "read the file first and take every ID",
+            ),
+        ] {
+            let tool = tool(Some(store));
+            assert!(tool.input_schema["properties"].get("hints").is_none());
+            for part in [
+                place,
+                read_it,
+                crate::config::HOW_FACTS_AGE,
+                "If Brenn has asked you only to add items, do just that, without reading the list",
+            ] {
+                assert!(tool.description.contains(part), "{}", tool.description);
+            }
+        }
     }
 
     /// The config language refuses a provided `mcp_name` against a literal

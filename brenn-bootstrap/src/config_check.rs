@@ -85,10 +85,12 @@ pub fn run_config_check(file: &Path, roots: &Roots) -> bool {
             return false;
         }
     };
-    // The resolver panics on this pairing, but this tool cannot run it: the
-    // resolver stats paths and reads secrets, and a workstation must be able
-    // to check a config destined for another host.
-    if let Some(refusal) = brenn_lib::config::pwa_push_grant_without_section(&document.config) {
+    // The resolver panics on these, but this tool cannot run it: the resolver
+    // stats paths and reads secrets, and a workstation must be able to check a
+    // config destined for another host.
+    let refusal = brenn_lib::config::pwa_push_grant_without_section(&document.config)
+        .or_else(|| brenn_lib::config::singleton_without_compaction(&document.config));
+    if let Some(refusal) = refusal {
         eprintln!("{}: refused:\n{refusal}", file.display());
         return false;
     }
@@ -1786,6 +1788,29 @@ new alice: Assistant();
             ),
         );
         assert!(ok, "{report}");
+    }
+
+    #[test]
+    fn a_singleton_without_a_compaction_threshold_is_refused() {
+        for block in ["", "context_handoff {}"] {
+            for threshold in ["", "compact_soft_pct = 75;"] {
+                let document = format!(
+                    r#"{SURFACE_INDEX_DECL}
+agent Assistant() {{
+    singleton = true;
+    {threshold}
+    {block}
+}}
+
+new alice: Assistant();
+"#
+                );
+                // The front end accepts it either way.
+                let (ok, report) = check("main.brenn", &document);
+                assert!(report.is_empty(), "{report}");
+                assert_eq!(ok, !threshold.is_empty(), "{threshold:?} {block:?}");
+            }
+        }
     }
 
     /// The shipped configs pass the strengthened check. Without the offline

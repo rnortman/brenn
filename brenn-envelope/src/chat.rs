@@ -360,6 +360,8 @@ pub enum SystemMessageCategory {
     CompactionFailed,
     /// A user-triggered viewport/layout snapshot.
     DebugSnapshot,
+    /// The conversation's context facts, given to a Claude session.
+    ContextFacts,
 }
 
 /// Which stream a token batch belongs to.
@@ -907,6 +909,7 @@ mod tests {
             SystemMessageCategory::GrafError,
             SystemMessageCategory::CompactionFailed,
             SystemMessageCategory::DebugSnapshot,
+            SystemMessageCategory::ContextFacts,
         ] {
             round_trip_event(ChatEvent::SystemMessage {
                 text: "note".to_string(),

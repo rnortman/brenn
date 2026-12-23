@@ -4,6 +4,49 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+- **New: context handoffs, instead of compaction, for singleton agents.** With a
+  `context_handoff` block, the agent keeps a short list of dated facts: what is
+  going on and what the user may refer to. When its context gets long, Brenn asks
+  it to update the list, then continues the conversation in a new Claude Code
+  session that starts from it, so no summary is ever made of a summary. In the
+  browser it stays one conversation, and messages sent during the change are
+  held and then answered by the new session. Without the block, conversations
+  are compacted as before (`docs/config-dsl.md`, *Context handoff*).
+  - **Where the list is.** By default Brenn keeps it beside the database, in
+    `<database path>.context`, and the agent edits it with a new tool,
+    `ContextFacts`. Back that directory up with the database. With `file`, the
+    list is a file in the agent's working directory or one of its mounts; to
+    edit it with `graf facts apply`, the agent needs a graf release newer than
+    0.5.0.
+  - **Nothing is forced.** The new session starts only when the agent asks for
+    it, and not while the list is empty or background tasks run. After three
+    requests that lead to no handoff, Brenn raises a Warning alert and stops
+    asking until the user writes or the conversation is compacted.
+  - **Facts outlast the session that wrote them,** and so does any hostile text
+    the agent copied into them from a mail or a web page. Read
+    `docs/security-posture.md`, section 7.5a, before you switch this on for an
+    agent that reads text from strangers.
+- **A conversation whose context is full gets going again by itself.** When a
+  message no longer fits and Claude Code does not compact on its own (its
+  `autoCompactEnabled` setting is off), every later message used to fail with
+  `Prompt is too long`. For an agent with compaction thresholds, Brenn now sends
+  `/compact` when that happens and raises a Warning alert. The message that did
+  not fit is not answered and is not sent again.
+- **An approved card that a server stop interrupts no longer answers the agent
+  with `{}`.** At the next start the agent is told that the outcome is unknown
+  and that it should check what was done. The answer to a card now also names
+  the card's `request_id`, so an agent with several open cards can tell which one
+  was answered.
+- **`config-check` refuses a singleton agent without a compaction setting.** Boot
+  and reload already refused it. Set at least `compact_soft_pct`.
+- **Fixed: a conversation keeps its model when it changes Claude account twice
+  without a message from the browser in between.** The second change put it on
+  the agent's default model.
+- Fixed: the "Compaction failed" card is shown. Brenn waited for a value that
+  Claude Code does not send.
+- Fixed: when two repositories changed at almost the same time, an agent could
+  be sent the same repo-sync notice twice.
+
 ## [0.48.0] — 2026-12-21
 
 - **Breaking config: a `GoogleMapsTools` instance must add

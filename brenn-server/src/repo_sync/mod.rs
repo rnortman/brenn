@@ -24,6 +24,8 @@
 
 mod poller;
 mod reactor;
+#[cfg(test)]
+pub(crate) use reactor::tests::inject_pending;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

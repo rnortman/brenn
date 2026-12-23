@@ -2,7 +2,9 @@
 //! and `handle_compact_boundary` (CompactBoundary). Both concern the
 //! compaction-status lifecycle and touch `CompactionPhase`.
 
+use brenn_db::conversation;
 use brenn_obs::alerting::AlertDispatcher;
+use brenn_render::context_facts::FactsRecipient;
 use brenn_ws_types::{CcState, WsServerMessage};
 use tracing::{debug, info, warn};
 
@@ -45,7 +47,13 @@ pub(super) async fn handle_status_change(
                     bridge.compaction.lock().await.phase,
                     CompactionPhase::Compacting
                 );
-                if !phase_is_compacting {
+                if !phase_is_compacting && bridge.context_handoff.is_some() {
+                    info!(
+                        conversation_id = bridge.conversation_id,
+                        compact_result = cr,
+                        "CC ended a compaction that Brenn did not start"
+                    );
+                } else if !phase_is_compacting {
                     warn!(
                         conversation_id = bridge.conversation_id,
                         compact_result = cr,
@@ -62,6 +70,14 @@ pub(super) async fn handle_status_change(
                             cr
                         ),
                     );
+                } else if bridge.context_handoff.is_some() {
+                    // The `result` of the `/compact` ends the phase: this
+                    // comes before the boundary and can come twice.
+                    info!(
+                        conversation_id = bridge.conversation_id,
+                        compact_result = cr,
+                        "CC reported the end of Brenn's compaction"
+                    );
                 } else {
                     match cr {
                         "success" => {
@@ -75,7 +91,7 @@ pub(super) async fn handle_status_change(
                             // Reset the state machine so TurnCompleted proceeds normally.
                             bridge.reset_compaction_state().await;
                         }
-                        "failure" => {
+                        "failed" => {
                             warn!(
                                 conversation_id = bridge.conversation_id,
                                 "CC compaction failed — broadcasting Idle and surfacing failure card"
@@ -158,4 +174,11 @@ pub(super) async fn handle_compact_boundary(
     // frontend so the returned seq is not forwarded.
     let _compact_boundary_seq =
         persist_incoming_message(bridge, "compact_boundary", None, None, &marker).await;
+
+    // The summary has replaced the session's copy of the context facts.
+    {
+        let conn = bridge.db.lock().await;
+        conversation::clear_facts_session_id(&conn, bridge.conversation_id);
+    }
+    bridge.set_facts_due(FactsRecipient::SessionWithHistory);
 }

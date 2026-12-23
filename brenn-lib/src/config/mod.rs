@@ -9,6 +9,7 @@ mod brenn;
 mod claude_defaults;
 mod claude_profile;
 mod container;
+mod context_handoff;
 pub(crate) mod dsl_lower;
 mod events;
 mod frontmatter;
@@ -62,6 +63,7 @@ pub use brenn_dsl::roots::RootList;
 pub use claude_defaults::*;
 pub use claude_profile::*;
 pub use container::*;
+pub use context_handoff::*;
 pub use events::*;
 pub use frontmatter::*;
 pub use hooks::*;
@@ -76,7 +78,8 @@ pub use repo::*;
 #[cfg(test)]
 pub(crate) use resolve::shallow_merge_toml;
 pub use resolve::{
-    ResolvedConfig, pwa_push_grant_without_section, resolve_apps, validate_and_resolve,
+    ResolvedConfig, pwa_push_grant_without_section, resolve_apps, singleton_without_compaction,
+    validate_and_resolve,
 };
 pub use secret::SecretString;
 pub(crate) use secret::{load_secret_file, load_secret_file_private};

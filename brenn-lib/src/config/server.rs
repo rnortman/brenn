@@ -72,6 +72,22 @@ pub struct DatabaseConfig {
     pub path: PathBuf,
 }
 
+impl DatabaseConfig {
+    /// The database path with `suffix` appended to its file name. What is kept
+    /// there refers to rows of the database, so the database and everything
+    /// beside it are one unit to back up and restore.
+    pub(crate) fn beside(&self, suffix: &str) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    }
+
+    /// Where Brenn keeps context facts, in files named by conversation id.
+    pub fn context_facts_dir(&self) -> PathBuf {
+        self.beside(".context")
+    }
+}
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {

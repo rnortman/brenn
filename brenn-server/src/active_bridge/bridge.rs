@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
+use super::bridge_io::ConversationModel;
 use super::cc_event_loop::cc_event_loop;
 use super::cc_spawn_config::build_cc_session_config;
 use super::compaction::{CompactionState, ContextUsage};
@@ -90,6 +91,10 @@ pub struct ActiveBridge {
     /// Brenn wrote `interrupt` during the running turn, so no turn follows it.
     /// Cleared at every turn end and on death.
     pub(super) interrupt_sent: AtomicBool,
+    /// A message that begins with `/` was written during the running turn. CC
+    /// may run it as a turn of its own after this one. Cleared at every turn
+    /// end and on death.
+    pub(super) command_queued: AtomicBool,
     /// The doors that can hold this bridge open — the browser, and the bus where
     /// the deployment has one — and what each has last seen. Every keep-alive
     /// decision is the OR over them; see `lifetime.rs`.
@@ -134,8 +139,8 @@ pub struct ActiveBridge {
     /// whether that card is still owed, emitted, or none by design. The
     /// ToolResult handler consumes the entry and emits no card of its own.
     pub(super) handled_tool_uses: tokio::sync::Mutex<HashMap<String, HandledToolUse>>,
-    /// Last model sent via `set_model`, to avoid redundant calls.
-    pub(super) last_set_model: tokio::sync::Mutex<Option<String>>,
+    /// The model the conversation is on. Taken after `compaction` if both are.
+    pub(super) model: tokio::sync::Mutex<ConversationModel>,
     /// Per-app integration instances, cloned from `app_config.integrations` at
     /// construction. Used by `pfin_config()` and similar typed-config accessors.
     pub(super) integrations:
@@ -151,6 +156,20 @@ pub struct ActiveBridge {
     /// `register_idle_hook` and `maybe_arm_idle_hook_timer` don't have to
     /// thread the `AppConfig` through.
     pub(super) idle_hook_secs: u64,
+    /// Directory of the context facts Brenn keeps, one file per conversation.
+    pub(in crate::active_bridge) context_facts_dir: PathBuf,
+    /// The agent's `context_handoff` block when this process was spawned.
+    pub(in crate::active_bridge) context_handoff: Option<brenn_lib::config::ContextHandoff>,
+    /// Whether the CC session has the context facts. Never held across an
+    /// `.await`.
+    pub(in crate::active_bridge) facts_delivery:
+        std::sync::Mutex<super::facts_delivery::FactsDelivery>,
+    /// Messages held back from CC. The lock is never held across an `.await`.
+    pub(in crate::active_bridge) hold: std::sync::Mutex<super::hold::Hold>,
+    /// Serializes the delivery of answered cards: whoever holds it reads a
+    /// card's delivered mark, sends, and sets the mark. Whoever takes
+    /// `bus_delivery` as well takes this one first.
+    pub(in crate::active_bridge) card_delivery: tokio::sync::Mutex<()>,
     /// Registered idle hooks. Sync mutex because all touches are short
     /// non-async pushes / clones; we never hold the guard across an
     /// `.await`.
@@ -212,13 +231,12 @@ pub struct ActiveBridge {
     /// blocks are configured (messaging effectively disabled).
     pub(crate) messenger: Option<Arc<brenn_messaging::Messenger>>,
     /// Serializes this conversation's bus delivery: read the position, render,
-    /// send, advance. Three callers reach that sequence — the startup drain, the
-    /// dispatcher fan-out, and the wake walk — and the read is pure, so two of
-    /// them running at once would each read the same unseen suffix and each send
-    /// it. Held across the whole sequence, so the second caller reads a position
-    /// that has already moved and sends nothing. A slash-led user turn holds it
-    /// across its read-record clear and its send, so no batch sent ahead of the
-    /// turn is recorded after the clear.
+    /// send, advance. The read is pure, so two callers at once would each read
+    /// the same unseen suffix and each send it. Held across the whole sequence,
+    /// so the second caller reads a position that has already moved and sends
+    /// nothing. Taken after `card_delivery` if both are. A slash-led user turn
+    /// holds it across its read-record clear and its send, so no batch sent
+    /// ahead of the turn is recorded after the clear.
     pub(in crate::active_bridge) bus_delivery: tokio::sync::Mutex<()>,
     /// Rung when this conversation's chat command channel may have something
     /// new. The chat adapter waits on it; permits coalesce, so a burst of
@@ -283,9 +301,9 @@ pub struct ActiveBridge {
     pub(in crate::active_bridge) cc_profiles: Option<Arc<brenn_cc_profile::ProfileGoal>>,
     /// Where this conversation's session, turns and refusals are reported.
     pub(in crate::active_bridge) agent_status: crate::agent_status::AgentStatusReporter,
-    /// How a swap reaches the world: the replacement spawn and the model cache.
-    /// `None` on test bridges that never spawned a process.
-    pub(in crate::active_bridge) swap_host: Option<Arc<dyn super::profile_swap::ProfileSwapHost>>,
+    /// How a replacement of the CC process reaches the world: the spawn and the
+    /// model cache.
+    pub(in crate::active_bridge) swap_host: Arc<dyn super::profile_swap::ProfileSwapHost>,
     /// Set when a reload moved this bridge's per-process view — what its CC
     /// process was spawned with — or when its conversation's owner is a user
     /// the candidate no longer allows. The process is killed at the next moment
@@ -322,10 +340,10 @@ pub struct ActiveBridge {
     /// Set by `retire_if_superseded_and_idle` in the instant before its kill,
     /// and never cleared. This, not `superseded`, makes the death intentional.
     pub(in crate::active_bridge) superseded_killing: AtomicBool,
-    /// Set for the window in which a profile swap has torn the old CC process
-    /// down and not yet installed its replacement. Keeps a second swap and the
-    /// wedge watchdog off a bridge that is mid-swap; it says nothing about which
-    /// death belongs to the swap, which is `swap_ack`'s job.
+    /// Set for the window in which a profile swap or a handoff has torn the old
+    /// CC process down and not yet installed its replacement. Keeps a second
+    /// swap and the wedge watchdog off a bridge that is mid-swap; it says
+    /// nothing about which death belongs to the swap, which is `swap_ack`'s job.
     pub(in crate::active_bridge) swapping: AtomicBool,
     /// A swap's claim on the death of the process it is retiring: installed
     /// before the teardown, taken and rung by the event loop's `Died` arm. One
@@ -333,6 +351,10 @@ pub struct ActiveBridge {
     /// ordinary death and no swap can be woken by a stale signal.
     pub(in crate::active_bridge) swap_ack:
         std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// How a handoff failed, set just before the bridge is given to the death
+    /// path. The event loop's `Died` arm alerts about it if that death raises
+    /// no alert itself.
+    pub(in crate::active_bridge) handoff_failure: std::sync::Mutex<Option<String>>,
     /// The sender half of the CC event channel this bridge's event loop reads.
     /// A swap hands it to the replacement process so the existing loop stays the
     /// consumer, and a failed swap sends a synthetic `Died` down it.
@@ -366,6 +388,8 @@ pub struct SpawnContext<'a> {
     pub active_bridges: ActiveBridges,
     pub resume_session_id: Option<String>,
     pub log_dir: &'a Path,
+    /// Directory of the context facts Brenn keeps.
+    pub context_facts_dir: &'a Path,
     pub mcp_script_path: &'a Path,
     /// Host path of the `brenn-tool` binary; mounted only into containers.
     pub tool_cli_path: &'a Path,
@@ -410,24 +434,27 @@ pub struct SpawnContext<'a> {
     pub swap_host_seed: super::profile_swap::SwapHostSeed,
 }
 
-/// The model a spawn runs, paired with the `last_set_model` seed it justifies.
+/// The model a spawn runs, and whether it is known to be on it.
 ///
 /// The model is the caller's override, or the app's configured default. A
 /// fresh spawn's `--model` flag definitely put CC on that model, so it is
-/// recorded as the last asserted one and the first send dedups away. A resumed
-/// session is deliberately left unseeded: whether `--resume` restores the
-/// session's own model is unverified, so the first send's unconditional
-/// `set_model` stays as the re-assertion.
-fn spawn_model_and_seed(
+/// recorded as asserted and the first send dedups away. For a resumed session
+/// it is not: whether `--resume` restores the session's own model is
+/// unverified, so the first send's unconditional `set_model` stays as the
+/// re-assertion.
+fn spawn_model(
     model_override: Option<&str>,
     app_model: &str,
     resuming: bool,
-) -> (String, Option<String>) {
+) -> (String, ConversationModel) {
     let model = model_override
         .map(String::from)
         .unwrap_or_else(|| app_model.to_string());
-    let seed = (!resuming).then(|| model.clone());
-    (model, seed)
+    let conversation_model = ConversationModel {
+        name: Some(model.clone()),
+        asserted: !resuming,
+    };
+    (model, conversation_model)
 }
 
 /// Bind the conversation's tool socket, labelled with the app's container
@@ -477,6 +504,7 @@ impl ActiveBridge {
             active_bridges,
             resume_session_id,
             log_dir,
+            context_facts_dir,
             mcp_script_path,
             tool_cli_path,
             app_config,
@@ -530,6 +558,16 @@ impl ActiveBridge {
         // an early return below drops it, which removes the directory.
         let tool_socket = bind_tool_socket(app_config, conversation_id)?;
 
+        let facts_due = {
+            let conn = db.lock().await;
+            super::facts_delivery::due_at_start(
+                app_config.context_handoff.as_ref(),
+                &conn,
+                conversation_id,
+                resume_session_id.as_deref(),
+            )
+        };
+
         // A spawn with no session to resume starts an empty context, whatever
         // an earlier bridge of this conversation handed its own. `begin` clears
         // only on the `Messenger` and the conversation id it is given, and no
@@ -549,8 +587,8 @@ impl ActiveBridge {
             Vec::new()
         };
 
-        let (model, spawn_model) =
-            spawn_model_and_seed(model_override, &app_config.model, session_start.is_resume());
+        let (model, conversation_model) =
+            spawn_model(model_override, &app_config.model, session_start.is_resume());
 
         let config = build_cc_session_config(super::cc_spawn_config::CcSpawnInputs {
             app_config,
@@ -568,7 +606,6 @@ impl ActiveBridge {
         });
 
         let swap_shutdown = server_shutting_down.clone();
-        let swap_host_profiled = cc_profile.is_some();
         let spawn_instant = Instant::now();
         info!(
             conversation_id,
@@ -648,6 +685,7 @@ impl ActiveBridge {
             background_task_ids: std::sync::Mutex::new(Vec::new()),
             follow_up_turn_due: AtomicBool::new(false),
             interrupt_sent: AtomicBool::new(false),
+            command_queued: AtomicBool::new(false),
             lifetime: super::lifetime::LifetimeArbiter::new(
                 app_config.idle_timeout,
                 bus_idle_timeout,
@@ -663,10 +701,17 @@ impl ActiveBridge {
             approval_outcomes: tokio::sync::Mutex::new(HashMap::new()),
             pending_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
             handled_tool_uses: tokio::sync::Mutex::new(HashMap::new()),
-            last_set_model: tokio::sync::Mutex::new(spawn_model),
+            model: tokio::sync::Mutex::new(conversation_model),
             integrations: app_config.integrations.clone(),
             container_spawn: app_config.container_spawn.clone(),
             mounts: app_config.mounts.clone(),
+            context_facts_dir: context_facts_dir.to_path_buf(),
+            context_handoff: app_config.context_handoff.clone(),
+            facts_delivery: std::sync::Mutex::new(super::facts_delivery::FactsDelivery::starting(
+                facts_due,
+            )),
+            hold: std::sync::Mutex::default(),
+            card_delivery: tokio::sync::Mutex::default(),
             idle_hook_secs: app_config.idle_hook_secs,
             idle_hooks: std::sync::Mutex::new(Vec::new()),
             idle_hook_timer: std::sync::Mutex::new(None),
@@ -698,20 +743,16 @@ impl ActiveBridge {
             cc_profile: std::sync::Mutex::new(cc_profile.map(|p| p.name)),
             cc_profiles,
             agent_status: agent_status.for_bridge(),
-            // Only a bridge that can go stale gets one. An app with no
-            // `claude_profiles` never resolves a profile, so it can never swap.
-            swap_host: swap_host_profiled.then(|| {
-                Arc::new(super::profile_swap::ServerSwapHost {
-                    models: swap_host_seed.models,
-                    app_config: app_config.clone(),
-                    mcp_script_path: mcp_script_path.to_path_buf(),
-                    tool_cli_path: tool_cli_path.to_path_buf(),
-                    tool_socket_dir: tool_socket.host_dir().to_path_buf(),
-                    transcript,
-                    alert_dispatcher: alert_dispatcher.clone(),
-                    user_tz,
-                    server_shutting_down: swap_shutdown,
-                }) as Arc<dyn super::profile_swap::ProfileSwapHost>
+            swap_host: Arc::new(super::profile_swap::ServerSwapHost {
+                models: swap_host_seed.models,
+                app_config: app_config.clone(),
+                mcp_script_path: mcp_script_path.to_path_buf(),
+                tool_cli_path: tool_cli_path.to_path_buf(),
+                tool_socket_dir: tool_socket.host_dir().to_path_buf(),
+                transcript,
+                alert_dispatcher: alert_dispatcher.clone(),
+                user_tz,
+                server_shutting_down: swap_shutdown,
             }),
             reload_stale: AtomicBool::new(false),
             reload_killing: AtomicBool::new(false),
@@ -723,6 +764,7 @@ impl ActiveBridge {
             superseded_killing: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_ack: std::sync::Mutex::new(None),
+            handoff_failure: std::sync::Mutex::new(None),
             cc_event_tx,
             tool_socket,
             #[cfg(test)]
@@ -822,10 +864,12 @@ impl ActiveBridge {
     }
 
     /// Release what the bridge holds on the host for its conversation: end the
-    /// chat adapter and close the tool socket. Every teardown must call this before
-    /// deregistering, so the conversation's next spawn finds the socket
-    /// directory free.
-    pub(in crate::active_bridge) fn release_host_resources(&self) {
+    /// chat adapter and close the tool socket. Held messages are reported as
+    /// lost first, while the adapter still publishes. Every teardown must call
+    /// this before deregistering, so the conversation's next spawn finds the
+    /// socket directory free.
+    pub(in crate::active_bridge) async fn release_host_resources(&self) {
+        self.drop_held_messages().await;
         self.stop_chat_adapter();
         self.tool_socket.close();
     }
@@ -1134,6 +1178,7 @@ pub(super) const GLOBAL_EXTRA_STATIC_BASE: &[&str] = &[
     MCP_BATCH_RECONCILE_TOOL,
     MCP_BATCH_ASSIGN_TOOL,
     MCP_REQUEST_COMPACTION_TOOL,
+    MCP_CONTEXT_FACTS_TOOL,
     MCP_GIT_LIST_REPOS_TOOL,
     MCP_GIT_REPO_STATUS_TOOL,
     // GitRepoPull is a first-class registry tool; the registry_adapter
@@ -1162,19 +1207,25 @@ pub(super) const GLOBAL_EXTRA_STATIC_BASE: &[&str] = &[
 mod tests {
     use super::*;
 
-    /// A fresh spawn seeds `last_set_model` with the model it passed as
-    /// `--model`, so the first send at that model costs no NDJSON frame.
+    /// Whatever the spawn passes as `--model` is the conversation's model. Only
+    /// a fresh spawn is known to be on it, so that the first send at that model
+    /// costs no NDJSON frame; a resumed one is told again.
     #[test]
-    fn fresh_spawn_seeds_the_seed_with_the_spawn_model() {
-        assert_eq!(
-            spawn_model_and_seed(None, "sonnet", false),
-            ("sonnet".to_string(), Some("sonnet".to_string()))
-        );
-        assert_eq!(
-            spawn_model_and_seed(Some("opus"), "sonnet", false),
-            ("opus".to_string(), Some("opus".to_string())),
-            "the seed follows the override, not the app default"
-        );
+    fn a_spawn_records_its_model_and_asserts_it_only_when_fresh() {
+        for resuming in [false, true] {
+            for (model_override, expected) in [(None, "sonnet"), (Some("opus"), "opus")] {
+                assert_eq!(
+                    spawn_model(model_override, "sonnet", resuming),
+                    (
+                        expected.to_string(),
+                        ConversationModel {
+                            name: Some(expected.to_string()),
+                            asserted: !resuming,
+                        }
+                    )
+                );
+            }
+        }
     }
 
     /// The spawn binds its tool socket under the container definition's
@@ -1207,20 +1258,6 @@ mod tests {
             .tool_socket_selinux_context = None;
         let socket = bind_tool_socket(&app_config, 7).unwrap();
         assert!(socket.host_dir().join("tool.sock").exists());
-    }
-
-    /// A resumed spawn is not seeded, so the first send re-asserts the
-    /// effective model rather than deduping it away.
-    #[test]
-    fn resumed_spawn_leaves_the_seed_empty() {
-        assert_eq!(
-            spawn_model_and_seed(None, "sonnet", true),
-            ("sonnet".to_string(), None)
-        );
-        assert_eq!(
-            spawn_model_and_seed(Some("opus"), "sonnet", true),
-            ("opus".to_string(), None)
-        );
     }
 
     /// The send budget is an agent field read per call, so a reload's swap

@@ -45,7 +45,7 @@ use brenn_lib::config::{
 use brenn_lib::integration::IntegrationRegistry;
 use brenn_obs as obs;
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 use brenn_server::state::AppState;
 
@@ -574,6 +574,14 @@ pub async fn run_server(
             info!(
                 count = closed,
                 "closed open usage sessions from previous run"
+            );
+        }
+        let interrupted = brenn_db::answer_interrupted_tool_requests(&conn);
+        if interrupted > 0 {
+            warn!(
+                count = interrupted,
+                "cards were being carried out when the server last stopped; \
+                 their agents are told that the outcome is unknown"
             );
         }
     }
@@ -1146,6 +1154,7 @@ pub async fn run_server(
         active_bridges,
         secure_cookies: config.server.secure_cookies,
         log_dir: config.logging.log_dir,
+        context_facts_dir: config.database.context_facts_dir(),
         mcp_script_path: spawn_artifacts.mcp_script_path,
         tool_cli_path: spawn_artifacts.tool_cli_path,
         apps: app_table.clone(),

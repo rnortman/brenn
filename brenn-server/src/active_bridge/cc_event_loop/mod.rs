@@ -24,9 +24,10 @@ mod status;
 mod streaming;
 
 use background::{handle_background_tasks_changed, note_primary_tool_result};
-use death::reset_session_runtime_state;
-pub(in crate::active_bridge) use death::{reset_dead_session, session_stderr_tail};
-pub(super) use drain::drain_pending_events;
+pub(in crate::active_bridge) use death::{
+    reset_dead_session, reset_session_runtime_state, session_stderr_tail,
+};
+pub(super) use drain::{drain_pending_events, send_pending_events};
 pub(in crate::active_bridge) use initialized::handle_initialized;
 use rate_limit::handle_rate_limit_status;
 pub(in crate::active_bridge) use rate_limit::handle_rate_limit_utilization;
@@ -183,8 +184,14 @@ pub(super) async fn cc_event_loop(
                 bridge.forget_conversation_reads();
                 handle_compact_boundary(&bridge, metadata.as_ref()).await;
                 let mut state = bridge.compaction.lock().await;
+                state.prompts_paused = false;
+                state.forget_unanswered_prompts();
                 if matches!(state.phase, CompactionPhase::Compacting) {
                     state.compact_boundary_seen = true;
+                } else if bridge.context_handoff.is_some() {
+                    // A compaction CC started, or one the user typed. The fill
+                    // from before it must not fire a trigger.
+                    *bridge.context_usage.lock().expect("context_usage lock") = None;
                 } else {
                     warn!(
                         conversation_id = bridge.conversation_id,
@@ -221,20 +228,20 @@ pub(super) async fn cc_event_loop(
             }
             SessionEvent::Died(err) => {
                 if let Some(ack) = bridge.take_swap_ack() {
-                    // Not a death: a Claude profile swap tore this process down
-                    // and is holding the session lock waiting to install its
+                    // Not a death: a profile swap or a handoff tore this process
+                    // down and is holding the session lock waiting to install its
                     // replacement. Nothing is reset, nothing is alerted, and the
                     // loop stays — it is the replacement's consumer too. The
                     // claim is now spent, so the replacement's own death will be
                     // classified on its merits.
                     info!(
                         conversation_id = bridge.conversation_id,
-                        "CC session ended for a Claude profile swap: {err}"
+                        "CC session ended to be replaced: {err}"
                     );
                     if ack.send(()).is_err() {
                         warn!(
                             conversation_id = bridge.conversation_id,
-                            "the profile swap that retired this process is no longer waiting"
+                            "what retired this process is no longer waiting"
                         );
                     }
                     #[cfg(test)]
@@ -263,13 +270,17 @@ pub(super) async fn cc_event_loop(
                     // process-wide SIGTERM; `reload` is a retirement whose
                     // successor the wake path spawns; `superseded` is the
                     // retirement of a conversation a newer one replaced as
-                    // the agent's current conversation. All skip the Warning alert
+                    // the agent's current conversation. All skip the Warning alert,
+                    // except for a handoff that failed while a drain was due,
                     // and leave the conversation in Active state so the next
                     // restart can resume it.
                     // Still clear runtime state so a reconnecting CC sees a
                     // clean slate, and mark the death handled so the watchdog
                     // does not treat the ended loop as a wedge.
-                    reset_session_runtime_state(&bridge).await;
+                    if !server {
+                        bridge.alert_failed_handoff();
+                    }
+                    reset_session_runtime_state(&bridge, CompactionPhase::Normal).await;
                     bridge
                         .died_handled
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -374,4 +385,4 @@ pub(super) async fn cc_event_loop(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

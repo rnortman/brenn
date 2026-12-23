@@ -68,6 +68,9 @@ pub struct AppState {
     /// Directory for log files (including CC transcripts).
     #[cfg_attr(test, allow(dead_code))]
     pub log_dir: PathBuf,
+    /// Directory of the context facts Brenn keeps, one file per conversation.
+    #[cfg_attr(test, allow(dead_code))]
+    pub context_facts_dir: PathBuf,
     /// Path to the Brenn DisplayFile MCP stub script (server-global).
     #[cfg_attr(test, allow(dead_code))]
     pub mcp_script_path: PathBuf,
@@ -751,6 +754,7 @@ impl AppState {
                 active_bridges: self.active_bridges.clone(),
                 resume_session_id: resume_id,
                 log_dir: &self.log_dir,
+                context_facts_dir: &self.context_facts_dir,
                 mcp_script_path: &self.mcp_script_path,
                 tool_cli_path: &self.tool_cli_path,
                 app_config,
@@ -947,6 +951,7 @@ impl AppState {
             active_bridges: ActiveBridges::new(),
             secure_cookies: false,
             log_dir: std::path::PathBuf::from("logs"),
+            context_facts_dir: std::path::PathBuf::from("/nonexistent/brenn.db.context"),
             mcp_script_path: std::path::PathBuf::from("noop_mcp.py"),
             tool_cli_path: std::path::PathBuf::from("brenn-tool"),
             apps,

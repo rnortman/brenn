@@ -1052,9 +1052,15 @@ async fn compact(
     }
     let local_now = chrono::Utc::now().with_timezone(&chrono_tz::UTC);
     let rendered = brenn_render::system_message::render_user_compaction_request(
-        sender, None, &local_now, true, true, false,
+        sender,
+        None,
+        &local_now,
+        true,
+        true,
+        false,
+        bridge.facts_to_update().await.as_ref(),
     );
-    if let Err(e) = bridge.send_system_message(rendered, None).await {
+    if let Err(e) = bridge.send_compaction_request(rendered, None).await {
         publish(
             bridge,
             bus,
@@ -1317,6 +1323,7 @@ fn system_category(category: brenn_ws_types::SystemMessageCategory) -> chat::Sys
         Ws::GrafError => chat::SystemMessageCategory::GrafError,
         Ws::CompactionFailed => chat::SystemMessageCategory::CompactionFailed,
         Ws::DebugSnapshot => chat::SystemMessageCategory::DebugSnapshot,
+        Ws::ContextFacts => chat::SystemMessageCategory::ContextFacts,
     }
 }
 
@@ -1742,6 +1749,8 @@ mod tests {
         /// Whether the conversation subscribes to [`AMBIENCE_ADDRESS`], so the
         /// drain has something to deliver or hold.
         ambience: bool,
+        /// Whether the agent has `context_handoff`.
+        handoff: bool,
     }
 
     impl Default for ChatFixture {
@@ -1751,6 +1760,7 @@ mod tests {
                 idle_timeout: None,
                 ceiling: 100,
                 ambience: false,
+                handoff: false,
             }
         }
     }
@@ -1821,6 +1831,7 @@ mod tests {
             idle_timeout,
             ceiling,
             ambience,
+            handoff,
         } = fixture;
         let db = crate::test_support::init_db_memory();
         let (user_id, conversation_id) = {
@@ -1892,6 +1903,15 @@ mod tests {
                 messenger: Some(messenger.clone()),
                 idle_timeout,
                 send_budget: ceiling,
+                apps: handoff.then(|| {
+                    crate::active_bridge::test_fixtures::single_app_table(APP, |app| {
+                        app.singleton = true;
+                        app.context_handoff = Some(brenn_lib::config::ContextHandoff {
+                            target_tokens: 8000,
+                            store: brenn_lib::config::FactsStore::Brenn,
+                        });
+                    })
+                }),
                 ..Default::default()
             },
         );
@@ -2300,6 +2320,55 @@ mod tests {
         );
     }
 
+    /// An agent that hands off is asked for its facts. A request overtaken by
+    /// the hold is refused: held, it would open the new session.
+    #[tokio::test]
+    async fn a_request_to_hand_off_is_for_the_running_session_only() {
+        for held in [false, true] {
+            let (bridge, messenger, db) = chat_bridge_full(ChatFixture {
+                handoff: true,
+                ..Default::default()
+            })
+            .await;
+            let conversation_id = bridge.conversation_id;
+            let bus = ChatBus::new(messenger.clone(), &bridge);
+            let commands = command_cursor(&bridge, &bus).await;
+            let mut sent =
+                crate::active_bridge::test_support::install_recording_session(&bridge).await;
+            if held {
+                bridge.hold_messages();
+            }
+            publish_command(
+                &messenger,
+                conversation_id,
+                &chat::encode(&ChatCommand::Compact {
+                    correlation: Some("k-2".to_string()),
+                }),
+            )
+            .await;
+            drain_commands(&bridge, &bus, &commands, &[]).await;
+
+            let events = record_bodies(&messenger, &db, conversation_id).await;
+            let errors = correlated_errors(&events);
+            if held {
+                assert_eq!(errors.len(), 1, "{events:?}");
+                assert!(errors[0].1.contains("already in progress"), "{errors:?}");
+                assert!(sent.try_recv().is_err());
+                let conn = db.lock().await;
+                let rows = brenn_db::conversation::get_messages(&conn, conversation_id);
+                assert!(rows.is_empty(), "no card: {rows:?}");
+                drop(conn);
+                let session = bridge.session.lock().await;
+                let released = bridge.release_held_messages(session, false).await;
+                assert_eq!(released, Ok(false), "nothing was held");
+            } else {
+                assert!(errors.is_empty(), "{errors:?}");
+                let request = format!("{:?}", sent.try_recv().unwrap().msg);
+                assert!(request.contains("with the ContextFacts tool"), "{request}");
+            }
+        }
+    }
+
     /// A sticky model change announces itself on the record, carrying the
     /// correlation of the command that made it.
     #[tokio::test]
@@ -2310,7 +2379,7 @@ mod tests {
         let commands = command_cursor(&bridge, &bus).await;
         // The harness already holds this alias, so the set is a no-op that
         // succeeds — the branch that publishes.
-        *bridge.last_set_model.lock().await = Some("sonnet".to_string());
+        bridge.set_last_set_model_for_test(Some("sonnet")).await;
 
         publish_command(
             &messenger,
@@ -2375,7 +2444,7 @@ mod tests {
             other => panic!("a model that did not take must say so: {other:?}"),
         }
         assert!(
-            bridge.last_set_model.lock().await.is_none(),
+            bridge.model.lock().await.name.is_none(),
             "and nothing anywhere is holding the alias for a later spawn",
         );
     }
@@ -2389,7 +2458,9 @@ mod tests {
         let conversation_id = bridge.conversation_id;
         let bus = ChatBus::new(messenger.clone(), &bridge);
         let commands = command_cursor(&bridge, &bus).await;
-        *bridge.last_set_model.lock().await = Some("some-future-model".to_string());
+        bridge
+            .set_last_set_model_for_test(Some("some-future-model"))
+            .await;
 
         publish_command(
             &messenger,
@@ -3996,7 +4067,7 @@ mod tests {
             "the model half of a refused send does not take effect: {events:?}"
         );
         assert!(
-            bridge.last_set_model.lock().await.is_none(),
+            bridge.model.lock().await.name.is_none(),
             "and the harness was never asked for it"
         );
         assert!(

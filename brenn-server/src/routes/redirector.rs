@@ -210,6 +210,7 @@ mod tests {
             active_bridges: ActiveBridges::new(),
             secure_cookies: false,
             log_dir: std::path::PathBuf::from("/tmp"),
+            context_facts_dir: std::path::PathBuf::from("/nonexistent/brenn.db.context"),
             mcp_script_path: std::path::PathBuf::from("/tmp/mcp.py"),
             tool_cli_path: std::path::PathBuf::from("/tmp/brenn-tool"),
             apps: brenn_lib::config::AppTable::empty(),

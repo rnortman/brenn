@@ -28,6 +28,8 @@ async fn completed_sends_idle_status() {
         stop_reason: Some("end_turn".into()),
         model_usage: None,
         origin: None,
+        api_error: None,
+        local_command: None,
         extra: serde_json::Value::Object(Default::default()),
     };
     event_tx
@@ -147,7 +149,7 @@ async fn status_change_null_with_compact_result_failure_broadcasts_idle_and_rese
     event_tx
         .send(SessionEvent::StatusChange {
             status: None,
-            compact_result: Some("failure".into()),
+            compact_result: Some("failed".into()),
         })
         .await
         .unwrap();

@@ -413,6 +413,10 @@ pub fn run_base_migrations(conn: &Connection) {
     // any other way — born before any epoch. No backfill needed.
     add_column_if_missing(conn, "conversations", "epoch", "TEXT");
 
+    // The CC session that has the conversation's context facts in its context.
+    // NULL when none is known to, which is right for every existing row.
+    add_column_if_missing(conn, "conversations", "facts_session_id", "TEXT");
+
     // Add the secret flag to message_attachments if not present: 1 when the
     // upload was delivered to the agent's secrets directory and has no
     // retrieval route. Every pre-existing row is a normal attachment.
@@ -662,7 +666,8 @@ pub fn insert_pending_tool_request(
 }
 
 /// Atomically resolve a pending request. Returns true if a row was updated
-/// (status was 'pending'), false if already resolved (race guard).
+/// (status was 'pending'), false if already resolved (race guard). `None` for
+/// `result` claims the request for an action that is still to run.
 pub fn resolve_pending_tool_request(
     conn: &Connection,
     request_id: &str,
@@ -681,9 +686,8 @@ pub fn resolve_pending_tool_request(
     rows > 0
 }
 
-/// Update the result and status of an already-claimed pending tool request.
-/// Called after action execution to store the real result (the request was
-/// claimed with a placeholder via `resolve_pending_tool_request`).
+/// Store the result and status of a request that was claimed without a result
+/// via `resolve_pending_tool_request`.
 pub fn update_pending_tool_result(
     conn: &Connection,
     request_id: &str,
@@ -736,8 +740,43 @@ pub fn get_pending_tool_requests_for_conversation(
     .collect()
 }
 
-/// Load completed/denied requests that haven't been delivered to CC yet.
-/// Used on CC resume to inject accumulated results.
+/// Answer every claimed request that has no result, and return how many there
+/// were. Only for server start: no action runs then, so those that claimed
+/// these requests ended with an earlier server process.
+pub fn answer_interrupted_tool_requests(conn: &Connection) -> usize {
+    let mut stmt = conn
+        .prepare(
+            "SELECT request_id, status FROM pending_tool_requests \
+             WHERE status IN ('completed', 'denied') AND result IS NULL",
+        )
+        .expect("prepare answer_interrupted_tool_requests");
+    let interrupted: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query interrupted tool requests")
+        .map(|row| row.expect("read interrupted tool request row"))
+        .collect();
+    for (request_id, status) in &interrupted {
+        let result = if status == "denied" {
+            serde_json::json!({
+                "request_id": request_id,
+                "status": "denied",
+                "reason": "not recorded: Brenn stopped as the user answered",
+            })
+        } else {
+            serde_json::json!({
+                "request_id": request_id,
+                "status": "error",
+                "error": "The user approved this, but Brenn stopped while it was carried out. \
+                          The outcome is unknown: check what was done before you try again.",
+            })
+        };
+        update_pending_tool_result(conn, request_id, status, &result.to_string());
+    }
+    interrupted.len()
+}
+
+/// Load completed/denied requests that haven't been delivered to CC yet. One
+/// without a `result` is claimed by an action that is still running.
 pub fn get_undelivered_results(conn: &Connection, conversation_id: i64) -> Vec<PendingToolRequest> {
     let mut stmt = conn
         .prepare(
@@ -1175,15 +1214,13 @@ mod tests {
 
         insert_pending_tool_request(&conn, "req-1", 1, "TestTool", "{}", None, None);
 
-        // Claim it (resolve with placeholder).
         assert!(resolve_pending_tool_request(
             &conn,
             "req-1",
             "completed",
-            Some("{}")
+            None
         ));
 
-        // Second claim fails (already resolved).
         assert!(!resolve_pending_tool_request(
             &conn,
             "req-1",
@@ -1191,12 +1228,41 @@ mod tests {
             Some("{}")
         ));
 
-        // Update with real result.
         update_pending_tool_result(&conn, "req-1", "completed", r#"{"status":"ok"}"#);
 
         let req = get_pending_tool_request(&conn, "req-1").unwrap();
         assert_eq!(req.status, "completed");
         assert_eq!(req.result.as_deref(), Some(r#"{"status":"ok"}"#));
+    }
+
+    #[test]
+    fn interrupted_tool_requests_are_answered_once() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        conn.execute_batch(
+            "INSERT INTO users (id, username, password_hash, created_at)
+                 VALUES (1, 'test', 'hash', '2024-01-01');
+             INSERT INTO conversations (id, user_id, status, created_at, updated_at)
+                 VALUES (1, 1, 'active', '2024-01-01', '2024-01-01');",
+        )
+        .unwrap();
+        for id in ["open", "done", "approved", "denied"] {
+            insert_pending_tool_request(&conn, id, 1, "T", "{}", None, None);
+        }
+        resolve_pending_tool_request(&conn, "done", "completed", Some("{\"ok\":1}"));
+        resolve_pending_tool_request(&conn, "approved", "completed", None);
+        resolve_pending_tool_request(&conn, "denied", "denied", None);
+
+        assert_eq!(answer_interrupted_tool_requests(&conn), 2);
+        assert_eq!(answer_interrupted_tool_requests(&conn), 0);
+        let row = |id| get_pending_tool_request(&conn, id).unwrap();
+        let result = |id| row(id).result.unwrap();
+        assert_eq!(row("open").status, "pending");
+        assert_eq!(result("done"), "{\"ok\":1}");
+        assert!(result("approved").contains("outcome is unknown"));
+        assert!(result("approved").contains("\"request_id\":\"approved\""));
+        assert_eq!(row("denied").status, "denied");
+        assert!(result("denied").contains("\"status\":\"denied\""));
     }
 
     #[test]

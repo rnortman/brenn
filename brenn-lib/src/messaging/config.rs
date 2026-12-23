@@ -487,14 +487,12 @@ pub struct MessagingGlobalConfig {
 }
 
 impl MessagingGlobalConfig {
-    /// The blob directory for a database at `database`: `blob_dir` when
-    /// stated, else `database` with `.blobs` appended to its file name.
-    pub fn blob_dir_beside(&self, database: &std::path::Path) -> PathBuf {
-        self.blob_dir.clone().unwrap_or_else(|| {
-            let mut dir = database.as_os_str().to_owned();
-            dir.push(".blobs");
-            PathBuf::from(dir)
-        })
+    /// The blob directory for `database`: `blob_dir` when stated, else beside
+    /// the database file, with `.blobs` appended to its name.
+    pub fn blob_dir_beside(&self, database: &crate::config::DatabaseConfig) -> PathBuf {
+        self.blob_dir
+            .clone()
+            .unwrap_or_else(|| database.beside(".blobs"))
     }
 }
 

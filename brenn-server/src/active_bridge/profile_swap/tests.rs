@@ -23,7 +23,10 @@ const GOAL_ADDR: &str = "brenn:cc-profile.testapp";
 
 /// A goal handle for one app whose allowed set is `allowed`, seeded (as
 /// `ProfileGoal::new` always does) on the first entry.
-fn goal_for(app: &str, allowed: &[&str]) -> Arc<brenn_cc_profile::ProfileGoal> {
+pub(in crate::active_bridge) fn goal_for(
+    app: &str,
+    allowed: &[&str],
+) -> Arc<brenn_cc_profile::ProfileGoal> {
     goal_handle(app, allowed, None)
 }
 
@@ -108,7 +111,7 @@ impl ProfileSwapHost for FakeHost {
     async fn respawn(&self, req: RespawnRequest) -> Result<(CcSession, InitAckInfo), CcError> {
         self.asked.lock().expect("asked lock").push(format!(
             "{}/{}",
-            req.profile.name,
+            req.profile.expect("a swap names its profile").name,
             req.model.as_deref().unwrap_or("-")
         ));
         let gate = self.gate.lock().expect("gate lock").take();
@@ -326,6 +329,11 @@ async fn swap_while_idle_replaces_the_session_and_reports_the_new_models() {
         bridge.last_set_model_for_test().await,
         None,
         "a resumed session is left unseeded so the first send re-asserts the model"
+    );
+    assert_eq!(
+        bridge.model.lock().await.name.as_deref(),
+        Some("opus"),
+        "and a second replacement before that send starts on it too"
     );
 
     bridge.send_message("after the swap").await.expect("send");
@@ -881,10 +889,11 @@ async fn a_goal_change_reaches_only_the_bridges_of_that_app() {
     assert_eq!(other.cc_profile_name().as_deref(), Some("main"));
 }
 
-/// The replacement container mounts the same tool socket directory and binary
-/// the first spawn did, and names the same container-side socket.
-#[tokio::test]
-async fn a_respawn_mounts_the_bridges_tool_socket() {
+/// The spawn config of the production host's replacement for a containerized
+/// app's conversation 7.
+fn production_respawn_config(
+    profile: Option<brenn_cc_profile::ResolvedProfile>,
+) -> brenn_cc::session::CcSessionConfig {
     let dir = tempfile::tempdir().unwrap();
     let mut app_config = brenn_lib::config::test_app_config("testapp");
     app_config.container_spawn = Some(brenn_lib::config::ContainerSpawnConfig {
@@ -920,16 +929,39 @@ async fn a_respawn_mounts_the_bridges_tool_socket() {
         server_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let (events, _rx) = mpsc::channel(1);
-    let config = host.respawn_config(&RespawnRequest {
+    host.respawn_config(&RespawnRequest {
         conversation_id: 7,
-        profile: brenn_cc_profile::ResolvedProfile {
-            name: "main".to_string(),
-            credential: ClaudeCredential::OauthToken(SecretString::new("token".to_string())),
-        },
+        profile,
         model: None,
         session_start: SessionStart::begin(None, 7, None),
         events,
-    });
+    })
+}
+
+fn main_profile() -> brenn_cc_profile::ResolvedProfile {
+    brenn_cc_profile::ResolvedProfile {
+        name: "main".to_string(),
+        credential: ClaudeCredential::OauthToken(SecretString::new("token".to_string())),
+    }
+}
+
+/// An app without profiles is replaced too, for a handoff: its process keeps
+/// the credentials of its own environment and starts a new session.
+#[tokio::test]
+async fn a_respawn_without_a_profile_sets_no_credential() {
+    let config = production_respawn_config(None);
+    assert!(config.secret_env_vars.is_empty());
+    assert!(config.unset_env_vars.is_empty());
+    assert_eq!(config.resume_session_id, None);
+    let config = production_respawn_config(Some(main_profile()));
+    assert_eq!(config.secret_env_vars.len(), 1);
+}
+
+/// The replacement container mounts the same tool socket directory and binary
+/// the first spawn did, and names the same container-side socket.
+#[tokio::test]
+async fn a_respawn_mounts_the_bridges_tool_socket() {
+    let config = production_respawn_config(Some(main_profile()));
     let container = config.container.expect("containerized");
     assert!(
         container.extra_mounts.contains(

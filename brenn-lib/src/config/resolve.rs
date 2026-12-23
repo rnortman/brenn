@@ -259,6 +259,10 @@ pub fn resolve_apps(
             });
     }
 
+    if let Some(refusal) = singleton_without_compaction(config) {
+        panic!("{refusal}");
+    }
+
     let mut apps = IndexMap::new();
 
     for raw in &config.apps {
@@ -402,15 +406,7 @@ pub fn resolve_apps(
 
         // Compaction settings require singleton (one conversation that never
         // ends = context grows without bound = needs compaction).
-        let has_compact_settings = raw.compact_reminder_pct.is_some()
-            || raw.compact_soft_pct.is_some()
-            || raw.compact_red_pct.is_some()
-            || raw.compact_hard_pct.is_some()
-            || raw.compact_reminder_tokens.is_some()
-            || raw.compact_soft_tokens.is_some()
-            || raw.compact_red_tokens.is_some()
-            || raw.compact_hard_tokens.is_some()
-            || raw.compact_idle_secs.is_some();
+        let has_compact_settings = raw.has_compact_settings();
         assert!(
             !has_compact_settings || raw.singleton,
             "app {:?}: compaction settings require `singleton = true`",
@@ -429,16 +425,6 @@ pub fn resolve_apps(
              exactly one (config lowering should have refused this document)",
             raw.slug,
             raw.allowed_users.len(),
-        );
-
-        // Singleton requires compaction config. Without it, the single
-        // conversation's context grows without bound and there's no way
-        // to reset (no new-conversation button).
-        assert!(
-            !raw.singleton || has_compact_settings,
-            "app {:?}: singleton apps require compaction settings \
-             (at minimum, set `compact_soft_pct`)",
-            raw.slug,
         );
 
         // Validate compaction thresholds when compaction is enabled.
@@ -661,6 +647,16 @@ pub fn resolve_apps(
             raw.slug,
             working_dir,
         );
+
+        let context_handoff = raw.context_handoff.as_ref().map(|handoff| {
+            resolve_context_handoff(
+                raw,
+                handoff,
+                &resolved_mounts,
+                &working_dir,
+                container_working_dir.as_deref(),
+            )
+        });
 
         // --- Resolve container configuration ---
         let (path_mapper, container_spawn) = if let Some(container) = container_cfg {
@@ -940,6 +936,7 @@ pub fn resolve_apps(
             env: raw.env.clone(),
             claude_profiles: raw.claude_profiles.clone(),
             conversation_epoch: raw.conversation_epoch.clone(),
+            context_handoff,
             approval_rules: raw.approval_rules.clone(),
             attachment_targets,
             integrations: resolved_integrations,
@@ -1095,6 +1092,25 @@ pub fn resolve_apps(
     }
 
     apps
+}
+
+/// The refusal a singleton agent without any `compact_*` attribute earns, or
+/// `None` when there is no such agent. Its one conversation would grow without
+/// bound, and it has no button for a new one.
+///
+/// Reads only the document, never the environment. Returns the first offending
+/// agent in document order.
+pub fn singleton_without_compaction(config: &BrennConfig) -> Option<String> {
+    let raw = config
+        .apps
+        .iter()
+        .find(|raw| raw.singleton && !raw.has_compact_settings())?;
+    Some(format!(
+        "app {:?}: singleton apps require compaction settings (at minimum, set \
+         `compact_soft_pct`): they decide when the conversation is compacted or, with \
+         `context_handoff`, handed off",
+        raw.slug,
+    ))
 }
 
 /// The refusal an agent whose `grants` name `PwaPush` earns while no
@@ -1491,6 +1507,60 @@ fn validate_trusted_proxy_hops(server: &ServerConfig) {
              X-Forwarded-For, and no supported topology has that many",
             server.trusted_proxy_hops, MAX_TRUSTED_PROXY_HOPS,
         );
+    }
+}
+
+/// Place an agent's facts file. Panics on a block that config lowering should
+/// have refused.
+fn resolve_context_handoff(
+    app: &AppConfigRaw,
+    handoff: &ContextHandoffRaw,
+    mounts: &[ResolvedMount],
+    working_dir: &std::path::Path,
+    container_working_dir: Option<&std::path::Path>,
+) -> ContextHandoff {
+    let slug = &app.slug;
+    assert!(
+        app.singleton,
+        "BUG: app {slug:?} has a context_handoff block without `singleton = true`"
+    );
+    let store = match (&handoff.file, &handoff.mount) {
+        (None, None) => FactsStore::Brenn,
+        (None, Some(mount)) => {
+            panic!("BUG: app {slug:?}: context_handoff names mount {mount:?} but no file")
+        }
+        (Some(file), mount) => {
+            assert!(
+                context_handoff::is_plain_relative(file),
+                "BUG: app {slug:?}: context_handoff file {file:?} is not a plain relative path"
+            );
+            let (host_root, visible_root) = match mount {
+                Some(mount) => {
+                    let mount = mounts
+                        .iter()
+                        .find(|resolved| resolved.slug == *mount)
+                        .unwrap_or_else(|| {
+                            panic!("BUG: app {slug:?}: context_handoff names no mount of the app: {mount:?}")
+                        });
+                    (
+                        mount.host_path.as_path(),
+                        mount.visible_path(app.container.is_some()),
+                    )
+                }
+                None => (working_dir, container_working_dir.unwrap_or(working_dir)),
+            };
+            FactsStore::AgentFile {
+                host_root: host_root.to_path_buf(),
+                relative: file.clone(),
+                agent_path: visible_root.join(file),
+            }
+        }
+    };
+    ContextHandoff {
+        target_tokens: handoff
+            .target_tokens
+            .unwrap_or(ContextHandoff::DEFAULT_TARGET_TOKENS),
+        store,
     }
 }
 

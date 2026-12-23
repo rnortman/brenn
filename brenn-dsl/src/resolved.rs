@@ -31,9 +31,9 @@ use fltk_cst_core::Span;
 use fltk_serde_core::Spanned;
 
 use crate::model::{
-    AgentAttrs, ChannelAttrs, DocComment, InTail, IntOrWord, IoTail, McpServerAttrs, MountAttrs,
-    MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs, SecsOrForever, SubscribeTail,
-    SurfaceAttrs, WebhookAttrs, Word, WordList,
+    AgentAttrs, ChannelAttrs, ContextHandoffAttrs, DocComment, InTail, IntOrWord, IoTail,
+    McpServerAttrs, MountAttrs, MountTail, MqttClientAttrs, OutTail, RemoteAttrs, RepoAttrs,
+    SecsOrForever, SubscribeTail, SurfaceAttrs, WebhookAttrs, Word, WordList,
 };
 
 /// A whole configuration, resolved.
@@ -956,6 +956,7 @@ pub struct RAgent {
     pub acls: Vec<RAcl>,
     /// `start_hooks` and its siblings, typed by their kindword.
     pub hooks: Vec<RHooks>,
+    pub context_handoff: Option<RContextHandoff>,
     /// The `attachment_target` blocks, in declaration order — the config field
     /// is a list.
     pub attachment_targets: Vec<RAttachmentTarget>,
@@ -1225,6 +1226,13 @@ pub struct RHooks {
     pub kindword: Spanned<String>,
     pub host: Option<RVal>,
     pub container: Option<RVal>,
+}
+
+/// A resolved `context_handoff` block.
+#[derive(Debug, PartialEq)]
+pub struct RContextHandoff {
+    pub kindword: Spanned<String>,
+    pub attrs: ContextHandoffAttrs<RVal>,
 }
 
 /// A resolved sub-block of a webhook body.

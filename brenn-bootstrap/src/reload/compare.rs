@@ -460,6 +460,7 @@ fn compare_app(
         env,
         claude_profiles,
         conversation_epoch,
+        context_handoff,
         approval_rules,
         attachment_targets,
         integrations,
@@ -513,6 +514,7 @@ fn compare_app(
         env: b_env,
         claude_profiles: b_claude_profiles,
         conversation_epoch: b_conversation_epoch,
+        context_handoff: b_context_handoff,
         approval_rules: b_approval_rules,
         attachment_targets: b_attachment_targets,
         integrations: b_integrations,
@@ -583,6 +585,7 @@ fn compare_app(
         moved(compact_red_tokens, b_compact_red_tokens),
         moved(compact_hard_tokens, b_compact_hard_tokens),
         moved(compact_idle_secs, b_compact_idle_secs),
+        moved(context_handoff, b_context_handoff),
         moved(idle_hook_secs, b_idle_hook_secs),
         moved(disabled_tools, b_disabled_tools),
         moved(mcp_servers, b_mcp_servers),
@@ -1082,6 +1085,12 @@ mod tests {
             edited(|app| app.compact_soft_pct = Some(70)),
             edited(|app| app.compact_hard_tokens = Some(100_000)),
             edited(|app| app.compact_idle_secs = Some(30)),
+            edited(|app| {
+                app.context_handoff = Some(brenn_lib::config::ContextHandoffRaw {
+                    target_tokens: Some(5000),
+                    ..Default::default()
+                });
+            }),
             edited(|app| app.container_working_dir = Some(std::path::PathBuf::from("/work"))),
             edited(|app| app.extra_mounts = vec!["/a:/b".to_string()]),
             edited(|app| {

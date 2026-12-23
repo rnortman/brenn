@@ -2390,6 +2390,7 @@ agent PersonalAssistant {
   icon = "🤖";
   grants = [publish, subscribe, pwa_push, dynamic_subscribe];
   singleton = true;
+  compact_soft_pct = 75;
   integrations = ["graf", "pfin"];
   container = "sandbox";
   env = local_llm;
@@ -2488,6 +2489,7 @@ channel pa_epoch at "brenn:alice-pa.epoch" {
 
 agent PersonalAssistant {
   singleton = true;
+  compact_soft_pct = 75;
   allowed_users = ["alice"];
   conversation_epoch = exact pa_epoch;
 }
@@ -2518,6 +2520,110 @@ Anything that can publish on the channel can reset the conversation. The in-tree
 `conversation-recycler` component (`use @conversation-recycler::*;`) is one such
 publisher: it counts messages on one channel and publishes a fresh epoch once
 the conversation has gone idle.
+
+#### Context handoff
+
+A singleton's conversation never ends, and by default Claude Code's compaction
+keeps it going: a summary, later a summary of the summary. With a
+`context_handoff` block the agent keeps a short list of context facts instead.
+When the context gets long, Brenn asks the agent to update the list and to call
+`RequestCompaction`. Brenn then replaces the Claude Code process with a new
+session that starts from the list. In the browser it stays one conversation.
+
+```
+agent PersonalAssistant {
+  singleton = true;
+  compact_soft_pct = 75;
+  mount ws-alice { working_dir = true; }
+  context_handoff {
+    file = "context.facts";
+    mount = "ws-alice";
+    target_tokens = 8000;
+  }
+}
+```
+
+| Attribute | Meaning |
+|---|---|
+| `file` | The agent's own facts file, relative to its working directory or to `mount`. Without it, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
+| `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
+| `target_tokens` | The size the agent is asked to keep the list under; 8000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
+
+An empty block, `context_handoff {}`, is enough for a list that Brenn keeps.
+Refused: the block without `singleton = true`; `mount` without `file`, or naming
+a mount the agent does not have; a `file` in a read-only mount, or one that is
+not a plain relative path (absolute, or with `.` or `..`); and
+`target_tokens = 0`.
+
+**When it happens.** The agent's `compact_*` settings decide when Brenn asks for
+a handoff, and a singleton must set at least one of them. Percentages that are
+left out then default to 60 (`compact_reminder_pct`), 75 (`compact_soft_pct`),
+80 (`compact_red_pct`) and 95 (`compact_hard_pct`), and `compact_idle_secs` to
+270; the token limits (`compact_*_tokens`) stay off unless set.
+
+Set `compact_hard_pct` below its default of 95, with or without this block.
+Claude Code can compact on its own, or refuse a message, before the context is
+95 % full: in our measurements, somewhere between 76 and 94 %.
+
+**Nothing is forced.** The new session knows only the list, so it starts only
+when the agent calls `RequestCompaction`. Brenn refuses the call while the list
+is empty or cannot be used, or while the agent has background tasks running.
+After three prompts that the agent did not follow, Brenn raises a Warning alert
+and stops asking until the user sends a message or Claude Code compacts. If the
+context fills up before a handoff, Claude Code compacts, on its own or because
+Brenn sends it `/compact`, and the agent is given its list again with the next
+message. A list several times over its target can make Brenn's request for an
+update too long to send, above all with a context window of about 200,000
+tokens. The conversation is then compacted instead of handed off, and this can
+repeat. After each compaction the chat shows a card "Context facts sent again"
+with the size of the list and its target; if such cards keep coming, compare the
+two. A "Context full" alert comes as well only when Claude Code's automatic
+compaction (`autoCompactEnabled`, on by default) is off.
+
+**A list that Brenn keeps** is `<database path>.context/<conversation id>.facts`,
+one for each conversation. The directory has mode 0700 and the file 0600; both
+are created when the agent first edits the list. Back them up together with the
+database. To write or repair a list by hand, find the conversation's id, which
+for a singleton is the newest one of the user and the agent:
+
+```
+sqlite3 <database path> "SELECT c.id FROM conversations c JOIN users u ON u.id = c.user_id
+  WHERE u.username = 'alice' AND c.app_slug = 'alice-pa'
+  ORDER BY c.created_at DESC, c.id DESC LIMIT 1"
+```
+
+It prints nothing if that user has no conversation with the agent yet. Then edit
+the file as the user Brenn runs as, with a graf release newer than 0.5.0 on the
+host. `graf facts apply` never creates a file, so the lines before it do; they
+keep the contents of a list that already exists:
+
+```
+install -d -m 0700 <database path>.context
+touch <database path>.context/<conversation id>.facts
+chmod 0600 <database path>.context/<conversation id>.facts
+graf facts apply <database path>.context/<conversation id>.facts <<'EOF'
++ The garage door was fixed on Dec 20
+EOF
+```
+
+A session that already has the list is not told of a change made by hand. The
+next session is given the list as it is then.
+
+**A list in the agent's repo** is an ordinary file that the agent edits. Brenn
+only reads it.
+
+- A file ending in `.md` or `.markdown` must hold exactly one fenced `facts`
+  block, and Brenn uses only that block. Any other file is one bare list.
+- Brenn tells the agent to edit this file with `graf facts apply`, which needs a
+  graf release newer than 0.5.0 where the agent runs; with an older graf, or
+  none, the agent has to edit the file directly.
+- Brenn does not create the file. While it is missing, the agent is told to.
+- Brenn does not read it through a symlink, if it has more than one hard link,
+  or if it is larger than 256 KiB.
+- The file belongs to the agent, not to one conversation. If the agent has
+  several users, or moves to a new conversation through a
+  [conversation epoch](#conversation-epoch), those conversations share it. If a
+  new conversation is to start without facts, leave `file` out.
 
 ### Assemblies
 
@@ -3463,7 +3569,7 @@ What converges is components, surfaces and their wiring:
   longer woken — the same as after a restart.
   What a Claude Code process was *spawned* with — `model`, `mcp_servers`,
   `disabled_tools`, `cc_extra_args`, `env`, `working_dir`, `approval_rules`, the
-  compaction thresholds,
+  compaction thresholds, `context_handoff`,
   the idle timeouts, `singleton`, and the virtual tools list its MCP shim read
   at its start — cannot be changed under a running process. Those converge at
   each live session's next idle moment: the reload retires the session and the

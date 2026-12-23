@@ -4,14 +4,15 @@ use std::time::Instant;
 
 /// Compaction lifecycle phase.
 ///
-/// Five valid states — covers both LLM-initiated and Brenn-initiated flows.
+/// Covers both LLM-initiated and Brenn-initiated flows.
 #[derive(Debug, Default)]
 pub(in crate::active_bridge) enum CompactionPhase {
     /// No compaction in progress or planned.
     #[default]
     Normal,
     /// LLM called RequestCompaction; waiting for the current turn to complete
-    /// before sending `/compact`.
+    /// before sending `/compact` or, with `context_handoff`, starting a new
+    /// session.
     PendingTurnCompletion {
         /// Optional hints from the LLM to influence the compaction summary.
         /// Appended to "/compact" when sent (e.g., "/compact Remember X, Y, Z").
@@ -23,9 +24,14 @@ pub(in crate::active_bridge) enum CompactionPhase {
     WaitingForIdle,
     /// Brenn-initiated: sent "persist your state" message, waiting for CC
     /// to complete that turn. Messages are sent directly to the NDJSON stream.
+    /// `/compact` follows. With `context_handoff` nothing does unless the agent
+    /// calls RequestCompaction.
     PersistingState,
     /// `/compact` has been sent; waiting for the compact sequence to finish.
     Compacting,
+    /// The turn that requested a new session has ended; the CC process is being
+    /// replaced. CC counts as busy.
+    HandingOff,
 }
 
 /// Combined compaction state: phase + compaction-related flags under a single lock.
@@ -51,7 +57,21 @@ pub(in crate::active_bridge) struct CompactionState {
     /// phases. A sustained high count means the awaited foreground turn is not
     /// completing and compaction is stalled — surfaced loudly past a threshold.
     pub(in crate::active_bridge) background_holds: u32,
+    /// With `context_handoff`: the turn of a prompt, or the one that requested
+    /// a new session, failed or was interrupted. No trigger fires until a turn
+    /// succeeds or CC compacts.
+    pub(in crate::active_bridge) prompts_paused: bool,
+    /// With `context_handoff`: prompts in a row whose turn ended well without
+    /// the agent calling RequestCompaction. A message from the user, a handoff
+    /// or a compaction resets it.
+    pub(in crate::active_bridge) unanswered_prompts: u32,
+    /// Why no new session could take over when the agent last called
+    /// RequestCompaction and was refused. Reset with the count.
+    pub(in crate::active_bridge) last_refusal: Option<String>,
 }
+
+/// Unanswered prompts after which Brenn alerts and stops prompting.
+pub(super) const MAX_UNANSWERED_PROMPTS: u32 = 3;
 
 impl CompactionState {
     /// Abort the idle timer if one is running.
@@ -59,6 +79,12 @@ impl CompactionState {
         if let Some(timer) = self.idle_timer.take() {
             timer.abort();
         }
+    }
+
+    /// Starts the count of unanswered prompts again.
+    pub(in crate::active_bridge) fn forget_unanswered_prompts(&mut self) {
+        self.unanswered_prompts = 0;
+        self.last_refusal = None;
     }
 }
 
@@ -71,6 +97,9 @@ impl Default for CompactionState {
             trigger_usage_pct: 0,
             compact_boundary_seen: false,
             background_holds: 0,
+            prompts_paused: false,
+            unanswered_prompts: 0,
+            last_refusal: None,
         }
     }
 }
@@ -84,6 +113,9 @@ impl std::fmt::Debug for CompactionState {
             .field("trigger_usage_pct", &self.trigger_usage_pct)
             .field("compact_boundary_seen", &self.compact_boundary_seen)
             .field("background_holds", &self.background_holds)
+            .field("prompts_paused", &self.prompts_paused)
+            .field("unanswered_prompts", &self.unanswered_prompts)
+            .field("last_refusal", &self.last_refusal)
             .finish()
     }
 }

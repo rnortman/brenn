@@ -200,8 +200,9 @@ pub(super) mod tests {
     use crate::active_bridge::virtual_tools;
 
     /// A bridge whose agent is offered every virtual tool there is: all three
-    /// send grants, a read-write mount under `mount_dir`, pfin, and a granted
-    /// `git-repo-pull`. `repo_sync_sender` is wired when given.
+    /// send grants, a read-write mount under `mount_dir`, pfin, context facts
+    /// kept by Brenn, and a granted `git-repo-pull`. `repo_sync_sender` is wired
+    /// when given.
     pub(in crate::active_bridge::brenn_tools) async fn full_catalog_bridge(
         mount_dir: &std::path::Path,
         repo_sync_sender: Option<brenn_git::sync::SyncTriggerSender>,
@@ -220,6 +221,10 @@ pub(super) mod tests {
             app.messaging = None;
             app.mounts = mounts.clone();
             app.integrations = integrations.clone();
+            app.context_handoff = Some(brenn_lib::config::ContextHandoff {
+                target_tokens: 8000,
+                store: brenn_lib::config::FactsStore::Brenn,
+            });
             let policy = app.policy_mut();
             for cap in [
                 AppCapability::MessagingPublish,
@@ -315,6 +320,7 @@ pub(super) mod tests {
             vec![
                 ("BatchAssign", CliAccess::ConversationBound),
                 ("BatchReconcile", CliAccess::ConversationBound),
+                ("ContextFacts", CliAccess::ConversationBound),
                 ("DisplayFile", CliAccess::ConversationBound),
                 ("ExportUsage", CliAccess::RequiresApproval),
                 ("GitRepoCommitAndPush", CliAccess::RequiresApproval),

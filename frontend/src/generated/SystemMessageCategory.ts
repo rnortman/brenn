@@ -5,4 +5,4 @@
  * CSS classes in the frontend and to drive the collapsed-card rendering path.
  * Carried by `SystemMessageBroadcast` (never by `UserMessageEcho`).
  */
-export type SystemMessageCategory = "MessagesReceived" | "EventDrain" | "CompactionReminder" | "CompactionHardTrigger" | "CompactionIdlePrompt" | "IdleHook" | "CompactionUserRequest" | "UiError" | "DeviceSlugReminder" | "GrafError" | "CompactionFailed" | "DebugSnapshot";
+export type SystemMessageCategory = "MessagesReceived" | "EventDrain" | "CompactionReminder" | "CompactionHardTrigger" | "CompactionIdlePrompt" | "IdleHook" | "CompactionUserRequest" | "UiError" | "DeviceSlugReminder" | "GrafError" | "CompactionFailed" | "DebugSnapshot" | "ContextFacts";

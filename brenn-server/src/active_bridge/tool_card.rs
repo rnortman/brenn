@@ -7,6 +7,7 @@ use brenn_ws_types::{ToolResponseDecision, WsServerMessage};
 use tracing::{info, warn};
 
 use super::ActiveBridge;
+use super::hold::WhenHeld;
 use super::mcp_constants::*;
 
 impl ActiveBridge {
@@ -21,10 +22,8 @@ impl ActiveBridge {
 
     /// Handle a user response to an async interactive tool request (DB-backed).
     async fn handle_async_tool_response(&self, request_id: &str, decision: &ToolResponseDecision) {
-        // Determine the claim status from the decision. This is used as the
-        // intermediate status while the action executes. If the process crashes
-        // between claim and final update, this status persists — so it should
-        // be directionally correct (deny → "denied", allow → "completed").
+        // The status while the action executes. If the server stops before the
+        // result is stored, the next start answers the request by this status.
         let claim_status = match decision {
             ToolResponseDecision::Deny { .. } => "denied",
             _ => "completed",
@@ -60,13 +59,13 @@ impl ActiveBridge {
                     return;
                 }
                 Some(p) if p.status == "pending" => {
-                    // Claim it: resolve with a placeholder to prevent double-execution.
-                    // We'll update with the real result after execution.
+                    // Claim it, to prevent double-execution. The result follows
+                    // after execution.
                     if !brenn_db::resolve_pending_tool_request(
                         &conn,
                         request_id,
                         claim_status,
-                        Some("{}"),
+                        None,
                     ) {
                         warn!("async tool request {request_id} claimed by another handler (race)");
                         return;
@@ -109,9 +108,9 @@ impl ActiveBridge {
             .as_ref()
             .map(|e| serde_json::from_str(e).expect("stored extra must be valid JSON"));
 
-        // Execute the action and build result. The request is already claimed in DB,
-        // so no other handler can execute concurrently.
-        let (new_status, result_json) = match decision {
+        // The request is already claimed in DB, so no other handler can execute
+        // concurrently.
+        let (new_status, mut result_json) = match decision {
             ToolResponseDecision::Allow { .. } => match pending.tool_name.as_str() {
                 name if name == MCP_PROPOSE_RECONCILIATION_TOOL => {
                     self.execute_proposal_action(request_id, &tool_input, decision)
@@ -157,6 +156,7 @@ impl ActiveBridge {
             ),
         };
 
+        result_json["request_id"] = request_id.into();
         let result_str =
             serde_json::to_string(&result_json).expect("JSON serialization cannot fail");
 
@@ -170,8 +170,7 @@ impl ActiveBridge {
             request_id: request_id.to_string(),
             decision: decision.clone(),
         });
-        self.inject_tool_result_to_cc(request_id, &pending.tool_name, &result_str)
-            .await;
+        self.deliver_pending_results().await;
     }
 
     /// Execute a ProposeReconciliation action. Returns (status, result_json).
@@ -314,75 +313,56 @@ impl ActiveBridge {
         ("completed", result)
     }
 
-    /// Inject a tool result as a user message to CC.
-    async fn inject_tool_result_to_cc(&self, request_id: &str, tool_name: &str, result: &str) {
-        // Send compact JSON directly — no wrapper text. CC correlates via request_id
-        // in the JSON. The tool descriptions explain the async response pattern.
-        let message = result.to_string();
-        tracing::debug!(request_id, tool_name, "injecting tool result to CC");
-
-        let sent = {
-            let session = self.session.lock().await;
-            if let Some(ref session) = *session {
-                if session.is_alive() {
-                    // Mark CC as not-idle after the send succeeds — this message
-                    // will start a new CC turn. Prevents drain_on_idle from killing
-                    // CC between inject and turn start. Set busy only on Ok so a
-                    // failed send does not leave cc_idle=false with no turn running.
-                    match session.send_message(&message).await {
-                        Ok(()) => {
-                            self.set_cc_busy("inject_tool_result");
-                            info!(request_id, "injected tool result to CC");
-                            true
-                        }
-                        Err(e) => {
-                            warn!(request_id, "failed to inject tool result to CC: {e}");
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        }; // session lock released here
-
-        if sent {
-            let conn = self.db.lock().await;
-            brenn_db::mark_delivered_to_cc(&conn, request_id);
-        } else {
-            info!(
-                request_id,
-                "CC not running, tool result persisted for later delivery"
-            );
-        }
+    /// Give CC every answer to a card that it has not had, in one message with a
+    /// block for each. A card whose action is still running is left out: that
+    /// action delivers when it ends. While the stores are closed to it, the
+    /// answers wait in their rows.
+    pub async fn deliver_pending_results(&self) {
+        // From the read to the mark, so that no answer is sent twice.
+        let _delivering = self.card_delivery.lock().await;
+        self.send_pending_results(WhenHeld::Refuse).await;
     }
 
-    /// Inject all undelivered tool results to CC. Called on CC session resume.
-    pub async fn deliver_pending_results(&self) {
+    /// [`ActiveBridge::deliver_pending_results`] for a caller that has the
+    /// `card_delivery` lock. Returns whether there was an answer to send, also if
+    /// the send failed.
+    pub(super) async fn send_pending_results(&self, when_held: WhenHeld) -> bool {
         let undelivered = {
             let conn = self.db.lock().await;
             brenn_db::get_undelivered_results(&conn, self.conversation_id)
         };
-
-        if undelivered.is_empty() {
-            return;
+        // Compact JSON, without a wrapper: CC correlates by the `request_id` in
+        // it.
+        let (request_ids, answers): (Vec<String>, Vec<String>) = undelivered
+            .into_iter()
+            .filter_map(|req| Some((req.request_id, req.result?)))
+            .unzip();
+        let Some((first, more)) = answers.split_first() else {
+            return false;
+        };
+        match self
+            .write_user_message(
+                brenn_cc::protocol::user_message_with_context(first, more),
+                "deliver_pending_results",
+                when_held,
+            )
+            .await
+        {
+            Ok(_sent) => {
+                info!(?request_ids, "delivered tool results to CC");
+                let conn = self.db.lock().await;
+                for request_id in &request_ids {
+                    brenn_db::mark_delivered_to_cc(&conn, request_id);
+                }
+            }
+            Err(e) => {
+                info!(
+                    ?request_ids,
+                    "tool results persisted for later delivery: {e}"
+                );
+            }
         }
-
-        info!(
-            count = undelivered.len(),
-            "delivering pending tool results to CC"
-        );
-
-        for req in &undelivered {
-            let result = req
-                .result
-                .as_deref()
-                .unwrap_or_else(|| panic!("resolved request {} has no result", req.request_id));
-            self.inject_tool_result_to_cc(&req.request_id, &req.tool_name, result)
-                .await;
-        }
+        true
     }
 }
 
@@ -483,7 +463,7 @@ mod tests {
     use super::super::test_fixtures::{TestBridgeConfig, pfin_test_integrations};
     use super::super::test_support::{
         await_fence, drain_broadcast, event_fence, recv_broadcast, test_bridge,
-        test_bridge_with_config, test_bridge_with_failing_session,
+        test_bridge_with_config, test_bridge_with_failing_session, user_text,
     };
 
     #[tokio::test]
@@ -542,6 +522,7 @@ mod tests {
         assert_eq!(req.status, "denied");
         let result: serde_json::Value =
             serde_json::from_str(req.result.as_deref().unwrap()).unwrap();
+        assert_eq!(result["request_id"], "req_race");
         assert!(
             result["reason"].as_str().unwrap().contains("first"),
             "first handler's result should persist: {result}"
@@ -1039,19 +1020,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inject_tool_result_does_not_set_busy_when_send_fails() {
-        // Covers the `set_cc_busy("inject_tool_result")` call inside the Ok(()) arm at
-        // tool_card.rs:317-318 — must not fire when send_message returns Err.
-        // The dummy session is alive (is_alive()=true) but has a closed channel,
-        // hitting the exact race the guard protects against.
+    async fn an_answer_that_cannot_be_sent_stays_owed_and_leaves_cc_idle() {
+        // The session is alive but its channel is closed.
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_failing_session().await;
+        let id = bridge.conversation_id;
+        {
+            let conn = bridge.db.lock().await;
+            brenn_db::insert_pending_tool_request(&conn, "req", id, "Propose", "{}", None, None);
+            brenn_db::resolve_pending_tool_request(&conn, "req", "completed", Some("{}"));
+        }
         bridge.cc_idle.store(true, Ordering::SeqCst);
-        bridge
-            .inject_tool_result_to_cc("req_test", "test_tool", "{}")
-            .await;
+        bridge.deliver_pending_results().await;
+        assert!(bridge.cc_idle.load(Ordering::SeqCst));
+        let conn = bridge.db.lock().await;
+        assert_eq!(brenn_db::get_undelivered_results(&conn, id).len(), 1);
+    }
+
+    /// The row while the action runs, seen between the handler's claim and its
+    /// result: the claim says that no result exists yet.
+    #[tokio::test]
+    async fn a_claimed_card_has_no_result_until_its_action_ends() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        let mut sent = bridge.install_recording_session_for_test().await;
+        let id = bridge.conversation_id;
+        let conn = bridge.db.lock().await;
+        brenn_db::insert_pending_tool_request(&conn, "req", id, "Propose", "{}", None, None);
+        let deny = ToolResponseDecision::Deny { reason: None };
+        let mut answer = std::pin::pin!(bridge.handle_tool_card_response("req", deny));
+        assert!(futures::poll!(&mut answer).is_pending());
+        // Served between the handler's first use of the database and its next.
+        let mut between = std::pin::pin!(bridge.db.lock());
+        assert!(futures::poll!(&mut between).is_pending());
+        drop(conn);
+        assert!(futures::poll!(&mut answer).is_pending());
+        {
+            let conn = between.await;
+            let row = brenn_db::get_pending_tool_request(&conn, "req").unwrap();
+            assert_eq!((row.status.as_str(), row.result), ("denied", None));
+        }
+        answer.await;
+        assert!(user_text(&sent.try_recv().unwrap()).contains("\"request_id\":\"req\""));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn answers_delivered_from_two_places_at_once_are_sent_once() {
+        let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge().await;
+        let mut sent = bridge.install_recording_session_for_test().await;
+        let id = bridge.conversation_id;
+        {
+            let conn = bridge.db.lock().await;
+            for (req, answer) in [("one", "{\"n\":1}"), ("two", "{\"n\":2}")] {
+                brenn_db::insert_pending_tool_request(&conn, req, id, "Propose", "{}", None, None);
+                brenn_db::resolve_pending_tool_request(&conn, req, "completed", Some(answer));
+            }
+        }
+        let session = bridge.session.lock().await;
+        let mut first = std::pin::pin!(bridge.deliver_pending_results());
+        let mut second = std::pin::pin!(bridge.deliver_pending_results());
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(session);
+        futures::join!(first, second);
+        let message = format!("{:?}", sent.try_recv().unwrap().msg);
         assert!(
-            bridge.cc_idle.load(Ordering::SeqCst),
-            "cc_idle must remain true; set_cc_busy must not fire on Err from send_message"
+            message.contains("n\\\":1") && message.contains("n\\\":2"),
+            "{message}"
         );
+        assert!(sent.try_recv().is_err());
     }
 }

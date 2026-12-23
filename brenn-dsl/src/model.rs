@@ -1601,6 +1601,15 @@ vocabulary! {
         opt container: V,
     }
 
+    /// `context_handoff { file = "context.facts"; mount = "ws"; }` — how the
+    /// agent's context facts are kept. Every key is optional: an empty block
+    /// says that Brenn keeps them.
+    struct ContextHandoffAttrs<V> {
+        opt file: V,
+        opt mount: V,
+        opt target_tokens: V,
+    }
+
     /// An `attachment_target import { … }` block: one upload affordance an app
     /// offers.
     ///
@@ -1809,6 +1818,7 @@ kindword_dispatch! {
     "start_hooks" unnamed => StartHooks(HooksAttrs),
     "post_pull_hooks" unnamed => PostPullHooks(HooksAttrs),
     "startup_hooks" unnamed => StartupHooks(HooksAttrs),
+    "context_handoff" unnamed => ContextHandoff(ContextHandoffAttrs),
     "attachment_target" named => AttachmentTarget(AttachmentTargetAttrs),
     // `integration_config ledger { env = { … }; }` — this app's overrides for
     // one integration, keyed by the integration's name. An open body, because

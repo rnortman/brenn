@@ -391,8 +391,8 @@ The rule as built asks two things **of the one message named**:
   restart. It holds at most 1,024 messages per conversation, oldest dropped
   first, and at most 256 conversations, the least recently fed dropped
   whole. It is cleared at a compaction boundary, at a spawn with no session
-  to resume (conversation start), and at every user turn whose text as
-  Claude Code receives it begins with `/`. Every drop and every clear costs a
+  to resume (conversation start, and a context handoff), and at every user turn
+  whose text as Claude Code receives it begins with `/`. Every drop and every clear costs a
   re-read (`not_read`) and never admits wrongly. Two resets of the
   conversation's context are not seen by the host — a resume Claude Code
   answers with a fresh session, and a slash command sent while a turn is

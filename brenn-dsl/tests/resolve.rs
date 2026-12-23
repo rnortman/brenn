@@ -917,6 +917,35 @@ fn a_second_hook_block_of_one_kindword_is_refused() {
     );
 }
 
+#[test]
+fn a_context_handoff_block_reaches_the_agent() {
+    let config = resolved(concat!(
+        "agent Assistant() {\n",
+        "    context_handoff { target_tokens = 5000; }\n",
+        "}\n",
+        "new alice: Assistant();\n",
+    ));
+    let block = config.agents[0].context_handoff.as_ref().expect("a block");
+    assert_eq!(block.kindword.value(), "context_handoff");
+    let target = block.attrs.target_tokens.as_ref().expect("a target");
+    assert_eq!(target.value.value(), &RValue::Int(5000));
+    assert!(block.attrs.file.is_none());
+}
+
+#[test]
+fn a_second_context_handoff_block_is_refused() {
+    assert_eq!(
+        refusal(concat!(
+            "agent Assistant() {\n",
+            "    context_handoff { file = \"a.facts\"; }\n",
+            "    context_handoff { file = \"b.facts\"; }\n",
+            "}\n",
+            "new alice: Assistant();\n",
+        )),
+        "an agent states `context_handoff` once, and this is the second"
+    );
+}
+
 /// The value a resolved block — a section or a webhook sub-block, which are one
 /// type — carries under `key`.
 fn attr<'s>(block: &'s brenn_dsl::resolved::RSection, key: &str) -> &'s RValue {

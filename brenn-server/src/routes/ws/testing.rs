@@ -368,7 +368,14 @@ pub(super) async fn test_ws_conn_with_active_bridge_and_apps(
         (uid, cid, did)
     };
 
-    let bridge = ActiveBridge::inject_for_test(user_id, conv_id, "test", db.clone(), broadcast_tx);
+    let bridge = ActiveBridge::inject_for_test_with_apps(
+        user_id,
+        conv_id,
+        "test",
+        db.clone(),
+        broadcast_tx,
+        state.apps.clone(),
+    );
 
     // Register the bridge in active_bridges (Case 1 dispatch path).
     state.active_bridges.insert(conv_id, bridge.clone()).await;
