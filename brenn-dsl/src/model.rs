@@ -1607,8 +1607,8 @@ vocabulary! {
     struct ContextHandoffAttrs<V> {
         opt file: V,
         opt mount: V,
-        opt target_tokens: V,
-        opt chat_history_tokens: V,
+        opt target_chars: V,
+        opt chat_history_chars: V,
     }
 
     /// An `attachment_target import { … }` block: one upload affordance an app

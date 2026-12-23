@@ -33,7 +33,7 @@ async fn two(repo: Option<&Path>) -> [Handoff; 2] {
     let b = a.another().await;
     let mut both = [a, b];
     for (h, name) in both.iter_mut().zip(["A", "B"]) {
-        let list = format!("// Next ID: 2\n1 20261222 The fact of {name}\n");
+        let list = format!("// facts v1. Next ID: 2\n1 20261222 The fact of {name}\n");
         match repo {
             None => h.write_facts(&list),
             Some(repo) => {

@@ -1087,13 +1087,13 @@ mod tests {
             edited(|app| app.compact_idle_secs = Some(30)),
             edited(|app| {
                 app.context_handoff = Some(brenn_lib::config::ContextHandoffRaw {
-                    target_tokens: Some(5000),
+                    target_chars: Some(5000),
                     ..Default::default()
                 });
             }),
             edited(|app| {
                 app.context_handoff = Some(brenn_lib::config::ContextHandoffRaw {
-                    chat_history_tokens: Some(0),
+                    chat_history_chars: Some(0),
                     ..Default::default()
                 });
             }),

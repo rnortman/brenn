@@ -921,13 +921,13 @@ fn a_second_hook_block_of_one_kindword_is_refused() {
 fn a_context_handoff_block_reaches_the_agent() {
     let config = resolved(concat!(
         "agent Assistant() {\n",
-        "    context_handoff { target_tokens = 5000; }\n",
+        "    context_handoff { target_chars = 5000; }\n",
         "}\n",
         "new alice: Assistant();\n",
     ));
     let block = config.agents[0].context_handoff.as_ref().expect("a block");
     assert_eq!(block.kindword.value(), "context_handoff");
-    let target = block.attrs.target_tokens.as_ref().expect("a target");
+    let target = block.attrs.target_chars.as_ref().expect("a target");
     assert_eq!(target.value.value(), &RValue::Int(5000));
     assert!(block.attrs.file.is_none());
 }

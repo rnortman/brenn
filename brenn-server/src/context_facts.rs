@@ -59,7 +59,7 @@ pub(crate) fn find_list(handoff: &ContextHandoff, kept: &Path, today: NaiveDate)
         Err(malformed) => return malformed,
     };
     FoundList::Facts {
-        summary: summary_line(&facts, handoff.target_tokens, today),
+        summary: summary_line(&facts, handoff.target_chars, today),
         items: item_text(&facts),
     }
 }
@@ -139,13 +139,13 @@ fn create_kept(file: &Path) -> Result<(), FileError> {
 
 /// The size of a list, against its target, and which items are past their
 /// expiry date on `today`.
-pub(crate) fn summary_line(facts: &Facts, target_tokens: usize, today: NaiveDate) -> String {
+pub(crate) fn summary_line(facts: &Facts, target_chars: usize, today: NaiveDate) -> String {
     let items = facts.items();
     let plural = if items.len() == 1 { "" } else { "s" };
     let mut line = format!(
-        "{} item{plural}, about {} tokens (target {target_tokens})",
+        "{} item{plural}, {} characters (target {target_chars})",
         items.len(),
-        facts.approx_tokens()
+        facts.chars()
     );
     let expired: Vec<String> = items
         .iter()
@@ -259,9 +259,9 @@ mod tests {
         let find = |content| found_in_repo("context.facts", content);
         assert_eq!(find(None), FoundList::Missing);
         assert_eq!(items(find(Some(b""))), "");
-        assert_eq!(items(find(Some(b"// Next ID: 7\n"))), "");
+        assert_eq!(items(find(Some(b"// facts v1. Next ID: 7\n"))), "");
         assert_eq!(
-            items(find(Some(b"// Next ID: 2\n1 20261222 One\n"))),
+            items(find(Some(b"// facts v1. Next ID: 2\n1 20261222 One\n"))),
             "1 20261222 One"
         );
         let (fault, raw) = faults(find(Some(b"<<<<<<< HEAD\n")));
@@ -271,15 +271,30 @@ mod tests {
     }
 
     #[test]
+    fn a_list_in_a_newer_version_has_one_fault_that_says_to_leave_it() {
+        let list = "// facts v2. Next ID: 2\nan item of another form\n";
+        for (name, content) in [
+            ("context.facts", list.to_string()),
+            ("context.md", format!("```facts\n{list}```\n")),
+        ] {
+            let (fault, _) = faults(found_in_repo(name, Some(content.as_bytes())));
+            assert_eq!(fault.lines().count(), 1, "{fault}");
+            assert!(fault.contains("facts format v2"), "{fault}");
+            assert!(fault.contains("this program reads only v1"), "{fault}");
+            assert!(fault.contains("leave the list as it is"), "{fault}");
+        }
+    }
+
+    #[test]
     fn a_markdown_repo_file_must_have_one_facts_block() {
         let find = |content: &str| found_in_repo("context.md", Some(content.as_bytes()));
-        let block = "```facts\n// Next ID: 2\n1 20261222 One\n```\n";
+        let block = "```facts\n// facts v1. Next ID: 2\n1 20261222 One\n```\n";
         assert_eq!(
             items(find(&format!("# Notes\n\n{block}"))),
             "1 20261222 One"
         );
         assert_eq!(items(find("```facts\n```\n")), "");
-        assert_eq!(items(find("```facts\n// Next ID: 7\n```\n")), "");
+        assert_eq!(items(find("```facts\n// facts v1. Next ID: 7\n```\n")), "");
         for (content, expected) in [
             ("# Notes\n".to_string(), "no ```facts block"),
             (format!("{block}\n{block}"), "several facts blocks"),
@@ -317,7 +332,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("target"),
-            "// Next ID: 2\n1 20261222 One\n",
+            "// facts v1. Next ID: 2\n1 20261222 One\n",
         )
         .unwrap();
         std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
@@ -350,16 +365,32 @@ mod tests {
     }
 
     #[test]
+    fn a_found_list_is_measured_against_the_stated_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = kept_file(dir.path(), 7);
+        apply_kept(&kept, "+ Open", day("2026-12-22")).unwrap();
+        let handoff = ContextHandoff {
+            target_chars: 5000,
+            chat_history_chars: 1000,
+            store: FactsStore::Brenn,
+        };
+        let FoundList::Facts { summary, .. } = find_list(&handoff, &kept, day("2026-12-22")) else {
+            panic!("expected facts");
+        };
+        assert_eq!(summary, "1 item, 16 characters (target 5000)");
+    }
+
+    #[test]
     fn the_summary_line_reports_size_and_expired_items() {
         let facts = list("+ 20261221 Old\n+ 20261222 Last day\n+ Open\n+ 20261220 Older");
-        let tokens = facts.approx_tokens();
+        let chars = facts.chars();
         assert_eq!(
-            summary_line(&facts, 8000, day("2026-12-22")),
-            format!("4 items, about {tokens} tokens (target 8000); past their expiry date: 1, 4")
+            summary_line(&facts, 25000, day("2026-12-22")),
+            format!("4 items, {chars} characters (target 25000); past their expiry date: 1, 4")
         );
         assert_eq!(
             summary_line(&facts, 10, day("2026-12-20")),
-            format!("4 items, about {tokens} tokens (target 10)"),
+            format!("4 items, {chars} characters (target 10)"),
             "over the target the line has the same form"
         );
     }
@@ -367,6 +398,8 @@ mod tests {
     #[test]
     fn the_summary_line_counts_one_item_in_the_singular() {
         let facts = list("+ Open");
-        assert!(summary_line(&facts, 8000, day("2026-12-22")).starts_with("1 item, about "));
+        assert!(
+            summary_line(&facts, 25000, day("2026-12-22")).starts_with("1 item, 16 characters ")
+        );
     }
 }

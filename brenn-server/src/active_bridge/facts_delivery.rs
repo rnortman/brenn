@@ -255,8 +255,8 @@ impl ActiveBridge {
         let list = self.find_facts(handoff, Local::now().date_naive()).await;
         let problem = self.list_problem(store, &list);
 
-        let chat_tokens = match recipient {
-            FactsRecipient::NewSession => handoff.chat_history_tokens,
+        let chat_chars = match recipient {
+            FactsRecipient::NewSession => handoff.chat_history_chars,
             FactsRecipient::SessionWithHistory => 0,
         };
         let (open, answered, reader) = {
@@ -266,12 +266,12 @@ impl ActiveBridge {
             (
                 brenn_db::get_pending_tool_requests_for_conversation(&conn, self.conversation_id),
                 brenn_db::get_undelivered_results(&conn, self.conversation_id),
-                (chat_tokens > 0).then(|| {
+                (chat_chars > 0).then(|| {
                     let not_given = self.not_given().clone();
                     ChatHistoryReader::new(
                         &conn,
                         self.conversation_id,
-                        chat_tokens,
+                        chat_chars,
                         not_given,
                         self.app_config().prefix_username,
                     )
@@ -292,7 +292,7 @@ impl ActiveBridge {
         if recipient == FactsRecipient::NewSession {
             info!(
                 conversation_id = self.conversation_id,
-                chat_history_tokens = chat_tokens,
+                chat_history_chars = chat_chars,
                 turns = chat.as_ref().map_or(0, |chat| chat.turns),
                 since = chat.as_ref().map(|chat| chat.since.as_str()),
                 not_given = self.not_given().len(),

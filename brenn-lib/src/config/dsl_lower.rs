@@ -2739,8 +2739,8 @@ fn context_handoff(
     let ContextHandoffAttrs {
         file,
         mount,
-        target_tokens,
-        chat_history_tokens,
+        target_chars,
+        chat_history_chars,
     } = &block.attrs;
     let file_path = opt_path(file.as_ref(), "file", errors);
     if let (Some(attr), Some(path)) = (file, &file_path) {
@@ -2783,19 +2783,19 @@ fn context_handoff(
             .and_then(|entry| read_only_refusal("file", entry));
         errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
     }
-    let target = opt_int(target_tokens.as_ref(), "target_tokens", errors);
-    if let (Some(attr), Some(0)) = (target_tokens, target) {
+    let target = opt_int(target_chars.as_ref(), "target_chars", errors);
+    if let (Some(attr), Some(0)) = (target_chars, target) {
         errors.push(Diagnostic::at(
-            "`target_tokens` must be at least 1".to_string(),
+            "`target_chars` must be at least 1".to_string(),
             attr.value.span().clone(),
         ));
     }
-    let chat_history = opt_int(chat_history_tokens.as_ref(), "chat_history_tokens", errors);
+    let chat_history = opt_int(chat_history_chars.as_ref(), "chat_history_chars", errors);
     (errors.len() == before).then_some(ContextHandoffRaw {
         file: file_path,
         mount: mount_slug,
-        target_tokens: target,
-        chat_history_tokens: chat_history,
+        target_chars: target,
+        chat_history_chars: chat_history,
     })
 }
 

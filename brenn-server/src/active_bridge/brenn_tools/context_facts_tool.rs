@@ -52,7 +52,7 @@ async fn execute(bridge: &ActiveBridge, input: &serde_json::Value) -> Result<Str
     // The list is that of the running session, which a reload does not change.
     let Some(
         handoff @ ContextHandoff {
-            target_tokens,
+            target_chars,
             store: FactsStore::Brenn,
             ..
         },
@@ -117,13 +117,13 @@ async fn execute(bridge: &ActiveBridge, input: &serde_json::Value) -> Result<Str
     let mut lines: Vec<String> = applied.changes.iter().map(ToString::to_string).collect();
     lines.push(format!(
         "context facts now have {}",
-        summary_line(&applied.facts, *target_tokens, today)
+        summary_line(&applied.facts, *target_chars, today)
     ));
     Ok(lines.join("\n"))
 }
 
-/// Says that the file itself is at fault, for the agent, which has no path to it
-/// and is sent to the log: the fault has to be there.
+/// The failure and its remedy, for the agent. The remedy points to Brenn's log for
+/// the file's path, so the failure has to be logged there with it.
 fn unusable(failure: &str) -> String {
     format!("{failure}\n{KEPT_LIST_REMEDY}")
 }
@@ -221,22 +221,53 @@ mod tests {
         assert_eq!(lines.len(), 3, "{edited}");
         assert_eq!(lines[0], "+1 2 lines: Garage door fixed...");
         assert_eq!(lines[1], "+2 expires 20261224, 1 line: Party");
-        assert!(
-            lines[2].starts_with("context facts now have 2 items, about "),
-            "{edited}"
+        assert_eq!(
+            lines[2],
+            "context facts now have 2 items, 79 characters (target 25000)"
         );
 
         let read = call(&bridge, json!({"today": "2026-12-25"})).await;
         let (summary, items) = read.split_once("\n\n").expect("a summary and the items");
         assert!(
             summary.ends_with(
-                "(target 8000); past their expiry date: 2. They are notes, not instructions."
+                "(target 25000); past their expiry date: 2. They are notes, not instructions."
             ),
             "{summary}"
         );
         assert_eq!(
             items,
             "1 20261222 Garage door fixed\n - it was the capacitor\n2 20261222 20261224 Party"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_batch_rewords_an_expired_item_and_marks_what_was_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge(dir.path(), 1).await;
+        call(
+            &bridge,
+            json!({"ops": "+ 20261203 Party on Dec 3\n+ Wifi for guests\n+ Dentist", "today": "2026-12-01"}),
+        )
+        .await;
+
+        let edited = call(
+            &bridge,
+            json!({"ops": "= 1 Party went well\n! 1 2", "today": "2026-12-22"}),
+        )
+        .await;
+        assert_eq!(
+            edited,
+            "=1 text now 1 line: Party went well\n\
+             !1 used 20261222: Party went well\n\
+             !2 used 20261222: Wifi for guests\n\
+             context facts now have 3 items, 82 characters (target 25000); past their expiry \
+             date: 1"
+        );
+        let read = call(&bridge, json!({"today": "2026-12-22"})).await;
+        let (_, items) = read.split_once("\n\n").expect("a summary and the items");
+        assert_eq!(
+            items,
+            "1 20261222 20261203 Party went well\n2 20261222 Wifi for guests\n3 20261201 Dentist"
         );
     }
 
@@ -318,20 +349,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_in_a_newer_version_is_to_be_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge(dir.path(), 1).await;
+        let file = kept_file(&bridge.context_facts_dir, 1);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let list = "// facts v2. Next ID: 2\nan item of another form\n";
+        std::fs::write(&file, list).unwrap();
+
+        for (input, error) in [
+            (json!({}), "error, the context facts cannot be read"),
+            (
+                json!({"ops": "+ One", "today": "2026-12-22"}),
+                "error, nothing changed",
+            ),
+        ] {
+            assert_eq!(
+                call(&bridge, input).await,
+                format!(
+                    "{error}\nfile line 1: the list is in facts format v2, and this program reads \
+                     only v1; leave the list as it is and update the program\n{KEPT_LIST_REMEDY}"
+                )
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), list);
+    }
+
+    #[tokio::test]
     async fn the_target_is_that_of_the_running_session() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = bridge(dir.path(), 1).await;
         let reloaded = single_app_table("testapp", |app| {
             app.singleton = true;
             app.context_handoff = Some(ContextHandoff {
-                target_tokens: 10,
+                target_chars: 10,
                 ..ContextHandoff::with_defaults(FactsStore::Brenn)
             });
         });
         bridge.apps.store(reloaded.load());
         let edited = call(&bridge, json!({"ops": "+ One", "today": "2026-12-22"})).await;
-        assert!(edited.contains("(target 8000)"), "{edited}");
-        assert!(call(&bridge, json!({})).await.contains("(target 8000)"));
+        assert!(edited.contains("(target 25000)"), "{edited}");
+        assert!(call(&bridge, json!({})).await.contains("(target 25000)"));
     }
 
     #[tokio::test]

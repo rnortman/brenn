@@ -41,13 +41,13 @@ fn an_empty_block_is_carried() {
 fn every_key_is_carried() {
     assert_eq!(
         lowered(
-            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_tokens = 5000; chat_history_tokens = 0; }"#
+            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_chars = 5000; chat_history_chars = 0; }"#
         ),
         ContextHandoffRaw {
             file: Some(PathBuf::from("pa/context.facts")),
             mount: Some("notes".to_string()),
-            target_tokens: Some(5000),
-            chat_history_tokens: Some(0),
+            target_chars: Some(5000),
+            chat_history_chars: Some(0),
         }
     );
 }
@@ -183,9 +183,19 @@ fn a_file_that_could_leave_its_directory_is_refused() {
 #[test]
 fn a_target_of_zero_is_refused() {
     assert_refused(
-        "singleton = true; context_handoff { target_tokens = 0; }",
-        "at least 1",
+        "singleton = true; context_handoff { target_chars = 0; }",
+        "`target_chars` must be at least 1",
     );
+}
+
+#[test]
+fn a_limit_in_tokens_is_refused() {
+    for key in ["target_tokens", "chat_history_tokens"] {
+        assert_refused(
+            &format!("singleton = true; context_handoff {{ {key} = 8000; }}"),
+            key,
+        );
+    }
 }
 
 /// The resolved block of an agent with a mount `notes` and an explicit
@@ -244,8 +254,8 @@ fn a_block_without_a_file_resolves_to_a_list_kept_by_brenn() {
     assert_eq!(
         resolved(dir.path(), ContextHandoffRaw::default(), false),
         ContextHandoff {
-            target_tokens: 8000,
-            chat_history_tokens: 8000,
+            target_chars: 25000,
+            chat_history_chars: 25000,
             store: FactsStore::Brenn,
         }
     );
@@ -254,16 +264,29 @@ fn a_block_without_a_file_resolves_to_a_list_kept_by_brenn() {
 #[test]
 fn a_stated_chat_history_is_kept_even_if_it_is_none() {
     let dir = tempfile::tempdir().unwrap();
-    for tokens in [0, 1000] {
+    for chars in [0, 1000] {
         let handoff = ContextHandoffRaw {
-            chat_history_tokens: Some(tokens),
+            chat_history_chars: Some(chars),
             ..Default::default()
         };
         assert_eq!(
-            resolved(dir.path(), handoff, false).chat_history_tokens,
-            tokens
+            resolved(dir.path(), handoff, false).chat_history_chars,
+            chars
         );
     }
+}
+
+#[test]
+fn stated_sizes_are_kept_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let handoff = ContextHandoffRaw {
+        target_chars: Some(5000),
+        chat_history_chars: Some(1000),
+        ..Default::default()
+    };
+    let handoff = resolved(dir.path(), handoff, false);
+    assert_eq!(handoff.target_chars, 5000);
+    assert_eq!(handoff.chat_history_chars, 1000);
 }
 
 #[test]

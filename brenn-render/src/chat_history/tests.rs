@@ -112,29 +112,30 @@ impl<'a> Chat<'a> {
             .expect("set the row's sender");
     }
 
-    fn history_without(&self, tokens: usize, not_given: &[i64]) -> Option<ChatHistory> {
+    fn history_without(&self, limit_chars: usize, not_given: &[i64]) -> Option<ChatHistory> {
         let not_given = not_given.iter().copied().collect();
-        self.read(tokens, not_given, false)
+        self.read(limit_chars, not_given, false)
     }
 
     fn read(
         &self,
-        tokens: usize,
+        limit_chars: usize,
         not_given: HashSet<i64>,
         name_people: bool,
     ) -> Option<ChatHistory> {
-        let mut reader = ChatHistoryReader::new(self.conn, self.id, tokens, not_given, name_people);
+        let mut reader =
+            ChatHistoryReader::new(self.conn, self.id, limit_chars, not_given, name_people);
         while reader.read_page(self.conn) {}
         reader.finish()
     }
 
-    fn history(&self, tokens: usize) -> ChatHistory {
-        self.history_without(tokens, &[]).expect("a history")
+    fn history(&self, limit_chars: usize) -> ChatHistory {
+        self.history_without(limit_chars, &[]).expect("a history")
     }
 
     /// The text of the turns alone.
-    fn turns(&self, tokens: usize) -> String {
-        turns_of(&self.history(tokens))
+    fn turns(&self, limit_chars: usize) -> String {
+        turns_of(&self.history(limit_chars))
     }
 }
 
@@ -207,7 +208,7 @@ fn the_end_of_the_chat_follows_its_introduction() {
             json!({"message": {"content": "later"}}),
             Some(NEW_YORK),
         );
-        let cut = longer.history(100);
+        let cut = longer.history(310);
         assert!(
             cut.text.contains(
                 "Tool calls and messages from Brenn are left out, and so are earlier turns. What"
@@ -394,14 +395,14 @@ fn the_oldest_turn_is_cut_to_the_limit_at_a_word() {
         // the text of the cut one 27.
         let cut =
             |end: &str| format!("2026-12-22 10:00 User: […] {end}\n\n2026-12-22 10:01 User: omega");
-        assert_eq!(chat.turns(22), cut("gamma delta"), "68 characters");
-        assert_eq!(chat.turns(21), cut("delta"), "65 characters");
-        assert_eq!(chat.history(21).turns, 2);
-        assert_eq!(chat.history(21).since, "2026-12-22 10:00 (UTC)");
+        assert_eq!(chat.turns(68), cut("gamma delta"));
+        assert_eq!(chat.turns(65), cut("delta"));
+        assert_eq!(chat.history(65).turns, 2);
+        assert_eq!(chat.history(65).since, "2026-12-22 10:00 (UTC)");
 
-        assert_eq!(chat.turns(18), "2026-12-22 10:01 User: omega");
-        assert_eq!(chat.history(18).turns, 1);
-        assert_eq!(chat.history(18).since, "2026-12-22 10:01 (UTC)");
+        assert_eq!(chat.turns(55), "2026-12-22 10:01 User: omega");
+        assert_eq!(chat.history(55).turns, 1);
+        assert_eq!(chat.history(55).since, "2026-12-22 10:01 (UTC)");
     });
 }
 
@@ -411,7 +412,7 @@ fn turns_that_just_fit_are_whole() {
         // 23 characters of time and speaker, 39 of text: 62 in all.
         let text = "x".repeat(39);
         chat.user("2026-12-22T10:00", &text);
-        let history = chat.history(20);
+        let history = chat.history(62);
         assert!(turns_of(&history).ends_with(&format!("User: {text}")));
         assert!(!history.text.contains("earlier turns"));
     });
@@ -423,13 +424,13 @@ fn the_newest_turn_alone_can_be_too_long() {
         chat.user("2026-12-22T10:00", "before");
         chat.user("2026-12-22T10:01", &"é".repeat(500));
         assert_eq!(
-            chat.turns(100),
+            chat.turns(310),
             format!(
                 "2026-12-22 10:01 User: […] {}",
                 "é".repeat(310 - "2026-12-22 10:01 User: […] ".chars().count())
             )
         );
-        assert_eq!(chat.history_without(1, &[]), None);
+        assert_eq!(chat.history_without(3, &[]), None);
     });
 }
 
@@ -440,10 +441,10 @@ fn the_limit_is_never_exceeded() {
             chat.user("2026-12-22T10:00", &"żółw idzie ".repeat(i));
             chat.you("2026-12-22T10:01", &"slow\n\n".repeat(i + 1));
         }
-        for tokens in 1..400 {
-            if let Some(history) = chat.history_without(tokens, &[]) {
+        for limit in 1..1240 {
+            if let Some(history) = chat.history_without(limit, &[]) {
                 let chars = turns_of(&history).chars().count();
-                assert!(chars <= tokens * 31 / 10, "{chars} for {tokens} tokens");
+                assert!(chars <= limit, "{chars} for {limit}");
             }
         }
     });
@@ -570,13 +571,13 @@ fn reading_stops_once_there_is_enough_text() {
         for _ in 0..=PAGE_ROWS {
             chat.user("2026-12-22T10:00", "hello");
         }
-        let first_page = |tokens| {
+        let first_page = |limit_chars| {
             let mut reader =
-                ChatHistoryReader::new(chat.conn, chat.id, tokens, HashSet::new(), false);
+                ChatHistoryReader::new(chat.conn, chat.id, limit_chars, HashSet::new(), false);
             let needs_more = reader.read_page(chat.conn);
             (needs_more, reader.finish().expect("a history"))
         };
-        let (needs_more, history) = first_page(100);
+        let (needs_more, history) = first_page(310);
         assert!(!needs_more);
         assert!(history.text.contains("and so are earlier turns"));
         assert!(first_page(AMPLE).0);

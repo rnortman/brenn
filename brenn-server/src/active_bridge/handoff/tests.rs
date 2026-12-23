@@ -126,7 +126,7 @@ impl Handoff {
             rig.sent();
             Handoff { rig, host, new }
         };
-        handoff.write_facts("// Next ID: 2\n1 20261222 Garage door fixed\n");
+        handoff.write_facts("// facts v1. Next ID: 2\n1 20261222 Garage door fixed\n");
         handoff
     }
 
@@ -607,11 +607,11 @@ async fn the_call_is_refused_while_the_facts_cannot_carry_the_conversation() {
 
 #[tokio::test]
 async fn the_call_is_refused_once_a_reload_has_moved_the_list() {
-    let app = |target_tokens, store| {
+    let app = |target_chars, store| {
         single_app_table("test", |app| {
             app.singleton = true;
             app.context_handoff = Some(ContextHandoff {
-                target_tokens,
+                target_chars,
                 ..ContextHandoff::with_defaults(store)
             });
         })
@@ -625,7 +625,7 @@ async fn the_call_is_refused_once_a_reload_has_moved_the_list() {
         relative: "context.facts".into(),
         agent_path: "/ws-alice/context.facts".into(),
     };
-    for table in [app(8000, file), single_app_table("test", |_| {})] {
+    for table in [app(25000, file), single_app_table("test", |_| {})] {
         reload(table);
         let refusal = h.refusal().await.unwrap();
         assert!(refusal.contains("has changed"), "{refusal}");
@@ -923,17 +923,29 @@ async fn a_list_in_the_agents_repo_carries_a_handoff() {
     assert!(refusal.contains("create the file, empty,"), "{refusal}");
 
     let secret = repo.path().join("secret");
-    std::fs::write(&secret, "// Next ID: 2\n1 20261222 Not for the agent\n").unwrap();
+    std::fs::write(
+        &secret,
+        "// facts v1. Next ID: 2\n1 20261222 Not for the agent\n",
+    )
+    .unwrap();
     std::os::unix::fs::symlink(&secret, &list).unwrap();
     let refusal = h.refusal().await.unwrap();
     assert!(!refusal.contains("Not for the agent"), "{refusal}");
     std::fs::remove_file(&list).unwrap();
 
-    std::fs::write(&list, "// Next ID: 2\n1 20261222 The boiler is due\n").unwrap();
+    std::fs::write(
+        &list,
+        "// facts v1. Next ID: 2\n1 20261222 The boiler is due\n",
+    )
+    .unwrap();
     h.agent_calls().await;
     h.rig.bridge.send_message("held").await.unwrap();
     // The new session is given the list as it is when it starts.
-    std::fs::write(&list, "// Next ID: 2\n1 20261222 The boiler is fixed\n").unwrap();
+    std::fs::write(
+        &list,
+        "// facts v1. Next ID: 2\n1 20261222 The boiler is fixed\n",
+    )
+    .unwrap();
     h.rig.turn_ends().await;
     h.old_process_dies().await;
     h.new_session_runs().await;

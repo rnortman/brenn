@@ -9,10 +9,10 @@ pub struct ContextHandoffRaw {
     pub file: Option<PathBuf>,
     /// Repo slug of the mount that `file` is in.
     pub mount: Option<String>,
-    /// Defaults to [`ContextHandoff::DEFAULT_TARGET_TOKENS`].
-    pub target_tokens: Option<usize>,
-    /// Defaults to [`ContextHandoff::DEFAULT_CHAT_HISTORY_TOKENS`].
-    pub chat_history_tokens: Option<usize>,
+    /// Defaults to [`ContextHandoff::DEFAULT_TARGET_CHARS`].
+    pub target_chars: Option<usize>,
+    /// Defaults to [`ContextHandoff::DEFAULT_CHAT_HISTORY_CHARS`].
+    pub chat_history_chars: Option<usize>,
 }
 
 /// Stands for the conversation's id in the path of an agent's facts file.
@@ -21,26 +21,27 @@ pub const CONVERSATION_PLACEHOLDER: &str = "{conversation}";
 /// How an agent's context facts are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextHandoff {
-    /// The size the agent is asked to keep its list under. Reported, never
-    /// enforced.
-    pub target_tokens: usize,
-    /// About how much of the end of the chat a new session is given. 0: none.
-    pub chat_history_tokens: usize,
+    /// The size, in characters, the agent is asked to keep its list under.
+    /// Reported, never enforced.
+    pub target_chars: usize,
+    /// Most characters of the end of the chat that a new session is given. 0:
+    /// none.
+    pub chat_history_chars: usize,
     pub store: FactsStore,
 }
 
 impl ContextHandoff {
-    /// `target_tokens` for a block that states none.
-    pub const DEFAULT_TARGET_TOKENS: usize = 8000;
+    /// `target_chars` for a block that states none.
+    pub const DEFAULT_TARGET_CHARS: usize = 25000;
 
-    /// `chat_history_tokens` for a block that states none.
-    pub const DEFAULT_CHAT_HISTORY_TOKENS: usize = 8000;
+    /// `chat_history_chars` for a block that states none.
+    pub const DEFAULT_CHAT_HISTORY_CHARS: usize = 25000;
 
     /// The defaults with the list in `store`.
     pub fn with_defaults(store: FactsStore) -> Self {
         Self {
-            target_tokens: Self::DEFAULT_TARGET_TOKENS,
-            chat_history_tokens: Self::DEFAULT_CHAT_HISTORY_TOKENS,
+            target_chars: Self::DEFAULT_TARGET_CHARS,
+            chat_history_chars: Self::DEFAULT_CHAT_HISTORY_CHARS,
             store,
         }
     }
@@ -75,7 +76,7 @@ impl ContextHandoff {
 
     /// Whether a new session is given any of the chat.
     pub fn passes_chat_on(&self) -> bool {
-        self.chat_history_tokens > 0
+        self.chat_history_chars > 0
     }
 
     /// The part of the chat that a new session is given, for what the old one is
@@ -83,8 +84,8 @@ impl ContextHandoff {
     pub fn chat_passed_on(&self) -> Option<String> {
         self.passes_chat_on().then(|| {
             format!(
-                "the end of this chat (up to about {} tokens of it, without tool calls)",
-                self.chat_history_tokens
+                "the end of this chat (up to {} characters of it, without tool calls)",
+                self.chat_history_chars
             )
         })
     }
@@ -139,22 +140,26 @@ pub const CHAT_IS_NOT_FOR_FACTS: &str = "Do not transcribe recent chat into the 
 
 /// How an agent's list stays small, as sentences for the agent.
 pub const HOW_FACTS_AGE: &str = "Shorten a finished matter to one short line, and delete it only when the user is unlikely \
-     to mention it again. Let other items become shorter and vaguer as they get old. If the list \
-     is over its target, bring it under: shorten the oldest items first, and only then delete, \
-     starting with what the user is least likely to mention.";
+     to mention it again. Let other items become shorter and vaguer the longer they go unused. \
+     If the list is over its target, bring it under, starting with the items that have gone \
+     unused longest, above all for more than a month: shorten them first, and only then \
+     delete, from among them, what the user is least likely to mention.";
 
 /// How to read an item of the list, for the agent.
-pub const ITEM_FORMAT: &str = "Each item: ID, date last written or confirmed (YYYYMMDD), optional \
-     expiry date (good through that day, then review), text. A line starting with a space \
-     continues the item above.";
+pub const ITEM_FORMAT: &str = "Each item: ID, last-used date (YYYYMMDD), optional expiry date \
+     (good through that day, then review), text. A line starting with a space continues the \
+     item above.";
 
 /// A list with two items as it is written in a file, for an agent whose list has
 /// none yet. `YYYYMMDD` and `TEXT` are placeholders.
-pub const LIST_EXAMPLE: &str = "// Next ID: 3\n1 YYYYMMDD TEXT\n2 YYYYMMDD TEXT";
+pub const LIST_EXAMPLE: &str = "// facts v1. Next ID: 3\n1 YYYYMMDD TEXT\n2 YYYYMMDD TEXT";
 
 /// The graf edit that adds an item, for an agent whose list has none yet. `TEXT`
 /// is a placeholder.
 pub const ADD_EDIT: &str = "+ TEXT";
+
+/// The graf edit that marks items as used today. `ID` is a placeholder.
+const MARK_EDIT: &str = "! ID...";
 
 impl FactsStore {
     /// How the agent edits its list, for what the agent is told: a phrase that
@@ -179,6 +184,21 @@ impl FactsStore {
                      do not have graf"
                 )
             }
+        }
+    }
+
+    /// Has the agent mark the items it used, as a sentence for the agent. One
+    /// that edits its file by hand must not take the edit for a line of the list.
+    pub fn mark_used(&self) -> String {
+        match self {
+            Self::Brenn => format!(
+                "Mark every item you relied on in this session as used, with one ContextFacts \
+                 edit: `{MARK_EDIT}`."
+            ),
+            Self::AgentFile { .. } => format!(
+                "With graf, mark every item you relied on in this session as used, by the edit \
+                 `{MARK_EDIT}`."
+            ),
         }
     }
 
@@ -245,7 +265,7 @@ mod tests {
     use graf_facts::Facts;
     use graf_facts::markdown::Document;
 
-    use super::{ADD_EDIT, LIST_EXAMPLE};
+    use super::{ADD_EDIT, LIST_EXAMPLE, MARK_EDIT};
 
     #[test]
     fn the_example_is_a_valid_list() {
@@ -269,5 +289,15 @@ mod tests {
     #[test]
     fn the_edit_that_adds_an_item_is_the_first_in_grafs_syntax() {
         assert!(graf_facts::EDIT_SYNTAX.starts_with(&format!("{ADD_EDIT} ")));
+    }
+
+    #[test]
+    fn the_edit_that_marks_items_is_in_grafs_syntax() {
+        let line = format!("{MARK_EDIT} ");
+        assert!(
+            graf_facts::EDIT_SYNTAX
+                .lines()
+                .any(|edit| edit.starts_with(&line))
+        );
     }
 }

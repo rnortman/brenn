@@ -14,7 +14,7 @@ async fn prompted() -> Handoff {
     h.rig.turn_ends().await;
     let prompt = h.prompt();
     assert!(prompt.contains("critically full (96% of limit)"));
-    assert!(prompt.contains("1 item, about "), "{prompt}");
+    assert!(prompt.contains("1 item, 29 characters "), "{prompt}");
     assert!(prompt.contains("with the ContextFacts tool"), "{prompt}");
     assert_eq!(h.phase().await, "PersistingState");
     h

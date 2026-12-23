@@ -2542,8 +2542,8 @@ agent PersonalAssistant {
   context_handoff {
     file = "context.facts";
     mount = "ws-alice";
-    target_tokens = 8000;
-    chat_history_tokens = 8000;
+    target_chars = 25000;
+    chat_history_chars = 25000;
   }
 }
 
@@ -2562,15 +2562,15 @@ agent HouseHelper {
 |---|---|
 | `file` | The agent's own facts file, relative to its working directory or to `mount`. `{conversation}` in it stands for the conversation's id (below). Without `file`, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
 | `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
-| `target_tokens` | The size the agent is asked to keep the list under; 8000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
-| `chat_history_tokens` | About how much of the end of the chat a new session is given, in tokens, estimated at 3.1 characters each; 8000 if left out. `0` switches it off. |
+| `target_chars` | The size, in characters, the agent is asked to keep the list under; 25000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
+| `chat_history_chars` | How much of the end of the chat a new session is given, in characters, at most; 25000 if left out. `0` switches it off. |
 
 An empty block, `context_handoff {}`, is enough for a list that Brenn keeps.
 Refused: the block without any `compact_*` setting; `mount` without `file`, or
 naming a mount the agent does not have; a `file` in a read-only mount, or one
 that is not a plain relative path (absolute, or with `.` or `..`); a `file`
 without `{conversation}` unless the agent has `singleton = true`; any other `{`
-or `}` in `file`; and `target_tokens = 0`.
+or `}` in `file`; and `target_chars = 0`.
 
 **`{conversation}`** can stand anywhere in `file`, also as part of a name, and
 more than once. In an f-string it is written `{{conversation}}`. An agent without
@@ -2587,15 +2587,17 @@ over the bus is always given with its sender's name. An attached file is given a
 one as its name with the instruction not to read it. Tool calls and their
 results, thinking, the text of subagents, and messages from Brenn and Claude
 Code are left out. If the chat is longer than
-`chat_history_tokens`, the oldest turns are dropped, and the oldest one that
+`chat_history_chars`, the oldest turns are dropped, and the oldest one that
 still fits in part keeps its end. The chat does not reach back past a `/clear`
 that Claude Code acted on, which it does only if messages reach it without a
 prefix (`prefix_device`, on by default, adds one). A session that is resumed or
 was compacted is not given the chat.
 
 A new session starts with the list and the chat already in its context, so set
-the `compact_*` thresholds well above `target_tokens` and `chat_history_tokens`
-together, or it will soon be asked to hand off again.
+the `compact_*` thresholds well above `target_chars` and `chat_history_chars`
+together, or it will soon be asked to hand off again. Text of this kind runs to
+roughly 3 characters a token, so the two defaults together take about 16,000
+tokens.
 
 **When it happens.** The agent's `compact_*` settings decide when Brenn asks for
 a handoff, or compacts a conversation of an agent without the block. Any agent
@@ -2667,6 +2669,8 @@ only reads it.
 
 - A file ending in `.md` or `.markdown` must hold exactly one fenced `facts`
   block, and Brenn uses only that block. Any other file is one bare list.
+- The list starts with `// facts v1.`, and Brenn refuses a list without a version
+  or with one it does not know.
 - Brenn tells the agent to edit this file with `graf facts apply`, which needs a
   graf release newer than 0.5.0 where the agent runs; with an older graf, or
   none, the agent has to edit the file directly.

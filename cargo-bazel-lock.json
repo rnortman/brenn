@@ -1,5 +1,5 @@
 {
-  "checksum": "e4ab662a4f97489b1d7b0210e4a3a9ff579a275854ae1b2d4f82917083f7a1ba",
+  "checksum": "a84ea595428b77f343ee4c952bc62c8b568b9ee33dd08ab9bf13b21d62569821",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -13699,7 +13699,7 @@
         "Git": {
           "remote": "https://github.com/rnortman/graf.git",
           "commitish": {
-            "Rev": "e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
+            "Rev": "15edb99878f38ae9ea96d4ef6f8aca7a04e65708"
           }
         }
       },
@@ -13804,7 +13804,7 @@
         "Git": {
           "remote": "https://github.com/rnortman/graf.git",
           "commitish": {
-            "Rev": "e2ba2aa114aa62963d0cb63e8a2d76c74564902c"
+            "Rev": "15edb99878f38ae9ea96d4ef6f8aca7a04e65708"
           },
           "strip_prefix": "crates/graf-facts"
         }

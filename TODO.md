@@ -265,11 +265,12 @@ holders at the reap were not examined. The assertion is in
 pre-commit gate, and a test that fails there at random teaches
 retry-until-green; and usage not zero after a reap, in a test about a blob
 surviving a restart, may be a blob that really outlives its holders. Done = the
-cause is found, and either the test waits for what it depends on or, if a blob
-can outlive the reap, that defect is fixed, with the test passing reliably
-under the full parallel `make check`; a retry is not a fix. Code site
-(`TODO(blob-restart-test-flaky-under-load)`): the usage assertion in
-`assert_nothing_outlives`.
+cause is found, both of usage not zero and of a blob file left on disk at zero
+usage (the last sighting below), and for each either the tests wait for what
+they depend on or, if a blob or its file can outlive the reap, that defect is
+fixed, with the tests passing reliably under the full parallel `make check`; a
+retry is not a fix. Code site (`TODO(blob-restart-test-flaky-under-load)`): the
+two assertions in `assert_nothing_outlives`.
 
 A third sighting, in a `make check` on the same stack, on top of `13baad4c`,
 of a change that touches no blob code (the one MQTT matcher type and match
@@ -297,6 +298,21 @@ reaches the waiter. That is from reading the code and was not reproduced. Blobs
 of earlier calls in this test are 2 bytes too, and it does not explain the
 failures of the test named first, whose last call makes no blob.
 
+`every_holder_lets_go_and_nothing_outlives_the_windows` has also failed at the
+other assertion of `assert_nothing_outlives`, the one about files on disk:
+the usage read zero, and one blob file was still there. Every earlier sighting
+is of the usage assertion. This was a `make check` on top of `5f062c6e`, of a
+change that touches no blob code (the format of facts lists, and size limits
+in characters), and the test passed in the next three runs. The panic text was
+not recorded, so the file's name is not known, nor is whether the file went
+away a moment later. One reading would make this harmless: when the last hold
+on a blob that no durable row has named is dropped, `BlobHold::drop` takes the
+blob out of the usage first and removes its file after releasing the index
+lock, so a check in between sees zero usage and a file. The 2-byte blob of
+`complete_late` is such a blob, and may be let go that late. This is from
+reading the code and was not reproduced, and it does not rule out a file that
+stays.
+
 ## `blob-unlink-already-gone-panic`
 
 `every_holder_lets_go_and_nothing_outlives_the_windows` in `brenn-bootstrap`
@@ -315,12 +331,13 @@ them remove a held blob: the boot sweep removes files with no referenced row,
 and the directory claim removes the owner record's temp file. Not known
 either: whether the blob store removed the file twice or something else
 removed it first, and whether this is related to
-`blob-restart-test-flaky-under-load`. That entry is a different failure, a
-usage assertion reading non-zero and not a panic in production code; it has
-been seen in this test too. The reruns of the crate's tests that were recorded
-failed `a_request_on_the_providers_inbox_keeps_its_blob_across_a_restart`, one
-run in four with the change and one in six without it; no second unlink panic
-was recorded. The panic is not the defect.
+`blob-restart-test-flaky-under-load`. That entry is a different failure, an
+assertion in the test (usage not zero, or a file left on disk) and not a panic
+in production code; it has been seen in this test too. The reruns of the
+crate's tests that were recorded failed
+`a_request_on_the_providers_inbox_keeps_its_blob_across_a_restart`, one run in
+four with the change and one in six without it; no second unlink panic was
+recorded. The panic is not the defect.
 What needs finding is why the file was gone: if it was a held blob, this may
 be a blob reclaimed twice, which a deployed server could hit and not only a
 test. Done = the cause is found, and either the removal of a file already
@@ -931,19 +948,19 @@ call in `brenn-wasm/components/google-gmail-compose/src/logic.rs`.
 
 `graf` (`brenn-graf/Cargo.toml`) and `graf-facts` (`brenn-lib/Cargo.toml`,
 `brenn-server/Cargo.toml`) name one commit of graf,
-`e2ba2aa114aa62963d0cb63e8a2d76c74564902c`, instead of `branch = "main"`. That
+`15edb99878f38ae9ea96d4ef6f8aca7a04e65708`, instead of `branch = "main"`. That
 commit has the fact lists that context handoffs are built on, and graf's `main`
 on GitHub was not at it when the pin was set. An ordinary `cargo update`
 therefore does not bring in newer versions of graf.
 
 GitHub keeps the commit for certain only while a branch or tag of graf contains
 it. It was pushed on the branch
-`context-handoffs/22-context-handoffs--context-handoff`. If no branch or tag
-contains it any more, a fresh build of Brenn may fail. A fast-forward or a merge
-commit brings the commit itself onto `main`. A squash or a rebase does not: it
-gives the same work another hash. Moving the pin helps later commits of Brenn
-only. Those that name this hash go on needing it, and after a squash or a rebase
-a tag on it in graf would keep them buildable.
+`context-handoff-fixes/23-context-handoff-fixes--facts-format`. If no branch or
+tag contains it any more, a fresh build of Brenn may fail. A fast-forward or a
+merge commit brings the commit itself onto `main`. A squash or a rebase does
+not: it gives the same work another hash. Moving the pin helps later commits of
+Brenn only. Those that name this hash go on needing it, and after a squash or a
+rebase a tag on it in graf would keep them buildable.
 
 Done = graf's `main` on GitHub contains the fact lists; `graf` and `graf-facts`
 have `branch = "main"` in all three files; `Cargo.lock` and

@@ -119,14 +119,14 @@ impl Turn {
 }
 
 impl ChatHistoryReader {
-    /// A reader for the chat as it is now, of which about the last
-    /// `limit_tokens` are wanted. `not_given` has the `seq` of each message that
-    /// is stored and that CC is still to be given; they are left out. With
-    /// `name_people`, each typed message says who typed it.
+    /// A reader for the chat as it is now, of which at most the
+    /// last `limit_chars` characters are wanted. `not_given` has the `seq` of each
+    /// message that is stored and that CC is still to be given; they are left out.
+    /// With `name_people`, each typed message says who typed it.
     pub fn new(
         conn: &Connection,
         conversation_id: i64,
-        limit_tokens: usize,
+        limit_chars: usize,
         not_given: HashSet<i64>,
         name_people: bool,
     ) -> Self {
@@ -147,8 +147,7 @@ impl ChatHistoryReader {
             not_given,
             names: name_people.then(HashMap::new),
             zone,
-            // 3.1 characters a token, as `graf-facts` counts the list of facts.
-            limit_chars: limit_tokens.saturating_mul(31) / 10,
+            limit_chars,
             turns: Vec::new(),
             chars: 0,
             reply: Vec::new(),

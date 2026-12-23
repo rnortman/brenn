@@ -58,12 +58,19 @@ All notable changes to Brenn are documented here.
     edit it with `graf facts apply`, the agent needs a graf release newer than
     0.5.0. An agent without `singleton = true` has many conversations, so its
     `file` must contain `{conversation}`, which stands for the conversation's id.
+    The first line of a list names the version of its format, `// facts v1.`;
+    Brenn refuses a list without a version, or with one it does not know.
+  - **The list stays short by what is used.** Each fact carries the date it was
+    last used. Before a handoff, Brenn asks the agent to mark the facts it relied
+    on in the session, and to shorten or delete first what has gone unused
+    longest. The marks are the agent's own report. `target_chars` is the size it
+    is asked to stay under, 25000 characters by default; nothing enforces it.
   - **The end of the chat goes along,** word for word, with the time and speaker
     of each turn but without tool calls, so the agent need not copy it into the
-    list. `chat_history_tokens` sets how much, about 8000 tokens by default; `0`
+    list. `chat_history_chars` sets how much, 25000 characters by default; `0`
     switches it off. With `prefix_username`, on by default for a `multiuser`
     agent, it says who typed what. Set the `compact_*` thresholds well above
-    this and the size of the list (`target_tokens`) together, or the new session
+    this and the size of the list (`target_chars`) together, or the new session
     will soon be asked to hand off again.
   - **Nothing is forced.** The new session starts only when the agent asks for
     it, and not while the list is empty or background tasks run. After three

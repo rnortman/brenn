@@ -1566,10 +1566,10 @@ fn resolve_context_handoff(
     };
     let defaults = ContextHandoff::with_defaults(store);
     ContextHandoff {
-        target_tokens: handoff.target_tokens.unwrap_or(defaults.target_tokens),
-        chat_history_tokens: handoff
-            .chat_history_tokens
-            .unwrap_or(defaults.chat_history_tokens),
+        target_chars: handoff.target_chars.unwrap_or(defaults.target_chars),
+        chat_history_chars: handoff
+            .chat_history_chars
+            .unwrap_or(defaults.chat_history_chars),
         store: defaults.store,
     }
 }

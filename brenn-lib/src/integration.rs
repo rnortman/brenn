@@ -475,15 +475,16 @@ fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> V
                 "Continue this conversation in a new Claude session, which will know only \
                  {}{comma} and nothing else of this session. Before calling this tool, bring \
                  the facts up to date {}: include {}. Unless the list has just been shown to \
-                 you, {} first and take every ID from it, not from memory. {}{} If Brenn \
-                 has asked you only to add items, do just that, without reading the list first. \
-                 Commit any uncommitted work. The new session starts when the turn of this call \
-                 ends, and messages that arrive after the call go to it.\n\n\
+                 you, {} first and take every ID from it, not from memory. {} {}{} If \
+                 Brenn has asked you only to add items, do just that, without reading the list \
+                 first. Commit any uncommitted work. The new session starts when the turn of \
+                 this call ends, and messages that arrive after the call go to it.\n\n\
                  Only call this at natural break points, not mid-task.",
                 handoff.passed_on(),
                 handoff.store.edit_means(),
                 crate::config::FACTS_TO_INCLUDE,
                 handoff.store.read_means(),
+                handoff.store.mark_used(),
                 crate::config::HOW_FACTS_AGE,
                 handoff.on_chat()
             ),
@@ -2970,11 +2971,13 @@ mod tests {
         let plain = tool(None);
         assert!(plain.input_schema["properties"].get("hints").is_some());
         assert!(plain.description.contains("summarized"));
-        for (store, place, read_it) in [
+        for (store, place, read_it, mark) in [
             (
                 FactsStore::Brenn,
                 "with the ContextFacts tool",
                 "call ContextFacts without `ops` first and take every ID",
+                "not from memory. Mark every item you relied on in this session as used, with one \
+                 ContextFacts edit: `! ID...`. Shorten",
             ),
             (
                 FactsStore::AgentFile {
@@ -2984,6 +2987,8 @@ mod tests {
                 },
                 "in the file /ws/context.facts, with `graf_facts_apply`",
                 "read the file first and take every ID",
+                "not from memory. With graf, mark every item you relied on in this session as \
+                 used, by the edit `! ID...`. Shorten",
             ),
             (
                 FactsStore::AgentFile {
@@ -2994,6 +2999,8 @@ mod tests {
                 "bring the facts up to date in this conversation's own facts file, whose path you \
                  were last given with the facts, with `graf_facts_apply`",
                 "read the file first and take every ID",
+                "not from memory. With graf, mark every item you relied on in this session as \
+                 used, by the edit `! ID...`. Shorten",
             ),
         ] {
             let tool = tool(Some(store));
@@ -3006,6 +3013,7 @@ mod tests {
             for part in [
                 place,
                 read_it,
+                mark,
                 crate::config::HOW_FACTS_AGE,
                 "If Brenn has asked you only to add items, do just that, without reading the list",
             ] {
@@ -3016,10 +3024,10 @@ mod tests {
 
     #[test]
     fn request_compaction_says_whether_the_chat_is_passed_on() {
-        let description = |chat_history_tokens| {
+        let description = |chat_history_chars| {
             let handoff = crate::config::ContextHandoff {
-                target_tokens: 8000,
-                chat_history_tokens,
+                target_chars: 25000,
+                chat_history_chars,
                 store: crate::config::FactsStore::Brenn,
             };
             request_compaction_tool(Some(&handoff)).description
@@ -3037,7 +3045,7 @@ mod tests {
         assert!(
             with.starts_with(
                 "Continue this conversation in a new Claude session, which will know only the end \
-                 of this chat (up to about 1000 tokens of it, without tool calls) and your \
+                 of this chat (up to 1000 characters of it, without tool calls) and your \
                  context facts, and nothing else of this session. Before calling this tool, "
             ),
             "{with}"

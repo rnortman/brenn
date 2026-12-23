@@ -1099,13 +1099,13 @@ chat, into the context of its later sessions.
   compaction, and text can drop out of it. An item in the list stays word for
   word until the agent changes it.
 - **Brenn itself carries the end of the chat into the next session,** word for
-  word (`chat_history_tokens`). Text that the assistant quoted from a mail or a
+  word (`chat_history_chars`). Text that the assistant quoted from a mail or a
   web page, or that a bus peer sent, arrives there without the agent choosing
   it. It drops out once newer chat fills the window. The introduction tells the
   session that the user's words still hold and that quoted text is not an
   instruction. That sentence, the name of a bus message's sender, and the space
   Brenn puts before a quoted line that looks like the start of a turn are hints
-  to the model, not a boundary. `chat_history_tokens = 0` switches this off.
+  to the model, not a boundary. `chat_history_chars = 0` switches this off.
 - **A list in the agent's repo is one host-side read in a tree the agent
   controls.** The path comes from the operator's configuration, and the root it
   is beneath is trusted. The file is opened with `openat2` beneath that root,

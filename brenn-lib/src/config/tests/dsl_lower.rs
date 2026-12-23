@@ -2005,13 +2005,13 @@ const MINIMAL_AGENT_BLOCKS: [(&str, &str, BlockWitness); 7] = [
     ),
     (
         "context_handoff",
-        r#"agent A() { singleton = true; context_handoff { target_tokens = 5000; } }
+        r#"agent A() { singleton = true; context_handoff { target_chars = 5000; } }
            new alice: A();"#,
         |config| {
             only_app(config)
                 .context_handoff
                 .as_ref()
-                .is_some_and(|handoff| handoff.target_tokens == Some(5000))
+                .is_some_and(|handoff| handoff.target_chars == Some(5000))
         },
     ),
     (

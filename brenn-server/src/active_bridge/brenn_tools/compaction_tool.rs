@@ -170,18 +170,18 @@ mod tests {
 
     #[test]
     fn the_answer_says_what_the_new_session_starts_from() {
-        for (chat_history_tokens, starts_from, when_to_update) in [
+        for (chat_history_chars, starts_from, when_to_update) in [
             (0, "your context facts", "if needed"),
             (
                 1000,
-                "the end of this chat (up to about 1000 tokens of it, without tool calls) and \
+                "the end of this chat (up to 1000 characters of it, without tool calls) and \
                  your context facts",
                 "if something in it should outlast the chat",
             ),
         ] {
             let answer = handoff_accepted(&ContextHandoff {
-                target_tokens: 8000,
-                chat_history_tokens,
+                target_chars: 25000,
+                chat_history_chars,
                 store: FactsStore::Brenn,
             });
             assert_eq!(

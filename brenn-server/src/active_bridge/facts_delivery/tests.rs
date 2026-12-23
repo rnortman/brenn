@@ -481,13 +481,13 @@ async fn the_first_message_of_a_conversation_is_not_its_history() {
 
 #[tokio::test]
 async fn no_chat_goes_to_a_session_with_history_or_if_it_is_switched_off() {
-    for (tokens, recipient) in [
-        (8000, FactsRecipient::SessionWithHistory),
+    for (chars, recipient) in [
+        (25000, FactsRecipient::SessionWithHistory),
         (0, FactsRecipient::NewSession),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let handoff = ContextHandoff {
-            chat_history_tokens: tokens,
+            chat_history_chars: chars,
             ..ContextHandoff::with_defaults(FactsStore::Brenn)
         };
         let mut rig = rig_of(dir.path(), Some(handoff), noop_alert_dispatcher().0).await;
@@ -496,6 +496,35 @@ async fn no_chat_goes_to_a_session_with_history_or_if_it_is_switched_off() {
         let block = rig.block_ahead_of("hello").await;
         assert!(block.ends_with("</brenn-context-facts>"), "{block}");
         assert!(!block.contains("end of the chat"), "{block}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_session_gets_as_much_chat_as_the_setting_says() {
+    // A turn is its text after a head of 23 characters, `YYYY-MM-DD HH:MM User: `,
+    // and there are 2 between turns.
+    let (older, newer) = ("o".repeat(27), "n".repeat(27));
+    let both = 50 + 2 + 50;
+    for (chars, has_older) in [(both, true), (both - 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = ContextHandoff {
+            chat_history_chars: chars,
+            ..ContextHandoff::with_defaults(FactsStore::Brenn)
+        };
+        let mut rig = rig_of(dir.path(), Some(handoff), noop_alert_dispatcher().0).await;
+        rig.type_alone(&older).await;
+        rig.type_alone(&newer).await;
+        rig.bridge.set_facts_due(FactsRecipient::NewSession);
+        let block = rig.block_ahead_of("hello").await;
+        assert!(
+            block.contains(&format!("User: {newer}")),
+            "{chars}: {block}"
+        );
+        assert_eq!(
+            block.contains(&format!("User: {older}")),
+            has_older,
+            "{chars}: {block}"
+        );
     }
 }
 
