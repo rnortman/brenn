@@ -2813,8 +2813,7 @@ its other work, and Brenn does not commit it.
   `graf facts apply` on a file that it can write. The two wait for each other.
 - The first edit creates the file, and its directories if they are missing. Until
   then the agent and the card in the chat say that the file does not exist. If you
-  expected a list there, check `file`; the answer to the first edit and Brenn's
-  log name the path that was created.
+  expected a list there, check `file`; Brenn's log names the path that was created.
 - Brenn does not read or edit it through a symlink, if it has more than one hard
   link, or if it is larger than 256 KiB. It does not edit a write-protected file.
 - An edit replaces the file by a new one with the same permission bits. An access

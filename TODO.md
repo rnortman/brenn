@@ -128,6 +128,33 @@ that the no-row case still reads as before. Code site
 (`TODO(quality-misleading-panic-text-documented-instead-of-corrected)`): the
 error arm of `allocate_retained_seqs`.
 
+## `reuse-strict-date-check-copied-from-graf`
+
+chrono's date parsing takes shorter numbers than `YYYY-MM-DD`, and reads `26-05-01` as the
+year 26. `ContextFactsEdit` refuses such a date (`edit` in
+`brenn-server/src/active_bridge/brenn_tools/context_facts_tool.rs`), by a check that the date
+is written back as the same text. Six other places whose format is `YYYY-MM-DD` do not:
+
+- `parse_ts_str` (`brenn-usage-db/src/lib.rs`), for the `ExportUsage` tool and
+  `brenn-usage-obs`. With such a `from`, the export has all rows up to `to`, and no error.
+- `parse_date` (`brenn-usage/src/cli.rs`), for `--from` and `--to` of `brenn-usage`.
+- `parse_expires_at` (`brenn-server/src/active_bridge/brenn_tools/timezone.rs`), for the
+  `SetUserTimezone` tool. The expiry is then long past.
+- `expect_date` (`brenn-lib/src/config/dsl_lower.rs`), for dates in the configuration.
+- `TodoDone.completion_date` and `TodoSchedule.date` (`brenn-ws-types/src/lib.rs`), in messages
+  from the browser. serde reads them with chrono's parser, and Brenn hands graf the year 0026.
+  Brenn's own frontend sends only full dates.
+
+The work: one strict parser in brenn, used at all seven places, with a serde form for the two
+messages. Each refuses unpadded dates such as `2026-5-1` too, which the six read correctly
+today, because the format of all is `YYYY-MM-DD`. Each keeps its own error message, and the
+message names that format; those of `brenn-usage`, `SetUserTimezone` and the two messages do
+not yet. To be decided: the crate the parser belongs in, since `brenn-usage` and
+`brenn-ws-types` depend on none of the others. Done = each of the seven refuses `26-05-01` and
+`2026-5-1` with such a message, a test at each says so, and the check is written once. That
+unpadded dates are refused too is an agent's decision, so that there is one rule for dates; the
+maintainer can overrule it.
+
 ## `scheduling-component-managed`
 
 The automation engine (`brenn-automation`) is a host cron timer loop
@@ -502,16 +529,41 @@ every subscriber.
 ## `context-handoff-texts-maintainer-review`
 
 The maintainer asked to see all the guidance that Brenn gives an agent about its context
-facts and the handoff to a new session. He went through most of it in a file that showed each
-text as an agent sees it. Those texts are settled: the descriptions of `RequestCompaction`,
-`ContextFactsQuery` and `ContextFactsEdit`; the block at the start of a new session, for a
-list in a read-only repo, and the introduction to the chat after it; the suggestion and the
-requests to hand off, for a list with items; the two facts tools' answers when they succeed;
-the answer of `RequestCompaction` when it accepts, and when it refuses because of background
-tasks or a missing facts file; and the notice of a called-off handoff, except for its
-reasons.
+facts and the handoff to a new session, because agents had worded most of it. He edited a
+first file of these texts, and the code follows his edits. A second file has the texts that
+were not in the first, exactly as an agent sees them, with made-up facts and chat. It is
+`unseen-texts.txt` in his private design records, with an untouched copy beside it,
+`unseen-texts-as-built.txt`.
 
-He has not seen the others, which agents worded. Those that tell an agent what to do, or how
+The next step is his: he edits `unseen-texts.txt`. Until he has, there is nothing to build
+here. Nobody else writes to the two files, makes another while they exist, or rewords these
+texts to their own taste. A text that has become wrong is still corrected, except for the
+contradictions below.
+
+Then the code is made to match his edits, by the rules at the top of the file. The untouched
+copy shows what he changed. Where he changed nothing, the text stays as the code has it by
+then. One note in the file is out of date: section 5 says that a session without facts is not
+given the sentence on the format of an item. It is now. If he deletes it there, it goes.
+
+He has seen and edited the descriptions of `RequestCompaction` and of the one facts tool there
+was then; the block at the start of a new session, for a list in a read-only repo, and the
+introduction to the chat after it; the suggestion and the requests to hand off, for a list
+with items; the facts tool's answers when it succeeds; the answer of `RequestCompaction` when
+it accepts, and when it refuses because of background tasks or a missing facts file; and the
+notice of a called-off handoff, except for its reasons. Agents then changed some of his words,
+and the second file shows him where:
+
+- The prompts and replies say that the new session knows "the end of this chat with chat and
+  bus messages". He wrote that in the description of `RequestCompaction`. In the others he had
+  left "with your bus messages", and an agent changed them to match. He has not said which he
+  wants there.
+- The description of `RequestCompaction` says "with one ContextFactsEdit call", where he wrote
+  "with one ContextFacts edit".
+- He asked for two tools in place of the one. An agent chose the names `ContextFactsQuery` and
+  `ContextFactsEdit` and divided his description between them. He has not seen the two
+  descriptions as they now read.
+
+He has not seen the rest, which agents worded. Those that tell an agent what to do, or how
 to read what it is given:
 
 - The block at the start of a session in its other forms: for a session that already knows
@@ -520,7 +572,7 @@ to read what it is given:
   (`brenn-render/src/context_facts.rs`).
 - What is said of a list that is malformed or cannot be read, and the remedy for each place
   a list can be in; and the suggestion and the requests to hand off when there are no facts
-  yet (the same file).
+  yet (the same file, and `brenn-render/src/system_message.rs` for how each of them begins).
 - All texts as they read when no chat is passed on, `chat_history_chars = 0`
   (`brenn-lib/src/config/context_handoff.rs`, `brenn-lib/src/integration.rs`, and the files
   of the next item).
@@ -533,9 +585,10 @@ to read what it is given:
 - The marks and headings in the passed-on chat (`brenn-render/src/chat_history.rs`).
 - In graf: the example of a batch of edits (`EDIT_EXAMPLE` in
   `crates/graf-facts/src/edit.rs`); graf's own sentences on facts lists in the tools
-  `graf_facts_apply`, `graf_facts_check` and `graf_ref_attachments` (`src/cli/mcp.rs`) and
-  in the help and output of `graf facts` (`src/cli/facts.rs`); and what graf's lint says of
-  a temporary file that an edit left behind (`src/lint.rs`).
+  `graf_facts_apply`, `graf_facts_check` and `graf_ref_attachments`, and the descriptions of
+  the inputs of the first two (`src/cli/mcp.rs`); the help and output of `graf facts`
+  (`src/cli/facts.rs`) and its one-line description (`src/main.rs`); and what graf's lint says
+  of a temporary file that an edit left behind (`src/lint.rs`).
 
 Those that only name a fault:
 
@@ -545,17 +598,32 @@ Those that only name a fault:
   `file.rs`, `format.rs` and `markdown.rs` in graf's `crates/graf-facts/src/`). The few that
   also say what to do belong with the first group.
 
-The work: search the source files named here for these texts, and collect them in one file,
-exactly as an agent sees them, with made-up facts and chat, the first group ahead of the
-second. The lists above can have missed a text; the search decides. An agent can make that
-file. The maintainer edits it, and the code is then made to match his edits. Until then no
-agent rewords the texts to its own taste. One that has become wrong is still corrected.
+If the file is missing from his records, the last version in their version history is used.
+Only if there is none, an agent makes the file again. It searches the source files named above,
+and the code that calls them, for the texts he has not seen and those where agents changed his
+words, and shows them exactly as an agent sees them, with made-up facts and chat, the first
+group ahead of the second. The lists above can have missed a text; the search decides. The new
+file gets an untouched copy too, and says at its top how his edits and notes will be read, and
+that he can overrule that. An agent that cannot look in his records asks him for the file.
 
-Done = he has had, in such a file, every text in these source files that tells an agent about
-its facts, a facts list or the handoff and is not settled, whether listed here or not, and
-the code matches the file as he left it. A text he leaves as it is stays. Code site
-(`TODO(context-handoff-texts-maintainer-review)`): `brenn-render/src/context_facts.rs`, where
-most of the first group is defined.
+Some of these texts contradict themselves. That too waits for his wording:
+
+- If a list is malformed or cannot be read, and the agent cannot repair it (it is in a
+  read-only repo, or kept by Brenn), the suggestion and the requests to hand off tell the
+  agent to update the facts, and then say "You cannot repair it." The refusal of
+  `RequestCompaction` and the block at the start of a session say "Keep them current", and
+  then "You cannot repair it." The file does not show the suggestion or the block for such a
+  list. If he settles the contradiction in one of these texts, his change applies to the
+  others too, but only for a list that the agent cannot repair. This rule is an agent's, and
+  he can overrule it. Where his words do not fit another of these texts, he is asked.
+- If a handoff is called off because the configuration has changed, the notice says that the
+  session is restarted, and then that it goes on.
+
+Done = he has edited the file, or said that he is content with it, and the code matches it as
+he left it. A text he leaves as it is stays. If he says that he has not read some sections,
+this entry stays and names only their texts. If he does not want the review, the entry and its
+comment go. Code site (`TODO(context-handoff-texts-maintainer-review)`):
+`brenn-render/src/context_facts.rs`, where most of the first group is defined.
 
 ## `correctness-await-guard-lint-misses-wrapped-guards`
 

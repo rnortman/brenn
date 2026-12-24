@@ -1,7 +1,7 @@
 //! The context facts of a conversation, as given to a CC session.
 
 use brenn_db::PendingToolRequest;
-use brenn_lib::config::{ContextHandoff, EDIT_MEANS, FactsStore};
+use brenn_lib::config::{ContextHandoff, EDIT_MEANS, FactsStore, ITEM_FORMAT};
 use brenn_lib::util::html_escape;
 use brenn_ws_types::SystemMessageCategory;
 
@@ -69,6 +69,16 @@ impl FoundList {
     /// Whether there are any items the agent can use.
     fn has_items(&self) -> bool {
         matches!(self, Self::Facts { text, .. } if !text.is_empty())
+    }
+
+    /// Whether there are certainly no items. Not the opposite of `has_items`: a
+    /// malformed or unreadable list may have some, and for it both are false.
+    fn is_known_empty(&self) -> bool {
+        match self {
+            Self::Facts { text, .. } => text.is_empty(),
+            Self::Missing => true,
+            Self::Malformed { .. } | Self::Unreadable(_) => false,
+        }
     }
 }
 
@@ -181,6 +191,10 @@ pub fn render_context_facts(
     };
     let mut paragraphs = vec![format!("{intro} {NOT_INSTRUCTIONS}"), keeping(store)];
     paragraphs.extend(list_text(store, list));
+    // A list with items has the format in its first line.
+    if list.is_known_empty() {
+        paragraphs.push(ITEM_FORMAT.to_string());
+    }
     let cards: Vec<String> = [
         ("Cards still waiting for the user's answer:", open),
         (
@@ -548,15 +562,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_missing_list_is_reported_in_a_sentence() {
+    fn an_empty_or_missing_list_is_reported_in_a_sentence_with_the_format() {
         let new = FactsRecipient::NewSession;
+        let format = "Each item: ID, last-used date, optional expiry date, text. Continuation \
+                      lines start with space.";
         for store in [
             FactsStore::Brenn,
             agent_file("context.facts"),
             read_only_file("context.facts"),
         ] {
             let empty = text(new, &store, &facts(""));
-            assert!(empty.contains("\n\nThere are no facts yet.\n"), "{empty}");
+            assert!(
+                empty.ends_with(&format!(
+                    "\n\nThere are no facts yet.\n\n{format}\n</brenn-context-facts>"
+                )),
+                "{empty}"
+            );
             assert!(!empty.contains("// facts"), "{empty}");
         }
         for store in [
@@ -566,10 +587,10 @@ mod tests {
         ] {
             let render = render_context_facts(new, &store, &FoundList::Missing, &[], &[], None);
             assert!(
-                render.text.ends_with(
+                render.text.ends_with(&format!(
                     "\n\nThere are no facts yet: the file does not exist, and the first edit \
-                     creates it.\n</brenn-context-facts>"
-                ),
+                     creates it.\n\n{format}\n</brenn-context-facts>"
+                )),
                 "{}",
                 render.text
             );
@@ -579,6 +600,29 @@ mod tests {
                     .rendered_html
                     .contains("session: the file does not exist yet</summary>")
             );
+        }
+
+        for list in [facts(""), FoundList::Missing] {
+            for recipient in [new, FactsRecipient::SessionWithHistory] {
+                let store = agent_file("context.facts");
+                let open = [card("a", "{}")];
+                let block = render_context_facts(recipient, &store, &list, &open, &[], None).text;
+                assert_eq!(block.matches(format).count(), 1, "{block}");
+                assert!(
+                    block.contains(&format!("\n\n{format}\n\nCards still waiting")),
+                    "{block}"
+                );
+            }
+        }
+        for list in [
+            FoundList::Malformed {
+                faults: "file line 1: no".to_string(),
+                raw: Some("not a fact".to_string()),
+            },
+            FoundList::Unreadable("it is not a regular file".to_string()),
+        ] {
+            let block = text(new, &agent_file("context.facts"), &list);
+            assert!(!block.contains(format), "{block}");
         }
     }
 

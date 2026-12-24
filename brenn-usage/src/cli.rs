@@ -185,6 +185,7 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 }
 
 fn parse_date(s: &str) -> Result<NaiveDate> {
+    // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|e| Error::Date(format!("invalid date '{s}': {e}")))
 }

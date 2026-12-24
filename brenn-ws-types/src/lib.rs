@@ -132,11 +132,10 @@ pub enum WsClientMessage {
         /// Repo slug (from `TodoItem.repo`). Required for multi-repo manifests.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
-        /// Browser-local today (authoritative — the backend refuses to
-        /// guess via server wall-clock because backend and browser can
-        /// disagree on timezone). Required: the frontend always sends
-        /// `localTodayStr()` here; serde rejects the message at
-        /// deserialize if the field is absent.
+        /// Browser-local today (YYYY-MM-DD). Required: the backend must not
+        /// guess it from the server clock, because backend and browser can
+        /// disagree on timezone.
+        // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
         #[ts(type = "string")]
         completion_date: chrono::NaiveDate,
     },
@@ -147,6 +146,7 @@ pub enum WsClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
         /// ISO 8601 date (YYYY-MM-DD).
+        // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
         #[ts(type = "string")]
         date: chrono::NaiveDate,
     },

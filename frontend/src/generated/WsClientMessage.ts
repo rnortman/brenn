@@ -37,11 +37,9 @@ upload_ids: Array<string>, } | { "type": "TodoRefresh" } | { "type": "TodoDone",
  */
 repo?: string | null, 
 /**
- * Browser-local today (authoritative — the backend refuses to
- * guess via server wall-clock because backend and browser can
- * disagree on timezone). Required: the frontend always sends
- * `localTodayStr()` here; serde rejects the message at
- * deserialize if the field is absent.
+ * Browser-local today (YYYY-MM-DD). Required: the backend must not
+ * guess it from the server clock, because backend and browser can
+ * disagree on timezone.
  */
 completion_date: string, } | { "type": "TodoSchedule", path: string, 
 /**

@@ -768,12 +768,11 @@ pub fn prune_usage_before(conn: &Connection, before: DateTime<Utc>) {
 // ---------------------------------------------------------------------------
 
 /// Parse an ISO-8601 timestamp or a bare `YYYY-MM-DD` date (UTC midnight).
-///
-/// Used by both `brenn-usage-obs` (CLI) and the `export_usage` MCP tool.
 pub fn parse_ts_str(s: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.to_utc());
     }
+    // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(date
             .and_hms_opt(0, 0, 0)

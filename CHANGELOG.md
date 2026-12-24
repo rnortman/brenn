@@ -53,7 +53,9 @@ All notable changes to Brenn are documented here.
   *Context handoff*).
   - **Where the list is.** The agent reads it with a new tool,
     `ContextFactsQuery`, and always edits it with another, `ContextFactsEdit`. The
-    first edit creates it. It can be in one of three places:
+    first edit creates it, and Brenn's log then names its path. A session that
+    starts without facts is told how a fact is written. The list can be in one of
+    three places:
     - **In a repo that the agent mounts read-only,** with `file` and a mount with
       `access = read-only`. We recommend this one: a containerized agent can read
       the list, its history and its diffs, but cannot damage it. Brenn commits the
@@ -80,7 +82,9 @@ All notable changes to Brenn are documented here.
   - **The list stays short by what is used.** Each fact carries the date it was
     last used. Before a handoff, Brenn asks the agent to mark the facts it relied
     on in the session, and to shorten or delete first what has gone unused
-    longest. The marks are the agent's own report. `target_chars` is the size it
+    longest. The marks are the agent's own report. The agent gives the date with
+    each edit, and Brenn refuses one that is not written in full, such as
+    `26-12-26`, which would count as the year 26. `target_chars` is the size it
     is asked to stay under, 25000 characters by default; nothing enforces it.
   - **The end of the chat goes along,** word for word, with the time and speaker
     of each turn, so the agent need not copy it into the list.

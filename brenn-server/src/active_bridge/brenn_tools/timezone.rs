@@ -246,13 +246,11 @@ async fn execute_set_user_timezone(
 /// Bare date (`YYYY-MM-DD`) → end of day in `anchor_tz` (23:59:59 local).
 /// RFC3339 instant → stored as-is (converted to UTC).
 fn parse_expires_at(s: &str, anchor_tz: chrono_tz::Tz) -> Result<i64, ()> {
-    // Try RFC3339 first.
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&Utc).timestamp());
     }
-    // Try bare date YYYY-MM-DD → end of day in anchor_tz.
+    // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
     if let Ok(date) = s.parse::<NaiveDate>() {
-        // 23:59:59 on that date in anchor_tz.
         let naive_end = date
             .and_hms_opt(23, 59, 59)
             .expect("23:59:59 is always valid");

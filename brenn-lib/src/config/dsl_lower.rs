@@ -410,6 +410,7 @@ fn expect_path(value: &RVal, key: &str) -> Result<PathBuf, Diagnostic> {
 /// the string a date rather than a comment.
 fn expect_date(value: &RVal, key: &str) -> Result<chrono::NaiveDate, Diagnostic> {
     let text = expect_str(value, key)?;
+    // TODO(reuse-strict-date-check-copied-from-graf): `26-05-01` is taken as the year 26.
     text.parse().map_err(|_| {
         Diagnostic::at(
             format!("`{key}`: expected an ISO date (YYYY-MM-DD), got {text:?}"),

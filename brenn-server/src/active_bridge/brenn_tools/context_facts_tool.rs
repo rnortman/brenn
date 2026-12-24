@@ -95,9 +95,13 @@ async fn edit(
     };
     let ops = text("ops").to_string();
     let today = text("today");
-    let today = NaiveDate::parse_from_str(today, "%Y-%m-%d").map_err(|_| {
-        format!("error, nothing changed\n`today`: {today:?} is not a date; write YYYY-MM-DD")
-    })?;
+    // chrono alone also takes shorter numbers, and reads `26-12-22` as the year 26.
+    let today = NaiveDate::parse_from_str(today, "%Y-%m-%d")
+        .ok()
+        .filter(|date| date.format("%Y-%m-%d").to_string() == today)
+        .ok_or_else(|| {
+            format!("error, nothing changed\n`today`: {today:?} is not a date; write YYYY-MM-DD")
+        })?;
     let place = bridge.list_place(store);
     let host_path = place.host_path();
     let edited = run_blocking(move || edit_list(&place, &ops, today))
@@ -347,11 +351,15 @@ mod tests {
                 )
             );
         }
-        assert_eq!(
-            edit(&bridge, "+ One", "2026-02-30").await,
-            "error, nothing changed\n`today`: \"2026-02-30\" is not a date; write YYYY-MM-DD"
-        );
-        assert_eq!(query(&bridge).await, "There are no context facts yet.");
+        for today in ["2026-02-30", "26-12-26", "2026-1-2"] {
+            assert_eq!(
+                edit(&bridge, "+ One", today).await,
+                format!(
+                    "error, nothing changed\n`today`: \"{today}\" is not a date; write YYYY-MM-DD"
+                )
+            );
+            assert_eq!(query(&bridge).await, "There are no context facts yet.");
+        }
     }
 
     #[tokio::test]
