@@ -460,6 +460,18 @@ pub(in crate::active_bridge) async fn create_test_device_for_user(
     resolved.id
 }
 
+/// The bus messages that the conversation's rows record as sent, oldest first.
+pub(crate) async fn sent_messages(
+    bridge: &ActiveBridge,
+) -> Vec<brenn_render::bus_messages::SentMessage> {
+    let conn = bridge.db.lock().await;
+    brenn_db::conversation::get_messages(&conn, bridge.conversation_id)
+        .iter()
+        .filter(|row| row.msg_type == brenn_db::conversation::BUS_SENT)
+        .map(|row| serde_json::from_str(&row.payload).expect("a sent message"))
+        .collect()
+}
+
 /// Build an `ApprovalRequest` for a `PostToolUse` of the given tool.
 ///
 /// `tool_response` is the stub's content array,

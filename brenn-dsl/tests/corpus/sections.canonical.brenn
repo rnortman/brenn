@@ -93,6 +93,7 @@ agent PersonalAssistant(slug: String) {
     mount = "ws";
     target_chars = 6000;
     chat_history_chars = 4000;
+    bus_message_chars = 500;
   }
 }
 

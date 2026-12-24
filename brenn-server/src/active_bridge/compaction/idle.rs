@@ -7,6 +7,7 @@ use brenn_ws_types::WsServerMessage;
 use tokio::sync::MutexGuard;
 use tracing::{debug, error};
 
+use super::triggers::wait_to_ask_again;
 use crate::active_bridge::ActiveBridge;
 use crate::active_bridge::cc_event_loop::send_pending_events;
 use crate::active_bridge::hold::WhenHeld;
@@ -55,8 +56,9 @@ pub(super) async fn resume_after_hold(
 }
 
 /// Gives CC the next held message, in `session`, and does what follows. If there
-/// was one, the end of its turn looks at the stores; otherwise this does. The
-/// session lock is released once the message has its place.
+/// was one, the end of its turn looks at the stores and at the compaction
+/// thresholds; otherwise this does. The session lock is released once the message
+/// has its place.
 pub(in crate::active_bridge) async fn release_and_go_on(
     bridge: &Arc<ActiveBridge>,
     session: MutexGuard<'_, Option<CcSession>>,
@@ -75,6 +77,7 @@ pub(in crate::active_bridge) async fn release_and_go_on(
     let state = bridge.resolve_cc_state().await;
     bridge.broadcast(WsServerMessage::Status { state });
     if !written {
+        wait_to_ask_again(bridge).await;
         deliver_or_act_on_idle(bridge, turn_follows).await;
     }
 }

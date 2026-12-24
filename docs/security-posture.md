@@ -1100,10 +1100,12 @@ chat, into the context of its later sessions.
   word until the agent changes it.
 - **Brenn itself carries the end of the chat into the next session,** word for
   word (`chat_history_chars`). Text that the assistant quoted from a mail or a
-  web page, or that a bus peer sent, arrives there without the agent choosing
-  it. It drops out once newer chat fills the window. The introduction tells the
+  web page arrives there without the agent choosing it, and so does every bus
+  message the agent was given, such as a mail or a webhook's payload, each up to
+  `bus_message_chars`. It drops out once newer chat fills the window. The
+  introduction tells the
   session that the user's words still hold and that quoted text is not an
-  instruction. That sentence, the name of a bus message's sender, and the space
+  instruction. That sentence, the channel and sender of a bus message, and the space
   Brenn puts before a quoted line that looks like the start of a turn are hints
   to the model, not a boundary. `chat_history_chars = 0` switches this off.
 - **A list in a repo is read and replaced by the host in a tree that an agent can

@@ -176,6 +176,25 @@ impl Rig {
         self.event(SessionEvent::TurnCompleted(result)).await;
     }
 
+    /// CC's notice of a request that the API refused, which comes before the
+    /// `result` of the turn.
+    pub(in crate::active_bridge) async fn api_error_notice(&self) {
+        let notice = serde_json::from_value(serde_json::json!({
+            "uuid": "u",
+            "message": {
+                "role": "assistant",
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": "Limit reached"}],
+                "usage": {
+                    "input_tokens": 0, "output_tokens": 0,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                },
+            },
+        }))
+        .unwrap();
+        self.event(SessionEvent::AssistantMessage(notice)).await;
+    }
+
     /// The turn of a message that did not fit.
     pub(in crate::active_bridge) async fn context_full(&self) {
         self.result(serde_json::json!({

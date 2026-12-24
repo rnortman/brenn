@@ -1576,6 +1576,9 @@ fn resolve_context_handoff(
         chat_history_chars: handoff
             .chat_history_chars
             .unwrap_or(defaults.chat_history_chars),
+        bus_message_chars: handoff
+            .bus_message_chars
+            .unwrap_or(defaults.bus_message_chars),
         store: defaults.store,
     }
 }

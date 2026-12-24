@@ -6,6 +6,7 @@ use brenn_cc::protocol::CcOutgoing;
 use brenn_cc::protocol::outgoing::UserContentBlock;
 use brenn_cc::session::CcSession;
 use brenn_db::conversation::{self, MessageDirection};
+use brenn_render::bus_messages::SentMessage;
 use brenn_ws_types::{SystemMessageCategory, ViewportClass, WsServerMessage};
 use tokio::sync::broadcast;
 use tracing::info;
@@ -135,9 +136,8 @@ impl ActiveBridge {
     /// stdin order. A caller that does not care about the flush may drop the
     /// receiver in [`Sent::Written`].
     ///
-    /// `chat_seq` is the `seq` of the message's row, if it is a chat message. The
-    /// row can be given to a new session as history once this returns, unless the
-    /// message is held.
+    /// `row_seq` is the `seq` of the message's row, if it is stored. The row can be
+    /// given to a new session as history once the message is written.
     ///
     /// Marks CC busy on success only: a failed send must not leave
     /// `cc_idle = false` with no turn in flight.
@@ -146,19 +146,14 @@ impl ActiveBridge {
         msg: CcOutgoing,
         cc_busy_reason: &'static str,
         when_held: WhenHeld,
-        chat_seq: Option<i64>,
+        row_seq: Option<i64>,
     ) -> Result<Sent, String> {
         let send = UserSend {
             msg,
             cc_busy_reason,
-            chat_seqs: chat_seq.into_iter().collect(),
+            row_seqs: row_seq.into_iter().collect(),
         };
-        let written = self.write_unless_held(send, when_held).await;
-        // Nobody sends it again, so the history is where CC can still see it.
-        if let (Err(_), Some(seq)) = (&written, chat_seq) {
-            self.not_given().remove(&seq);
-        }
-        let (sent, facts) = written?;
+        let (sent, facts) = self.write_unless_held(send, when_held).await?;
         if let Some(facts) = facts {
             self.show_written_facts(facts).await;
         }
@@ -186,8 +181,8 @@ impl ActiveBridge {
             .await
     }
 
-    /// Write a user message to `session`, whose lock the caller holds. Its chat
-    /// messages then count as given to CC, unless it is held after all.
+    /// Write a user message to `session`, whose lock the caller holds. The
+    /// stored messages in it then count as given to CC, unless it is held after all.
     pub(super) async fn write_to_session(
         &self,
         session: &CcSession,
@@ -218,7 +213,7 @@ impl ActiveBridge {
             let UserSend {
                 mut msg,
                 cc_busy_reason,
-                chat_seqs,
+                row_seqs,
             } = match write {
                 Write::Release { .. } => send,
                 Write::Send(when_held) => match hold.admit(send, when_held)? {
@@ -244,7 +239,7 @@ impl ActiveBridge {
             }
             let flushed = slot.send(msg);
             let mut not_given = self.not_given();
-            for seq in &chat_seqs {
+            for seq in &row_seqs {
                 not_given.remove(seq);
             }
             (flushed, cc_busy_reason)
@@ -293,9 +288,14 @@ impl ActiveBridge {
             }
         }
 
-        let _sent = self
+        let written = self
             .write_user_message(msg, "send_outgoing", WhenHeld::Queue, chat_seq)
-            .await?;
+            .await;
+        // Nobody sends it again, so the history is where CC can still see it.
+        if let (Err(_), Some(seq)) = (&written, chat_seq) {
+            self.not_given().remove(&seq);
+        }
+        let _sent = written?;
         Ok(())
     }
 
@@ -445,6 +445,7 @@ impl ActiveBridge {
                 None, // no timezone for system-generated messages
                 None, // no device for system-generated messages
             );
+            self.not_given().insert(seq);
             seq
         };
 
@@ -468,7 +469,7 @@ impl ActiveBridge {
                 brenn_cc::protocol::user_message(cc_text),
                 cc_busy_reason,
                 when_held,
-                None,
+                Some(db_seq),
             )
             .await?;
         let Sent::Written(ack_rx) = sent else {
@@ -526,6 +527,25 @@ impl ActiveBridge {
             seq: Some(db_seq),
             text: Some(rendered.text),
         });
+    }
+
+    /// Records a message that the agent sent on the bus and Brenn accepted, for the
+    /// chat that a new session is given.
+    pub(crate) async fn record_bus_sent(&self, sent: &SentMessage) {
+        let payload = serde_json::to_string(sent).expect("a sent message must serialize");
+        let conn = self.db.lock().await;
+        let (_id, _seq) = conversation::append_message(
+            &conn,
+            self.conversation_id,
+            MessageDirection::Incoming,
+            conversation::BUS_SENT,
+            None,
+            None,
+            &payload,
+            None,
+            None,
+            None,
+        );
     }
 
     /// Send an interrupt to CC (stop current generation).

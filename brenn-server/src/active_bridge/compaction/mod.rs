@@ -10,7 +10,7 @@ mod triggers;
 use self::context::{broadcast_context_usage, update_max_tokens_from_result_sync};
 use self::idle::{deliver_or_act_on_idle, resume_after_hold};
 use self::origin::{MAX_ORIGIN_KIND_BYTES, TurnOrigin, classify_turn_origin};
-use self::state::MAX_UNANSWERED_PROMPTS;
+use self::state::UNANSWERED_PROMPTS_BEFORE_ALERT;
 use self::triggers::evaluate_compaction_triggers;
 pub(in crate::active_bridge) use context::update_context_from_assistant;
 pub(in crate::active_bridge) use idle::{release_and_go_on, set_idle_and_drain};
@@ -78,8 +78,8 @@ fn note_background_hold(
     }
 }
 
-/// Counts a prompt whose turn ended well without a request for a new session.
-/// Alerts once, when Brenn stops prompting.
+/// Counts a request for a new session, Brenn's or the agent's own, that led to
+/// none. Alerts once until the count starts again.
 fn note_unanswered_prompt(
     state: &mut CompactionState,
     bridge: &ActiveBridge,
@@ -90,9 +90,9 @@ fn note_unanswered_prompt(
         conversation_id = bridge.conversation_id,
         unanswered = state.unanswered_prompts,
         last_refusal = state.last_refusal.as_deref(),
-        "the agent was asked to hand off, and no handoff was started"
+        "a request for a handoff led to no new session"
     );
-    if state.unanswered_prompts == MAX_UNANSWERED_PROMPTS {
+    if state.unanswered_prompts == UNANSWERED_PROMPTS_BEFORE_ALERT {
         let refusal = match &state.last_refusal {
             Some(reason) => format!("\n\nBrenn last refused a call of it with: {reason}"),
             None => String::new(),
@@ -101,10 +101,11 @@ fn note_unanswered_prompt(
             AlertSeverity::Warning,
             "No handoff after repeated prompts".to_string(),
             format!(
-                "Brenn asked the agent of conversation {} ({}) {MAX_UNANSWERED_PROMPTS} times to \
-                 update its context facts and call RequestCompaction, and no handoff was started. \
-                 Its context keeps growing. Brenn asks again after a message from the user or a \
-                 compaction.{refusal}",
+                "{UNANSWERED_PROMPTS_BEFORE_ALERT} requests in a row for a handoff of \
+                 conversation {} ({}) led to no new session. Its context keeps growing. Brenn \
+                 goes on asking its agent to update the context facts and call \
+                 RequestCompaction, and each request is a turn over the whole context. To have \
+                 it ask less often, raise `compact_idle_secs`.{refusal}",
                 bridge.conversation_id, bridge.app_slug
             ),
         );
@@ -234,6 +235,11 @@ impl TurnEnd<'_> {
         self.result.is_error == Some(true)
     }
 
+    /// Whether it failed or was interrupted.
+    fn broke_off(&self) -> bool {
+        self.failed() || self.interrupt_sent
+    }
+
     /// What stands in the way of a new session after this turn.
     fn obstacle(&self, bridge: &ActiveBridge) -> Option<Obstacle> {
         if self.interrupt_sent {
@@ -265,9 +271,6 @@ fn decide_at_turn_end(
 ) -> CompactionAction {
     let result = turn.result;
     let handoff = bridge.context_handoff.is_some();
-    if !turn.failed() && !turn.interrupt_sent && result.num_turns != Some(0) {
-        state.prompts_paused = false;
-    }
     // In the other phases a `/compact` follows anyway or is on its way.
     let recovers = match state.phase {
         CompactionPhase::Normal | CompactionPhase::WaitingForIdle => true,
@@ -289,7 +292,9 @@ fn decide_at_turn_end(
             match turn.obstacle(bridge) {
                 Some(obstacle) => {
                     state.phase = CompactionPhase::Normal;
-                    state.prompts_paused = obstacle.pauses_prompts();
+                    if turn.broke_off() {
+                        note_unanswered_prompt(state, bridge, alert_dispatcher);
+                    }
                     CompactionAction::CallOff(obstacle)
                 }
                 None => {
@@ -315,10 +320,23 @@ fn decide_at_turn_end(
             }
         }
         CompactionPhase::PersistingState => {
+            let origin = classify_turn_origin(result, alert_dispatcher);
+            if handoff {
+                // There is no summary to make up for facts that were not
+                // updated, so only the agent's call starts a handoff, and
+                // nothing has to wait for the prompt's own turn. After a
+                // background turn that turn may never come, because CC can take
+                // the prompt up inside the background one. If it does come, it
+                // ends while the idle timer runs and is not counted again.
+                state.background_holds = 0;
+                state.phase = CompactionPhase::Normal;
+                note_unanswered_prompt(state, bridge, alert_dispatcher);
+                return CompactionAction::Nothing;
+            }
             // Only the foreground persist turn's completion confirms CC is
             // ready to /compact. A background turn can arrive first (the idle
             // timer fires regardless of background activity) — hold for it.
-            match classify_turn_origin(result, alert_dispatcher) {
+            match origin {
                 TurnOrigin::Background => {
                     note_background_hold(
                         state,
@@ -328,18 +346,6 @@ fn decide_at_turn_end(
                         alert_dispatcher,
                     );
                     CompactionAction::HoldForBackgroundTurn
-                }
-                // There is no summary to make up for facts that were not
-                // updated, so only the agent's call starts a handoff.
-                TurnOrigin::Foreground if handoff => {
-                    state.background_holds = 0;
-                    state.phase = CompactionPhase::Normal;
-                    if turn.failed() || turn.interrupt_sent {
-                        state.prompts_paused = true;
-                    } else {
-                        note_unanswered_prompt(state, bridge, alert_dispatcher);
-                    }
-                    CompactionAction::Nothing
                 }
                 TurnOrigin::Foreground => {
                     state.background_holds = 0;
@@ -664,12 +670,8 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
         CompactionAction::Nothing => {}
     }
 
-    // Evaluate compaction triggers unconditionally on every turn. Previously
-    // this was gated behind the /context check cadence; now it runs every turn
-    // since context-fill data is available after every assistant message.
-    let sent_message = evaluate_compaction_triggers(bridge).await;
+    let sent_message = evaluate_compaction_triggers(bridge, turn.broke_off()).await;
     if sent_message {
-        // A reminder or hard-trigger persist message was sent — CC is working.
         return;
     }
 
@@ -759,7 +761,7 @@ pub(super) mod tests {
         let (alerts, captured, _drainer) = brenn_obs::alerting::make_capturing_alerter();
         for last_refusal in [Some("Background tasks are running: bash-7"), None] {
             let mut state = CompactionState {
-                unanswered_prompts: MAX_UNANSWERED_PROMPTS - 1,
+                unanswered_prompts: UNANSWERED_PROMPTS_BEFORE_ALERT - 1,
                 last_refusal: last_refusal.map(str::to_string),
                 ..Default::default()
             };
@@ -768,6 +770,8 @@ pub(super) mod tests {
             let (_title, body) = captured.lock().unwrap().pop().expect("an alert");
             assert_eq!(body.contains("bash-7"), last_refusal.is_some(), "{body}");
             assert_eq!(body.contains("refused"), last_refusal.is_some(), "{body}");
+            assert!(body.contains("goes on asking"), "{body}");
+            assert!(body.contains("`compact_idle_secs`"), "{body}");
         }
     }
 

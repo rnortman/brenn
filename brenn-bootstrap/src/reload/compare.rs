@@ -1100,6 +1100,12 @@ mod tests {
                     ..Default::default()
                 });
             }),
+            edited(|app| {
+                app.context_handoff = Some(brenn_lib::config::ContextHandoffRaw {
+                    bus_message_chars: Some(500),
+                    ..Default::default()
+                });
+            }),
             edited(|app| app.container_working_dir = Some(std::path::PathBuf::from("/work"))),
             edited(|app| app.extra_mounts = vec!["/a:/b".to_string()]),
             edited(|app| {

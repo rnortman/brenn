@@ -2767,6 +2767,7 @@ fn context_handoff(
         mount,
         target_chars,
         chat_history_chars,
+        bus_message_chars,
     } = &block.attrs;
     let file_path = opt_path(file.as_ref(), "file", errors);
     if let (Some(attr), Some(path)) = (file, &file_path) {
@@ -2802,11 +2803,17 @@ fn context_handoff(
         errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
     }
     let target = opt_int(target_chars.as_ref(), "target_chars", errors);
-    if let (Some(attr), Some(0)) = (target_chars, target) {
-        errors.push(Diagnostic::at(
-            "`target_chars` must be at least 1".to_string(),
-            attr.value.span().clone(),
-        ));
+    let bus_message = opt_int(bus_message_chars.as_ref(), "bus_message_chars", errors);
+    for (key, attr, value) in [
+        ("target_chars", target_chars, target),
+        ("bus_message_chars", bus_message_chars, bus_message),
+    ] {
+        if let (Some(attr), Some(0)) = (attr, value) {
+            errors.push(Diagnostic::at(
+                format!("`{key}` must be at least 1"),
+                attr.value.span().clone(),
+            ));
+        }
     }
     let chat_history = opt_int(chat_history_chars.as_ref(), "chat_history_chars", errors);
     (errors.len() == before).then_some(ContextHandoffRaw {
@@ -2814,6 +2821,7 @@ fn context_handoff(
         mount: mount_slug,
         target_chars: target,
         chat_history_chars: chat_history,
+        bus_message_chars: bus_message,
     })
 }
 

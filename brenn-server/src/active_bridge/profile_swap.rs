@@ -156,14 +156,21 @@ impl ActiveBridge {
     /// The account this bridge *should* be on, when that differs from the one it
     /// is on. `None` means nothing to do: no profiles, or already there.
     fn stale_target(&self) -> Option<ResolvedProfile> {
-        let goals = self.cc_profiles.as_ref()?;
         // Compare names first: `resolve` allocates (it clones credentials),
         // and this check runs at every turn end of every profiled conversation.
-        let name = goals.current(&self.app_slug)?;
-        if self.cc_profile_name().as_deref() == Some(name.as_str()) {
+        if !self.is_on_wrong_profile() {
             return None;
         }
-        goals.resolve(&self.app_slug)
+        self.cc_profiles.as_ref()?.resolve(&self.app_slug)
+    }
+
+    /// Whether this bridge's process runs under another profile than its goal.
+    pub(super) fn is_on_wrong_profile(&self) -> bool {
+        let goal = self
+            .cc_profiles
+            .as_ref()
+            .and_then(|goals| goals.current(&self.app_slug));
+        goal.is_some() && goal != self.cc_profile_name()
     }
 
     /// Whether a swap may begin now.

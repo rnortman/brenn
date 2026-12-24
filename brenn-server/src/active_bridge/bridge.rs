@@ -173,8 +173,11 @@ pub struct ActiveBridge {
     /// `.await`.
     pub(in crate::active_bridge) facts_delivery:
         std::sync::Mutex<super::facts_delivery::FactsDelivery>,
-    /// The `seq` of each chat message that is stored and that CC has not been
-    /// given. Never held across an `.await`.
+    /// The `seq` of each message that is stored and that CC has not been given. If
+    /// the write fails, a chat message leaves the set, because nobody sends it
+    /// again. A card of any kind stays for the life of the bridge; bus messages in
+    /// it are delivered again in a card of their own. Never held across an
+    /// `.await`.
     pub(in crate::active_bridge) not_given: std::sync::Mutex<HashSet<i64>>,
     /// Messages held back from CC. The lock is never held across an `.await`.
     pub(in crate::active_bridge) hold: std::sync::Mutex<super::hold::Hold>,

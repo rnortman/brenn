@@ -695,30 +695,17 @@ async fn a_handoff_is_called_off_when_the_turn_leaves_something_behind() {
         let sent = h.rig.sent();
         assert_eq!(sent.len(), 1, "{end:?}: {sent:?}");
         assert_eq!(sent[0][0], "held", "{end:?}");
-        if matches!(end, End::Interrupted | End::Failed) {
+        let broke_off = matches!(end, End::Interrupted | End::Failed);
+        assert_eq!(h.unanswered().await, u32::from(broke_off), "{end:?}");
+        if broke_off {
             assert_eq!(sent[0].len(), 1, "{end:?}: {sent:?}");
-            // Not even above the hard threshold, until a turn has succeeded.
+            // Not at once, even above the hard threshold.
             h.rig
                 .result(serde_json::json!({"is_error": true, "num_turns": 1}))
                 .await;
             assert!(h.rig.sent().is_empty(), "{end:?}");
             assert!(bridge.is_cc_idle(), "{end:?}");
-            // A command of CC's own is not a turn that succeeded.
-            h.rig.compact_command_ends().await;
-            assert!(h.rig.sent().is_empty(), "{end:?}");
-            if end == End::Interrupted {
-                h.rig.turn_ends().await;
-            } else {
-                // CC has compacted, and the context has filled up again since.
-                let boundary = SessionEvent::CompactBoundary { metadata: None };
-                h.rig.event(boundary).await;
-                set_context_usage(&bridge, 96);
-                h.rig
-                    .result(serde_json::json!({"is_error": true, "num_turns": 1}))
-                    .await;
-            }
-            let prompt = h.rig.sent().concat().concat();
-            assert!(prompt.contains("critically full"), "{end:?}: {prompt}");
+            assert_eq!(h.phase().await, "WaitingForIdle", "{end:?}");
         } else {
             assert_eq!(sent[0].len(), 2, "{end:?}: {sent:?}");
             assert!(sent[0][1].contains("was not started"), "{end:?}");

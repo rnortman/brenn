@@ -188,7 +188,6 @@ pub(super) async fn cc_event_loop(
                 bridge.forget_conversation_reads();
                 handle_compact_boundary(&bridge, metadata.as_ref()).await;
                 let mut state = bridge.compaction.lock().await;
-                state.prompts_paused = false;
                 state.forget_unanswered_prompts();
                 if matches!(state.phase, CompactionPhase::Compacting) {
                     state.compact_boundary_seen = true;

@@ -57,21 +57,17 @@ pub(in crate::active_bridge) struct CompactionState {
     /// phases. A sustained high count means the awaited foreground turn is not
     /// completing and compaction is stalled — surfaced loudly past a threshold.
     pub(in crate::active_bridge) background_holds: u32,
-    /// With `context_handoff`: the turn of a prompt, or the one that requested
-    /// a new session, failed or was interrupted. No trigger fires until a turn
-    /// succeeds or CC compacts.
-    pub(in crate::active_bridge) prompts_paused: bool,
-    /// With `context_handoff`: prompts in a row whose turn ended well without
-    /// the agent calling RequestCompaction. A message from the user, a handoff
-    /// or a compaction resets it.
+    /// With `context_handoff`: requests in a row that led to no new session,
+    /// whether Brenn asked for one or the agent did. A message from the user, a
+    /// handoff or a compaction resets it.
     pub(in crate::active_bridge) unanswered_prompts: u32,
     /// Why no new session could take over when the agent last called
     /// RequestCompaction and was refused. Reset with the count.
     pub(in crate::active_bridge) last_refusal: Option<String>,
 }
 
-/// Unanswered prompts after which Brenn alerts and stops prompting.
-pub(super) const MAX_UNANSWERED_PROMPTS: u32 = 3;
+/// Unanswered prompts after which Brenn alerts. It goes on prompting.
+pub(super) const UNANSWERED_PROMPTS_BEFORE_ALERT: u32 = 3;
 
 impl CompactionState {
     /// Abort the idle timer if one is running.
@@ -97,7 +93,6 @@ impl Default for CompactionState {
             trigger_usage_pct: 0,
             compact_boundary_seen: false,
             background_holds: 0,
-            prompts_paused: false,
             unanswered_prompts: 0,
             last_refusal: None,
         }
@@ -113,7 +108,6 @@ impl std::fmt::Debug for CompactionState {
             .field("trigger_usage_pct", &self.trigger_usage_pct)
             .field("compact_boundary_seen", &self.compact_boundary_seen)
             .field("background_holds", &self.background_holds)
-            .field("prompts_paused", &self.prompts_paused)
             .field("unanswered_prompts", &self.unanswered_prompts)
             .field("last_refusal", &self.last_refusal)
             .finish()

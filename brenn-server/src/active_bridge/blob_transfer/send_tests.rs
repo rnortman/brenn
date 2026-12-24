@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::TRANSFER_DEADLINE;
 use super::tests::{LARGE, Socket, large_bytes, serve};
 use crate::active_bridge::test_fixtures::swap_single_app;
+use crate::active_bridge::test_support::sent_messages;
 use crate::active_bridge::tool_socket::MAX_IN_FLIGHT;
 use crate::messaging_intercept::blob_fixture::{
     DST, Fixture, HIDDEN, MQTT_CLIENT, SRC, UNSERVED_MQTT_CLIENT, fixture, fixture_with_limits,
@@ -25,6 +26,7 @@ use crate::messaging_intercept::blob_fixture::{
 };
 use brenn_lib::messaging::config::Depth;
 use brenn_lib::messaging::{egress_channel_uuid, mqtt_egress_address};
+use brenn_render::bus_messages::attachments_shown;
 use brenn_render::tools::messaging::MCP_MESSAGE_PENDING_LIST_TOOL;
 
 /// A fixture whose agent is offered `BrennSend`, which a `send_files` is
@@ -219,6 +221,11 @@ async fn a_send_carries_forwarded_and_file_attachments_together() {
     let stored = f.retained(DST).await;
     let message = stored.iter().find(|e| e.message_id == id).unwrap();
     assert_eq!(message.attachments.len(), 3);
+    let sent = sent_messages(&f.bridge).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].message_id, id.to_string());
+    assert_eq!(sent[0].address, DST);
+    assert_eq!(sent[0].attachments, attachments_shown(&message.attachments));
     assert_eq!(
         message
             .attachments

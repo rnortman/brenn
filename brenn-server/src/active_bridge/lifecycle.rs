@@ -412,12 +412,21 @@ impl ActiveBridge {
         false
     }
 
-    /// Whether the process of a conversation that nobody has open may live on
-    /// until the compaction idle timer ends. Not if it is condemned, by a reload
-    /// or by a newer conversation, and not if its agent is allowed one process:
-    /// this one must be gone before the next conversation's starts.
+    /// Whether a process whose stop is due may live on until the compaction idle
+    /// timer ends. Not if it is condemned, by a reload or by a newer conversation,
+    /// and not if its agent is allowed one process: this one must be gone before
+    /// the next conversation's starts.
+    ///
+    /// With `context_handoff`, also not if it is on another Claude account than its
+    /// goal. It cannot change accounts any more, and Brenn would go on asking for a
+    /// handoff on an account that may be used up. The next message starts the
+    /// conversation on the right one.
     fn idle_timer_may_hold(&self) -> bool {
-        !self.is_reload_stale() && !self.is_superseded() && !self.app_config().single_instance
+        let asks_on_wrong_account = self.context_handoff.is_some() && self.is_on_wrong_profile();
+        !self.is_reload_stale()
+            && !self.is_superseded()
+            && !self.app_config().single_instance
+            && !asks_on_wrong_account
     }
 
     /// Whether CC's latest snapshot lists any background task.

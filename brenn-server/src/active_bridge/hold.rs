@@ -41,8 +41,8 @@ pub(in crate::active_bridge) enum Hold {
 pub(in crate::active_bridge) struct UserSend {
     pub(super) msg: CcOutgoing,
     pub(super) cc_busy_reason: &'static str,
-    /// The `seq` of each chat message in it.
-    pub(super) chat_seqs: Vec<i64>,
+    /// The `seq` of each stored message in it.
+    pub(super) row_seqs: Vec<i64>,
 }
 
 /// What becomes of a message if CC may not have it now.
@@ -331,7 +331,7 @@ fn next_message(held: &VecDeque<UserSend>) -> Option<(UserSend, usize)> {
                 panic!("BUG: something other than a user message was held");
             };
             message.content.extend(added.content.iter().cloned());
-            next.chat_seqs.extend(&more.chat_seqs);
+            next.row_seqs.extend(&more.row_seqs);
             count += 1;
         }
     }

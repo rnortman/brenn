@@ -170,7 +170,7 @@ impl ActiveBridge {
         self.facts_delivery().due == Some(FactsRecipient::NewSession)
     }
 
-    /// The chat messages that CC is still to be given. A `seq` is added under the
+    /// The stored messages that CC has not been given. A `seq` is added under the
     /// database lock that its row is written under, so whoever has that lock finds
     /// both or neither.
     pub(super) fn not_given(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
@@ -253,10 +253,7 @@ impl ActiveBridge {
         let list = self.find_facts(handoff, Local::now().date_naive()).await;
         let problem = self.list_problem(store, &list);
 
-        let chat_chars = match recipient {
-            FactsRecipient::NewSession => handoff.chat_history_chars,
-            FactsRecipient::SessionWithHistory => 0,
-        };
+        let wants_chat = recipient == FactsRecipient::NewSession && handoff.passes_chat_on();
         let (open, answered, reader) = {
             // One lock for all: a card answered meanwhile is in one of the lists, and
             // chat rows added from here on are left out.
@@ -264,12 +261,12 @@ impl ActiveBridge {
             (
                 brenn_db::get_pending_tool_requests_for_conversation(&conn, self.conversation_id),
                 brenn_db::get_undelivered_results(&conn, self.conversation_id),
-                (chat_chars > 0).then(|| {
+                wants_chat.then(|| {
                     let not_given = self.not_given().clone();
                     ChatHistoryReader::new(
                         &conn,
                         self.conversation_id,
-                        chat_chars,
+                        handoff,
                         not_given,
                         self.app_config().prefix_username,
                     )
@@ -290,7 +287,7 @@ impl ActiveBridge {
         if recipient == FactsRecipient::NewSession {
             info!(
                 conversation_id = self.conversation_id,
-                chat_history_chars = chat_chars,
+                chat_history_chars = handoff.chat_history_chars,
                 turns = chat.as_ref().map_or(0, |chat| chat.turns),
                 since = chat.as_ref().map(|chat| chat.since.as_str()),
                 not_given = self.not_given().len(),

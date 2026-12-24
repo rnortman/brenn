@@ -238,6 +238,8 @@ pub fn wasm_subscriber_entry(slug: &str) -> SubscriberEntry {
     }
 }
 
+pub use brenn_envelope::testutils::fixture_envelope;
+
 // The default `brenn:` `ChannelEntry` builder lives in `brenn_lib`, beside the
 // type it constructs, so the tests of both crates share one literal.
 pub use brenn_lib::messaging::test_support::test_channel_entry;

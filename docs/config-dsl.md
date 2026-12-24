@@ -2603,6 +2603,7 @@ agent PersonalAssistant {
     mount = "ws-alice";
     target_chars = 25000;
     chat_history_chars = 25000;
+    bus_message_chars = 2000;
   }
 }
 
@@ -2623,6 +2624,7 @@ agent HouseHelper {
 | `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
 | `target_chars` | The size, in characters, the agent is asked to keep the list under; 25000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
 | `chat_history_chars` | How much of the end of the chat a new session is given, in characters, at most; 25000 if left out. `0` switches it off. |
+| `bus_message_chars` | How much of one bus message in that chat a new session is given, in characters, at most; 2000 if left out. |
 
 Wherever the list is, the agent reads and edits it with the `ContextFacts` tool.
 There are three places for it:
@@ -2654,7 +2656,7 @@ Refused: the block without any `compact_*` setting; `mount` without `file`, or
 naming a mount the agent does not have; a `file` that is not a plain relative
 path (absolute, or with `.` or `..`); a `file` without `{conversation}` unless
 the agent has `singleton = true`; any other `{` or `}` in `file`; and
-`target_chars = 0`.
+`target_chars = 0` or `bus_message_chars = 0`.
 
 **`{conversation}`** can stand anywhere in `file`, also as part of a name, and
 more than once. In an f-string it is written `{{conversation}}`. An agent without
@@ -2666,12 +2668,20 @@ the same purpose.
 **The end of the chat** goes to every session that starts with nothing, word for
 word, with the time and speaker of each turn. If the agent has `prefix_username`, which
 is on by default for a `multiuser` agent, each typed message is given with the
-name of the user who typed it, and otherwise as the user's. A message that came
-over the bus is always given with its sender's name. An attached file is given as its path, a secret
-one as its name with the instruction not to read it. Tool calls and their
-results, thinking, the text of subagents, and messages from Brenn and Claude
-Code are left out. If the chat is longer than
-`chat_history_chars`, the oldest turns are dropped, and the oldest one that
+name of the user who typed it, and otherwise as the user's. A chat message that
+came over the bus is always given with its sender's name. An attached file is
+given as its path, a secret one as its name with the instruction not to read it. The messages that the agent
+was given on its subscribed channels are in the chat with their channel and
+sender, and those it sent with their address. Of a bus message longer than
+`bus_message_chars` only the start is given, with a note of its full length; of
+an attachment, or a body that is not text, only the type and size. Messages that
+the agent looked up itself with `MessageChannelGet`, other tool calls and their
+results, thinking, the text of subagents, and notices from Brenn and Claude
+Code are left out. So are the agent's answers to Brenn's requests for a handoff
+when several come in a row, with no message from a user or the bus between them:
+only the newest answer is given, so that ignored requests do not push the
+conversation out. Messages sent before Brenn kept a record of them are missing.
+If all this is longer than `chat_history_chars`, the oldest turns are dropped, and the oldest one that
 still fits in part keeps its end. The chat does not reach back past a `/clear`
 that Claude Code acted on, which it does only if messages reach it without a
 prefix (`prefix_device`, on by default, adds one). A session that is resumed or
@@ -2694,10 +2704,32 @@ left out then default to 60 (`compact_reminder_pct`), 75 (`compact_soft_pct`),
 Over the soft threshold, Brenn asks once nothing has happened in the conversation
 for `compact_idle_secs`, whether or not a browser tab still has it open. When the
 last tab leaves in that time, the Claude Code process stays for the rest of it,
-and stops after the handoff or compaction. A message cancels the request. An
-agent with `single_instance = true` is the exception: once no tab is left, and
-the time that `persistent` adds is over, its process stops at once, and Brenn
-does not ask.
+and stops after the handoff or compaction. A chat message cancels the request.
+
+With `context_handoff`, Brenn never stops asking. While the process runs and the
+context is over the soft threshold, it asks again each time `compact_idle_secs`
+have passed without a chat message, until a new session starts or Claude Code
+compacts. A request whose turn fails or is interrupted is followed by the next
+one after the same time. Each request is a turn over the whole context, about 13
+an hour with the default; raise `compact_idle_secs` to be asked less often. Only
+the first one carries the list. The process stays alive meanwhile, also after the
+last tab has closed.
+
+Some processes do not stay for that. Once no tab is left, the time that
+`persistent` adds is over, and the window after chat over the bus has ended as
+well, these stop without being asked, at the end of a running turn or of
+background work:
+
+- one of an agent with `single_instance = true`;
+- with `context_handoff`, one that runs on another Claude account than the agent's
+  current goal, because it can no longer change accounts.
+
+A process that a reload or a [conversation epoch](#conversation-epoch) replaces
+stops too. The next message starts the conversation again, and Brenn asks again if
+it is still over the threshold, except where a newer conversation has replaced it.
+A process that only a message on a subscribed channel woke, and that no tab or
+chat over the bus has reached since, is not due to stop, so Brenn goes on asking
+its agent, whichever account it is on and also with `single_instance`.
 
 Set `compact_hard_pct` below its default of 95, with or without this block.
 Claude Code can compact on its own, or refuse a message, before the context is
@@ -2706,9 +2738,8 @@ Claude Code can compact on its own, or refuse a message, before the context is
 **Nothing is forced.** The new session knows only the list and the end of the
 chat, so it starts only when the agent calls `RequestCompaction`. Brenn refuses the call while the list
 is empty or cannot be used, or while the agent has background tasks running.
-After three prompts that the agent did not follow, Brenn raises a Warning alert
-and stops asking until the user sends a message or Claude Code compacts. If the
-context fills up before a handoff, Claude Code compacts, on its own or because
+After three requests in a row that led to no new session, Brenn raises one Warning
+alert, and goes on asking. If the context fills up before a handoff, Claude Code compacts, on its own or because
 Brenn sends it `/compact`, and the agent is given its list again with the next
 message. A list several times over its target can make Brenn's request for an
 update too long to send, above all with a context window of about 200,000

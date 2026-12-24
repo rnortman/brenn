@@ -137,6 +137,19 @@ async fn the_agent_is_prompted_and_the_process_stops_afterwards() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn after_a_handoff_that_was_called_off_a_due_stop_waits_for_the_next_prompt() {
+    for interrupted in [false, true] {
+        let mut h = full(true, agent(true, false)).await;
+        h.agent_calls().await;
+        h.tab_leaves().await;
+        assert!(h.stop_is_due());
+        h.turn_breaks_off(interrupted).await;
+        assert!(h.rig.is_registered().await);
+        h.prompt_after_the_idle_time().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_prompt_that_is_being_written_is_waited_for() {
     // Also where the timer could not hold the process.
     for single_instance in [false, true] {
@@ -225,6 +238,78 @@ async fn a_condemned_process_and_one_of_a_kind_stop_at_the_turn_end_that_starts_
         h.rig.turn_ends().await;
         h.stopped_without_a_prompt().await;
     }
+}
+
+/// The agent of [`agent`], whose goal is the account `spare`.
+fn agent_with_accounts(handoff: bool) -> TestBridgeConfig {
+    TestBridgeConfig {
+        cc_profiles: Some(goal_for("test", &["spare", "main"])),
+        ..agent(handoff, false)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_due_stop_waits_for_the_handoff_only_on_the_right_account() {
+    for (handoff, account) in [(true, "spare"), (true, "main"), (false, "main")] {
+        let mut h = full(handoff, agent_with_accounts(handoff)).await;
+        let bridge = h.rig.bridge.clone();
+        bridge.set_cc_profile_for_test(Some("spare"));
+        h.rig.turn_ends().await;
+        h.tab_leaves().await;
+        assert!(h.stop_is_due());
+        assert!(h.rig.is_registered().await);
+
+        bridge.set_cc_profile_for_test(Some(account));
+        // This must start a turn and leave the idle timer running.
+        bridge.send_cc_only_system_text("an event").await.unwrap();
+        h.rig.sent();
+        h.rig.turn_ends().await;
+        if handoff && account == "main" {
+            h.stopped_without_a_prompt().await;
+            assert_eq!(h.starts(), 0);
+            continue;
+        }
+        for _ in 0..if handoff { 5 } else { 1 } {
+            assert!(h.rig.is_registered().await, "{handoff} {account}");
+            h.idle_time_passes().await;
+            assert!(h.prompt().contains("80%"), "{handoff} {account}");
+            h.rig.turn_ends().await;
+        }
+    }
+}
+
+/// No tab was ever open, as when only the bus woke the process.
+#[tokio::test(start_paused = true)]
+async fn with_no_stop_due_a_process_on_the_wrong_account_switches_and_is_asked_there() {
+    let mut h = handoff_with(Start::Works, agent_with_accounts(true)).await;
+    let bridge = h.rig.bridge.clone();
+    bridge.set_cc_profile_for_test(Some("main"));
+    h.host.resumes.store(true, Ordering::SeqCst);
+    set_context_usage(&bridge, 80);
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    until("the account has changed", async || {
+        h.starts() == 1 && !bridge.swapping.load(Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(bridge.cc_profile_name().as_deref(), Some("spare"));
+    assert!(!h.stop_is_due());
+    h.idle_time_passes().await;
+    let sent = texts(&mut h.new).concat().concat();
+    assert!(sent.contains("currently 80% full"), "{sent}");
+    assert!(h.rig.sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_no_stop_due_an_agent_with_one_process_is_asked_like_any_other() {
+    let mut h = handoff_with(Start::Works, agent(true, true)).await;
+    set_context_usage(&h.rig.bridge, 80);
+    for _ in 0..5 {
+        h.rig.turn_ends().await;
+        h.idle_time_passes().await;
+        assert!(h.prompt().contains("currently 80% full"));
+    }
+    assert!(h.rig.is_registered().await);
 }
 
 /// Nobody is watching, so the alert is all that tells of the crash.

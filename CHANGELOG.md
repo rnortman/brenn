@@ -83,19 +83,32 @@ All notable changes to Brenn are documented here.
     longest. The marks are the agent's own report. `target_chars` is the size it
     is asked to stay under, 25000 characters by default; nothing enforces it.
   - **The end of the chat goes along,** word for word, with the time and speaker
-    of each turn but without tool calls, so the agent need not copy it into the
-    list. `chat_history_chars` sets how much, 25000 characters by default; `0`
+    of each turn, so the agent need not copy it into the list.
+    `chat_history_chars` sets how much, 25000 characters by default; `0`
     switches it off. With `prefix_username`, on by default for a `multiuser`
     agent, it says who typed what. Set the `compact_*` thresholds well above
     this and the size of the list (`target_chars`) together, or the new session
     will soon be asked to hand off again.
-  - **Nothing is forced.** The new session starts only when the agent asks for
-    it, and not while the list is empty or background tasks run. After three
-    requests that lead to no handoff, Brenn raises a Warning alert and stops
-    asking until the user writes or the conversation is compacted.
+  - **Bus messages are part of that chat,** both those the agent was given on its
+    channels and those it sent, push notifications and MQTT included. They count
+    toward the same limit. Of a long one only the start is passed on, 2000
+    characters by default (`bus_message_chars`), and the agent is told to record
+    what matters in the rest as a fact. Other tool calls are left out.
+  - **Nothing is forced, but Brenn keeps asking.** The new session starts only
+    when the agent asks for it, and not while the list is empty or background
+    tasks run. Until then, while the context is over the soft threshold
+    (`compact_soft_*`), Brenn asks again each time `compact_idle_secs` have passed
+    without a chat message: about 13 times an hour with the default of 270. Each
+    request is a turn over the whole context, so raise that setting if this costs
+    too much. After three requests in a row that lead to no new session, Brenn
+    raises one Warning alert and goes on asking. If the agent answers such
+    requests without handing off, only its newest answer is passed on, so that
+    they do not crowd out the conversation.
   - **Facts outlast the session that wrote them,** and so does any hostile text
-    the agent copied into them from a mail or a web page, or quoted near the end
-    of the chat. Read `docs/security-posture.md`, section 7.5a, before you
+    the agent copied into them from a mail or a web page. Text near the end of
+    the chat reaches the next session too, without the agent choosing it: what
+    the agent quoted, and the bus messages it was given, such as a mail or a
+    webhook's payload. Read `docs/security-posture.md`, section 7.5a, before you
     switch this on for an agent that reads text from strangers.
   - **A message that did not reach the agent may still be acted on later,**
     because a new session can find it in the chat. The error or card that
@@ -114,7 +127,10 @@ All notable changes to Brenn are documented here.
   the agent. If the last tab closed or switched away before that, Brenn usually
   stopped the process and the prompt was lost. Now the process stays for the
   rest of that time, does the compaction or handoff with nobody watching, and
-  then stops. A message sent in time cancels it.
+  then stops. A message sent in time cancels it. With `context_handoff` the
+  process stays for as long as Brenn keeps asking. The exception is a process on
+  another Claude account than the one the agent should now use: it stops, and the
+  next message starts the conversation on the right account.
 - **Fixed: a user who only watches another user's session could act on it.** This
   concerns agents with `single_instance = true`. The watching user was shown the
   open approval requests and could answer them, even with a rule that lasts, as

@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use brenn_cc::protocol::incoming::SYNTHETIC_MODEL;
 use brenn_obs::alerting::AlertDispatcher;
 use brenn_ws_types::WsServerMessage;
 use tracing::{debug, warn};
@@ -23,10 +24,10 @@ fn compute_usage_pct(current: u64, max: u64) -> u8 {
 
 /// Update context fill from the assistant message's token-usage fields.
 ///
-/// Only top-level messages drive the user-facing pill (A11). Subagent messages
+/// Only top-level messages drive the user-facing pill. Subagent messages
 /// have a non-None `parent_tool_use_id` and are skipped. Broadcasts
 /// `ContextUsage` immediately so the seeded `max_tokens` is visible on the wire
-/// before the matching `result` arrives (A8).
+/// before the matching `result` arrives.
 ///
 /// Returns `Some(new_slug)` on a genuine mid-session model switch
 /// (`Some(old)` → `Some(new)`). The caller must then do a cache lookup for
@@ -38,23 +39,21 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
     alert_dispatcher: &AlertDispatcher,
 ) -> Option<String> {
     if msg.attribution.parent_tool_use_id.is_some() {
-        return None; // Subagent — skip.
+        return None;
+    }
+    // A notice of CC's own says nothing about the model or the context, and Brenn
+    // has to know the fill to ask for the handoff again after a failed turn.
+    // Without `context_handoff` the notice counts as a switch of the model and
+    // clears the figure: a prompt after a failed turn would be followed by a
+    // `/compact`, whatever became of the prompt.
+    if bridge.context_handoff.is_some() && msg.message.model.as_deref() == Some(SYNTHETIC_MODEL) {
+        return None;
     }
 
-    // Track active top-level model slug for modelUsage lookup at result time.
-    // Done unconditionally before the usage check — slug tracking is independent
-    // of whether this particular message carries usage tokens (correctness-5).
-    // On genuine slug change (Some(old) → Some(new)), null context_usage and
-    // seed_max_tokens so the caller can re-seed from the cache. Initial
-    // assignment (None → Some) does not signal — the init-time seed is correct.
-    // `update_max_tokens_from_result` overwrites with the authoritative
-    // contextWindow value at turn-end (correctness-1 fix).
-    //
-    // Efficiency: borrow-compare with as_deref() first so the steady-state path
-    // (same slug) pays zero heap allocations. Allocate only on the rare branches
-    // (initial assignment or genuine switch). The genuine-switch branch also sets
-    // `seed_switch = None` directly, avoiding the redundant seed_max_tokens
-    // lock-read below (seed is already known to be None on that branch).
+    // The slug is needed for the modelUsage lookup at result time, so it is
+    // tracked before the usage check, whether or not this message carries usage
+    // tokens. Initial assignment (None → Some) does not signal — the init-time
+    // seed is correct.
     let mut seed_switch: Option<Option<u64>> = None; // Some(None) on genuine switch
     let new_model_slug: Option<String> = if let Some(model) = msg.message.model.as_deref() {
         let mut slot = bridge
@@ -68,7 +67,6 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
         }
         if is_genuine_switch {
             drop(slot);
-            // Clear stale state; signal caller to re-seed from cache.
             *bridge
                 .seed_max_tokens
                 .lock()
@@ -117,12 +115,9 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
         + cc_usage.cache_creation_input_tokens.unwrap_or(0)
         + cc_usage.input_tokens.unwrap_or(0);
 
-    // Resolve max_tokens before entering the context_usage mutation block.
     // seed_max_tokens is None when no cache entry exists (fresh deployment or
     // mid-session switch to an unseen model) — defer broadcast rather than
     // using a hardcoded guess that would be wrong for 1M models.
-    // On genuine slug change, seed_switch already carries None (set above);
-    // skip the redundant lock acquisition on that rare branch.
     let seed = seed_switch
         .unwrap_or_else(|| *bridge.seed_max_tokens.lock().expect("seed_max_tokens lock"));
 
@@ -131,8 +126,6 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
         let max = slot.as_ref().map(|u| u.max_tokens).or(seed);
 
         let Some(max) = max else {
-            // No denominator available yet — defer broadcast until the
-            // result frame provides the authoritative contextWindow value.
             debug!("context usage broadcast deferred — no max_tokens available yet");
             return new_model_slug;
         };
@@ -150,11 +143,6 @@ pub(in crate::active_bridge) fn update_context_from_assistant(
         (updated, changed)
     };
 
-    // Broadcast immediately so the seeded max_tokens is observable on the
-    // wire before the matching result arrives (A8). A follow-up broadcast
-    // from handle_turn_completed (after update_max_tokens_from_result)
-    // overwrites with the authoritative value. Skip when unchanged to avoid
-    // redundant frames within a single turn.
     if changed {
         broadcast_context_usage(bridge, &snapshot);
     }

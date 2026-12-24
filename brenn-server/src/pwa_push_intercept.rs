@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
 use brenn_pwa_push::publish::{GetTargetResult, PushSendResult, Urgency};
+use brenn_render::bus_messages::{BodyShown, SentMessage};
 use serde::Serialize;
 
 use crate::active_bridge::{ActiveBridge, ToolOutcome};
@@ -403,25 +404,30 @@ async fn execute_send(
             failed_stale_user,
             failed_invalid_endpoint,
             remaining_budget,
-        } => outcome_ok(&PwaPushSendOk {
-            address: canonical_addr,
-            attempted: delivered + gone + failed + failed_stale_user + failed_invalid_endpoint,
-            delivered,
-            failed,
-            failed_invalid_endpoint,
-            failed_stale_user,
-            gone,
-            message_id: message_uuid.to_string(),
-            ok: true,
-            remaining_budget,
-        }),
-        // Covers two producer branches in pwa_push::publish:
-        // (a) channel-disabled-via-config (!pwa_push_enabled()) and
-        // (b) unknown-app routing bug (apps.get() returned None).
-        // Both return the same variant; branch (b) also emits a
-        // tracing::warn! inside the library. If on-call sees this
-        // error with no obvious config reason, check the library-level
-        // warn! log for the routing-bug indicator.
+        } => {
+            let sent = SentMessage {
+                message_id: message_uuid.to_string(),
+                address: canonical_addr,
+                title,
+                body: BodyShown::Text(body),
+                deliver_after: None,
+                attachments: Default::default(),
+                reached_no_device: delivered == 0,
+            };
+            bridge.record_bus_sent(&sent).await;
+            outcome_ok(&PwaPushSendOk {
+                address: sent.address,
+                attempted: delivered + gone + failed + failed_stale_user + failed_invalid_endpoint,
+                delivered,
+                failed,
+                failed_invalid_endpoint,
+                failed_stale_user,
+                gone,
+                message_id: sent.message_id,
+                ok: true,
+                remaining_budget,
+            })
+        }
         PushSendResult::MissingSender => {
             outcome_err(Cow::Borrowed("push is not enabled for this app"))
         }
@@ -482,7 +488,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req};
+    use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req, sent_messages};
 
     // -----------------------------------------------------------------------
     // MockPwaPushSender — captures send() args for injection-assertion tests.
@@ -497,13 +503,29 @@ mod tests {
 
     struct MockPwaPushSender {
         captured_send_args: Mutex<Option<CapturedSendArgs>>,
+        /// The answer to the next send, in place of [`accepted`] with no device.
+        next_result: Mutex<Option<PushSendResult>>,
         endpoint_policy: brenn_lib::pwa_push::config::EndpointPolicy,
+    }
+
+    fn accepted(address: &str, delivered: u32) -> PushSendResult {
+        PushSendResult::Ok {
+            message_uuid: uuid::Uuid::nil(),
+            address: address.to_string(),
+            delivered,
+            gone: 0,
+            failed: 0,
+            failed_stale_user: 0,
+            failed_invalid_endpoint: 0,
+            remaining_budget: u32::MAX,
+        }
     }
 
     impl MockPwaPushSender {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 captured_send_args: Mutex::new(None),
+                next_result: Mutex::new(None),
                 endpoint_policy: brenn_lib::pwa_push::config::EndpointPolicy::new(vec![], false),
             })
         }
@@ -529,16 +551,8 @@ mod tests {
                 address: address.to_string(),
                 body: body.to_string(),
             });
-            brenn_pwa_push::publish::PushSendResult::Ok {
-                message_uuid: uuid::Uuid::nil(),
-                address: address.to_string(),
-                delivered: 0,
-                gone: 0,
-                failed: 0,
-                failed_stale_user: 0,
-                failed_invalid_endpoint: 0,
-                remaining_budget: u32::MAX,
-            }
+            let next = self.next_result.lock().await.take();
+            next.unwrap_or_else(|| accepted(address, 0))
         }
 
         async fn get_target(
@@ -1527,6 +1541,30 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_push_is_recorded_with_whether_it_reached_a_device() {
+        let (bridge, mock) = bridge_with_mock_push().await;
+        let input = json!({ "address": "pwa_push:test", "body": "hi", "title": "Garage" });
+        *mock.next_result.lock().await = Some(PushSendResult::MissingSender);
+        execute_pwa_push_tool(&bridge, MCP_PUSH_SEND_TOOL, &input).await;
+        assert!(sent_messages(&bridge).await.is_empty());
+
+        for delivered in [0, 1] {
+            *mock.next_result.lock().await = Some(accepted("pwa_push:test", delivered));
+            execute_pwa_push_tool(&bridge, MCP_PUSH_SEND_TOOL, &input).await;
+        }
+        let expected = [true, false].map(|reached_no_device| SentMessage {
+            message_id: uuid::Uuid::nil().to_string(),
+            address: "pwa_push:test".to_string(),
+            title: Some("Garage".to_string()),
+            body: BodyShown::Text("hi".to_string()),
+            deliver_after: None,
+            attachments: Default::default(),
+            reached_no_device,
+        });
+        assert_eq!(sent_messages(&bridge).await, expected);
     }
 
     // -----------------------------------------------------------------------

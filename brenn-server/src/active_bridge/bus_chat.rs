@@ -2370,7 +2370,10 @@ mod tests {
             } else {
                 assert!(errors.is_empty(), "{errors:?}");
                 let request = format!("{:?}", sent.try_recv().unwrap().msg);
-                assert!(request.contains("with the ContextFacts tool"), "{request}");
+                assert!(
+                    request.contains("the full description of RequestCompaction"),
+                    "{request}"
+                );
             }
         }
     }

@@ -41,13 +41,14 @@ fn an_empty_block_is_carried() {
 fn every_key_is_carried() {
     assert_eq!(
         lowered(
-            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_chars = 5000; chat_history_chars = 0; }"#
+            r#"context_handoff { file = "pa/context.facts"; mount = "notes"; target_chars = 5000; chat_history_chars = 0; bus_message_chars = 1; }"#
         ),
         ContextHandoffRaw {
             file: Some(PathBuf::from("pa/context.facts")),
             mount: Some("notes".to_string()),
             target_chars: Some(5000),
             chat_history_chars: Some(0),
+            bus_message_chars: Some(1),
         }
     );
 }
@@ -150,11 +151,13 @@ fn a_file_that_could_leave_its_directory_is_refused() {
 }
 
 #[test]
-fn a_target_of_zero_is_refused() {
-    assert_refused(
-        "singleton = true; context_handoff { target_chars = 0; }",
-        "`target_chars` must be at least 1",
-    );
+fn a_size_of_zero_is_refused() {
+    for key in ["target_chars", "bus_message_chars"] {
+        assert_refused(
+            &format!("singleton = true; context_handoff {{ {key} = 0; }}"),
+            &format!("`{key}` must be at least 1"),
+        );
+    }
 }
 
 #[test]
@@ -225,6 +228,7 @@ fn a_block_without_a_file_resolves_to_a_list_kept_by_brenn() {
         ContextHandoff {
             target_chars: 25000,
             chat_history_chars: 25000,
+            bus_message_chars: 2000,
             store: FactsStore::Brenn,
         }
     );
@@ -251,11 +255,13 @@ fn stated_sizes_are_kept_apart() {
     let handoff = ContextHandoffRaw {
         target_chars: Some(5000),
         chat_history_chars: Some(1000),
+        bus_message_chars: Some(300),
         ..Default::default()
     };
     let handoff = resolved(dir.path(), handoff, false);
     assert_eq!(handoff.target_chars, 5000);
     assert_eq!(handoff.chat_history_chars, 1000);
+    assert_eq!(handoff.bus_message_chars, 300);
 }
 
 #[test]

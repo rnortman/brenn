@@ -37,13 +37,8 @@ pub(super) enum Obstacle {
 }
 
 impl Obstacle {
-    /// Whether to leave the agent alone until a turn has succeeded. A prompt
-    /// would start another turn after an interrupt, or fail like this one.
-    pub(super) fn pauses_prompts(self) -> bool {
-        matches!(self, Self::Interrupted | Self::Failed)
-    }
-
-    /// What the agent is told, unless it is left alone.
+    /// What the agent is told. Nothing after an interrupt, because that would start
+    /// another turn, or after a failure, because it would fail like this one.
     pub(super) fn notice(self) -> Option<SystemMessageRender> {
         let reason = match self {
             Self::Interrupted | Self::Failed => return None,

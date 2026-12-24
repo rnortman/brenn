@@ -10,12 +10,16 @@ pub(crate) mod args;
 
 use std::sync::Arc;
 
+use brenn_envelope::{OCTET_STREAM, PAYLOAD_ATTACHMENT};
 use brenn_lib::mqtt::MqttPublishOptions;
 use brenn_messaging::{
     AttachmentName, MessageBody, Messenger, PublishCheck, PublishOrigin, PublishPayload,
     PublishRequest, PublishResult, PublishTo,
 };
 use brenn_messaging_store::blob::{BlobHold, HeldAttachments};
+use brenn_render::bus_messages::{
+    AttachmentShown, AttachmentsShown, BodyShown, SentMessage, attachments_shown,
+};
 use chrono::{DateTime, Utc};
 
 use crate::active_bridge::{ActiveBridge, ToolOutcome};
@@ -211,6 +215,7 @@ pub(crate) async fn publish(
         payload,
         deliver_after,
     } = outgoing;
+    let (body, attachments_shown) = shown(&payload, &attachments);
     let request = PublishRequest {
         deliver_after,
         attachments,
@@ -230,15 +235,56 @@ pub(crate) async fn publish(
             message_id,
             address,
             remaining_budget,
-        } => answer::committed(
-            bridge,
-            messenger,
-            &destination,
-            message_id,
-            &address,
-            remaining_budget,
-        ),
+        } => {
+            let agent_address = match destination {
+                OutgoingTo::Channel(_) => address.as_str(),
+                // The path commits it to an internal channel.
+                OutgoingTo::Mqtt { .. } => to,
+            };
+            bridge
+                .record_bus_sent(&SentMessage {
+                    message_id: message_id.to_string(),
+                    address: agent_address.to_string(),
+                    title: None,
+                    body,
+                    deliver_after,
+                    attachments: attachments_shown,
+                    reached_no_device: false,
+                })
+                .await;
+            answer::committed(
+                bridge,
+                messenger,
+                &destination,
+                message_id,
+                &address,
+                remaining_budget,
+            )
+        }
         refused => refused_as(bridge, tool, to, refused),
+    }
+}
+
+/// What a [`SentMessage`] says of a payload and the attachments beside it.
+fn shown(payload: &PublishPayload, attachments: &HeldAttachments) -> (BodyShown, AttachmentsShown) {
+    match payload {
+        PublishPayload::Body(body) => (body.into(), attachments_shown(attachments.refs())),
+        // It has no other attachment.
+        PublishPayload::Oversize {
+            bytes,
+            content_type,
+        } => {
+            let payload = AttachmentShown {
+                size: bytes.len() as u64,
+                content_type: content_type
+                    .clone()
+                    .unwrap_or_else(|| OCTET_STREAM.to_string()),
+            };
+            (
+                BodyShown::Text(String::new()),
+                [(PAYLOAD_ATTACHMENT.to_string(), payload)].into(),
+            )
+        }
     }
 }
 

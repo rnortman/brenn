@@ -2411,8 +2411,9 @@ mod tests {
         conn.handle_request_compaction().await;
         let rows = brenn_db::conversation::get_messages(&*db.lock().await, conv_id);
         assert!(
-            rows.iter()
-                .any(|row| row.payload.contains("with the ContextFacts tool")),
+            rows.iter().any(|row| row
+                .payload
+                .contains("the full description of RequestCompaction")),
             "{rows:?}"
         );
     }

@@ -20,6 +20,9 @@ use brenn_lib::messaging::{Attachments, EnvelopeShape, MessageBody, write_attach
 ///
 /// Each attachment is shown by name with its size and content type; the blob's
 /// id is not written.
+///
+/// Conversations store what they were shown, and it is read back: see
+/// [`conversation_batch_json`].
 pub struct ConversationShape;
 
 impl EnvelopeShape for ConversationShape {
@@ -98,6 +101,10 @@ impl Serialize for ConversationEnvelopes<'_> {
 /// subscribes to. Nothing in the text is batch-wide: each element carries its
 /// own `channel`, `envelope_type` and, where the message came through a
 /// transport, `transport`. A one-message delivery is a one-element array.
+///
+/// The text stays in the conversation's stored card, from which
+/// `brenn_render::bus_messages` reads the messages back for the chat that a new
+/// session is given. Cards stored in a shape it cannot read are missing there.
 pub fn conversation_batch_json(envelopes: &[MessageEnvelope]) -> Option<String> {
     if envelopes.is_empty() {
         return None;

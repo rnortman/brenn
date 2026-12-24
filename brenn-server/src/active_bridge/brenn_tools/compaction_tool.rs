@@ -174,15 +174,14 @@ mod tests {
             (0, "your context facts", "if needed"),
             (
                 1000,
-                "the end of this chat (up to 1000 characters of it, without tool calls) and \
-                 your context facts",
+                "the end of this chat with your bus messages, but no other tool calls (up to \
+                 1000 characters, at most 2000 of each bus message) and your context facts",
                 "if something in it should outlast the chat",
             ),
         ] {
             let answer = handoff_accepted(&ContextHandoff {
-                target_chars: 25000,
                 chat_history_chars,
-                store: FactsStore::Brenn,
+                ..ContextHandoff::with_defaults(FactsStore::Brenn)
             });
             assert_eq!(
                 answer,

@@ -12,6 +12,7 @@
 //!   message prefix, the app-facing tool implementations, and the approval
 //!   card each tool request renders as.
 //! - [`system_message`] — system-category messages, built on the two above.
+//! - [`bus_messages`] — the bus messages of a conversation, read from its rows.
 //! - [`chat_history`] — the end of the chat as text for a new CC session.
 //! - [`history`] — conversation replay, built on all of them.
 //!
@@ -22,6 +23,7 @@
 pub mod approval_formatter;
 pub mod artifact;
 pub mod artifact_snapshot;
+pub mod bus_messages;
 pub mod cc_message_prefix;
 pub mod chat_history;
 pub mod context_facts;

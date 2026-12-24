@@ -53,6 +53,8 @@ pub fn find_replay_seam(conn: &Connection, conversation_id: i64, limit: usize) -
 pub(crate) enum UserRow<'a> {
     /// A message of Brenn's own, shown as a card.
     System {
+        /// What CC was given.
+        text: &'a str,
         rendered_html: &'a str,
         category: SystemMessageCategory,
     },
@@ -80,6 +82,7 @@ pub(crate) fn parse_user_row<'a>(payload: &'a serde_json::Value, msg_id: i64) ->
     };
     match optional("rendered_html") {
         Some(rendered_html) => UserRow::System {
+            text: string(&payload["message"]["content"], "content"),
             rendered_html,
             category: parse_system_category(payload, msg_id),
         },
@@ -216,6 +219,7 @@ pub fn build_history(
                         UserRow::System {
                             rendered_html,
                             category,
+                            ..
                         } => Some(WsServerMessage::SystemMessageBroadcast {
                             rendered_html: rendered_html.to_string(),
                             category,
@@ -427,6 +431,7 @@ pub fn build_simplified_page(
                         UserRow::System {
                             rendered_html,
                             category,
+                            ..
                         } => Some(HistoryPageMessage {
                             seq: msg.seq,
                             role: "user".to_string(),
@@ -797,13 +802,29 @@ mod tests {
         }
     }
 
-    // ──────────────────────────────────────────────────────────────────────
-    // System-message replay parity (system-message-collapse design)
-    // ──────────────────────────────────────────────────────────────────────
+    #[test]
+    fn a_message_sent_on_the_bus_is_not_replayed() {
+        let db = init_db_memory();
+        let conn = db.blocking_lock();
+        let user_id = create_user(&conn, "owner", "$argon2id$fake");
+        let conv_id = conversation::create_conversation(&conn, user_id, "test", false);
+        conversation::append_message(
+            &conn,
+            conv_id,
+            MessageDirection::Incoming,
+            conversation::BUS_SENT,
+            None,
+            None,
+            r#"{"message_id": "m", "address": "brenn:x", "body": "hi"}"#,
+            None,
+            None,
+            None,
+        );
+        assert!(test_build_history(&conn, conv_id).is_empty());
+    }
 
     /// System rows (written by `send_system_message`) must replay as
-    /// `SystemMessageBroadcast`, not `UserMessageEcho`. Renamed from
-    /// `replay_system_message_carries_rendered_html_and_category`.
+    /// `SystemMessageBroadcast`, not `UserMessageEcho`.
     #[test]
     fn replay_row_with_rendered_html_emits_system_broadcast() {
         // Hand-craft a row that mirrors what `send_system_message` writes:

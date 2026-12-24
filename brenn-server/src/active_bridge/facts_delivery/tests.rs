@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use brenn_cc::protocol::CcOutgoing;
 use brenn_cc::protocol::outgoing::UserContentBlock;
 use brenn_cc::session::{OutgoingEnvelope, SessionEvent, SessionInfo};
+use brenn_lib::messaging::MessageEnvelope;
+use brenn_messaging::testutils::fixture_envelope;
 use brenn_obs::alerting::{AlertDispatcher, CountingAlerter, RateLimiter, noop_alert_dispatcher};
+use brenn_render::system_message::render_messages_received;
 use brenn_ws_types::{PermissionModeValue, SystemMessageCategory, WsServerMessage};
 use tokio::sync::{broadcast, mpsc};
 
@@ -758,4 +761,42 @@ async fn a_resumed_session_is_given_a_list_that_has_moved_once() {
             }
         }
     }
+}
+
+async fn deliver_from_bus(bridge: &ActiveBridge, message: &MessageEnvelope) -> Result<(), String> {
+    let card = render_messages_received(std::slice::from_ref(message)).unwrap();
+    let delivery = bridge.begin_store_delivery().await.expect("open stores");
+    delivery.send(card).await
+}
+
+#[tokio::test]
+async fn a_bus_message_is_history_only_once_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path()).await;
+    let bridge = rig.bridge.clone();
+    let message = MessageEnvelope {
+        sender: "alice".into(),
+        ..fixture_envelope("brenn:household", "dinner", "dinner at seven".into())
+    };
+    let turn = "Bus (brenn:household, from alice): dinner at seven";
+    rig.type_alone("earlier").await;
+
+    install_failing_session(&bridge).await;
+    deliver_from_bus(&bridge, &message).await.unwrap_err();
+    rig.sent = install_recording_session(&bridge).await;
+    bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("hello").await;
+    assert!(block.contains("User: earlier"), "{block}");
+    assert!(!block.contains(turn), "{block}");
+
+    bridge.set_facts_due(FactsRecipient::NewSession);
+    deliver_from_bus(&bridge, &message).await.unwrap();
+    let blocks = rig.sent();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].contains("User: hello"), "{}", blocks[0]);
+    assert!(!blocks[0].contains(turn), "{}", blocks[0]);
+
+    bridge.set_facts_due(FactsRecipient::NewSession);
+    let block = rig.block_ahead_of("later").await;
+    assert_eq!(block.matches(turn).count(), 1, "{block}");
 }

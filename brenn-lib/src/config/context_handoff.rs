@@ -13,6 +13,8 @@ pub struct ContextHandoffRaw {
     pub target_chars: Option<usize>,
     /// Defaults to [`ContextHandoff::DEFAULT_CHAT_HISTORY_CHARS`].
     pub chat_history_chars: Option<usize>,
+    /// Defaults to [`ContextHandoff::DEFAULT_BUS_MESSAGE_CHARS`].
+    pub bus_message_chars: Option<usize>,
 }
 
 /// Stands for the conversation's id in the path of an agent's facts file.
@@ -27,6 +29,8 @@ pub struct ContextHandoff {
     /// Most characters of the end of the chat that a new session is given. 0:
     /// none.
     pub chat_history_chars: usize,
+    /// Most characters shown of one bus message in that chat. At least 1.
+    pub bus_message_chars: usize,
     pub store: FactsStore,
 }
 
@@ -37,11 +41,15 @@ impl ContextHandoff {
     /// `chat_history_chars` for a block that states none.
     pub const DEFAULT_CHAT_HISTORY_CHARS: usize = 25000;
 
+    /// `bus_message_chars` for a block that states none.
+    pub const DEFAULT_BUS_MESSAGE_CHARS: usize = 2000;
+
     /// The defaults with the list in `store`.
     pub fn with_defaults(store: FactsStore) -> Self {
         Self {
             target_chars: Self::DEFAULT_TARGET_CHARS,
             chat_history_chars: Self::DEFAULT_CHAT_HISTORY_CHARS,
+            bus_message_chars: Self::DEFAULT_BUS_MESSAGE_CHARS,
             store,
         }
     }
@@ -84,8 +92,9 @@ impl ContextHandoff {
     pub fn chat_passed_on(&self) -> Option<String> {
         self.passes_chat_on().then(|| {
             format!(
-                "the end of this chat (up to {} characters of it, without tool calls)",
-                self.chat_history_chars
+                "the end of this chat with your bus messages, but no other tool calls (up to {} \
+                 characters, at most {} of each bus message)",
+                self.chat_history_chars, self.bus_message_chars
             )
         })
     }
@@ -136,11 +145,12 @@ pub enum FactsStore {
 pub const FACTS_TO_INCLUDE: &str = "what you and the user are in the middle of, and anything the \
      user may mention without explaining";
 
-/// What an agent whose chat is passed on need not put into its facts, as
+/// What an agent whose chat is passed on puts into its facts all the same, as
 /// sentences for the agent.
-pub const CHAT_IS_NOT_FOR_FACTS: &str = "Do not transcribe recent chat into the facts; Brenn \
-     passes the end of it on. Still record, in a line or two each, the matters that should \
-     outlast it.";
+pub const CHAT_IS_NOT_FOR_FACTS: &str = "Rely on the chat that Brenn passes on only for what was \
+     just being talked about. Do not copy it into the facts, but record there, in a line or two \
+     each, everything important, however recent, and what matters in the rest of a longer bus \
+     message.";
 
 /// How an agent's list stays small, as sentences for the agent.
 pub const HOW_FACTS_AGE: &str = "Shorten a finished matter to one short line, and delete it only when the user is unlikely \

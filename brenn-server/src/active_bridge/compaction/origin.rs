@@ -21,19 +21,8 @@ pub(super) enum TurnOrigin {
     Foreground,
     /// A CC-autonomous turn (`task-notification` after background work
     /// finishes, `peer` when a background subagent hands its report back).
-    /// `PersistingState` ignores it — CC is still working on the turn it is
-    /// waiting for.
     Background,
 }
-
-/// The wire kind CC stamps on autonomous task-notification result frames.
-/// Note the hyphen — distinct from the `task_notification` (underscore)
-/// system-message subtype.
-const TASK_NOTIFICATION_KIND: &str = "task-notification";
-
-/// The wire kind CC stamps on the turn in which a background subagent's report
-/// is handed back to the primary agent.
-const PEER_KIND: &str = "peer";
 
 /// Classify a completed turn from its `origin` stamp.
 ///
@@ -48,9 +37,7 @@ pub(super) fn classify_turn_origin(
 ) -> TurnOrigin {
     match &result.origin {
         None => TurnOrigin::Foreground,
-        Some(origin) if origin.kind == TASK_NOTIFICATION_KIND || origin.kind == PEER_KIND => {
-            TurnOrigin::Background
-        }
+        Some(origin) if origin.is_autonomous() => TurnOrigin::Background,
         Some(origin) => {
             // origin.kind is attacker-influenceable CC-output content (posture
             // boundary B3): sanitize before it reaches logs, the pager body, and

@@ -9,9 +9,9 @@ use uuid::Uuid;
 use base64ct::Encoding as _;
 
 use super::*;
-use crate::active_bridge::test_support::send_budget_row;
+use crate::active_bridge::test_support::{send_budget_row, sent_messages};
 use crate::messaging_intercept::blob_fixture::{
-    Fixture, HIDDEN, MQTT_CLIENT, PRODUCER, SRC, fixture_with_mqtt, fixture_with_mqtt_limits,
+    DST, Fixture, HIDDEN, MQTT_CLIENT, PRODUCER, SRC, fixture_with_mqtt, fixture_with_mqtt_limits,
 };
 use crate::messaging_intercept::execute_messaging_tool;
 use brenn_envelope::{MessageEnvelope, TransportMeta};
@@ -491,4 +491,90 @@ async fn an_inline_payload_the_blob_store_refuses_is_unstorable() {
         Some(f.bridge.app_config_default_send_budget() - 1),
         "a refused blob spends no budget"
     );
+}
+
+fn png(size: usize) -> AttachmentShown {
+    AttachmentShown {
+        size: size as u64,
+        content_type: "image/png".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_channel_send_is_recorded_and_a_refused_one_is_not() {
+    let f = fixture_with_mqtt(1 << 20).await;
+    f.send(json!({ "to": "brenn:nowhere", "body": "no" })).await;
+    assert!(sent_messages(&f.bridge).await.is_empty());
+    let answer = f.send(json!({ "to": DST, "body": "hi" })).await;
+    let sent = sent_messages(&f.bridge).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(json!(sent[0].message_id), answer["message_id"]);
+    assert_eq!(sent[0].address, DST);
+    assert_eq!(sent[0].body, BodyShown::Text("hi".to_string()));
+}
+
+#[tokio::test]
+async fn an_accepted_send_is_recorded_under_its_topic_and_a_refused_one_is_not() {
+    let f = fixture_with_mqtt(1 << 20).await;
+    let source = snapshot(&f, SRC, b"PNG").await;
+    f.read(SRC).await;
+    call(&f, json!({ "to": "mqtt:elsewhere:x", "body": "no" })).await;
+    assert!(sent_messages(&f.bridge).await.is_empty());
+
+    call(
+        &f,
+        json!({ "to": TO, "body": "on", "deliver_after": "2099-01-01T00:00:00Z" }),
+    )
+    .await;
+    call(
+        &f,
+        json!({ "to": TO, "attachment": reference(source, "snap.png") }),
+    )
+    .await;
+    call(
+        &f,
+        json!({ "to": TO, "body_base64": "AAEC/w==", "content_type": "image/png" }),
+    )
+    .await;
+    let sent = sent_messages(&f.bridge).await;
+    let ids: Vec<String> = committed(&f)
+        .await
+        .iter()
+        .map(|row| row.message_id.to_string())
+        .collect();
+    let [text, file, binary] = &sent[..] else {
+        panic!("expected three records: {sent:?}");
+    };
+    for message in [text, file, binary] {
+        assert_eq!(message.address, TO);
+        assert!(message.message_id.parse::<Uuid>().is_ok());
+    }
+    assert!(ids.contains(&file.message_id), "{ids:?}");
+    assert_eq!(text.body, BodyShown::Text("on".to_string()));
+    assert_eq!(
+        text.deliver_after,
+        Some("2099-01-01T00:00:00Z".parse().unwrap())
+    );
+    assert_eq!(file.body, BodyShown::Text(String::new()));
+    assert_eq!(file.attachments, [("snap.png".to_string(), png(3))].into());
+    let not_text = BodyShown::NotText {
+        content_type: "image/png".to_string(),
+        size: 4,
+    };
+    assert_eq!(binary.body, not_text);
+}
+
+#[test]
+fn an_oversize_payload_is_shown_as_its_attachment() {
+    let shown_as = |content_type: Option<&str>| {
+        let payload = PublishPayload::Oversize {
+            bytes: vec![0; 5],
+            content_type: content_type.map(str::to_string),
+        };
+        let (body, mut attachments) = shown(&payload, &HeldAttachments::none());
+        assert_eq!(body, BodyShown::Text(String::new()));
+        attachments.remove("payload").expect("the payload")
+    };
+    assert_eq!(shown_as(Some("image/png")), png(5));
+    assert_eq!(shown_as(None).content_type, "application/octet-stream");
 }

@@ -995,10 +995,13 @@ pub fn get_artifact_messages(conn: &Connection, conversation_id: i64) -> Vec<Mes
 /// said before it is not given to a later CC session.
 pub const SESSION_CLEARED: &str = "session_cleared";
 
+/// `msg_type` of the row that records a message the agent sent on the bus.
+pub const BUS_SENT: &str = "bus_sent";
+
 /// Get up to `limit` rows before `before_seq` from which the chat between the user
 /// and the primary agent can be read, newest first: outgoing `user` rows,
-/// `assistant` rows that are not a subagent's, and the `result` and
-/// [`SESSION_CLEARED`] rows that delimit them.
+/// `assistant` rows that are not a subagent's, [`BUS_SENT`] rows, and the `result`
+/// and [`SESSION_CLEARED`] rows that delimit them.
 pub fn get_chat_rows_before(
     conn: &Connection,
     conversation_id: i64,
@@ -1010,12 +1013,18 @@ pub fn get_chat_rows_before(
             "FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
              AND ((msg_type = 'user' AND direction = 'outgoing') \
              OR (msg_type = 'assistant' AND parent_tool_use_id IS NULL) \
-             OR msg_type IN ('result', ?4)) \
+             OR msg_type IN ('result', ?4, ?5)) \
              ORDER BY seq DESC LIMIT ?3"
         ))
         .expect("failed to prepare get_chat_rows_before");
     stmt.query_map(
-        (conversation_id, before_seq, limit as i64, SESSION_CLEARED),
+        (
+            conversation_id,
+            before_seq,
+            limit as i64,
+            SESSION_CLEARED,
+            BUS_SENT,
+        ),
         |row| Ok(row_to_message(row)),
     )
     .expect("failed to query chat rows")
@@ -1282,6 +1291,7 @@ mod tests {
         append(conv_id, Incoming, "user", None, None);
         let reply = append(conv_id, Incoming, "assistant", None, None);
         append(conv_id, Incoming, "assistant", Some("toolu_1"), None);
+        let sent = append(conv_id, Incoming, BUS_SENT, None, None);
         append(conv_id, Incoming, "tool_summary", None, None);
         append(conv_id, Incoming, "compact_boundary", None, None);
         let result = append(conv_id, Incoming, "result", None, None);
@@ -1296,9 +1306,9 @@ mod tests {
         };
         assert_eq!(
             seqs(i64::MAX, 10),
-            [from_bus, result, reply, typed, cleared]
+            [from_bus, result, sent, reply, typed, cleared]
         );
-        assert_eq!(seqs(from_bus, 2), [result, reply]);
+        assert_eq!(seqs(from_bus, 2), [result, sent]);
         assert_eq!(seqs(reply, 2), [typed, cleared]);
         assert_eq!(
             get_latest_sender_tz(&conn, conv_id).as_deref(),

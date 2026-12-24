@@ -1,10 +1,7 @@
 //! The context facts of a conversation, as given to a CC session.
 
 use brenn_db::PendingToolRequest;
-use brenn_lib::config::{
-    ContextHandoff, EDIT_MEANS, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT,
-    MARK_USED, READ_MEANS,
-};
+use brenn_lib::config::{ContextHandoff, EDIT_MEANS, FactsStore, ITEM_FORMAT};
 use brenn_lib::util::html_escape;
 use brenn_ws_types::SystemMessageCategory;
 
@@ -15,6 +12,11 @@ use crate::system_message::{SystemMessageRender, wrap_cc_text, wrap_system_detai
 const CARD_INPUT_CHARS: usize = 1000;
 
 const FACTS_TAG: &str = "brenn-context-facts";
+
+/// Points to the rules for a handoff, which only the tool's description has.
+/// Follows "read".
+const DESCRIPTION_AND_CALL: &str = "the full description of RequestCompaction for important \
+     instructions, update the facts, then call it.";
 
 /// Goes with the list wherever Brenn gives it to an agent, because its text can
 /// come from anyone. A hint to the model, not a boundary.
@@ -83,50 +85,42 @@ pub struct FactsToUpdate {
 }
 
 impl FactsToUpdate {
-    /// A request to update the facts, as sentences that follow "a new session
-    /// that knows only", and the block with the list, if they say that it
-    /// follows the prompt.
-    pub(crate) fn request(&self) -> (String, Option<String>) {
-        if self.nearly_full {
-            return (self.brief_request(), None);
+    /// A request to update the facts and hand off, as sentences that follow "a new
+    /// session that knows only", and the block with the list, if they say that it
+    /// follows the prompt. `is_repeat`: Brenn has asked before, and no new session
+    /// started. Such a request never carries the list, or requests without end
+    /// would fill the context.
+    pub(crate) fn request(&self, is_repeat: bool) -> (String, Option<String>) {
+        let (mut text, list) = if self.nearly_full {
+            let brief = self.brief_request();
+            let text = format!("{brief} Commit any uncommitted work, then call RequestCompaction.");
+            (text, None)
+        } else {
+            let list = if self.mid_turn || is_repeat {
+                None
+            } else {
+                self.list.items().map(list_block)
+            };
+            let mut text = format!("{} Read {DESCRIPTION_AND_CALL}", self.state());
+            if list.is_some() {
+                text.push_str(" The list as it is now follows this message.");
+            }
+            (text, list)
+        };
+        if is_repeat {
+            text.push_str(" No new session has started so far. Brenn keeps asking until one does.");
         }
-        if self.mid_turn {
-            return (self.request_for_later(), None);
-        }
-        (
-            self.full_request("The list as it is now follows this message; take"),
-            self.list.items().map(list_block),
-        )
+        (text, list)
     }
 
-    /// [`FactsToUpdate::request`] for a prompt that the agent may act on after
-    /// the list has changed. No list follows.
-    pub(crate) fn request_for_later(&self) -> String {
-        self.full_request(&format!(
-            "Your copy of the list may be out of date: {READ_MEANS} first and take"
-        ))
+    /// The suggestion to hand off, as sentences that follow "a new session that
+    /// knows only".
+    pub(crate) fn suggestion(&self) -> String {
+        format!("{} To do that, read {DESCRIPTION_AND_CALL}", self.state())
     }
 
-    /// `source_of_ids` says where the list is, and ends in "take".
-    fn full_request(&self, source_of_ids: &str) -> String {
-        let state = self.state();
-        let on_chat = self.handoff.on_chat();
-        if self.list.items().is_none() {
-            return format!(
-                "{state} Update them {EDIT_MEANS}: add what is new, and move detail into a file \
-                 you link to. Include {FACTS_TO_INCLUDE}.{on_chat}"
-            );
-        }
-        format!(
-            "{state} Update them {EDIT_MEANS}. {source_of_ids} every ID from it, not from memory. \
-             {MARK_USED} Add what is not in it yet, correct what changed, and review what \
-             has expired. {HOW_FACTS_AGE} Move detail into a file you link to. \
-             Include {FACTS_TO_INCLUDE}.{on_chat}"
-        )
-    }
-
-    /// [`FactsToUpdate::request`] for an agent with little room left. No list
-    /// follows.
+    /// A request only to add facts, for an agent with little room left. The
+    /// description of `RequestCompaction` does not say this by itself.
     pub(crate) fn brief_request(&self) -> String {
         let existing = if self.list.items().is_some() {
             " Leave the existing items as they are."
@@ -753,9 +747,8 @@ mod tests {
     fn a_refusal_says_what_the_new_session_would_have_known() {
         let refusal = |chat_history_chars, list: &FoundList| {
             let handoff = ContextHandoff {
-                target_chars: 25000,
                 chat_history_chars,
-                store: FactsStore::Brenn,
+                ..ContextHandoff::with_defaults(FactsStore::Brenn)
             };
             render_handoff_refusal(&handoff, list)
         };
@@ -771,9 +764,9 @@ mod tests {
             ),
             (
                 1000,
-                "No new session was started. It would know only the end of this chat (up to 1000 \
-                 characters of it, without tool calls), because there are no context facts it \
-                 could use.",
+                "No new session was started. It would know only the end of this chat with your \
+                 bus messages, but no other tool calls (up to 1000 characters, at most 2000 of \
+                 each bus message), because there are no context facts it could use.",
             ),
         ] {
             assert_eq!(

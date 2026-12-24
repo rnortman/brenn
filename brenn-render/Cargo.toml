@@ -23,7 +23,7 @@ brenn-db = { version = "0.1.0", path = "../brenn-db" }
 brenn-lib = { version = "0.1.0", path = "../brenn-lib" }
 brenn-messaging = { version = "0.1.0", path = "../brenn-messaging" }
 brenn-ws-types = { version = "0.1.0", path = "../brenn-ws-types" }
-chrono = "0.4.44"
+chrono = { version = "0.4.44", features = ["serde"] }
 chrono-tz = "0.10.4"
 hex = "0.4.3"
 indexmap = "2"

@@ -1609,6 +1609,7 @@ vocabulary! {
         opt mount: V,
         opt target_chars: V,
         opt chat_history_chars: V,
+        opt bus_message_chars: V,
     }
 
     /// An `attachment_target import { … }` block: one upload affordance an app

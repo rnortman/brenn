@@ -247,6 +247,10 @@ pub struct McpServerStatus {
 
 // --- Assistant ---
 
+/// The model CC names in an `assistant` message that is a notice of its own, for
+/// example of a request the API refused. Its token counts are 0.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMessage {
     pub message: AssistantContent,
@@ -488,6 +492,15 @@ pub struct ResultOrigin {
     pub kind: String,
     #[serde(flatten)]
     pub extra: serde_json::Value,
+}
+
+impl ResultOrigin {
+    /// Whether the kind is known as one of the turns that CC starts by itself:
+    /// about finished background work (`task-notification`), or to hand the report
+    /// of a background subagent back to the primary agent (`peer`).
+    pub fn is_autonomous(&self) -> bool {
+        matches!(self.kind.as_str(), "task-notification" | "peer")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

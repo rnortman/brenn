@@ -458,29 +458,39 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
 }
 
 /// `RequestCompaction`, which starts a new session for an agent with
-/// `context_handoff`.
+/// `context_handoff`. The description then has all the rules for that, and
+/// Brenn's prompts only point to it. It must stay within 2048 characters, where
+/// CC before 2.1.296 cuts it.
 fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> VirtualToolDef {
     if let Some(handoff) = handoff {
-        let comma = if handoff.passes_chat_on() { "," } else { "" };
+        let (comma, looked_up) = if handoff.passes_chat_on() {
+            let looked_up =
+                " Bus messages that you looked up with MessageChannelGet are not passed on.";
+            (",", looked_up)
+        } else {
+            ("", "")
+        };
         return VirtualToolDef {
             name: "RequestCompaction".to_string(),
             cli: CliAccess::ConversationBound,
             description: format!(
                 "Continue this conversation in a new Claude session, which will know only \
-                 {}{comma} and nothing else of this session. Before calling this tool, bring \
-                 the facts up to date {}: include {}. Unless the list has just been shown to \
-                 you, {} first and take every ID from it, not from memory. {} {}{} If \
-                 Brenn has asked you only to add items, do just that, without reading the list \
-                 first. Commit any uncommitted work. The new session starts when the turn of \
-                 this call ends, and messages that arrive after the call go to it.\n\n\
-                 Only call this at natural break points, not mid-task.",
+                 {}{comma} and nothing else of this session.{looked_up}{}\n\n\
+                 Before calling this tool, bring the facts up to date {}. Unless the list has \
+                 just been shown to you, {} first and take every ID from it, not from memory. {} \
+                 Add what is new, correct what changed, and review what has expired. Include {}. \
+                 {} Move detail into a file you link to. If Brenn has asked you only to add \
+                 items, do just that, without reading the list first.\n\n\
+                 Commit any uncommitted work. The new session starts when the turn of this call \
+                 ends, and messages that arrive after the call go to it. Only call this at \
+                 natural break points, not mid-task.",
                 handoff.passed_on(),
+                handoff.on_chat(),
                 crate::config::EDIT_MEANS,
-                crate::config::FACTS_TO_INCLUDE,
                 crate::config::READ_MEANS,
                 crate::config::MARK_USED,
-                crate::config::HOW_FACTS_AGE,
-                handoff.on_chat()
+                crate::config::FACTS_TO_INCLUDE,
+                crate::config::HOW_FACTS_AGE
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
         };
@@ -2980,12 +2990,8 @@ mod tests {
                 .is_none()
         );
         for part in [
-            "bring the facts up to date with the ContextFacts tool: include",
             "call ContextFacts without `ops` first and take every ID",
-            "not from memory. Mark every item you relied on in this session as used, with one \
-             ContextFacts edit: `! ID...`. Shorten",
             crate::config::HOW_FACTS_AGE,
-            "If Brenn has asked you only to add items, do just that, without reading the list",
         ] {
             assert!(
                 of_kept_list.description.contains(part),
@@ -3006,41 +3012,52 @@ mod tests {
     }
 
     #[test]
-    fn request_compaction_says_whether_the_chat_is_passed_on() {
-        let description = |chat_history_chars| {
-            let handoff = crate::config::ContextHandoff {
-                target_chars: 25000,
+    fn request_compaction_has_all_the_rules_and_is_not_cut_by_cc() {
+        use crate::config::{ContextHandoff, FactsStore};
+        let description = |chat_history_chars, bus_message_chars| {
+            let handoff = ContextHandoff {
                 chat_history_chars,
-                store: crate::config::FactsStore::Brenn,
+                bus_message_chars,
+                ..ContextHandoff::with_defaults(FactsStore::Brenn)
             };
             request_compaction_tool(Some(&handoff)).description
         };
-        let without = description(0);
-        assert!(
-            without.starts_with(
-                "Continue this conversation in a new Claude session, which will know only your \
-                 context facts and nothing else of this session. Before calling this tool, "
-            ),
-            "{without}"
+        let expected = |passed_on: &str| {
+            format!(
+                "Continue this conversation in a new Claude session, which will know only \
+                 {passed_on}\n\n\
+                 Before calling this tool, bring the facts up to date with the ContextFacts tool. \
+                 Unless the list has just been shown to you, call ContextFacts without `ops` first \
+                 and take every ID from it, not from memory. Mark every item you relied on in this \
+                 session as used, with one ContextFacts edit: `! ID...`. Add what is new, correct \
+                 what changed, and review what has expired. Include what you and the user are in \
+                 the middle of, and anything the user may mention without explaining. {} Move \
+                 detail into a file you link to. If Brenn has asked you only to add items, do just \
+                 that, without reading the list first.\n\n\
+                 Commit any uncommitted work. The new session starts when the turn of this call \
+                 ends, and messages that arrive after the call go to it. Only call this at natural \
+                 break points, not mid-task.",
+                crate::config::HOW_FACTS_AGE
+            )
+        };
+        assert_eq!(
+            description(25000, 2000),
+            expected(
+                "the end of this chat with your bus messages, but no other tool calls (up to \
+                 25000 characters, at most 2000 of each bus message) and your context facts, and \
+                 nothing else of this session. Bus messages that you looked up with \
+                 MessageChannelGet are not passed on. Rely on the chat that Brenn passes on only \
+                 for what was just being talked about. Do not copy it into the facts, but record \
+                 there, in a line or two each, everything important, however recent, and what \
+                 matters in the rest of a longer bus message."
+            )
         );
-        assert!(!without.contains("chat"), "{without}");
-        let with = description(1000);
-        assert!(
-            with.starts_with(
-                "Continue this conversation in a new Claude session, which will know only the end \
-                 of this chat (up to 1000 characters of it, without tool calls) and your \
-                 context facts, and nothing else of this session. Before calling this tool, "
-            ),
-            "{with}"
+        assert_eq!(
+            description(0, 2000),
+            expected("your context facts and nothing else of this session.")
         );
-        assert!(
-            with.contains(&format!(
-                "{} {} If Brenn has asked you only to add items",
-                crate::config::HOW_FACTS_AGE,
-                crate::config::CHAT_IS_NOT_FOR_FACTS
-            )),
-            "{with}"
-        );
+        let longest = description(usize::MAX, usize::MAX).chars().count();
+        assert!(longest <= 2048, "{longest}");
     }
 
     /// The config language refuses a provided `mcp_name` against a literal

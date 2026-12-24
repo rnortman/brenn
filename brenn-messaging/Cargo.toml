@@ -15,7 +15,7 @@ description = "The messaging runtime: the Messenger engine, the channel stores, 
 # the rules an activation is owed — the mount debt, the readiness gate — are
 # read from the crate that states them rather than restated here.
 [features]
-testutils = ["brenn-messaging-store/testutils"]
+testutils = ["brenn-envelope/testutils", "brenn-messaging-store/testutils"]
 
 [dependencies]
 brenn-activation = { version = "0.1.0", path = "../brenn-activation" }

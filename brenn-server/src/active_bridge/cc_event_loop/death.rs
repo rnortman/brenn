@@ -37,7 +37,6 @@ pub(in crate::active_bridge) async fn reset_session_runtime_state(
         state.reminder_sent = false;
         state.compact_boundary_seen = false;
         state.background_holds = 0;
-        state.prompts_paused = false;
         state.forget_unanswered_prompts();
     }
     // Null out context fill so a reconnecting CC sees a clean slate.
