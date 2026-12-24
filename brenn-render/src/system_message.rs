@@ -1001,7 +1001,7 @@ pub(crate) fn wrap_system_details(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_facts::FoundList;
+    use crate::context_facts::{FoundList, UnusableList};
     use brenn_lib::config::{ContextHandoff, FactsStore};
     use brenn_lib::messaging::Urgency;
     use chrono::Utc;
@@ -1412,14 +1412,16 @@ mod tests {
     }
 
     fn malformed(raw: Option<&str>) -> FoundList {
-        FoundList::Malformed {
+        FoundList::Unusable(UnusableList::Malformed {
             faults: "file line 1: no".to_string(),
             raw: raw.map(str::to_string),
-        }
+        })
     }
 
     fn unreadable() -> FoundList {
-        FoundList::Unreadable("it is not a regular file".to_string())
+        FoundList::Unusable(UnusableList::Unreadable(
+            "it is not a regular file".to_string(),
+        ))
     }
 
     /// What the prompts have in place of the rules.

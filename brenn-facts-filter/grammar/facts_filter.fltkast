@@ -1,0 +1,7 @@
+rule number { transparent; }
+rule date { transparent; }
+rule cmp { transparent; }
+rule date_field { transparent; }
+rule word { transparent; }
+// Without `text_from`, `text` holds the quote marks too. Escapes stay as written.
+rule quoted { text_from: value; transparent; }

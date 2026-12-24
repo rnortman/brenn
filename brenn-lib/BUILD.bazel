@@ -15,6 +15,7 @@ FIRST_PARTY_DEPS = [
     "//brenn-db",
     "//brenn-dsl",
     "//brenn-envelope",
+    "//brenn-facts-filter",
     "//brenn-obs",
     "//brenn-queue",
     "//brenn-tool-proto",

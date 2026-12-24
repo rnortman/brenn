@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use brenn_lib::config::FactsStore;
-use brenn_render::context_facts::FoundList;
+use brenn_render::context_facts::{FoundList, UnusableList};
 use chrono::NaiveDate;
-use graf_facts::Facts;
 use graf_facts::file::FileError;
 use graf_facts::markdown::Document;
+use graf_facts::{Facts, Item};
 use tracing::{error, info, warn};
 
 use crate::confined_open::{EditLimits, EditRefusal, ReadRefusal, edit_beneath, read_beneath};
@@ -82,31 +82,32 @@ impl ListPlace {
     }
 }
 
-/// The list at `place`, as it is to be shown on `today`. One that Brenn keeps has
-/// no items if it is missing.
-pub(crate) fn find_list(place: &ListPlace, target_chars: usize, today: NaiveDate) -> FoundList {
+/// The list at `place`; `None` if the agent's file does not exist. A missing one
+/// that Brenn keeps has no items.
+pub(crate) fn read_list(place: &ListPlace) -> Result<Option<Facts>, UnusableList> {
     let bytes = match read_beneath(&place.root, &place.relative, FILE_LIMIT) {
         Ok(bytes) => bytes,
         Err(refusal) if place.is_absent(&refusal) => {
             if !place.kept {
-                return FoundList::Missing;
+                return Ok(None);
             }
             Vec::new()
         }
-        Err(refusal) => return FoundList::Unreadable(refusal.to_string()),
+        Err(refusal) => return Err(UnusableList::Unreadable(refusal.to_string())),
     };
-    let facts = match parse_list(&bytes, place.markdown) {
-        Ok(facts) => facts,
-        Err(malformed) => return malformed,
-    };
+    parse_list(&bytes, place.markdown).map(Some)
+}
+
+/// The whole list as it is to be shown on `today`.
+pub(crate) fn show_list(facts: &Facts, target_chars: usize, today: NaiveDate) -> FoundList {
     FoundList::Facts {
-        summary: summary_line(&facts, target_chars, today),
-        text: list_text(&facts),
+        summary: summary_line(facts, target_chars, today),
+        text: list_text(facts, |_| true),
     }
 }
 
-fn parse_list(bytes: &[u8], markdown: bool) -> Result<Facts, FoundList> {
-    let malformed = |faults: String| FoundList::Malformed {
+fn parse_list(bytes: &[u8], markdown: bool) -> Result<Facts, UnusableList> {
+    let malformed = |faults: String| UnusableList::Malformed {
         faults,
         raw: (!markdown).then(|| String::from_utf8_lossy(bytes).into_owned()),
     };
@@ -134,8 +135,8 @@ fn name_faults(error: FileError) -> String {
     }
 }
 
-/// Runs file work, which waits for the disk and for other editors' locks. A
-/// panic in it continues here.
+/// Runs work that waits for the disk or for other editors' locks, or that needs
+/// the whole stack of a thread. A panic in it continues here.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> T {
@@ -158,8 +159,7 @@ pub(crate) struct Edited {
 pub(crate) enum EditFailure {
     /// The list is not at fault; this is why the edit was not made, for the agent.
     Refused(String),
-    /// The list cannot be used: malformed or unreadable, never the other two.
-    Unusable(FoundList),
+    Unusable(UnusableList),
 }
 
 /// Applies a batch of edits to the list at `place`, completely or not at all.
@@ -202,7 +202,7 @@ fn edit_failure(place: &ListPlace, refusal: EditRefusal<EditFailure>) -> EditFai
     match refusal {
         EditRefusal::Edit(failure) => failure,
         EditRefusal::File(refusal) => {
-            EditFailure::Unusable(FoundList::Unreadable(refusal.to_string()))
+            EditFailure::Unusable(UnusableList::Unreadable(refusal.to_string()))
         }
         EditRefusal::Write { action, source } => not_written(place, action, source),
         EditRefusal::ResultTooLarge(limit) => EditFailure::Refused(format!(
@@ -292,16 +292,23 @@ pub(crate) fn summary_line(facts: &Facts, target_chars: usize, today: NaiveDate)
     line
 }
 
-/// The list as the agent sees it. Empty if there are no items, whatever the first
-/// line of the file says.
-fn list_text(facts: &Facts) -> String {
-    if facts.items().is_empty() {
+/// The list as the agent sees it, with only the items that `keep` accepts. Empty if
+/// there are none, whatever the first line of the file says.
+pub(crate) fn list_text(facts: &Facts, keep: impl Fn(&Item) -> bool) -> String {
+    let items: Vec<String> = facts
+        .items()
+        .iter()
+        .filter(|item| keep(item))
+        .map(ToString::to_string)
+        .collect();
+    if items.is_empty() {
         return String::new();
     }
     let list = facts.render();
-    list.strip_suffix('\n')
-        .expect("a rendered list ends in a line break")
-        .to_string()
+    let (first_line, _) = list
+        .split_once('\n')
+        .expect("BUG: a rendered list has no first line");
+    format!("{first_line}\n{}", items.join("\n"))
 }
 
 #[cfg(test)]
@@ -356,7 +363,15 @@ mod tests {
     }
 
     fn find(place: &ListPlace) -> FoundList {
-        find_list(place, 25000, day("2026-12-22"))
+        find_for(place, 25000)
+    }
+
+    fn find_for(place: &ListPlace, target_chars: usize) -> FoundList {
+        match read_list(place) {
+            Ok(Some(facts)) => show_list(&facts, target_chars, day("2026-12-22")),
+            Ok(None) => FoundList::Missing,
+            Err(list) => FoundList::Unusable(list),
+        }
     }
 
     fn edit(place: &ListPlace, ops: &str) -> Result<Edited, EditFailure> {
@@ -452,8 +467,12 @@ mod tests {
                 let Err(EditFailure::Unusable(found)) = edit(&place, "+ One") else {
                     panic!("a malformed list was edited");
                 };
-                assert_eq!(found, find(&place), "the faults are those of reading");
-                assert!(matches!(found, FoundList::Malformed { .. }), "{found:?}");
+                assert!(matches!(found, UnusableList::Malformed { .. }), "{found:?}");
+                assert_eq!(
+                    FoundList::Unusable(found),
+                    find(&place),
+                    "the faults are those of reading"
+                );
                 assert_eq!(std::fs::read_to_string(place.host_path()).unwrap(), content);
             }
         }
@@ -475,7 +494,7 @@ mod tests {
         write(&place, "# Notes\n");
         assert!(matches!(
             edit(&place, "+ One"),
-            Err(EditFailure::Unusable(FoundList::Malformed { .. }))
+            Err(EditFailure::Unusable(UnusableList::Malformed { .. }))
         ));
     }
 
@@ -495,10 +514,13 @@ mod tests {
     fn without_the_agents_mount_nothing_is_read_or_created() {
         let dir = tempfile::tempdir().unwrap();
         let place = in_repo(&dir.path().join("mount"), "context.facts");
-        assert!(matches!(find(&place), FoundList::Unreadable(_)));
+        assert!(matches!(
+            find(&place),
+            FoundList::Unusable(UnusableList::Unreadable(_))
+        ));
         assert!(matches!(
             edit(&place, "+ One"),
-            Err(EditFailure::Unusable(FoundList::Unreadable(_)))
+            Err(EditFailure::Unusable(UnusableList::Unreadable(_)))
         ));
         assert!(names(dir.path()).is_empty());
     }
@@ -526,7 +548,7 @@ mod tests {
 
     fn faults(found: FoundList) -> (String, Option<String>) {
         match found {
-            FoundList::Malformed { faults, raw } => (faults, raw),
+            FoundList::Unusable(UnusableList::Malformed { faults, raw }) => (faults, raw),
             other => panic!("expected faults, got {other:?}"),
         }
     }
@@ -601,7 +623,9 @@ mod tests {
     #[test]
     fn a_repo_file_behind_a_symlink_or_too_large_is_not_shown() {
         let large = vec![b'x'; FILE_LIMIT as usize + 1];
-        let FoundList::Unreadable(reason) = found_in_repo("context.facts", Some(&large)) else {
+        let FoundList::Unusable(UnusableList::Unreadable(reason)) =
+            found_in_repo("context.facts", Some(&large))
+        else {
             panic!("a file over the limit was read");
         };
         assert!(reason.contains("larger"), "{reason}");
@@ -614,7 +638,10 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
         let found = find(&in_repo(root.path(), "link"));
-        assert!(matches!(found, FoundList::Unreadable(_)), "{found:?}");
+        assert!(
+            matches!(found, FoundList::Unusable(UnusableList::Unreadable(_))),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -634,7 +661,10 @@ mod tests {
         assert_eq!(faults(find(&place)).1.as_deref(), Some("nonsense\n"));
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        assert!(matches!(find(&place), FoundList::Unreadable(_)));
+        assert!(matches!(
+            find(&place),
+            FoundList::Unusable(UnusableList::Unreadable(_))
+        ));
     }
 
     #[test]
@@ -654,7 +684,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let place = kept(dir.path());
         edit(&place, "+ Open").unwrap();
-        let FoundList::Facts { summary, .. } = find_list(&place, 5000, day("2026-12-22")) else {
+        let FoundList::Facts { summary, .. } = find_for(&place, 5000) else {
             panic!("expected facts");
         };
         assert_eq!(summary, "1 item, 16 characters (target 5000)");

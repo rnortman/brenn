@@ -609,105 +609,6 @@ at boot with the text an agent's subscription gets, the check is one piece
 of code for all of them, and `docs/config-dsl.md` states the rule once for
 every subscriber.
 
-## `context-handoff-texts-maintainer-review`
-
-The maintainer asked to see all the guidance that Brenn gives an agent about its context
-facts and the handoff to a new session, because agents had worded most of it. He edited a
-first file of these texts, and the code follows his edits. A second file has the texts that
-were not in the first, exactly as an agent sees them, with made-up facts and chat. It is
-`unseen-texts.txt` in his private design records, with an untouched copy beside it,
-`unseen-texts-as-built.txt`.
-
-The next step is his: he edits `unseen-texts.txt`. Until he has, there is nothing to build
-here. Nobody else writes to the two files, makes another while they exist, or rewords these
-texts to their own taste. A text that has become wrong is still corrected, except for the
-contradictions below.
-
-Then the code is made to match his edits, by the rules at the top of the file. The untouched
-copy shows what he changed. Where he changed nothing, the text stays as the code has it by
-then. One note in the file is out of date: section 5 says that a session without facts is not
-given the sentence on the format of an item. It is now. If he deletes it there, it goes.
-
-He has seen and edited the descriptions of `RequestCompaction` and of the one facts tool there
-was then; the block at the start of a new session, for a list in a read-only repo, and the
-introduction to the chat after it; the suggestion and the requests to hand off, for a list
-with items; the facts tool's answers when it succeeds; the answer of `RequestCompaction` when
-it accepts, and when it refuses because of background tasks or a missing facts file; and the
-notice of a called-off handoff, except for its reasons. Agents then changed some of his words,
-and the second file shows him where:
-
-- The prompts and replies say that the new session knows "the end of this chat with chat and
-  bus messages". He wrote that in the description of `RequestCompaction`. In the others he had
-  left "with your bus messages", and an agent changed them to match. He has not said which he
-  wants there.
-- The description of `RequestCompaction` says "with one ContextFactsEdit call", where he wrote
-  "with one ContextFacts edit".
-- He asked for two tools in place of the one. An agent chose the names `ContextFactsQuery` and
-  `ContextFactsEdit` and divided his description between them. He has not seen the two
-  descriptions as they now read.
-
-He has not seen the rest, which agents worded. Those that tell an agent what to do, or how
-to read what it is given:
-
-- The block at the start of a session in its other forms: for a session that already knows
-  part of the conversation; for a list in a writable repo, in a markdown file, or kept by
-  Brenn; for a list without items; and the cards that wait for an answer
-  (`brenn-render/src/context_facts.rs`).
-- What is said of a list that is malformed or cannot be read, and the remedy for each place
-  a list can be in; and the suggestion and the requests to hand off when there are no facts
-  yet (the same file, and `brenn-render/src/system_message.rs` for how each of them begins).
-- All texts as they read when no chat is passed on, `chat_history_chars = 0`
-  (`brenn-lib/src/config/context_handoff.rs`, `brenn-lib/src/integration.rs`, and the files
-  of the next item).
-- The other refusals of `RequestCompaction`, and the reasons in the notice of a called-off
-  handoff (`compaction_tool.rs` in `brenn-server/src/active_bridge/brenn_tools/`,
-  `brenn-server/src/active_bridge/handoff.rs`, and `render_handoff_refusal` in
-  `brenn-render/src/context_facts.rs`).
-- The answers of the two facts tools when there are no items or the call fails
-  (`context_facts_tool.rs` in the same `brenn_tools/`, `brenn-server/src/context_facts.rs`).
-- The marks and headings in the passed-on chat (`brenn-render/src/chat_history.rs`).
-- In graf: the example of a batch of edits (`EDIT_EXAMPLE` in
-  `crates/graf-facts/src/edit.rs`); graf's own sentences on facts lists in the tools
-  `graf_facts_apply`, `graf_facts_check` and `graf_ref_attachments`, and the descriptions of
-  the inputs of the first two (`src/cli/mcp.rs`); the help and output of `graf facts`
-  (`src/cli/facts.rs`) and its one-line description (`src/main.rs`); and what graf's lint says
-  of a temporary file that an edit left behind (`src/lint.rs`).
-
-Those that only name a fault:
-
-- Why Brenn did not read or could not write a facts file
-  (`brenn-server/src/confined_open.rs`, `brenn-server/src/context_facts.rs`).
-- graf's messages on faulty edits, malformed lists and files it cannot use (`edit.rs`,
-  `file.rs`, `format.rs` and `markdown.rs` in graf's `crates/graf-facts/src/`). The few that
-  also say what to do belong with the first group.
-
-If the file is missing from his records, the last version in their version history is used.
-Only if there is none, an agent makes the file again. It searches the source files named above,
-and the code that calls them, for the texts he has not seen and those where agents changed his
-words, and shows them exactly as an agent sees them, with made-up facts and chat, the first
-group ahead of the second. The lists above can have missed a text; the search decides. The new
-file gets an untouched copy too, and says at its top how his edits and notes will be read, and
-that he can overrule that. An agent that cannot look in his records asks him for the file.
-
-Some of these texts contradict themselves. That too waits for his wording:
-
-- If a list is malformed or cannot be read, and the agent cannot repair it (it is in a
-  read-only repo, or kept by Brenn), the suggestion and the requests to hand off tell the
-  agent to update the facts, and then say "You cannot repair it." The refusal of
-  `RequestCompaction` and the block at the start of a session say "Keep them current", and
-  then "You cannot repair it." The file does not show the suggestion or the block for such a
-  list. If he settles the contradiction in one of these texts, his change applies to the
-  others too, but only for a list that the agent cannot repair. This rule is an agent's, and
-  he can overrule it. Where his words do not fit another of these texts, he is asked.
-- If a handoff is called off because the configuration has changed, the notice says that the
-  session is restarted, and then that it goes on.
-
-Done = he has edited the file, or said that he is content with it, and the code matches it as
-he left it. A text he leaves as it is stays. If he says that he has not read some sections,
-this entry stays and names only their texts. If he does not want the review, the entry and its
-comment go. Code site (`TODO(context-handoff-texts-maintainer-review)`):
-`brenn-render/src/context_facts.rs`, where most of the first group is defined.
-
 ## `correctness-await-guard-lint-misses-wrapped-guards`
 
 The `await-holding-invalid-types` entries in `clippy.toml` reject a
@@ -1155,16 +1056,17 @@ call in `brenn-wasm/components/google-gmail-compose/src/logic.rs`.
 
 ## `graf-pin-follow-main`
 
-`graf` (`brenn-graf/Cargo.toml`) and `graf-facts` (`brenn-lib/Cargo.toml`,
+`graf` (`brenn-graf/Cargo.toml`) and `graf-facts`
+(`brenn-facts-filter/Cargo.toml`, `brenn-lib/Cargo.toml`,
 `brenn-server/Cargo.toml`) name one commit of graf,
-`75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883`, instead of `branch = "main"`. That
+`9c2211dde3b43fadd0d6de47ac630a218408fbd8`, instead of `branch = "main"`. That
 commit has the fact lists that context handoffs are built on, and graf's `main`
 on GitHub was not at it when the pin was set. An ordinary `cargo update`
 therefore does not bring in newer versions of graf.
 
 GitHub keeps the commit for certain only while a branch or tag of graf contains
 it. It was pushed on the branch
-`context-handoff-fixes/24-context-handoff-fixes--agent-texts-and-asking`.
+`context-handoff-fixes/24-context-handoff-fixes--facts-queries-and-texts`.
 If no branch or tag contains it any more, a fresh build of Brenn may fail. A
 fast-forward or a merge commit brings the commit itself onto `main`. A squash
 or a rebase does not: it gives the same work another hash. Moving the pin helps
@@ -1172,7 +1074,7 @@ later commits of Brenn only. Those that name this hash go on needing it, and
 after a squash or a rebase a tag on it in graf would keep them buildable.
 
 Done = graf's `main` on GitHub contains the fact lists; `graf` and `graf-facts`
-have `branch = "main"` in all three files; `Cargo.lock` and
+have `branch = "main"` in all four files; `Cargo.lock` and
 `cargo-bazel-lock.json` name a commit of `main`; `make check` passes; and this
 entry and its comment in `brenn-graf/Cargo.toml` are gone.
 

@@ -770,6 +770,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "brenn-facts-filter"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "graf-facts",
+]
+
+[[package]]
 name = "brenn-git"
 version = "0.1.0"
 dependencies = [
@@ -866,6 +874,7 @@ dependencies = [
  "brenn-db",
  "brenn-dsl",
  "brenn-envelope",
+ "brenn-facts-filter",
  "brenn-obs",
  "brenn-queue",
  "brenn-surface-schema",
@@ -1255,6 +1264,7 @@ dependencies = [
  "brenn-db",
  "brenn-device-location",
  "brenn-envelope",
+ "brenn-facts-filter",
  "brenn-git",
  "brenn-graf",
  "brenn-hooks",
@@ -2668,7 +2678,7 @@ dependencies = [
 [[package]]
 name = "graf"
 version = "0.5.0"
-source = "git+https://github.com/rnortman/graf.git?rev=75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883#75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
+source = "git+https://github.com/rnortman/graf.git?rev=9c2211dde3b43fadd0d6de47ac630a218408fbd8#9c2211dde3b43fadd0d6de47ac630a218408fbd8"
 dependencies = [
  "anyhow",
  "brenn-mcp",
@@ -2690,7 +2700,7 @@ dependencies = [
 [[package]]
 name = "graf-facts"
 version = "0.1.0"
-source = "git+https://github.com/rnortman/graf.git?rev=75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883#75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
+source = "git+https://github.com/rnortman/graf.git?rev=9c2211dde3b43fadd0d6de47ac630a218408fbd8#9c2211dde3b43fadd0d6de47ac630a218408fbd8"
 dependencies = [
  "chrono",
  "pulldown-cmark",

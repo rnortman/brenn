@@ -1,0 +1,37 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@fltk//:rust.bzl", "generate_rust_parser")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel/policy:defs.bzl", "policy_srcs")
+
+policy_srcs()
+
+exports_files(["Cargo.toml"])
+
+# `out_dir = "src"` puts the outputs beside `lib.rs`, where its `mod` items look.
+generate_rust_parser(
+    name = "filter_gen",
+    src = "grammar/facts_filter.fltkg",
+    ast = True,
+    ast_config = "grammar/facts_filter.fltkast",
+    goal = "filter",
+    out_dir = "src",
+)
+
+rust_library(
+    name = "brenn-facts-filter",
+    srcs = glob(["src/**/*.rs"]) + [":filter_gen"],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True) + [
+        "@fltk//crates/fltk-ast-core:no_python",
+        "@fltk//crates/fltk-cst-core:no_python",
+        "@fltk//crates/fltk-parser-core:no_python",
+    ],
+)
+
+rust_test(
+    name = "brenn-facts-filter_test",
+    crate = ":brenn-facts-filter",
+    edition = "2024",
+)

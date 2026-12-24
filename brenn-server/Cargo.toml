@@ -30,6 +30,7 @@ brenn-cc-profile = { version = "0.1.0", path = "../brenn-cc-profile" }
 brenn-conversation-epoch = { version = "0.1.0", path = "../brenn-conversation-epoch" }
 brenn-common = { version = "0.1.0", path = "../brenn-common" }
 brenn-envelope = { path = "../brenn-envelope" }
+brenn-facts-filter = { version = "0.1.0", path = "../brenn-facts-filter" }
 brenn-git = { version = "0.1.0", path = "../brenn-git" }
 brenn-graf = { version = "0.1.0", path = "../brenn-graf" }
 brenn-hooks = { version = "0.1.0", path = "../brenn-hooks" }
@@ -60,7 +61,7 @@ chrono = "0.4.44"
 chrono-tz = "0.10.4"
 clap = { version = "4.6.0", features = ["derive"] }
 futures = "0.3.32"
-graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883" }
+graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "9c2211dde3b43fadd0d6de47ac630a218408fbd8" }
 helmet-core = "1.0.0"
 hex = "0.4.3"
 hmac = "0.13.0"

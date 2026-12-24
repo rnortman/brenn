@@ -53,9 +53,10 @@ All notable changes to Brenn are documented here.
   *Context handoff*).
   - **Where the list is.** The agent reads it with a new tool,
     `ContextFactsQuery`, and always edits it with another, `ContextFactsEdit`. The
-    first edit creates it, and Brenn's log then names its path. A session that
-    starts without facts is told how a fact is written. The list can be in one of
-    three places:
+    query gives the whole list, or only the facts that match a filter on their ID,
+    dates or text. The first edit creates the list, and Brenn's log then names its
+    path. A session that starts without facts is told how a fact is written. The
+    list can be in one of three places:
     - **In a repo that the agent mounts read-only,** with `file` and a mount with
       `access = read-only`. We recommend this one: a containerized agent can read
       the list, its history and its diffs, but cannot damage it. Brenn commits the

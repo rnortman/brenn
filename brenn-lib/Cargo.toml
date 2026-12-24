@@ -19,6 +19,7 @@ brenn-usage-db = { version = "0.1.0", path = "../brenn-usage-db" }
 brenn-ws-types = { version = "0.1.0", path = "../brenn-ws-types" }
 brenn-activation = { path = "../brenn-activation" }
 brenn-envelope = { path = "../brenn-envelope" }
+brenn-facts-filter = { version = "0.1.0", path = "../brenn-facts-filter" }
 brenn-tool-proto = { path = "../brenn-tool-proto" }
 argon2 = "0.5.3"
 async-trait = "0.1.89"
@@ -28,7 +29,7 @@ chrono-tz = "0.10.4"
 croner = "3.0.1"
 csv = "1.4.0"
 gethostname = "1.1.0"
-graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883" }
+graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "9c2211dde3b43fadd0d6de47ac630a218408fbd8" }
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.4.0"

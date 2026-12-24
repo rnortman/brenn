@@ -2,8 +2,11 @@
 //! facts, wherever the list is.
 
 use brenn_cc::session::{ApprovalDecision as CcApprovalDecision, ApprovalKind, ApprovalRequest};
+use brenn_facts_filter::Filter;
 use brenn_lib::config::{ContextHandoff, FactsStore};
-use brenn_render::context_facts::{FoundList, MISSING_FILE, malformed_remedy, unreadable_remedy};
+use brenn_render::context_facts::{
+    MISSING_FILE, UnusableList, malformed_remedy, unreadable_remedy,
+};
 use chrono::{Local, NaiveDate};
 use tracing::{error, info};
 
@@ -12,7 +15,7 @@ use super::super::mcp_constants::{MCP_CONTEXT_FACTS_EDIT_TOOL, MCP_CONTEXT_FACTS
 use super::super::tool_summary::{
     FamilyCard, HandleBrennToolResult, emit_family_card, mark_tool_handled,
 };
-use crate::context_facts::{EditFailure, edit_list, run_blocking, summary_line};
+use crate::context_facts::{EditFailure, edit_list, list_text, run_blocking, summary_line};
 
 fn is_facts_tool(tool_name: &str) -> bool {
     [MCP_CONTEXT_FACTS_QUERY_TOOL, MCP_CONTEXT_FACTS_EDIT_TOOL].contains(&tool_name)
@@ -61,24 +64,46 @@ async fn execute(
         return Err("error: this session has no context facts".to_string());
     };
     if tool_name == MCP_CONTEXT_FACTS_QUERY_TOOL {
-        query(bridge, handoff).await
+        query(bridge, handoff, input).await
     } else {
         edit(bridge, handoff, input).await
     }
 }
 
-async fn query(bridge: &ActiveBridge, handoff: &ContextHandoff) -> Result<String, String> {
-    match bridge.find_facts(handoff, Local::now().date_naive()).await {
-        FoundList::Facts { text, .. } if text.is_empty() => {
-            Ok("There are no context facts yet.".to_string())
+async fn query(
+    bridge: &ActiveBridge,
+    handoff: &ContextHandoff,
+    input: &serde_json::Value,
+) -> Result<String, String> {
+    let filter = input.get("filter").map_or("", |filter| {
+        filter
+            .as_str()
+            .expect("BUG: a call with a filter that is no string was admitted")
+    });
+    let filter = filter.to_string();
+    // The parser needs more stack than an async worker may have left.
+    let filter = run_blocking(move || Filter::parse(&filter))
+        .await
+        .map_err(|error| format!("error in filter: {error}"))?;
+    let facts = match bridge.load_facts(handoff).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Ok(MISSING_FILE.to_string()),
+        Err(list) => {
+            return Err(format!(
+                "error, the context facts cannot be read\n{}",
+                unusable(&handoff.store, &list)
+            ));
         }
-        FoundList::Facts { summary, text } => Ok(format!("{summary}.\n\n{text}")),
-        FoundList::Missing => Ok(MISSING_FILE.to_string()),
-        list @ (FoundList::Malformed { .. } | FoundList::Unreadable(_)) => Err(format!(
-            "error, the context facts cannot be read\n{}",
-            unusable(&handoff.store, &list)
-        )),
+    };
+    if facts.items().is_empty() {
+        return Ok("There are no context facts yet.".to_string());
     }
+    let summary = summary_line(&facts, handoff.target_chars, Local::now().date_naive());
+    let list = list_text(&facts, |item| filter.matches(item));
+    if list.is_empty() {
+        return Ok(format!("{summary}.\n\nNo items match."));
+    }
+    Ok(format!("{summary}.\n\n{list}"))
 }
 
 async fn edit(
@@ -144,16 +169,13 @@ async fn edit(
 /// What is wrong with a list that cannot be used, and its remedy, for the agent.
 /// The remedy can point to Brenn's log for the file's path, so the problem has to
 /// be logged there with it.
-fn unusable(store: &FactsStore, list: &FoundList) -> String {
+fn unusable(store: &FactsStore, list: &UnusableList) -> String {
     match list {
-        FoundList::Malformed { faults, .. } => format!("{faults}\n{}", malformed_remedy(store)),
-        FoundList::Unreadable(reason) => format!(
+        UnusableList::Malformed { faults, .. } => format!("{faults}\n{}", malformed_remedy(store)),
+        UnusableList::Unreadable(reason) => format!(
             "Brenn cannot use the file: {reason}\n{}",
             unreadable_remedy(store)
         ),
-        FoundList::Facts { .. } | FoundList::Missing => {
-            unreachable!("BUG: a usable list was reported as unusable")
-        }
     }
 }
 
@@ -238,6 +260,11 @@ mod tests {
         call(bridge, MCP_CONTEXT_FACTS_QUERY_TOOL, json!({})).await
     }
 
+    async fn query_with(bridge: &ActiveBridge, filter: &str) -> String {
+        let input = json!({"filter": filter});
+        call(bridge, MCP_CONTEXT_FACTS_QUERY_TOOL, input).await
+    }
+
     async fn edit(bridge: &ActiveBridge, ops: &str, today: &str) -> String {
         let input = json!({"ops": ops, "today": today});
         call(bridge, MCP_CONTEXT_FACTS_EDIT_TOOL, input).await
@@ -293,6 +320,72 @@ mod tests {
              lines start with space. Next ID: 3.\n\
              1 20201222 Garage door fixed\n - it was the capacitor\n2 20201222 20201224 Party"
         );
+    }
+
+    #[tokio::test]
+    async fn a_filter_selects_items_and_the_size_stays_that_of_the_whole_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge(dir.path(), 1).await;
+        let ops = "+ Garage door fixed\n - it was the capacitor\n+ 20201224 Party\n+ Dentist";
+        edit(&bridge, ops, "2020-12-22").await;
+        let size = "3 items, 98 characters (target 25000); past their expiry date: 2.\n\n";
+        assert_eq!(
+            query_with(
+                &bridge,
+                "last_used>=20201222\ntext~\"THE capacitor\" OR ID>2"
+            )
+            .await,
+            format!(
+                "{size}// facts v1. Each item: ID, last-used date, optional expiry date, text. \
+                 Continuation lines start with space. Next ID: 4.\n\
+                 1 20201222 Garage door fixed\n - it was the capacitor\n3 20201222 Dentist"
+            )
+        );
+        assert_eq!(
+            query_with(&bridge, "ID>3").await,
+            format!("{size}No items match.")
+        );
+        assert_eq!(
+            query_with(&bridge, "ID>2 or ID<2").await,
+            "error in filter: cannot read this part: or ID<2"
+        );
+        let whole = query(&bridge).await;
+        for filter in ["", "ID>0"] {
+            assert_eq!(query_with(&bridge, filter).await, whole, "{filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filter_changes_nothing_for_a_list_without_items_to_select_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = bridge(dir.path(), 1).await;
+        let malformed = bridge(dir.path(), 2).await;
+        let file = kept_file(&malformed.context_facts_dir, 2);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "not a fact\n").unwrap();
+        let missing = FactsStore::AgentFile {
+            host_root: dir.path().to_path_buf(),
+            relative: "context.facts".into(),
+            agent_path: "/ws/context.facts".into(),
+            read_only: false,
+        };
+        let missing = bridge_of(dir.path(), 3, Some(missing)).await;
+        for (bridge, start) in [
+            (&empty, "There are no context facts yet."),
+            (
+                &malformed,
+                "error, the context facts cannot be read\nfile line 1: ",
+            ),
+            (&missing, MISSING_FILE),
+        ] {
+            let unfiltered = query(bridge).await;
+            assert!(unfiltered.starts_with(start), "{unfiltered}");
+            assert_eq!(query_with(bridge, "ID>4").await, unfiltered);
+            assert_eq!(
+                query_with(bridge, "ID>").await,
+                "error in filter: incomplete"
+            );
+        }
     }
 
     #[tokio::test]

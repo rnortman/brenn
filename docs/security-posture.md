@@ -1075,12 +1075,10 @@ chat, into the context of its later sessions.
 
 - **Text outlives the session that read it.** The agent writes the list, so what
   it copied there from an email, a web page or a bus message is in front of every
-  later session of the conversation, and an instruction hidden in it is too. The
-  block in which Brenn gives a session the list calls it notes and not
-  instructions, which is a hint to the model and no boundary. The answer of
-  `ContextFactsQuery`, and a list that the agent reads from its own file, come
-  without that hint. The agent edits the list without approval, and the user sees
-  it in the chat as a collapsed card each time a session is given it.
+  later session of the conversation, and an instruction hidden in it is too.
+  Nothing tells a session that the list is not an instruction. The agent edits
+  the list without approval, and the user sees it in the chat as a collapsed card
+  each time a session is given it.
 - **Little limits a session that follows such an instruction.** Do not count on a
   person to stop it. Claude Code runs in auto permission mode: its own classifier
   decides which calls run, which is a model's judgement and no boundary, and a

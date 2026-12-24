@@ -2627,7 +2627,18 @@ agent HouseHelper {
 | `bus_message_chars` | How much of one bus message in that chat a new session is given, in characters, at most; 2000 if left out. |
 
 Wherever the list is, the agent reads it with the `ContextFactsQuery` tool and
-edits it with `ContextFactsEdit`. There are three places for it:
+edits it with `ContextFactsEdit`. It can read the whole list, or only the facts
+that match a filter, such as this one for facts with an ID above 4 that mention
+the garage or the front door:
+
+```
+ID>4
+text~garage OR text~"front door"
+```
+
+`brenn-facts-filter/grammar/facts_filter.fltkg` has the filter's grammar.
+
+There are three places for the list:
 
 | Place | Configuration | Who commits it |
 |---|---|---|

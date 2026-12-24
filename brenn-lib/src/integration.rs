@@ -529,21 +529,23 @@ fn context_facts_virtual_tools() -> [VirtualToolDef; 2] {
     let query = VirtualToolDef {
         name: "ContextFactsQuery".to_string(),
         cli: CliAccess::ConversationBound,
-        description: "Read this conversation's context facts: a short list of dated facts. \
-                      Returns the list as it is now."
-            .to_string(),
-        input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        description: "Read this conversation's context facts.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "filter": {
+                    "type": "string",
+                    "description": brenn_facts_filter::FILTER_DESCRIPTION
+                }
+            }
+        }),
     };
     let edit = VirtualToolDef {
         name: "ContextFactsEdit".to_string(),
         cli: CliAccess::ConversationBound,
         description: format!(
-            "Edit this conversation's context facts by item ID, all or nothing. Take every ID \
-             from the list, not from memory; if you last saw it long ago, read it first with \
-             ContextFactsQuery.\n\n\
-             {}\n\n\
-             Edits, for `ops`:\n\n{}\n{}",
-            crate::config::ITEM_FORMAT,
+            "Edit this conversation's context facts by item ID.\n\n\
+             `ops`:\n\n{}\n{}",
             graf_facts::EDIT_SYNTAX,
             graf_facts::EDIT_EXAMPLE
         ),
@@ -2964,20 +2966,29 @@ mod tests {
     #[test]
     fn the_facts_tools_are_described_in_these_words() {
         let [query, edit] = context_facts_virtual_tools();
+        assert_eq!(query.description, "Read this conversation's context facts.");
         assert_eq!(
-            query.description,
-            "Read this conversation's context facts: a short list of dated facts. Returns the \
-             list as it is now."
+            query.input_schema,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "description": "Only items that match. Lines are ANDed. No expiry sorts \
+                                        after any expiry. Example:\n\n\
+                                        ID>4\n\
+                                        last_used>=20261224\n\
+                                        text~garage OR text~\"front door\" OR \
+                                        (expiry>=20270101 AND expiry<20270201)"
+                    }
+                }
+            })
         );
         assert_eq!(
             edit.description,
             format!(
-                "Edit this conversation's context facts by item ID, all or nothing. Take every ID \
-                 from the list, not from memory; if you last saw it long ago, read it first with \
-                 ContextFactsQuery.\n\n\
-                 Each item: ID, last-used date, optional expiry date, text. Continuation lines \
-                 start with space.\n\n\
-                 Edits, for `ops`:\n\n{}\n{}",
+                "Edit this conversation's context facts by item ID.\n\n\
+                 `ops`:\n\n{}\n{}",
                 graf_facts::EDIT_SYNTAX,
                 graf_facts::EDIT_EXAMPLE
             )

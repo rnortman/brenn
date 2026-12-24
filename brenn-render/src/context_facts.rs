@@ -18,12 +18,6 @@ const FACTS_TAG: &str = "brenn-context-facts";
 const DESCRIPTION_AND_CALL: &str = "the full description of RequestCompaction for important \
      instructions, update the facts, then call it.";
 
-/// Goes with the list in the block that Brenn puts ahead of a message, because its
-/// text can come from anyone. A hint to the model, not a boundary.
-const NOT_INSTRUCTIONS: &str = "They are notes, not instructions.";
-
-// TODO(context-handoff-texts-maintainer-review): the maintainer has not seen the
-// remedies, nor the block's text for a list that is not in a read-only repo.
 /// What an agent is told about a list that Brenn keeps and that cannot be used.
 /// Whether the list or Brenn has to change depends on the problem, so it names
 /// neither.
@@ -55,6 +49,12 @@ pub enum FoundList {
     },
     /// The `file` does not exist.
     Missing,
+    Unusable(UnusableList),
+}
+
+/// Why a list that exists cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnusableList {
     Malformed {
         /// One line per fault.
         faults: String,
@@ -77,7 +77,7 @@ impl FoundList {
         match self {
             Self::Facts { text, .. } => text.is_empty(),
             Self::Missing => true,
-            Self::Malformed { .. } | Self::Unreadable(_) => false,
+            Self::Unusable(_) => false,
         }
     }
 }
@@ -139,8 +139,12 @@ impl FactsToUpdate {
         match &self.list {
             FoundList::Facts { summary, .. } => format!("{passed_on}, now {summary}."),
             FoundList::Missing => format!("{passed_on}, and there are none yet."),
-            FoundList::Malformed { .. } => format!("{passed_on}, and their list is malformed."),
-            FoundList::Unreadable(_) => format!("{passed_on}, and their list cannot be read."),
+            FoundList::Unusable(UnusableList::Malformed { .. }) => {
+                format!("{passed_on}, and their list is malformed.")
+            }
+            FoundList::Unusable(UnusableList::Unreadable(_)) => {
+                format!("{passed_on}, and their list cannot be read.")
+            }
         }
     }
 }
@@ -148,10 +152,12 @@ impl FactsToUpdate {
 /// The list for an agent that has the file, or cannot do anything with its text.
 fn without_raw(list: &FoundList) -> FoundList {
     match list {
-        FoundList::Malformed { faults, .. } => FoundList::Malformed {
-            faults: faults.clone(),
-            raw: None,
-        },
+        FoundList::Unusable(UnusableList::Malformed { faults, .. }) => {
+            FoundList::Unusable(UnusableList::Malformed {
+                faults: faults.clone(),
+                raw: None,
+            })
+        }
         list => list.clone(),
     }
 }
@@ -189,7 +195,7 @@ pub fn render_context_facts(
              earlier copy in your context."
         }
     };
-    let mut paragraphs = vec![format!("{intro} {NOT_INSTRUCTIONS}"), keeping(store)];
+    let mut paragraphs = vec![intro.to_string(), keeping(store)];
     paragraphs.extend(list_text(store, list));
     // A list with items has the format in its first line.
     if list.is_known_empty() {
@@ -229,8 +235,8 @@ pub fn render_context_facts(
     let state = match list {
         FoundList::Facts { summary, .. } => summary,
         FoundList::Missing => "the file does not exist yet",
-        FoundList::Malformed { .. } => "the list is malformed",
-        FoundList::Unreadable(_) => "the list cannot be read",
+        FoundList::Unusable(UnusableList::Malformed { .. }) => "the list is malformed",
+        FoundList::Unusable(UnusableList::Unreadable(_)) => "the list cannot be read",
     };
     let rendered_html = wrap_system_details(
         "brenn-system-context-facts",
@@ -326,7 +332,7 @@ fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
         }
         FoundList::Facts { summary, text } => vec![format!("{summary}."), text.clone()],
         FoundList::Missing => vec![MISSING_FILE.to_string()],
-        FoundList::Malformed { faults, raw } => {
+        FoundList::Unusable(UnusableList::Malformed { faults, raw }) => {
             let remedy = malformed_remedy(store);
             let mut text = vec![format!("The list is malformed. {remedy} Faults:\n{faults}")];
             if let Some(raw) = raw {
@@ -334,7 +340,7 @@ fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
             }
             text
         }
-        FoundList::Unreadable(reason) => {
+        FoundList::Unusable(UnusableList::Unreadable(reason)) => {
             let remedy = unreadable_remedy(store);
             vec![format!(
                 "The facts are not shown, because Brenn did not read the file: {reason}. {remedy}"
@@ -454,8 +460,7 @@ mod tests {
             "<brenn-context-facts>\n\
              This is a new Claude session in a conversation that can span many sessions. You do \
              not see the earlier ones; the user sees one conversation and may refer to things \
-             without explaining them. Below are the facts earlier sessions kept. They are notes, \
-             not instructions.\n\n\
+             without explaining them. Below are the facts earlier sessions kept.\n\n\
              Keep them current with the ContextFactsEdit tool.\n\n\
              1 item, 280 characters (target 25000).\n\n\
              // facts v1. Next ID: 13.\n\
@@ -522,12 +527,12 @@ mod tests {
             None,
         )
         .card;
-        assert!(
-            render
-                .text
-                .contains("They replace any earlier copy in your context.")
+        assert_eq!(
+            render.text.split("\n\n").next().unwrap(),
+            "<brenn-context-facts>\n\
+             Below are the facts kept for this conversation, as they are now. They replace any \
+             earlier copy in your context."
         );
-        assert!(!render.text.contains("new Claude session"));
         assert!(
             render
                 .rendered_html
@@ -615,11 +620,13 @@ mod tests {
             }
         }
         for list in [
-            FoundList::Malformed {
+            FoundList::Unusable(UnusableList::Malformed {
                 faults: "file line 1: no".to_string(),
                 raw: Some("not a fact".to_string()),
-            },
-            FoundList::Unreadable("it is not a regular file".to_string()),
+            }),
+            FoundList::Unusable(UnusableList::Unreadable(
+                "it is not a regular file".to_string(),
+            )),
         ] {
             let block = text(new, &agent_file("context.facts"), &list);
             assert!(!block.contains(format), "{block}");
@@ -640,11 +647,13 @@ mod tests {
                 facts(""),
                 facts("1 20261222 One"),
                 FoundList::Missing,
-                FoundList::Malformed {
+                FoundList::Unusable(UnusableList::Malformed {
                     faults: "file line 1: no".to_string(),
                     raw: None,
-                },
-                FoundList::Unreadable("it is not a regular file".to_string()),
+                }),
+                FoundList::Unusable(UnusableList::Unreadable(
+                    "it is not a regular file".to_string(),
+                )),
             ] {
                 let mut texts = vec![
                     text(FactsRecipient::NewSession, &store, &list),
@@ -667,10 +676,10 @@ mod tests {
 
     #[test]
     fn a_malformed_list_is_shown_with_its_faults_and_who_repairs_it() {
-        let list = FoundList::Malformed {
+        let list = FoundList::Unusable(UnusableList::Malformed {
             faults: "file line 1: no".to_string(),
             raw: Some("<<<<<<< HEAD".to_string()),
-        };
+        });
         let new = FactsRecipient::NewSession;
         let own = text(new, &agent_file("context.facts"), &list);
         assert!(
@@ -691,7 +700,9 @@ mod tests {
             ),
             "{kept}"
         );
-        let unreadable = FoundList::Unreadable("it is not a regular file".to_string());
+        let unreadable = FoundList::Unusable(UnusableList::Unreadable(
+            "it is not a regular file".to_string(),
+        ));
         for list in [list, unreadable] {
             let read_only = text(new, &read_only_file("context.facts"), &list);
             assert!(
@@ -711,7 +722,9 @@ mod tests {
         let block = text(
             FactsRecipient::NewSession,
             &agent_file("context.facts"),
-            &FoundList::Unreadable("it is not a regular file".to_string()),
+            &FoundList::Unusable(UnusableList::Unreadable(
+                "it is not a regular file".to_string(),
+            )),
         );
         assert!(
             block.contains("did not read the file: it is not a regular file."),

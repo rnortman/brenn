@@ -1,0 +1,14 @@
+filter := , (clause:any_of . (%/[^\S\n]*\n\s*/ . clause:any_of)*)? , ;
+any_of := all_of:all_of . (, %/OR\b/ , all_of:all_of)* ;
+all_of := term:term . (, %/AND\b/ , term:term)* ;
+term := group:group | id_test:id_test | date_test:date_test | text_test:text_test ;
+group := %"(" , clause:any_of , %")" ;
+id_test := %/ID\b/ , op:cmp , value:number ;
+date_test := field:date_field , op:cmp , value:date ;
+date_field := last_used:"last_used" | expiry:"expiry" ;
+cmp := le:"<=" | ge:">=" | ne:"!=" | lt:"<" | gt:">" | eq:"=" ;
+text_test := %/text\b/ , %"~" , (quoted:quoted | word:word) ;
+number := value:/[0-9]+\b/ ;
+date := value:/[0-9]{8}\b/ ;
+word := value:/[^\s()"]+/ ;
+quoted := %"\"" . value:/([^"\\]|\\["\\])*/ . %"\"" ;

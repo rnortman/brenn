@@ -1,0 +1,11 @@
+[package]
+name = "brenn-facts-filter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# fltk's generator and runtime crates come through the `@fltk` Bazel module, so
+# Cargo cannot build this crate. The manifest exists for `@crates`.
+[dependencies]
+chrono = "0.4.44"
+graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "9c2211dde3b43fadd0d6de47ac630a218408fbd8" }

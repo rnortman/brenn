@@ -9,16 +9,17 @@ use brenn_lib::config::{ContextHandoff, FactsStore};
 use brenn_obs::alerting::AlertSeverity;
 use brenn_render::chat_history::ChatHistoryReader;
 use brenn_render::context_facts::{
-    FactsRecipient, FactsToUpdate, FoundList, RenderedFacts, render_context_facts,
+    FactsRecipient, FactsToUpdate, FoundList, RenderedFacts, UnusableList, render_context_facts,
 };
 use brenn_render::system_message::SystemMessageRender;
 use chrono::{Local, NaiveDate};
+use graf_facts::Facts;
 use rusqlite::Connection;
 use tracing::{info, warn};
 
 use super::ActiveBridge;
 use super::compaction::is_context_nearly_full;
-use crate::context_facts::{ListPlace, find_list, run_blocking};
+use crate::context_facts::{ListPlace, read_list, run_blocking, show_list};
 
 /// Whether the current CC session has the facts.
 #[derive(Debug, Default)]
@@ -201,30 +202,40 @@ impl ActiveBridge {
     /// The conversation's list as it is now, to be shown on `today`. Logs a list
     /// that cannot be used, with its path.
     pub(super) async fn find_facts(&self, handoff: &ContextHandoff, today: NaiveDate) -> FoundList {
-        let list = {
-            let place = self.list_place(&handoff.store);
-            let target_chars = handoff.target_chars;
-            run_blocking(move || find_list(&place, target_chars, today)).await
-        };
-        if let Some(problem) = self.list_problem(&handoff.store, &list) {
+        match self.load_facts(handoff).await {
+            Ok(Some(facts)) => show_list(&facts, handoff.target_chars, today),
+            Ok(None) => FoundList::Missing,
+            Err(list) => FoundList::Unusable(list),
+        }
+    }
+
+    /// The conversation's list as it is now; `None` if the agent's file does not
+    /// exist. Logs a list that cannot be used, with its path.
+    pub(super) async fn load_facts(
+        &self,
+        handoff: &ContextHandoff,
+    ) -> Result<Option<Facts>, UnusableList> {
+        let place = self.list_place(&handoff.store);
+        let loaded = run_blocking(move || read_list(&place)).await;
+        if let Err(list) = &loaded {
+            let problem = self.list_problem(&handoff.store, list);
             warn!(
                 conversation_id = self.conversation_id,
                 app_slug = %self.app_slug,
                 "the context facts cannot be used: {problem}"
             );
         }
-        list
+        loaded
     }
 
     /// Why `list` cannot be used, for the operator, with its path on the host.
-    fn list_problem(&self, store: &FactsStore, list: &FoundList) -> Option<String> {
+    fn list_problem(&self, store: &FactsStore, list: &UnusableList) -> String {
         let reason = match list {
-            FoundList::Facts { .. } | FoundList::Missing => return None,
-            FoundList::Malformed { faults, .. } => format!("it is malformed\n{faults}"),
-            FoundList::Unreadable(reason) => reason.clone(),
+            UnusableList::Malformed { faults, .. } => format!("it is malformed\n{faults}"),
+            UnusableList::Unreadable(reason) => reason.clone(),
         };
         let host_path = self.list_place(store).host_path();
-        Some(format!("{}: {reason}", host_path.display()))
+        format!("{}: {reason}", host_path.display())
     }
 
     /// The facts as they are now, for a prompt that asks the agent to update
@@ -249,7 +260,10 @@ impl ActiveBridge {
             .expect("BUG: facts are due without context_handoff");
         let store = &handoff.store;
         let list = self.find_facts(handoff, Local::now().date_naive()).await;
-        let problem = self.list_problem(store, &list);
+        let problem = match &list {
+            FoundList::Unusable(list) => Some(self.list_problem(store, list)),
+            FoundList::Facts { .. } | FoundList::Missing => None,
+        };
 
         let wants_chat = recipient == FactsRecipient::NewSession && handoff.passes_chat_on();
         let (open, answered, reader) = {

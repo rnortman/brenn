@@ -39,6 +39,7 @@ rust_library(
         "//brenn-activation",
         "//brenn-common",
         "//brenn-envelope",
+        "//brenn-facts-filter",
         "//brenn-git",
         "//brenn-graf",
         "//brenn-hooks",

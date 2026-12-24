@@ -1,5 +1,5 @@
 {
-  "checksum": "d529a8564cb2a9d62122285c967c1a13caab41c5c9513594ab850eaecd96c5ed",
+  "checksum": "32c08badc1ab829d3790e0cb4da9a9a5236ec35a3d6693109c644341f060d583",
   "crates": {
     "addr2line 0.26.1": {
       "name": "addr2line",
@@ -3761,6 +3761,50 @@
             {
               "id": "uuid 1.24.0",
               "target": "uuid"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.1.0"
+      },
+      "license": null,
+      "license_ids": [],
+      "license_file": null
+    },
+    "brenn-facts-filter 0.1.0": {
+      "name": "brenn-facts-filter",
+      "version": "0.1.0",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "brenn_facts_filter",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "brenn_facts_filter",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "chrono 0.4.45",
+              "target": "chrono"
+            },
+            {
+              "id": "graf-facts 0.1.0",
+              "target": "graf_facts"
             }
           ],
           "selects": {}
@@ -13699,7 +13743,7 @@
         "Git": {
           "remote": "https://github.com/rnortman/graf.git",
           "commitish": {
-            "Rev": "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
+            "Rev": "9c2211dde3b43fadd0d6de47ac630a218408fbd8"
           }
         }
       },
@@ -13804,7 +13848,7 @@
         "Git": {
           "remote": "https://github.com/rnortman/graf.git",
           "commitish": {
-            "Rev": "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
+            "Rev": "9c2211dde3b43fadd0d6de47ac630a218408fbd8"
           },
           "strip_prefix": "crates/graf-facts"
         }
@@ -38131,6 +38175,7 @@
     "brenn-dsl 0.1.0": "brenn-dsl",
     "brenn-echo-stub 0.1.0": "surface/components/echo-stub",
     "brenn-envelope 0.1.0": "brenn-envelope",
+    "brenn-facts-filter 0.1.0": "brenn-facts-filter",
     "brenn-git 0.1.0": "brenn-git",
     "brenn-google-workspace 0.1.0": "brenn-google-workspace",
     "brenn-graf 0.1.0": "brenn-graf",

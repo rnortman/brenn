@@ -104,8 +104,8 @@ bazel-check: bazel-dsl-coherence
 	$(REC) bazel build $(BAZEL_CONFIG) --config=clippy --config=rustfmt --platforms=//bazel/platforms:wasm32 //brenn-wasm/components/...
 	$(REC) bazel build $(BAZEL_CONFIG) --config=clippy --config=rustfmt --platforms=//bazel/platforms:wasm32 //surface/...
 
-# What //brenn-dsl links out of the fltk module, asserted over the resolved
-# dependency graph.
+# What //brenn-dsl and //brenn-facts-filter link out of the fltk module, asserted
+# over the resolved dependency graph.
 #
 # Two things a test target cannot see. First, pyo3: fltk ships two flavors of
 # each runtime crate and only the `:no_python` ones may appear here — a
@@ -131,10 +131,11 @@ bazel-check: bazel-dsl-coherence
 # server discards it and re-analyzes `//...` — on a path that runs at every local
 # commit.
 #
-# The pyo3 question is asked of `//brenn-dsl:all`, not of the library alone:
+# The pyo3 question is asked of `//brenn-dsl:all` and `//brenn-facts-filter:all`,
+# the two packages that link fltk, not of the libraries alone:
 # `brennfmt` names fltk's fmt-cli and every test target names the runtime crates
 # directly, so a flavor mix-up in any of those deps lists is outside a graph
-# rooted at the library.
+# rooted at a library.
 #
 # `cq` writes to a file and aborts the recipe when the query itself fails, rather
 # than being read through `$(...)`: a failed query produces empty stdout, which
@@ -152,9 +153,9 @@ bazel-dsl-coherence:
 	cq 'somepath(//brenn-dsl:brenn-dsl, @fltk//crates/fltk-cst-core:no_python)'; \
 	test -s "$$out" \
 	    || { echo "FAIL: bazel-dsl-coherence broken: //brenn-dsl does not reach fltk's runtime crates"; exit 1; }; \
-	cq 'filter("pyo3", deps(//brenn-dsl:all))'; \
+	cq 'filter("pyo3", deps(//brenn-dsl:all + //brenn-facts-filter:all))'; \
 	test ! -s "$$out" \
-	    || { echo "FAIL: pyo3 is in //brenn-dsl's graph; a pyo3-flavor fltk target crept in"; cat "$$out"; exit 1; }; \
+	    || { echo "FAIL: pyo3 is in the graph of //brenn-dsl or //brenn-facts-filter; a pyo3-flavor fltk target crept in"; cat "$$out"; exit 1; }; \
 	cq 'somepath(//brenn-dsl:brenn-dsl, @crates//:serde)'; \
 	test -s "$$out" \
 	    || { echo "FAIL: bazel-dsl-coherence broken: //brenn-dsl links no serde from this workspace's hub"; exit 1; }; \
