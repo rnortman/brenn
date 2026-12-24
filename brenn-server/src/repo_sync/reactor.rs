@@ -767,6 +767,9 @@ async fn handle_advanced(
     // Post-pull hooks: run integration commands for apps that have them.
     // Only fires on Pulled (externally-sourced data), not Local (the app
     // itself made the change).
+    //
+    // TODO(post-pull-hooks-per-repo): run only the hooks tied to this repo, and
+    // do not let a run for another repo swallow this one.
     if parts.iter().any(|part| part.kind == AdvanceKind::Pulled) {
         for app_slug in &info.consumer_apps {
             if let Some(app) = ctx.apps.get(app_slug)

@@ -44,6 +44,29 @@ a retry is not a fix. Code site
 (`TODO(mqtt-refused-status-alert-test-sees-two-alerts)`): the alert-count
 assertion in the test.
 
+## `post-pull-hooks-per-repo`
+
+An agent's `post_pull_hooks` run after a pull of any repo the agent mounts, and
+the configuration cannot tie a hook to the repos it is about. A hook that
+rebuilds data from one repo therefore also runs after a push to every other. The
+only way around it is a shell test of `BRENN_REPO_SLUG` in the hook's command,
+and Brenn starts a container for a container hook even if that test then does
+nothing.
+
+It can also lose a run. While an agent's post-pull hooks run, those for a further
+pull are skipped and not made up for (the `try_lock` in `handle_advanced`,
+`brenn-server/src/repo_sync/reactor.rs`). So hooks running for one repo can
+swallow the run that another repo's pull needed. This is from reading the code
+and was not observed.
+
+The work: let the configuration name the repos a post-pull hook runs for, refuse
+at boot a name that the agent does not mount, and start only the hooks that the
+pulled repo calls for. Start and startup hooks are not about a pull and stay as
+they are. Done = a hook tied to one repo runs after a pull of that repo and not
+after a pull of another; a hook of one repo no longer keeps another repo's from
+running; tests show both; and `docs/config-dsl.md` describes it. Code site
+(`TODO(post-pull-hooks-per-repo)`): where `handle_advanced` starts the hooks.
+
 ## `python-bus-server-test-not-attached-after-reattach`
 
 `OutsideGrantTest.test_a_subscribe_outside_the_grant_loses_the_connection_and_reattaches`
