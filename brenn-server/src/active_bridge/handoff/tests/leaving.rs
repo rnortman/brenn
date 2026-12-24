@@ -66,7 +66,8 @@ impl Handoff {
         self.rig.bridge.drain_on_idle.load(Ordering::SeqCst)
     }
 
-    /// Asserts that the process is gone and that CC was not asked for anything.
+    /// Asserts that the process is gone and that CC was not asked for anything
+    /// since the last look.
     async fn stopped_without_a_prompt(&mut self) {
         assert!(!self.rig.is_registered().await);
         assert_eq!(self.phase().await, "Normal");
@@ -269,11 +270,14 @@ async fn a_due_stop_waits_for_the_handoff_only_on_the_right_account() {
             assert_eq!(h.starts(), 0);
             continue;
         }
-        for _ in 0..if handoff { 5 } else { 1 } {
-            assert!(h.rig.is_registered().await, "{handoff} {account}");
-            h.idle_time_passes().await;
-            assert!(h.prompt().contains("80%"), "{handoff} {account}");
-            h.rig.turn_ends().await;
+        assert!(h.rig.is_registered().await, "{handoff} {account}");
+        h.idle_time_passes().await;
+        assert!(h.prompt().contains("80%"), "{handoff} {account}");
+        h.rig.turn_ends().await;
+        if handoff {
+            // One request without a handoff is all that the stop waits for.
+            h.stopped_without_a_prompt().await;
+            assert_eq!(h.starts(), 0);
         }
     }
 }
@@ -304,10 +308,13 @@ async fn with_no_stop_due_a_process_on_the_wrong_account_switches_and_is_asked_t
 async fn with_no_stop_due_an_agent_with_one_process_is_asked_like_any_other() {
     let mut h = handoff_with(Start::Works, agent(true, true)).await;
     set_context_usage(&h.rig.bridge, 80);
-    for _ in 0..5 {
+    for _ in 0..3 {
         h.rig.turn_ends().await;
         h.idle_time_passes().await;
         assert!(h.prompt().contains("currently 80% full"));
+        h.rig.turn_ends().await;
+        h.nothing_follows().await;
+        h.bus_message_arrives().await;
     }
     assert!(h.rig.is_registered().await);
 }

@@ -4,7 +4,7 @@ use brenn_lib::config::CompactionConfig;
 use brenn_render::context_facts::FactsRecipient;
 
 use super::*;
-use crate::active_bridge::test_support::thresholds;
+use crate::active_bridge::test_support::{install_failing_session, thresholds};
 use crate::active_bridge::{AcceptedSend, SendOrigin, accept_user_send};
 
 /// A bridge above the hard threshold whose agent has just been prompted.
@@ -15,7 +15,10 @@ async fn prompted() -> Handoff {
     let prompt = h.prompt();
     assert!(prompt.contains("critically full (96% of limit)"));
     assert!(prompt.contains("1 item, 29 characters "), "{prompt}");
-    assert!(prompt.contains("with the ContextFacts tool"), "{prompt}");
+    assert!(
+        prompt.contains("with the ContextFactsEdit tool"),
+        "{prompt}"
+    );
     assert_eq!(h.phase().await, "PersistingState");
     h
 }
@@ -56,12 +59,31 @@ impl Handoff {
         }
     }
 
-    async fn background_turn_ends(&self, kind: &str) {
+    /// Ends a turn with a `result` whose `origin` is `kind`.
+    async fn turn_of_kind_ends(&self, kind: &str) {
         self.rig
             .result(serde_json::json!({
                 "is_error": false, "num_turns": 1, "origin": {"kind": kind},
             }))
             .await;
+    }
+
+    /// Gives CC a bus message, which starts a turn or joins the running one.
+    pub(super) async fn bus_message_arrives(&mut self) {
+        self.rig.publish("from the bus").await;
+        drain_pending_events(&self.rig.bridge).await;
+        let sent = self.prompt();
+        assert!(sent.contains("from the bus"), "{sent}");
+    }
+
+    /// Asserts that Brenn sends nothing, however long the wait.
+    pub(super) async fn nothing_follows(&mut self) {
+        assert_eq!(self.phase().await, "Normal");
+        for _ in 0..5 {
+            self.idle_time_passes().await;
+        }
+        assert!(self.rig.sent().is_empty());
+        assert!(self.rig.bridge.is_cc_idle());
     }
 
     /// Asserts that Brenn prompts once the idle time has passed and not before,
@@ -94,54 +116,230 @@ fn typed(text: &str) -> AcceptedSend<'_> {
     }
 }
 
-const REPEAT: &str = "No new session has started so far. Brenn keeps asking until one does.";
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TurnEnds {
+    Well,
+    Interrupted,
+    Failed,
+}
 
 #[tokio::test(start_paused = true)]
-async fn brenn_asks_without_end_and_sends_the_list_only_the_first_time() {
+async fn brenn_does_not_ask_again_if_nothing_has_happened() {
+    for pct in [80, 96] {
+        for end in [TurnEnds::Well, TurnEnds::Interrupted, TurnEnds::Failed] {
+            let mut h = handoff(Start::Works).await;
+            set_context_usage(&h.rig.bridge, pct);
+            h.rig.turn_ends().await;
+            if pct == 96 {
+                assert!(h.prompt().contains("critically full"));
+            } else {
+                h.prompt_after_the_idle_time().await;
+            }
+            match end {
+                TurnEnds::Well => h.rig.turn_ends().await,
+                _ => h.turn_breaks_off(end == TurnEnds::Interrupted).await,
+            }
+            assert_eq!(h.unanswered().await, 1, "{pct} {end:?}");
+            assert!(!h.rig.bridge.is_holding_messages());
+            h.nothing_follows().await;
+            assert_eq!(h.starts(), 0);
+            h.rig.assert_alerts(0).await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum News {
+    Typed,
+    FromTheBus,
+    Event,
+    Card,
+    /// The user asks for a new session, and the agent does not follow.
+    UserAsks,
+    /// An error that only the agent is told of.
+    ReportedError,
+    /// CC runs a turn by itself, of this kind.
+    OwnTurn(&'static str),
+}
+
+#[tokio::test(start_paused = true)]
+async fn anything_new_brings_one_more_request_in_the_same_words() {
+    for news in [
+        News::Typed,
+        News::FromTheBus,
+        News::Event,
+        News::Card,
+        News::UserAsks,
+        News::ReportedError,
+        News::OwnTurn("task-notification"),
+        News::OwnTurn("peer"),
+    ] {
+        let mut h = handoff(Start::Works).await;
+        let bridge = h.rig.bridge.clone();
+        set_context_usage(&bridge, 80);
+        h.rig.turn_ends().await;
+        let first = h.prompt_after_the_idle_time().await;
+        h.rig.turn_ends().await;
+        h.nothing_follows().await;
+
+        match news {
+            News::Typed => {
+                assert_eq!(accept_user_send(&bridge, typed("hello")).await, None);
+                assert_eq!(h.prompt(), "hello");
+            }
+            News::FromTheBus => h.bus_message_arrives().await,
+            News::Event => {
+                h.rig.ingress("Morning briefing").await;
+                drain_pending_events(&bridge).await;
+                assert!(h.prompt().contains("Morning briefing"));
+            }
+            News::Card => {
+                h.rig.answered_card("card").await;
+                bridge.deliver_pending_results().await;
+                assert_eq!(h.prompt(), "{\"ok\":1}");
+            }
+            News::UserAsks => {
+                user_asks(&bridge).await;
+                h.prompt();
+            }
+            News::ReportedError => {
+                bridge.send_cc_only_system_text("lint error").await.unwrap();
+                assert_eq!(h.prompt(), "lint error");
+            }
+            News::OwnTurn(_) => {}
+        }
+        match news {
+            News::OwnTurn(kind) => h.turn_of_kind_ends(kind).await,
+            _ => h.rig.turn_ends().await,
+        }
+        assert_eq!(h.prompt_after_the_idle_time().await, first, "{news:?}");
+        h.rig.turn_ends().await;
+        h.nothing_follows().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_of_an_unknown_kind_is_not_new() {
+    let mut h = handoff(Start::Works).await;
+    set_context_usage(&h.rig.bridge, 80);
+    h.rig.turn_ends().await;
+    h.prompt_after_the_idle_time().await;
+    h.turn_of_kind_ends("stamped-on-every-result").await;
+    h.nothing_follows().await;
+    // The operator is told of the kind, also if no request waits for its answer.
+    h.rig.assert_alerts(1).await;
+    h.turn_of_kind_ends("unknown-while-idle").await;
+    h.nothing_follows().await;
+    h.rig.assert_alerts(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn brenns_other_prompts_are_not_new() {
     let mut h = handoff(Start::Works).await;
     let bridge = h.rig.bridge.clone();
     set_context_usage(&bridge, 80);
     h.rig.turn_ends().await;
-    for unanswered in 1..=10 {
-        let prompt = h.prompt_after_the_idle_time().await;
-        let is_first = unanswered == 1;
-        assert_eq!(prompt.contains("Garage door"), is_first, "{prompt}");
-        assert_eq!(prompt.contains(REPEAT), !is_first, "{prompt}");
+    h.prompt_after_the_idle_time().await;
+
+    h.agent_calls().await;
+    bridge.set_background_tasks_for_test(&["bash-7"]);
+    h.rig.turn_ends().await;
+    assert!(h.prompt().contains("was not started"));
+    h.rig.turn_ends().await;
+    h.nothing_follows().await;
+
+    let files = serde_json::Map::from_iter([("git_dirty".to_string(), serde_json::json!({}))]);
+    let reminder = brenn_render::system_message::render_idle_hook(&files);
+    bridge.send_system_message(reminder, None).await.unwrap();
+    h.prompt();
+    h.rig.turn_ends().await;
+    h.nothing_follows().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_follows_the_suggestion_without_anything_new() {
+    let mut h = handoff(Start::Works).await;
+    set_context_usage(&h.rig.bridge, 65);
+    h.rig.turn_ends().await;
+    assert!(h.prompt().contains("Context is at 65%"));
+    set_context_usage(&h.rig.bridge, 80);
+    h.rig.turn_ends().await;
+    h.prompt_after_the_idle_time().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_joins_a_running_turn_is_followed_by_one_more() {
+    let mut h = handoff(Start::Works).await;
+    set_context_usage(&h.rig.bridge, 80);
+    h.rig.turn_ends().await;
+    h.bus_message_arrives().await;
+    h.prompt_after_the_idle_time().await;
+    h.rig.turn_ends().await;
+    h.prompt_after_the_idle_time().await;
+    h.rig.turn_ends().await;
+    h.nothing_follows().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_cannot_be_written_does_not_count_as_asked() {
+    let h = handoff(Start::Works).await;
+    let bridge = &h.rig.bridge;
+    set_context_usage(bridge, 80);
+    h.rig.turn_ends().await;
+    install_failing_session(bridge).await;
+    h.idle_time_passes().await;
+    assert_eq!(h.phase().await, "Normal");
+    assert!(bridge.news_since_request.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_alert_comes_once_after_three_requests() {
+    let mut h = handoff(Start::Works).await;
+    set_context_usage(&h.rig.bridge, 80);
+    for unanswered in 1..=5 {
+        h.bus_message_arrives().await;
+        h.rig.turn_ends().await;
+        h.prompt_after_the_idle_time().await;
         h.rig.turn_ends().await;
         assert_eq!(h.unanswered().await, unanswered);
-        assert!(h.rig.sent().is_empty(), "no /compact");
-        assert!(bridge.is_cc_idle());
-        assert!(!bridge.is_holding_messages());
         h.rig.assert_alerts(u32::from(unanswered >= 3)).await;
     }
-
-    assert_eq!(accept_user_send(&bridge, typed("hello")).await, None);
-    assert_eq!(h.prompt(), "hello");
-    h.rig.turn_ends().await;
-    let prompt = h.prompt_after_the_idle_time().await;
-    assert!(prompt.contains("Garage door"), "{prompt}");
-    assert!(!prompt.contains(REPEAT), "{prompt}");
-    assert_eq!(h.starts(), 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn at_the_hard_threshold_only_the_first_prompt_comes_at_once() {
     let mut h = prompted().await;
     let bridge = h.rig.bridge.clone();
-    for _ in 0..5 {
+    h.rig.turn_ends().await;
+    for _ in 0..2 {
+        h.bus_message_arrives().await;
         h.rig.turn_ends().await;
         let prompt = h.prompt_after_the_idle_time().await;
         assert!(prompt.contains("currently 96% full"), "{prompt}");
         assert!(prompt.contains("only add items"), "{prompt}");
-        assert!(prompt.contains(REPEAT), "{prompt}");
-        assert!(!prompt.contains("Garage door"), "{prompt}");
+        h.rig.turn_ends().await;
     }
-    h.rig.turn_ends().await;
     assert_eq!(accept_user_send(&bridge, typed("hello")).await, None);
     assert_eq!(h.prompt(), "hello");
     h.rig.turn_ends().await;
     assert!(h.prompt().contains("critically full"));
-    h.rig.assert_alerts(1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_has_not_been_asked() {
+    let mut h = prompted().await;
+    h.agent_calls().await;
+    h.rig.turn_ends().await;
+    h.old_process_dies().await;
+    h.new_session_runs().await;
+    until("CC is idle", async || h.rig.bridge.is_cc_idle()).await;
+    assert!(texts(&mut h.new).is_empty());
+    assert!(h.rig.bridge.news_since_request.load(Ordering::SeqCst));
+    set_context_usage(&h.rig.bridge, 80);
+    h.rig.turn_ends().await;
+    h.idle_time_passes().await;
+    let sent = texts(&mut h.new).concat().concat();
+    assert!(sent.contains("currently 80% full"), "{sent}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,17 +357,11 @@ async fn after_a_turn_that_broke_off_the_next_prompt_waits_for_the_idle_time() {
                 h.turn_breaks_off(interrupted).await;
                 assert_eq!(h.unanswered().await, 0);
                 assert!(bridge.is_cc_idle());
-                let prompt = h.prompt_after_the_idle_time().await;
-                assert!(!prompt.contains(REPEAT), "{prompt}");
-                for unanswered in 1..=2 {
-                    h.turn_breaks_off(interrupted).await;
-                    assert_eq!(h.unanswered().await, unanswered);
-                    let prompt = h.prompt_after_the_idle_time().await;
-                    assert!(prompt.contains(REPEAT), "{prompt}");
-                }
+                h.prompt_after_the_idle_time().await;
                 h.rig.turn_ends().await;
+                h.nothing_follows().await;
             }
-            h.rig.assert_alerts(2).await;
+            h.rig.assert_alerts(0).await;
         }
     }
 }
@@ -192,24 +384,35 @@ async fn after_a_handoff_that_was_called_off_brenn_asks_once_the_idle_time_has_p
                     assert_eq!(h.prompt(), "held");
                     h.rig.turn_ends().await;
                 }
-                let prompt = h.prompt_after_the_idle_time().await;
-                assert!(prompt.contains(REPEAT), "{prompt}");
-                assert!(!prompt.contains("Garage door"), "{prompt}");
+                h.prompt_after_the_idle_time().await;
+
+                // The same in the turn of Brenn's request.
+                h.agent_calls().await;
+                h.turn_breaks_off(interrupted).await;
+                h.nothing_follows().await;
             }
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_background_task_does_not_hold_the_prompts_back() {
+async fn brenn_asks_once_during_a_background_task_and_once_after_it() {
     let mut h = handoff(Start::Works).await;
-    h.rig.bridge.set_background_tasks_for_test(&["bash-7"]);
-    set_context_usage(&h.rig.bridge, 80);
-    for _ in 0..5 {
-        h.rig.turn_ends().await;
-        h.prompt_after_the_idle_time().await;
-        assert!(h.refusal().await.unwrap().contains("bash-7"));
-    }
+    let bridge = h.rig.bridge.clone();
+    bridge.set_background_tasks_for_test(&["bash-7"]);
+    set_context_usage(&bridge, 80);
+    h.rig.turn_ends().await;
+    h.prompt_after_the_idle_time().await;
+    assert!(h.refusal().await.unwrap().contains("bash-7"));
+    h.rig.turn_ends().await;
+    h.nothing_follows().await;
+
+    bridge.set_background_tasks_for_test(&[]);
+    h.turn_of_kind_ends("task-notification").await;
+    h.prompt_after_the_idle_time().await;
+    h.agent_calls().await;
+    h.rig.turn_ends().await;
+    assert_eq!(h.phase().await, "HandingOff");
 }
 
 /// CC takes the prompt up in the turn that runs, and no other `result` comes.
@@ -220,9 +423,8 @@ async fn a_prompt_taken_up_in_a_turn_of_ccs_own_is_followed_by_the_next() {
         set_context_usage(&h.rig.bridge, 80);
         h.rig.turn_ends().await;
         for unanswered in 1..=4 {
-            let prompt = h.prompt_after_the_idle_time().await;
-            assert_eq!(prompt.contains(REPEAT), unanswered > 1, "{prompt}");
-            h.background_turn_ends(kind).await;
+            h.prompt_after_the_idle_time().await;
+            h.turn_of_kind_ends(kind).await;
             assert_eq!(h.unanswered().await, unanswered, "{kind}");
             assert!(h.rig.bridge.is_cc_idle(), "{kind}");
             h.rig.assert_alerts(u32::from(unanswered >= 3)).await;
@@ -236,13 +438,13 @@ async fn a_prompt_answered_after_a_turn_of_ccs_own_counts_once() {
     set_context_usage(&h.rig.bridge, 80);
     h.rig.turn_ends().await;
     h.prompt_after_the_idle_time().await;
-    h.background_turn_ends("task-notification").await;
+    h.turn_of_kind_ends("task-notification").await;
     h.rig.turn_ends().await;
     assert_eq!(h.unanswered().await, 1);
     h.prompt_after_the_idle_time().await;
 
     // The answer can still be the call.
-    h.background_turn_ends("task-notification").await;
+    h.turn_of_kind_ends("task-notification").await;
     h.agent_calls().await;
     h.rig.turn_ends().await;
     assert_eq!(h.phase().await, "HandingOff");
@@ -342,7 +544,7 @@ async fn user_asks(bridge: &ActiveBridge) {
 }
 
 #[tokio::test]
-async fn the_list_in_a_prompt_does_not_count_as_giving_the_facts() {
+async fn a_request_does_not_count_as_giving_the_facts() {
     let mut h = handoff(Start::Works).await;
     let bridge = h.rig.bridge.clone();
     h.rig.turn_ends().await;
@@ -355,7 +557,7 @@ async fn the_list_in_a_prompt_does_not_count_as_giving_the_facts() {
     }
     user_asks(&bridge).await;
     let prompt = h.prompt();
-    assert!(prompt.contains("1 20261222 Garage door fixed"), "{prompt}");
+    assert!(!prompt.contains("Garage door"), "{prompt}");
     h.rig.turn_ends().await;
     assert_eq!(h.informed_session().await.as_deref(), Some("old"));
 
@@ -367,15 +569,14 @@ async fn the_list_in_a_prompt_does_not_count_as_giving_the_facts() {
     };
     assert!(facts.starts_with("<brenn-context-facts>"), "{facts}");
     assert!(prompt.starts_with("<brenn-system-reminder>"), "{prompt}");
-    for copy in [facts, prompt] {
-        assert!(copy.ends_with("Garage door fixed\n</brenn-context-facts>"));
-    }
+    assert!(facts.ends_with("Garage door fixed\n</brenn-context-facts>"));
+    assert!(!prompt.contains("Garage door"), "{prompt}");
     bridge.send_message("later").await.unwrap();
     assert_eq!(h.prompt(), "later", "the facts are no longer due");
 }
 
 #[tokio::test(start_paused = true)]
-async fn below_the_hard_threshold_a_prompt_carries_the_list() {
+async fn below_the_hard_threshold_a_prompt_points_to_the_description() {
     for pct in [80, 94] {
         let mut h = handoff(Start::Works).await;
         set_context_usage(&h.rig.bridge, pct);
@@ -387,30 +588,9 @@ async fn below_the_hard_threshold_a_prompt_carries_the_list() {
             prompt.contains(&format!("currently {pct}% full")),
             "{prompt}"
         );
-        assert!(prompt.contains("follows this message"), "{prompt}");
-        assert!(prompt.contains("1 20261222 Garage door fixed"), "{prompt}");
-        assert!(!prompt.contains("only add items"), "{prompt}");
-    }
-}
-
-/// The agent may be editing the list in that turn.
-#[tokio::test(start_paused = true)]
-async fn a_prompt_sent_into_a_turn_does_not_carry_the_list() {
-    let mut h = handoff(Start::Works).await;
-    let bridge = h.rig.bridge.clone();
-    user_asks(&bridge).await;
-    let request = h.prompt();
-
-    set_context_usage(&bridge, 80);
-    h.rig.turn_ends().await;
-    // This must start a turn and leave the idle timer running.
-    bridge.send_cc_only_system_text("an event").await.unwrap();
-    h.rig.sent();
-    h.idle_time_passes().await;
-    for prompt in [request, h.prompt()] {
         assert!(prompt.contains("the full description of"), "{prompt}");
-        assert!(!prompt.contains("follows this message"), "{prompt}");
         assert!(!prompt.contains("Garage door"), "{prompt}");
+        assert!(!prompt.contains("only add items"), "{prompt}");
     }
 }
 

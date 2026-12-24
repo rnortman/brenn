@@ -11,7 +11,7 @@ chrono = { version = "0.4.44", features = ["serde"] }
 chrono-tz = "0.10.4"
 # TODO(graf-pin-follow-main): follow graf's `main` instead of naming one commit,
 # here and for `graf-facts` in `brenn-lib` and `brenn-server`.
-graf = { git = "https://github.com/rnortman/graf.git", rev = "15edb99878f38ae9ea96d4ef6f8aca7a04e65708" }
+graf = { git = "https://github.com/rnortman/graf.git", rev = "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 tokio = { version = "1.51.0", features = ["macros", "process", "rt", "time"] }

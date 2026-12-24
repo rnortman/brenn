@@ -24,7 +24,7 @@ fn stage_fires(usage: &ContextUsage, pct: u8, tokens: Option<u64>) -> Option<Tri
     None
 }
 
-/// The trigger for asking for the handoff again once the idle time has passed.
+/// The trigger for asking for the handoff once the idle time has passed.
 /// `None` if the context is below both the soft and the hard threshold.
 fn trigger_to_ask_again(usage: &ContextUsage, config: &CompactionConfig) -> Option<TriggerKind> {
     stage_fires(usage, config.soft_pct, config.soft_tokens)
@@ -77,9 +77,32 @@ fn start_idle_timer(
     state.phase = CompactionPhase::WaitingForIdle;
 }
 
+/// Whether Brenn stays silent although the context is over the soft or the hard
+/// threshold: it has asked for a handoff, and nothing but its own prompting has
+/// reached the agent since, so that asking again could not change the answer.
+/// Never without `context_handoff`.
+fn holds_back_request(
+    bridge: &ActiveBridge,
+    usage: &ContextUsage,
+    config: &CompactionConfig,
+) -> bool {
+    let holds_back = bridge.context_handoff.is_some()
+        && !bridge.news_since_request.load(Ordering::SeqCst)
+        && trigger_to_ask_again(usage, config).is_some();
+    if holds_back {
+        info!(
+            conversation_id = bridge.conversation_id,
+            usage_pct = usage.usage_pct,
+            current_tokens = usage.current_tokens,
+            "nothing new since the last request for a handoff; not asking again"
+        );
+    }
+    holds_back
+}
+
 /// Starts the idle timer if the context is over the soft or the hard threshold,
-/// for a turn end that does not evaluate the triggers: Brenn has to ask for the
-/// handoff again. Nothing without `context_handoff`.
+/// for a turn end that does not evaluate the triggers. Nothing without
+/// `context_handoff`, or if nothing is new since the last request.
 pub(super) async fn wait_to_ask_again(bridge: &Arc<ActiveBridge>) {
     let (Some(config), true) = (&bridge.compaction_config, bridge.context_handoff.is_some()) else {
         return;
@@ -92,10 +115,10 @@ pub(super) async fn wait_to_ask_again(bridge: &Arc<ActiveBridge>) {
     let Some(usage) = usage else {
         return;
     };
-    let trigger = trigger_to_ask_again(&usage, config);
     let mut state = bridge.compaction.lock().await;
-    if let Some(trigger) = trigger
-        && matches!(state.phase, CompactionPhase::Normal)
+    if matches!(state.phase, CompactionPhase::Normal)
+        && !holds_back_request(bridge, &usage, config)
+        && let Some(trigger) = trigger_to_ask_again(&usage, config)
     {
         start_idle_timer(bridge, &mut state, config, &usage, trigger);
     }
@@ -168,6 +191,10 @@ pub(super) async fn evaluate_compaction_triggers(
             }
         }
         CompactionPhase::Normal => {}
+    }
+
+    if holds_back_request(bridge, &usage, config) {
+        return false;
     }
 
     if let Some(kind) = hard {
@@ -257,7 +284,6 @@ pub(super) async fn compaction_idle_timer_fired(bridge: &Arc<ActiveBridge>) {
     }
 
     let usage_pct = state.trigger_usage_pct;
-    let is_repeat = state.unanswered_prompts > 0;
     state.phase = CompactionPhase::PersistingState;
     state.idle_timer = None;
     drop(state);
@@ -267,11 +293,8 @@ pub(super) async fn compaction_idle_timer_fired(bridge: &Arc<ActiveBridge>) {
         usage_pct, "soft compaction idle timer fired — sending persist message"
     );
 
-    let rendered = brenn_render::system_message::render_compaction_idle_prompt(
-        usage_pct,
-        facts.as_ref(),
-        is_repeat,
-    );
+    let rendered =
+        brenn_render::system_message::render_compaction_idle_prompt(usage_pct, facts.as_ref());
     if let Err(e) = bridge.send_system_message(rendered, None).await {
         error!("failed to send soft-trigger persist message: {e}");
         bridge.compaction.lock().await.phase = CompactionPhase::Normal;

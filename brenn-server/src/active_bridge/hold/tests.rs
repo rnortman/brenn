@@ -416,6 +416,48 @@ impl Rig {
     }
 }
 
+#[test]
+fn held_messages_that_go_out_as_one_are_news_if_any_of_them_is() {
+    let request = Prompting::of_card(SystemMessageCategory::CompactionIdlePrompt);
+    let reminder = Prompting::of_card(SystemMessageCategory::IdleHook);
+    let bus = Prompting::of_card(SystemMessageCategory::MessagesReceived);
+    for (first, second, news) in [
+        (request, bus, Some(true)),
+        (bus, request, Some(true)),
+        (reminder, bus, Some(true)),
+        (request, reminder, Some(false)),
+        (reminder, request, Some(false)),
+        (reminder, reminder, None),
+    ] {
+        let held = VecDeque::from([first, second].map(|prompting| UserSend {
+            msg: brenn_cc::protocol::user_message("held"),
+            cc_busy_reason: "test",
+            prompting,
+            row_seqs: Vec::new(),
+        }));
+        let (next, count) = next_message(&held).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            next.prompting.leaves_news(false),
+            news,
+            "{first:?} {second:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_request_after_the_idle_time_can_join_a_turn() {
+    let after = |category| Prompting::of_card(category).leaves_news(true);
+    assert_eq!(
+        after(SystemMessageCategory::CompactionIdlePrompt),
+        Some(true)
+    );
+    assert_eq!(
+        after(SystemMessageCategory::CompactionHardTrigger),
+        Some(false)
+    );
+}
+
 #[tokio::test]
 async fn a_turn_that_does_not_fit_is_followed_by_one_compact_and_one_alert() {
     for handoff in [false, true] {

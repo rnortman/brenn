@@ -13,23 +13,32 @@ use tracing::warn;
 /// the per-entry memory of the dedup set.
 pub(super) const MAX_ORIGIN_KIND_BYTES: usize = 128;
 
-/// How a completed turn should be treated by the compaction state machine.
+/// How a completed turn should be treated by the compaction state machine, and
+/// whether it brings the next request for a handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnOrigin {
     /// A turn Brenn initiated (user message, system message, persist prompt).
-    /// The mid-compaction arms act on it. Unknown origin kinds fail safe here.
+    /// The mid-compaction arms act on it. Its end is not news for the next
+    /// request: a message that is news already counted when it was written.
     Foreground,
     /// A CC-autonomous turn (`task-notification` after background work
     /// finishes, `peer` when a background subagent hands its report back).
+    /// The mid-compaction arms hold for it. With `context_handoff` it is news,
+    /// after which Brenn may ask for a handoff again.
     Background,
 }
 
 /// Classify a completed turn from its `origin` stamp.
 ///
-/// Fail-safe direction: an unknown kind is treated as `Foreground` (worst case
-/// an early `/compact`, benign and now paged), never `Background` (which would
-/// wedge a mid-compaction arm forever if CC ever stamped `origin` on ordinary
-/// results). Unknown kinds also fire a deduped `Warning` alert naming the kind,
+/// Fail-safe direction: an unknown kind is treated as `Foreground`, never
+/// `Background`, in case CC ever stamps it on ordinary results:
+/// - Without `context_handoff`, `Background` would wedge a mid-compaction arm
+///   forever. The worst case of `Foreground` is an early `/compact`.
+/// - With it, `Background` would make the turn of each request bring the next
+///   one, without end. The worst case of `Foreground` is that a conversation
+///   over its threshold is not asked again until something else is news.
+///
+/// Unknown kinds also fire a deduped `Warning` alert naming the kind,
 /// signalling a CC upgrade to adapt to.
 pub(super) fn classify_turn_origin(
     result: &ResultMessage,
@@ -53,9 +62,11 @@ pub(super) fn classify_turn_origin(
                 &kind,
                 format!(
                     "CC stamped an unrecognized origin kind ({kind}) on a result frame. Brenn is \
-                     treating it as a foreground turn. This likely means CC was upgraded with a \
-                     new autonomous-turn kind that the compaction state machine should learn to \
-                     recognize."
+                     treating it as a foreground turn. With context_handoff, such a turn does \
+                     not make Brenn ask again for a handoff, so a conversation over its \
+                     threshold can stay there until the next message. This likely means CC was \
+                     upgraded with a new autonomous-turn kind that the compaction state machine \
+                     should learn to recognize."
                 ),
             );
             TurnOrigin::Foreground

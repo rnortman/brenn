@@ -66,7 +66,7 @@ pub(in crate::active_bridge) struct CompactionState {
     pub(in crate::active_bridge) last_refusal: Option<String>,
 }
 
-/// Unanswered prompts after which Brenn alerts. It goes on prompting.
+/// Unanswered prompts after which Brenn alerts. It still prompts after that.
 pub(super) const UNANSWERED_PROMPTS_BEFORE_ALERT: u32 = 3;
 
 impl CompactionState {

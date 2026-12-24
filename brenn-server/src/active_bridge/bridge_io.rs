@@ -14,7 +14,7 @@ use tracing::info;
 use super::ActiveBridge;
 use super::compaction::CompactionPhase;
 use super::facts_delivery::{FactsBlock, WrittenFacts};
-use super::hold::{Sent, UserSend, WhenHeld};
+use super::hold::{Prompting, Sent, UserSend, WhenHeld};
 
 /// The model of a conversation.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -121,10 +121,13 @@ impl ActiveBridge {
     /// so message loss on a dead/compacting session is acceptable — the
     /// caller's dedup logic will suppress a repeat inject on the next query.
     pub async fn send_cc_only_system_text(&self, text: &str) -> Result<(), String> {
-        let msg = brenn_cc::protocol::user_message(text);
-        let _sent = self
-            .write_user_message(msg, "send_cc_only_system_text", WhenHeld::Queue, None)
-            .await?;
+        let send = UserSend {
+            msg: brenn_cc::protocol::user_message(text),
+            cc_busy_reason: "send_cc_only_system_text",
+            prompting: Prompting::News,
+            row_seqs: Vec::new(),
+        };
+        let _sent = self.write_user_message(send, WhenHeld::Queue).await?;
         Ok(())
     }
 
@@ -136,23 +139,13 @@ impl ActiveBridge {
     /// stdin order. A caller that does not care about the flush may drop the
     /// receiver in [`Sent::Written`].
     ///
-    /// `row_seq` is the `seq` of the message's row, if it is stored. The row can be
-    /// given to a new session as history once the message is written.
-    ///
     /// Marks CC busy on success only: a failed send must not leave
     /// `cc_idle = false` with no turn in flight.
     pub(super) async fn write_user_message(
         &self,
-        msg: CcOutgoing,
-        cc_busy_reason: &'static str,
+        send: UserSend,
         when_held: WhenHeld,
-        row_seq: Option<i64>,
     ) -> Result<Sent, String> {
-        let send = UserSend {
-            msg,
-            cc_busy_reason,
-            row_seqs: row_seq.into_iter().collect(),
-        };
         let (sent, facts) = self.write_unless_held(send, when_held).await?;
         if let Some(facts) = facts {
             self.show_written_facts(facts).await;
@@ -213,6 +206,7 @@ impl ActiveBridge {
             let UserSend {
                 mut msg,
                 cc_busy_reason,
+                prompting,
                 row_seqs,
             } = match write {
                 Write::Release { .. } => send,
@@ -236,6 +230,9 @@ impl ActiveBridge {
             };
             if is_command && joins_a_turn {
                 self.command_queued.store(true, Ordering::SeqCst);
+            }
+            if let Some(news) = prompting.leaves_news(joins_a_turn) {
+                self.news_since_request.store(news, Ordering::SeqCst);
             }
             let flushed = slot.send(msg);
             let mut not_given = self.not_given();
@@ -288,9 +285,13 @@ impl ActiveBridge {
             }
         }
 
-        let written = self
-            .write_user_message(msg, "send_outgoing", WhenHeld::Queue, chat_seq)
-            .await;
+        let send = UserSend {
+            msg,
+            cc_busy_reason: "send_outgoing",
+            prompting: Prompting::News,
+            row_seqs: chat_seq.into_iter().collect(),
+        };
+        let written = self.write_user_message(send, WhenHeld::Queue).await;
         // Nobody sends it again, so the history is where CC can still see it.
         if let (Err(_), Some(seq)) = (&written, chat_seq) {
             self.not_given().remove(&seq);
@@ -464,14 +465,13 @@ impl ActiveBridge {
         //    CC counts as busy from here: if the flush fails, the row stays
         //    delivered_at IS NULL for a future session, and session death
         //    resets cc_idle before one starts.
-        let sent = self
-            .write_user_message(
-                brenn_cc::protocol::user_message(cc_text),
-                cc_busy_reason,
-                when_held,
-                Some(db_seq),
-            )
-            .await?;
+        let send = UserSend {
+            msg: brenn_cc::protocol::user_message(cc_text),
+            cc_busy_reason,
+            prompting: Prompting::of_card(category),
+            row_seqs: vec![db_seq],
+        };
+        let sent = self.write_user_message(send, when_held).await?;
         let Sent::Written(ack_rx) = sent else {
             return Ok(());
         };

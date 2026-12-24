@@ -2668,7 +2668,7 @@ dependencies = [
 [[package]]
 name = "graf"
 version = "0.5.0"
-source = "git+https://github.com/rnortman/graf.git?rev=15edb99878f38ae9ea96d4ef6f8aca7a04e65708#15edb99878f38ae9ea96d4ef6f8aca7a04e65708"
+source = "git+https://github.com/rnortman/graf.git?rev=75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883#75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
 dependencies = [
  "anyhow",
  "brenn-mcp",
@@ -2690,7 +2690,7 @@ dependencies = [
 [[package]]
 name = "graf-facts"
 version = "0.1.0"
-source = "git+https://github.com/rnortman/graf.git?rev=15edb99878f38ae9ea96d4ef6f8aca7a04e65708#15edb99878f38ae9ea96d4ef6f8aca7a04e65708"
+source = "git+https://github.com/rnortman/graf.git?rev=75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883#75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883"
 dependencies = [
  "chrono",
  "pulldown-cmark",

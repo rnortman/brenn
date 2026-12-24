@@ -183,7 +183,8 @@ pub const PROVIDER_CONCURRENCY_REFUSAL: &str = "a providing instance's request i
 pub const CORE_VIRTUAL_TOOL_NAMES: &[&str] = &[
     "DisplayFile",
     "RequestCompaction",
-    "ContextFacts",
+    "ContextFactsQuery",
+    "ContextFactsEdit",
     "MessageChannelList",
     "MessageSubscriptionList",
     "MessageChannelGet",

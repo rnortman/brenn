@@ -103,9 +103,8 @@ fn note_unanswered_prompt(
             format!(
                 "{UNANSWERED_PROMPTS_BEFORE_ALERT} requests in a row for a handoff of \
                  conversation {} ({}) led to no new session. Its context keeps growing. Brenn \
-                 goes on asking its agent to update the context facts and call \
-                 RequestCompaction, and each request is a turn over the whole context. To have \
-                 it ask less often, raise `compact_idle_secs`.{refusal}",
+                 asks its agent again each time something new has happened in the \
+                 conversation.{refusal}",
                 bridge.conversation_id, bridge.app_slug
             ),
         );
@@ -320,7 +319,6 @@ fn decide_at_turn_end(
             }
         }
         CompactionPhase::PersistingState => {
-            let origin = classify_turn_origin(result, alert_dispatcher);
             if handoff {
                 // There is no summary to make up for facts that were not
                 // updated, so only the agent's call starts a handoff, and
@@ -336,7 +334,7 @@ fn decide_at_turn_end(
             // Only the foreground persist turn's completion confirms CC is
             // ready to /compact. A background turn can arrive first (the idle
             // timer fires regardless of background activity) — hold for it.
-            match origin {
+            match classify_turn_origin(result, alert_dispatcher) {
                 TurnOrigin::Background => {
                     note_background_hold(
                         state,
@@ -560,6 +558,13 @@ pub(in crate::active_bridge) async fn handle_turn_completed(
     let command_queued = bridge.command_queued.swap(false, Ordering::SeqCst);
     let hold_for_follow_up = follow_up_turn_due && !interrupt_sent;
 
+    // At every turn end, so that no unknown origin goes unnoticed.
+    if bridge.context_handoff.is_some()
+        && classify_turn_origin(result, alert_dispatcher) == TurnOrigin::Background
+    {
+        bridge.news_since_request.store(true, Ordering::SeqCst);
+    }
+
     let turn = TurnEnd {
         result,
         // Without automatic compaction in CC, every later message fails the
@@ -770,15 +775,19 @@ pub(super) mod tests {
             let (_title, body) = captured.lock().unwrap().pop().expect("an alert");
             assert_eq!(body.contains("bash-7"), last_refusal.is_some(), "{body}");
             assert_eq!(body.contains("refused"), last_refusal.is_some(), "{body}");
-            assert!(body.contains("goes on asking"), "{body}");
-            assert!(body.contains("`compact_idle_secs`"), "{body}");
+            let expected = format!(
+                "3 requests in a row for a handoff of conversation {} (test) led to no new \
+                 session. Its context keeps growing. Brenn asks its agent again each time \
+                 something new has happened in the conversation.",
+                bridge.conversation_id
+            );
+            assert!(body.starts_with(&expected), "{body}");
         }
     }
 
-    /// Primary regression: a `TurnCompleted` in `WaitingForIdle` must not panic.
-    /// With fill below the soft threshold, the trailing trigger evaluation
-    /// cancels the timer and resets to `Normal`. Against the pre-fix code this
-    /// test panics in the test task.
+    /// A `TurnCompleted` in `WaitingForIdle` must not panic. With fill below the
+    /// soft threshold, the trailing trigger evaluation cancels the timer and
+    /// resets to `Normal`.
     #[tokio::test]
     async fn turn_completed_during_waiting_for_idle_does_not_panic() {
         let (bridge, _event_tx, _broadcast_rx, _ab) = test_bridge_with_compaction_config().await;

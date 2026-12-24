@@ -692,6 +692,7 @@ impl ActiveBridge {
             background_task_ids: std::sync::Mutex::new(Vec::new()),
             follow_up_turn_due: AtomicBool::new(false),
             command_queued: AtomicBool::new(false),
+            news_since_request: AtomicBool::new(true),
             interrupt_sent: AtomicBool::new(false),
             lifetime: super::lifetime::LifetimeArbiter::new(idle_timeout, bus_idle_timeout),
             lifetime_timer: std::sync::Mutex::new(None),

@@ -418,8 +418,8 @@ impl ActiveBridge {
     /// the next conversation's starts.
     ///
     /// With `context_handoff`, also not if it is on another Claude account than its
-    /// goal. It cannot change accounts any more, and Brenn would go on asking for a
-    /// handoff on an account that may be used up. The next message starts the
+    /// goal. It cannot change accounts any more, and the request for a handoff would
+    /// go to an account that may be used up. The next message starts the
     /// conversation on the right one.
     fn idle_timer_may_hold(&self) -> bool {
         let asks_on_wrong_account = self.context_handoff.is_some() && self.is_on_wrong_profile();

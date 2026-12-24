@@ -236,8 +236,6 @@ impl ActiveBridge {
             handoff: handoff.clone(),
             list,
             nearly_full: is_context_nearly_full(self),
-            // Looked up after the list, so that a turn which began meanwhile counts.
-            mid_turn: !self.is_cc_idle(),
         })
     }
 

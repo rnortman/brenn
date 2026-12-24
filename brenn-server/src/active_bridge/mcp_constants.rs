@@ -27,9 +27,9 @@ pub(super) const MCP_RECONCILE_TOOL: &str = brenn_pfin::MCP_RECONCILE_TOOL;
 /// The MCP tool name for LLM-initiated compaction (brenn's noop MCP server).
 pub(super) const MCP_REQUEST_COMPACTION_TOOL: &str = "mcp__brenn__RequestCompaction";
 
-/// The MCP tool name for reading and editing the context facts Brenn keeps
-/// (brenn's noop MCP server).
-pub(super) const MCP_CONTEXT_FACTS_TOOL: &str = "mcp__brenn__ContextFacts";
+/// MCP tool names for the conversation's context facts (brenn's noop MCP server).
+pub(super) const MCP_CONTEXT_FACTS_QUERY_TOOL: &str = "mcp__brenn__ContextFactsQuery";
+pub(super) const MCP_CONTEXT_FACTS_EDIT_TOOL: &str = "mcp__brenn__ContextFactsEdit";
 
 /// MCP tool names for device slug management (brenn's noop MCP server).
 pub(super) const MCP_DEVICE_LIST_TOOL: &str = "mcp__brenn__DeviceList";

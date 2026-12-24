@@ -92,7 +92,7 @@ impl ContextHandoff {
     pub fn chat_passed_on(&self) -> Option<String> {
         self.passes_chat_on().then(|| {
             format!(
-                "the end of this chat with your bus messages, but no other tool calls (up to {} \
+                "the end of this chat with chat and bus messages, but no other tool calls (up to {} \
                  characters, at most {} of each bus message)",
                 self.chat_history_chars, self.bus_message_chars
             )
@@ -105,16 +105,6 @@ impl ContextHandoff {
         match self.chat_passed_on() {
             Some(chat) => format!("{chat} and your context facts"),
             None => "your context facts".to_string(),
-        }
-    }
-
-    /// [`CHAT_IS_NOT_FOR_FACTS`] with a space in front, to follow a sentence.
-    /// Empty if no chat is passed on.
-    pub fn on_chat(&self) -> String {
-        if self.passes_chat_on() {
-            format!(" {CHAT_IS_NOT_FOR_FACTS}")
-        } else {
-            String::new()
         }
     }
 }
@@ -145,35 +135,24 @@ pub enum FactsStore {
 pub const FACTS_TO_INCLUDE: &str = "what you and the user are in the middle of, and anything the \
      user may mention without explaining";
 
-/// What an agent whose chat is passed on puts into its facts all the same, as
-/// sentences for the agent.
-pub const CHAT_IS_NOT_FOR_FACTS: &str = "Rely on the chat that Brenn passes on only for what was \
-     just being talked about. Do not copy it into the facts, but record there, in a line or two \
-     each, everything important, however recent, and what matters in the rest of a longer bus \
-     message.";
-
 /// How an agent's list stays small, as sentences for the agent.
-pub const HOW_FACTS_AGE: &str = "Shorten a finished matter to one short line, and delete it only when the user is unlikely \
-     to mention it again. Let other items become shorter and vaguer the longer they go unused. \
-     If the list is over its target, bring it under, starting with the items that have gone \
-     unused longest, above all for more than a month: shorten them first, and only then \
-     delete, from among them, what the user is least likely to mention.";
+pub const HOW_FACTS_AGE: &str = "You are the curator; keep the list meaningful, compact, and \
+     current. If the list is over its target, bring it under, starting with the items that have \
+     gone unused longest: shorten first, and only then delete, from among them, what the user is \
+     least likely to mention.";
 
-/// How to read an item of the list, for the agent.
-pub const ITEM_FORMAT: &str = "Each item: ID, last-used date (YYYYMMDD), optional expiry date \
-     (good through that day, then review), text. A line starting with a space continues the \
-     item above.";
+/// How to read an item of the list, for the agent. Has to occur word for word in
+/// the first line of a list that graf renders.
+pub const ITEM_FORMAT: &str = "Each item: ID, last-used date, optional expiry date, text. \
+     Continuation lines start with space.";
 
 /// How every agent edits its list: a phrase that follows "update them" or the
 /// like.
-pub const EDIT_MEANS: &str = "with the ContextFacts tool";
-
-/// How every agent reads its list: an instruction that "first" can follow.
-pub const READ_MEANS: &str = "call ContextFacts without `ops`";
+pub const EDIT_MEANS: &str = "with the ContextFactsEdit tool";
 
 /// Has the agent mark the items it used, as a sentence for the agent.
 pub const MARK_USED: &str = "Mark every item you relied on in this session as used, with one \
-     ContextFacts edit: `! ID...`.";
+     ContextFactsEdit call: `! ID1 ID2...`.";
 
 impl FactsStore {
     /// The list as a conversation's row records it: `brenn` for a list that Brenn
@@ -228,15 +207,24 @@ pub(super) fn has_stray_brace(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::MARK_USED;
+    use super::{ITEM_FORMAT, MARK_USED};
 
+    /// The two texts name the IDs differently, so only the start is compared.
     #[test]
     fn the_edit_that_marks_items_is_in_grafs_syntax() {
         let edit = MARK_USED.split('`').nth(1).expect("an edit in backticks");
+        let (start, _) = edit.split_once('1').expect("a first ID");
+        assert_eq!(start, "! ID");
         assert!(
             graf_facts::EDIT_SYNTAX
                 .lines()
-                .any(|line| line.starts_with(&format!("{edit} ")))
+                .any(|line| line.starts_with(&format!("{start}...")))
         );
+    }
+
+    #[test]
+    fn the_first_line_of_a_list_describes_an_item_in_the_same_words() {
+        let list = graf_facts::Facts::default().render();
+        assert!(list.contains(ITEM_FORMAT), "{list}");
     }
 }

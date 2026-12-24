@@ -16,6 +16,7 @@ use brenn_cc::error::TransportError;
 use brenn_cc::protocol::CcOutgoing;
 use brenn_cc::session::CcSession;
 use brenn_render::system_message::{SystemMessageRender, render_messages_lost};
+use brenn_ws_types::SystemMessageCategory;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info};
 
@@ -36,12 +37,68 @@ pub(in crate::active_bridge) enum Hold {
     Closed,
 }
 
+/// What a message means for the next request for a handoff, which follows only
+/// something that Brenn's own prompting did not cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::active_bridge) enum Prompting {
+    /// Brenn's request for a handoff. `at_turn_end`: it is sent at the end of a
+    /// turn, before CC is marked idle.
+    Request { at_turn_end: bool },
+    /// Another prompt of Brenn's own.
+    Other,
+    /// Anything else.
+    News,
+}
+
+impl Prompting {
+    pub(super) fn of_card(category: SystemMessageCategory) -> Self {
+        match category {
+            SystemMessageCategory::CompactionIdlePrompt => Self::Request { at_turn_end: false },
+            SystemMessageCategory::CompactionHardTrigger => Self::Request { at_turn_end: true },
+            SystemMessageCategory::CompactionReminder | SystemMessageCategory::IdleHook => {
+                Self::Other
+            }
+            SystemMessageCategory::MessagesReceived
+            | SystemMessageCategory::EventDrain
+            | SystemMessageCategory::CompactionUserRequest
+            | SystemMessageCategory::UiError
+            | SystemMessageCategory::DeviceSlugReminder
+            | SystemMessageCategory::GrafError
+            | SystemMessageCategory::CompactionFailed
+            | SystemMessageCategory::DebugSnapshot
+            | SystemMessageCategory::ContextFacts => Self::News,
+        }
+    }
+
+    /// What two messages are that go to CC as one.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::News, _) | (_, Self::News) => Self::News,
+            (Self::Other, other) => other,
+            (request, _) => request,
+        }
+    }
+
+    /// Whether there is news once the message is written, `None` if that does not
+    /// change. A request that joins a running turn does not start it, and that turn
+    /// goes on after it.
+    pub(super) fn leaves_news(self, joins_a_turn: bool) -> Option<bool> {
+        match self {
+            Self::Request { at_turn_end } => Some(joins_a_turn && !at_turn_end),
+            Self::Other => None,
+            Self::News => Some(true),
+        }
+    }
+}
+
 /// A user message on its way to CC.
 #[derive(Clone)]
 pub(in crate::active_bridge) struct UserSend {
     pub(super) msg: CcOutgoing,
     pub(super) cc_busy_reason: &'static str,
-    /// The `seq` of each stored message in it.
+    pub(super) prompting: Prompting,
+    /// The `seq` of each stored message in it. Once it is written, their rows can
+    /// be given to a new session as history.
     pub(super) row_seqs: Vec<i64>,
 }
 
@@ -332,6 +389,7 @@ fn next_message(held: &VecDeque<UserSend>) -> Option<(UserSend, usize)> {
             };
             message.content.extend(added.content.iter().cloned());
             next.row_seqs.extend(&more.row_seqs);
+            next.prompting = next.prompting.and(more.prompting);
             count += 1;
         }
     }

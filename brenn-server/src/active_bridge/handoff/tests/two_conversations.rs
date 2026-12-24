@@ -33,8 +33,11 @@ async fn two(repo: Option<&Path>) -> [Handoff; 2] {
     let a = handoff_with(Start::Works, config).await;
     let b = a.another().await;
     let mut both = [a, b];
-    for (h, name) in both.iter_mut().zip(["A", "B"]) {
-        let list = format!("// facts v1. Next ID: 2\n1 20261222 The fact of {name}\n");
+    for (h, (name, fact)) in both
+        .iter_mut()
+        .zip([("A", "The fact of A"), ("B", "The fact of B is longer")])
+    {
+        let list = format!("// facts v1. Next ID: 2\n1 20261222 {fact}\n");
         match repo {
             None => h.write_facts(&list),
             Some(repo) => {
@@ -59,13 +62,11 @@ async fn both_are_prompted_and_handed_off_at_once_with_their_own_list_and_chat()
             h.rig.turn_ends().await;
         }
         both[0].idle_time_passes().await;
-        for (h, (name, other)) in both.iter_mut().zip([("A", "B"), ("B", "A")]) {
+        for (h, size) in both.iter_mut().zip([25, 35]) {
             let prompt = h.prompt();
-            assert!(prompt.contains(&format!("The fact of {name}")), "{prompt}");
-            assert!(
-                !prompt.contains(&format!("The fact of {other}")),
-                "{prompt}"
-            );
+            let summary = format!("now 1 item, {size} characters");
+            assert!(prompt.contains(&summary), "{prompt}");
+            assert!(!prompt.contains("The fact of"), "{prompt}");
             assert!(!prompt.contains("{conversation}"), "{prompt}");
         }
 

@@ -174,7 +174,7 @@ mod tests {
             (0, "your context facts", "if needed"),
             (
                 1000,
-                "the end of this chat with your bus messages, but no other tool calls (up to \
+                "the end of this chat with chat and bus messages, but no other tool calls (up to \
                  1000 characters, at most 2000 of each bus message) and your context facts",
                 "if something in it should outlast the chat",
             ),

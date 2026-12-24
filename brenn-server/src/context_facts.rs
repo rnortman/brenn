@@ -11,9 +11,9 @@ use std::time::Duration;
 use brenn_lib::config::FactsStore;
 use brenn_render::context_facts::FoundList;
 use chrono::NaiveDate;
+use graf_facts::Facts;
 use graf_facts::file::FileError;
 use graf_facts::markdown::Document;
-use graf_facts::{Change, Facts};
 use tracing::{error, info, warn};
 
 use crate::confined_open::{EditLimits, EditRefusal, ReadRefusal, edit_beneath, read_beneath};
@@ -101,7 +101,7 @@ pub(crate) fn find_list(place: &ListPlace, target_chars: usize, today: NaiveDate
     };
     FoundList::Facts {
         summary: summary_line(&facts, target_chars, today),
-        items: item_text(&facts),
+        text: list_text(&facts),
     }
 }
 
@@ -150,8 +150,6 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 pub(crate) struct Edited {
     /// The list as it is now.
     pub(crate) facts: Facts,
-    /// What the batch did, in batch order.
-    pub(crate) changes: Vec<Change>,
     pub(crate) created: bool,
 }
 
@@ -245,7 +243,7 @@ fn edit_bytes(
     let empty = if markdown { EMPTY_BLOCK } else { "" };
     let bytes = old.unwrap_or(empty.as_bytes());
     let list = parse_list(bytes, markdown).map_err(EditFailure::Unusable)?;
-    let (facts, changes) = list
+    let facts = list
         .apply(ops, today)
         .map_err(|errors| EditFailure::Refused(FileError::Rejected(errors).to_string()))?;
     let text = if markdown {
@@ -262,7 +260,6 @@ fn edit_bytes(
     }
     let edited = Edited {
         facts,
-        changes,
         created: old.is_none(),
     };
     Ok((text.into_bytes(), edited))
@@ -295,10 +292,16 @@ pub(crate) fn summary_line(facts: &Facts, target_chars: usize, today: NaiveDate)
     line
 }
 
-/// The items as the agent sees them, without the list's opening comment.
-fn item_text(facts: &Facts) -> String {
-    let items: Vec<String> = facts.items().iter().map(ToString::to_string).collect();
-    items.join("\n")
+/// The list as the agent sees it. Empty if there are no items, whatever the first
+/// line of the file says.
+fn list_text(facts: &Facts) -> String {
+    if facts.items().is_empty() {
+        return String::new();
+    }
+    let list = facts.render();
+    list.strip_suffix('\n')
+        .expect("a rendered list ends in a line break")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -312,7 +315,7 @@ mod tests {
 
     /// What `ops` makes of an empty list on 2026-12-01.
     fn list(ops: &str) -> Facts {
-        Facts::default().apply(ops, day("2026-12-01")).unwrap().0
+        Facts::default().apply(ops, day("2026-12-01")).unwrap()
     }
 
     fn kept(dir: &Path) -> ListPlace {
@@ -373,8 +376,6 @@ mod tests {
             assert!(first.created);
             let second = edit(&place, "+ Two\n- 1").unwrap();
             assert!(!second.created);
-            let changes: Vec<String> = second.changes.iter().map(ToString::to_string).collect();
-            assert_eq!(changes, ["+2 1 line: Two", "-1 deleted: One"]);
             assert_eq!(items(find(&place)), "2 20261222 Two");
             let text = std::fs::read_to_string(place.host_path()).unwrap();
             let expected = if place.markdown {
@@ -513,7 +514,12 @@ mod tests {
 
     fn items(found: FoundList) -> String {
         match found {
-            FoundList::Facts { items, .. } => items,
+            FoundList::Facts { text, .. } if text.is_empty() => text,
+            FoundList::Facts { text, .. } => {
+                let (first, items) = text.split_once('\n').expect("a first line");
+                assert!(first.contains(brenn_lib::config::ITEM_FORMAT), "{first}");
+                items.to_string()
+            }
             other => panic!("expected facts, got {other:?}"),
         }
     }
@@ -629,6 +635,18 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert!(matches!(find(&place), FoundList::Unreadable(_)));
+    }
+
+    #[test]
+    fn a_list_is_shown_with_the_first_line_of_todays_graf() {
+        let content = b"// facts v1. An older explanation. Next ID: 2. More.\n1 20261222 One\n";
+        let FoundList::Facts { text, .. } = found_in_repo("context.facts", Some(content)) else {
+            panic!("expected facts");
+        };
+        assert_eq!(
+            text,
+            "// facts v1. Each item: ID, last-used date, optional expiry date, text. Continuation lines start with space. Next ID: 2.\n1 20261222 One"
+        );
     }
 
     #[test]

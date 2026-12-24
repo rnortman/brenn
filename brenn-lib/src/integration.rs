@@ -450,7 +450,7 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
     tools.extend(device_virtual_tools());
     tools.extend(usage_virtual_tools());
     if app_config.context_handoff.is_some() {
-        tools.push(context_facts_virtual_tool());
+        tools.extend(context_facts_virtual_tools());
     }
     tools.extend(automation_virtual_tools(mqtt));
     tools.extend(mqtt_virtual_tools(mqtt, has_shell));
@@ -475,19 +475,15 @@ fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> V
             cli: CliAccess::ConversationBound,
             description: format!(
                 "Continue this conversation in a new Claude session, which will know only \
-                 {}{comma} and nothing else of this session.{looked_up}{}\n\n\
-                 Before calling this tool, bring the facts up to date {}. Unless the list has \
-                 just been shown to you, {} first and take every ID from it, not from memory. {} \
-                 Add what is new, correct what changed, and review what has expired. Include {}. \
-                 {} Move detail into a file you link to. If Brenn has asked you only to add \
-                 items, do just that, without reading the list first.\n\n\
-                 Commit any uncommitted work. The new session starts when the turn of this call \
-                 ends, and messages that arrive after the call go to it. Only call this at \
-                 natural break points, not mid-task.",
+                 {}{comma} and nothing else of this session.{looked_up} Anything else from this \
+                 session must be recorded somewhere or it is lost.\n\n\
+                 Before calling this tool, bring the facts up to date {}. {} Add what is new, \
+                 correct what changed. Include {}. {} Move detail into a file you link to.\n\n\
+                 Commit any uncommitted work before calling this tool. The new session starts \
+                 when the turn of this call ends, and messages that arrive after the call go to \
+                 it. Only call this at natural break points, not mid-task.",
                 handoff.passed_on(),
-                handoff.on_chat(),
                 crate::config::EDIT_MEANS,
-                crate::config::READ_MEANS,
                 crate::config::MARK_USED,
                 crate::config::FACTS_TO_INCLUDE,
                 crate::config::HOW_FACTS_AGE
@@ -527,36 +523,46 @@ fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> V
     }
 }
 
-/// `ContextFacts`, for an agent with `context_handoff`.
-fn context_facts_virtual_tool() -> VirtualToolDef {
-    VirtualToolDef {
-        name: "ContextFacts".to_string(),
+/// `ContextFactsQuery` and `ContextFactsEdit`, for an agent with
+/// `context_handoff`.
+fn context_facts_virtual_tools() -> [VirtualToolDef; 2] {
+    let query = VirtualToolDef {
+        name: "ContextFactsQuery".to_string(),
+        cli: CliAccess::ConversationBound,
+        description: "Read this conversation's context facts: a short list of dated facts. \
+                      Returns the list as it is now."
+            .to_string(),
+        input_schema: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let edit = VirtualToolDef {
+        name: "ContextFactsEdit".to_string(),
         cli: CliAccess::ConversationBound,
         description: format!(
-            "Read or edit this conversation's context facts: a short list of dated facts. \
-             Without `ops`, returns the list as it is now. With `ops`, edits it by item ID, all \
-             or nothing. Take every ID from the list, not from memory; if you last saw it long \
-             ago, read it first.\n\n\
+            "Edit this conversation's context facts by item ID, all or nothing. Take every ID \
+             from the list, not from memory; if you last saw it long ago, read it first with \
+             ContextFactsQuery.\n\n\
              {}\n\n\
-             Edits, for `ops`:\n\n{}\n\
-             With an expiry date: `+ 20270131 Sam can come on Jan 5`.",
+             Edits, for `ops`:\n\n{}\n{}",
             crate::config::ITEM_FORMAT,
-            graf_facts::EDIT_SYNTAX
+            graf_facts::EDIT_SYNTAX,
+            graf_facts::EDIT_EXAMPLE
         ),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "ops": {
                     "type": "string",
-                    "description": "The edits, one after another, each on a new line. Leave out to read the list."
+                    "description": "Edits, each on a new line."
                 },
                 "today": {
                     "type": "string",
-                    "description": "The user's local date, YYYY-MM-DD. Required with `ops`."
+                    "description": "The user's local date, YYYY-MM-DD."
                 }
-            }
+            },
+            "required": ["ops", "today"]
         }),
-    }
+    };
+    [query, edit]
 }
 
 /// Messaging virtual tool schemas. `MessageChannelList`, `MessageChannelGet`,
@@ -2930,43 +2936,58 @@ mod tests {
     }
 
     #[test]
-    fn context_facts_is_offered_wherever_the_list_is_and_not_without_one() {
+    fn the_facts_tools_are_offered_wherever_the_list_is_and_not_without_one() {
         use crate::config::{ContextHandoff, FactsStore};
         let offered = |store: Option<FactsStore>| {
             let mut cfg = minimal_app_config_for_tool_test(&[]);
             cfg.context_handoff = store.map(ContextHandoff::with_defaults);
             core_virtual_tools(&cfg)
-                .iter()
-                .any(|def| def.name == "ContextFacts")
+                .into_iter()
+                .map(|def| def.name)
+                .filter(|name| name.starts_with("ContextFacts"))
+                .collect::<Vec<_>>()
         };
-        assert!(offered(Some(FactsStore::Brenn)));
-        assert!(!offered(None));
+        let both = ["ContextFactsQuery", "ContextFactsEdit"];
+        assert_eq!(offered(Some(FactsStore::Brenn)), both);
+        assert!(offered(None).is_empty());
         for read_only in [false, true] {
-            assert!(offered(Some(FactsStore::AgentFile {
+            let store = FactsStore::AgentFile {
                 host_root: "/srv/notes".into(),
                 relative: "context.facts".into(),
                 agent_path: "/srv/notes/context.facts".into(),
                 read_only,
-            })));
+            };
+            assert_eq!(offered(Some(store)), both);
         }
     }
 
     #[test]
-    fn context_facts_describes_items_and_then_edits() {
-        let description = context_facts_virtual_tool().description;
-        let (reading, editing) = description
-            .split_once("Edits, for `ops`:\n\n")
-            .expect("a part on edits");
-        assert!(
-            reading.starts_with(
-                "Read or edit this conversation's context facts: a short list of dated facts. \
-                 Without `ops`,"
-            ),
-            "{reading}"
+    fn the_facts_tools_are_described_in_these_words() {
+        let [query, edit] = context_facts_virtual_tools();
+        assert_eq!(
+            query.description,
+            "Read this conversation's context facts: a short list of dated facts. Returns the \
+             list as it is now."
         );
-        assert!(reading.contains("Take every ID from the list"), "{reading}");
-        assert!(reading.contains(crate::config::ITEM_FORMAT), "{reading}");
-        assert!(editing.starts_with(graf_facts::EDIT_SYNTAX), "{editing}");
+        assert_eq!(
+            edit.description,
+            format!(
+                "Edit this conversation's context facts by item ID, all or nothing. Take every ID \
+                 from the list, not from memory; if you last saw it long ago, read it first with \
+                 ContextFactsQuery.\n\n\
+                 Each item: ID, last-used date, optional expiry date, text. Continuation lines \
+                 start with space.\n\n\
+                 Edits, for `ops`:\n\n{}\n{}",
+                graf_facts::EDIT_SYNTAX,
+                graf_facts::EDIT_EXAMPLE
+            )
+        );
+        let length = edit.description.chars().count();
+        assert!(length <= 2048, "{length}");
+        assert_eq!(
+            edit.input_schema["required"],
+            serde_json::json!(["ops", "today"])
+        );
     }
 
     #[test]
@@ -2989,16 +3010,6 @@ mod tests {
                 .get("hints")
                 .is_none()
         );
-        for part in [
-            "call ContextFacts without `ops` first and take every ID",
-            crate::config::HOW_FACTS_AGE,
-        ] {
-            assert!(
-                of_kept_list.description.contains(part),
-                "{}",
-                of_kept_list.description
-            );
-        }
         for (file, read_only) in [("context.facts", true), ("{conversation}.facts", false)] {
             let of_file = tool(Some(FactsStore::AgentFile {
                 host_root: "/srv/notes".into(),
@@ -3025,31 +3036,29 @@ mod tests {
         let expected = |passed_on: &str| {
             format!(
                 "Continue this conversation in a new Claude session, which will know only \
-                 {passed_on}\n\n\
-                 Before calling this tool, bring the facts up to date with the ContextFacts tool. \
-                 Unless the list has just been shown to you, call ContextFacts without `ops` first \
-                 and take every ID from it, not from memory. Mark every item you relied on in this \
-                 session as used, with one ContextFacts edit: `! ID...`. Add what is new, correct \
-                 what changed, and review what has expired. Include what you and the user are in \
-                 the middle of, and anything the user may mention without explaining. {} Move \
-                 detail into a file you link to. If Brenn has asked you only to add items, do just \
-                 that, without reading the list first.\n\n\
-                 Commit any uncommitted work. The new session starts when the turn of this call \
-                 ends, and messages that arrive after the call go to it. Only call this at natural \
-                 break points, not mid-task.",
-                crate::config::HOW_FACTS_AGE
+                 {passed_on} Anything else from this session must be recorded somewhere or it is \
+                 lost.\n\n\
+                 Before calling this tool, bring the facts up to date with the ContextFactsEdit \
+                 tool. Mark every item you relied on in this session as used, with one \
+                 ContextFactsEdit call: `! ID1 ID2...`. Add what is new, correct what changed. \
+                 Include what you and the user are in the middle of, and anything the user may \
+                 mention without explaining. You are the curator; keep the list meaningful, \
+                 compact, and current. If the list is over its target, bring it under, starting \
+                 with the items that have gone unused longest: shorten first, and only then \
+                 delete, from among them, what the user is least likely to mention. Move detail \
+                 into a file you link to.\n\n\
+                 Commit any uncommitted work before calling this tool. The new session starts \
+                 when the turn of this call ends, and messages that arrive after the call go to \
+                 it. Only call this at natural break points, not mid-task."
             )
         };
         assert_eq!(
             description(25000, 2000),
             expected(
-                "the end of this chat with your bus messages, but no other tool calls (up to \
+                "the end of this chat with chat and bus messages, but no other tool calls (up to \
                  25000 characters, at most 2000 of each bus message) and your context facts, and \
                  nothing else of this session. Bus messages that you looked up with \
-                 MessageChannelGet are not passed on. Rely on the chat that Brenn passes on only \
-                 for what was just being talked about. Do not copy it into the facts, but record \
-                 there, in a line or two each, everything important, however recent, and what \
-                 matters in the rest of a longer bus message."
+                 MessageChannelGet are not passed on."
             )
         );
         assert_eq!(

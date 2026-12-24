@@ -697,7 +697,7 @@ mod tests {
                 assert!(!graf.is_finished(), "graf does not wait");
                 let old = std::str::from_utf8(old.unwrap()).unwrap();
                 let list = graf_facts::Facts::parse(old).unwrap();
-                let (list, _) = list.apply("+ From Brenn", today).unwrap();
+                let list = list.apply("+ From Brenn", today).unwrap();
                 Ok::<_, ()>((list.render().into_bytes(), graf))
             })
             .unwrap();

@@ -499,6 +499,64 @@ at boot with the text an agent's subscription gets, the check is one piece
 of code for all of them, and `docs/config-dsl.md` states the rule once for
 every subscriber.
 
+## `context-handoff-texts-maintainer-review`
+
+The maintainer asked to see all the guidance that Brenn gives an agent about its context
+facts and the handoff to a new session. He went through most of it in a file that showed each
+text as an agent sees it. Those texts are settled: the descriptions of `RequestCompaction`,
+`ContextFactsQuery` and `ContextFactsEdit`; the block at the start of a new session, for a
+list in a read-only repo, and the introduction to the chat after it; the suggestion and the
+requests to hand off, for a list with items; the two facts tools' answers when they succeed;
+the answer of `RequestCompaction` when it accepts, and when it refuses because of background
+tasks or a missing facts file; and the notice of a called-off handoff, except for its
+reasons.
+
+He has not seen the others, which agents worded. Those that tell an agent what to do, or how
+to read what it is given:
+
+- The block at the start of a session in its other forms: for a session that already knows
+  part of the conversation; for a list in a writable repo, in a markdown file, or kept by
+  Brenn; for a list without items; and the cards that wait for an answer
+  (`brenn-render/src/context_facts.rs`).
+- What is said of a list that is malformed or cannot be read, and the remedy for each place
+  a list can be in; and the suggestion and the requests to hand off when there are no facts
+  yet (the same file).
+- All texts as they read when no chat is passed on, `chat_history_chars = 0`
+  (`brenn-lib/src/config/context_handoff.rs`, `brenn-lib/src/integration.rs`, and the files
+  of the next item).
+- The other refusals of `RequestCompaction`, and the reasons in the notice of a called-off
+  handoff (`compaction_tool.rs` in `brenn-server/src/active_bridge/brenn_tools/`,
+  `brenn-server/src/active_bridge/handoff.rs`, and `render_handoff_refusal` in
+  `brenn-render/src/context_facts.rs`).
+- The answers of the two facts tools when there are no items or the call fails
+  (`context_facts_tool.rs` in the same `brenn_tools/`, `brenn-server/src/context_facts.rs`).
+- The marks and headings in the passed-on chat (`brenn-render/src/chat_history.rs`).
+- In graf: the example of a batch of edits (`EDIT_EXAMPLE` in
+  `crates/graf-facts/src/edit.rs`); graf's own sentences on facts lists in the tools
+  `graf_facts_apply`, `graf_facts_check` and `graf_ref_attachments` (`src/cli/mcp.rs`) and
+  in the help and output of `graf facts` (`src/cli/facts.rs`); and what graf's lint says of
+  a temporary file that an edit left behind (`src/lint.rs`).
+
+Those that only name a fault:
+
+- Why Brenn did not read or could not write a facts file
+  (`brenn-server/src/confined_open.rs`, `brenn-server/src/context_facts.rs`).
+- graf's messages on faulty edits, malformed lists and files it cannot use (`edit.rs`,
+  `file.rs`, `format.rs` and `markdown.rs` in graf's `crates/graf-facts/src/`). The few that
+  also say what to do belong with the first group.
+
+The work: search the source files named here for these texts, and collect them in one file,
+exactly as an agent sees them, with made-up facts and chat, the first group ahead of the
+second. The lists above can have missed a text; the search decides. An agent can make that
+file. The maintainer edits it, and the code is then made to match his edits. Until then no
+agent rewords the texts to its own taste. One that has become wrong is still corrected.
+
+Done = he has had, in such a file, every text in these source files that tells an agent about
+its facts, a facts list or the handoff and is not settled, whether listed here or not, and
+the code matches the file as he left it. A text he leaves as it is stays. Code site
+(`TODO(context-handoff-texts-maintainer-review)`): `brenn-render/src/context_facts.rs`, where
+most of the first group is defined.
+
 ## `correctness-await-guard-lint-misses-wrapped-guards`
 
 The `await-holding-invalid-types` entries in `clippy.toml` reject a
@@ -948,19 +1006,19 @@ call in `brenn-wasm/components/google-gmail-compose/src/logic.rs`.
 
 `graf` (`brenn-graf/Cargo.toml`) and `graf-facts` (`brenn-lib/Cargo.toml`,
 `brenn-server/Cargo.toml`) name one commit of graf,
-`15edb99878f38ae9ea96d4ef6f8aca7a04e65708`, instead of `branch = "main"`. That
+`75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883`, instead of `branch = "main"`. That
 commit has the fact lists that context handoffs are built on, and graf's `main`
 on GitHub was not at it when the pin was set. An ordinary `cargo update`
 therefore does not bring in newer versions of graf.
 
 GitHub keeps the commit for certain only while a branch or tag of graf contains
 it. It was pushed on the branch
-`context-handoff-fixes/23-context-handoff-fixes--facts-format`. If no branch or
-tag contains it any more, a fresh build of Brenn may fail. A fast-forward or a
-merge commit brings the commit itself onto `main`. A squash or a rebase does
-not: it gives the same work another hash. Moving the pin helps later commits of
-Brenn only. Those that name this hash go on needing it, and after a squash or a
-rebase a tag on it in graf would keep them buildable.
+`context-handoff-fixes/24-context-handoff-fixes--agent-texts-and-asking`.
+If no branch or tag contains it any more, a fresh build of Brenn may fail. A
+fast-forward or a merge commit brings the commit itself onto `main`. A squash
+or a rebase does not: it gives the same work another hash. Moving the pin helps
+later commits of Brenn only. Those that name this hash go on needing it, and
+after a squash or a rebase a tag on it in graf would keep them buildable.
 
 Done = graf's `main` on GitHub contains the fact lists; `graf` and `graf-facts`
 have `branch = "main"` in all three files; `Cargo.lock` and
@@ -6818,20 +6876,3 @@ until something clears it.
 Done = no test run leaves a directory behind. Code sites
 (`TODO(tests-leave-temp-dirs-behind)`): the `.keep()` call and the two `std::mem::forget`
 calls.
-
-## `correctness-handoff-chat-loses-mqtt-topic`
-
-The chat that a new session is given after a context handoff heads each received bus
-message with its channel and sender (`push_received` in
-`brenn-render/src/chat_history.rs`). For an MQTT message those are the subscribed filter
-and the client's name. If the filter has a wildcard, the topic the message was published on
-appears nowhere, so the heading `Bus (mqtt:broker:zigbee2mqtt/#, from broker)` over
-`{"state":"ON"}` does not say which device it is about. The session that received the
-message was told: the stored card has the topic in each message's `transport`
-(`MqttTransport::topic` in `brenn-envelope`). `ReceivedMessage` has no field for it, so it
-is dropped when the card is read back.
-
-Done = a received MQTT message in that chat names the topic it was published on, and a test
-covers a message that arrived through a wildcard filter. Code site
-(`TODO(correctness-handoff-chat-loses-mqtt-topic)`): `ReceivedMessage` in
-`brenn-render/src/bus_messages.rs`.

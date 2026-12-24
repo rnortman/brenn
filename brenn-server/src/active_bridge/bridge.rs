@@ -101,6 +101,10 @@ pub struct ActiveBridge {
     /// may run it as a turn of its own after this one. Cleared at every turn
     /// end and on death.
     pub(super) command_queued: AtomicBool,
+    /// Whether anything but Brenn's own prompting has reached the agent since
+    /// Brenn last asked it for a handoff. True for a session that has not been
+    /// asked.
+    pub(super) news_since_request: AtomicBool,
     /// The doors that can hold this bridge open — the browser, and the bus where
     /// the deployment has one — and what each has last seen. Every keep-alive
     /// decision is the OR over them; see `lifetime.rs`.
@@ -696,6 +700,7 @@ impl ActiveBridge {
             follow_up_turn_due: AtomicBool::new(false),
             interrupt_sent: AtomicBool::new(false),
             command_queued: AtomicBool::new(false),
+            news_since_request: AtomicBool::new(true),
             lifetime: super::lifetime::LifetimeArbiter::new(
                 app_config.idle_timeout,
                 bus_idle_timeout,
@@ -1188,7 +1193,8 @@ pub(super) const GLOBAL_EXTRA_STATIC_BASE: &[&str] = &[
     MCP_BATCH_RECONCILE_TOOL,
     MCP_BATCH_ASSIGN_TOOL,
     MCP_REQUEST_COMPACTION_TOOL,
-    MCP_CONTEXT_FACTS_TOOL,
+    MCP_CONTEXT_FACTS_QUERY_TOOL,
+    MCP_CONTEXT_FACTS_EDIT_TOOL,
     MCP_GIT_LIST_REPOS_TOOL,
     MCP_GIT_REPO_STATUS_TOOL,
     // GitRepoPull is a first-class registry tool; the registry_adapter

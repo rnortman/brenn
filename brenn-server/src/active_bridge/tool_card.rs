@@ -7,7 +7,7 @@ use brenn_ws_types::{ToolResponseDecision, WsServerMessage};
 use tracing::{info, warn};
 
 use super::ActiveBridge;
-use super::hold::WhenHeld;
+use super::hold::{Prompting, UserSend, WhenHeld};
 use super::mcp_constants::*;
 
 impl ActiveBridge {
@@ -340,15 +340,13 @@ impl ActiveBridge {
         let Some((first, more)) = answers.split_first() else {
             return false;
         };
-        match self
-            .write_user_message(
-                brenn_cc::protocol::user_message_with_context(first, more),
-                "deliver_pending_results",
-                when_held,
-                None,
-            )
-            .await
-        {
+        let send = UserSend {
+            msg: brenn_cc::protocol::user_message_with_context(first, more),
+            cc_busy_reason: "deliver_pending_results",
+            prompting: Prompting::News,
+            row_seqs: Vec::new(),
+        };
+        match self.write_user_message(send, when_held).await {
             Ok(_sent) => {
                 info!(?request_ids, "delivered tool results to CC");
                 let conn = self.db.lock().await;

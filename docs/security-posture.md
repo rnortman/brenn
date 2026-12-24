@@ -1075,12 +1075,12 @@ chat, into the context of its later sessions.
 
 - **Text outlives the session that read it.** The agent writes the list, so what
   it copied there from an email, a web page or a bus message is in front of every
-  later session of the conversation, and an instruction hidden in it is too. Where
-  Brenn gives the agent the list, in a block or as the answer of `ContextFacts`,
-  it calls the list notes and not instructions, which is a hint to the model and
-  no boundary. A list that the agent reads from its own file comes without that
-  hint. The agent edits the list without approval, and the user sees it in the
-  chat as a collapsed card each time a session is given it.
+  later session of the conversation, and an instruction hidden in it is too. The
+  block in which Brenn gives a session the list calls it notes and not
+  instructions, which is a hint to the model and no boundary. The answer of
+  `ContextFactsQuery`, and a list that the agent reads from its own file, come
+  without that hint. The agent edits the list without approval, and the user sees
+  it in the chat as a collapsed card each time a session is given it.
 - **Little limits a session that follows such an instruction.** Do not count on a
   person to stop it. Claude Code runs in auto permission mode: its own classifier
   decides which calls run, which is a model's judgement and no boundary, and a
@@ -1102,12 +1102,13 @@ chat, into the context of its later sessions.
   word (`chat_history_chars`). Text that the assistant quoted from a mail or a
   web page arrives there without the agent choosing it, and so does every bus
   message the agent was given, such as a mail or a webhook's payload, each up to
-  `bus_message_chars`. It drops out once newer chat fills the window. The
-  introduction tells the
-  session that the user's words still hold and that quoted text is not an
-  instruction. That sentence, the channel and sender of a bus message, and the space
-  Brenn puts before a quoted line that looks like the start of a turn are hints
-  to the model, not a boundary. `chat_history_chars = 0` switches this off.
+  `bus_message_chars`, and up to 500 characters of the topic of an MQTT message
+  from a wildcard filter. It drops out once newer chat fills the window. Nothing
+  tells the session that quoted text is not an instruction, or what authority a
+  bus message has. The heading of each turn, which names the channel and sender of
+  a bus message, and the space Brenn puts before a quoted line that looks like the
+  start of a turn are hints to the model, not a boundary. `chat_history_chars = 0`
+  switches this off.
 - **A list in a repo is read and replaced by the host in a tree that an agent can
   control.** The path comes from the operator's configuration, and the root it
   is beneath is trusted. The file is opened with `openat2` beneath that root,
@@ -1115,7 +1116,7 @@ chat, into the context of its later sessions.
   file with one hard link and at most 256 KiB (`read_beneath` in
   `brenn-server/src/confined_open.rs`). So the agent cannot have Brenn read
   another host file into its context by planting a link. An edit with
-  `ContextFacts` goes through `edit_beneath` in the same file. It opens the
+  `ContextFactsEdit` goes through `edit_beneath` in the same file. It opens the
   directory of the list under the same rules, creating missing ones step by step,
   and from then on uses only that open directory and the bare file name, so a
   directory swapped during the edit does not lead it elsewhere. It holds the file
@@ -1149,11 +1150,11 @@ chat, into the context of its later sessions.
   lists and what was deleted from them. Only a container keeps the agent from
   writing a read-only mount.
 - **A list that Brenn keeps** is in `<database path>.context`, mode 0700, in a
-  file named by the conversation's id. The `ContextFacts` tool takes no path and
-  reaches only its own conversation's list. A containerized agent cannot reach
-  the file any other way, unless the operator mounts that directory into its
-  container. A bare agent runs as Brenn's own user (§9d), so for it the file is
-  out of sight and not out of reach.
+  file named by the conversation's id. `ContextFactsQuery` and
+  `ContextFactsEdit` take no path and reach only their own conversation's list. A
+  containerized agent cannot reach the file any other way, unless the operator
+  mounts that directory into its container. A bare agent runs as Brenn's own user
+  (§9d), so for it the file is out of sight and not out of reach.
 
 ### 7.6 The blob store and attachments
 

@@ -18,10 +18,10 @@ pub(super) async fn mark_conversation_error(bridge: &ActiveBridge) {
 }
 
 /// Reset the bridge's per-session runtime state to a clean slate: compaction
-/// phase + idle timer, context fill, active model, the background-task set and
-/// the turn's follow-up and interrupt flags. Any in-progress
-/// compaction is moot once the session is gone, and a reconnecting CC must see
-/// no stale fill or model slug.
+/// phase + idle timer, context fill, active model, the background-task set, the
+/// turn's follow-up and interrupt flags, and whether there is news since the last
+/// request for a handoff. Any in-progress compaction is moot once the session is
+/// gone, and a reconnecting CC must see no stale fill or model slug.
 ///
 /// Shared by every death/wedge path (intentional shutdown, unexpected death,
 /// watchdog-detected wedge), which leave `Normal`, and by a handoff, which is
@@ -69,6 +69,7 @@ pub(in crate::active_bridge) async fn reset_session_runtime_state(
     bridge.follow_up_turn_due.store(false, Ordering::SeqCst);
     bridge.interrupt_sent.store(false, Ordering::SeqCst);
     bridge.command_queued.store(false, Ordering::SeqCst);
+    bridge.news_since_request.store(true, Ordering::SeqCst);
 }
 
 /// What CC last wrote to stderr, for the death log and alert at the site that

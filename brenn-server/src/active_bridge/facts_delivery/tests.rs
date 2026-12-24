@@ -433,7 +433,6 @@ async fn a_new_session_gets_the_chat_after_the_facts_and_the_card_names_it() {
     let block = rig.block_ahead_of("ok tuesday").await;
     let (facts, chat) = block.split_once(CHAT).expect("a history");
     assert!(facts.contains("Garage door fixed"), "{facts}");
-    assert!(facts.contains("except for the end of the chat"), "{facts}");
     let (_, chat) = chat.split_once("User: did the garage reply").unwrap();
     assert!(chat.contains("You: They did."), "{chat}");
     assert!(!chat.contains("ok tuesday"), "{chat}");

@@ -51,9 +51,9 @@ All notable changes to Brenn are documented here.
   sent during the change are held and then answered by the new session. Without
   the block, conversations are compacted as before (`docs/config-dsl.md`,
   *Context handoff*).
-  - **Where the list is.** The agent always edits it with a new tool,
-    `ContextFacts`, and the first edit creates it. It can be in one of three
-    places:
+  - **Where the list is.** The agent reads it with a new tool,
+    `ContextFactsQuery`, and always edits it with another, `ContextFactsEdit`. The
+    first edit creates it. It can be in one of three places:
     - **In a repo that the agent mounts read-only,** with `file` and a mount with
       `access = read-only`. We recommend this one: a containerized agent can read
       the list, its history and its diffs, but cannot damage it. Brenn commits the
@@ -92,22 +92,22 @@ All notable changes to Brenn are documented here.
   - **Bus messages are part of that chat,** both those the agent was given on its
     channels and those it sent, push notifications and MQTT included. They count
     toward the same limit. Of a long one only the start is passed on, 2000
-    characters by default (`bus_message_chars`), and the agent is told to record
-    what matters in the rest as a fact. If the agent edited or cancelled a
-    message it had scheduled, the chat shows the change and marks the original,
-    so the new session does not take an old version for what goes out. A change
-    made in another conversation of the agent is not shown. Other tool calls are
-    left out.
-  - **Nothing is forced, but Brenn keeps asking.** The new session starts only
-    when the agent asks for it, and not while the list is empty or background
-    tasks run. Until then, while the context is over the soft threshold
-    (`compact_soft_*`), Brenn asks again each time `compact_idle_secs` have passed
-    without a chat message: about 13 times an hour with the default of 270. Each
-    request is a turn over the whole context, so raise that setting if this costs
-    too much. After three requests in a row that lead to no new session, Brenn
-    raises one Warning alert and goes on asking. If the agent answers such
-    requests without handing off, only its newest answer is passed on, so that
-    they do not crowd out the conversation.
+    characters by default (`bus_message_chars`), and the agent is told of that
+    limit before it hands off. An MQTT message that came through a wildcard
+    filter is given with its topic, so the new session knows which device it was
+    about. If the agent edited or cancelled a message it had scheduled, the chat
+    shows the change and marks the original, so the new session does not take an
+    old version for what goes out. A change made in another conversation of the
+    agent is not shown. Other tool calls are left out.
+  - **Nothing is forced, but Brenn asks again whenever something new happens.**
+    The new session starts only when the agent asks for it, and not while the
+    list is empty or background tasks run. While the context is over the soft
+    threshold (`compact_soft_*`), Brenn asks the agent to hand off once
+    `compact_idle_secs` have passed. It asks again only after something new has
+    reached the agent, such as a message or the end of a background task. A
+    request is not repeated in a quiet conversation, even if it failed, for
+    example because a usage limit was reached. After three requests in a row that
+    lead to no new session, Brenn raises one Warning alert.
   - **Facts outlast the session that wrote them,** and so does any hostile text
     the agent copied into them from a mail or a web page. Text near the end of
     the chat reaches the next session too, without the agent choosing it: what
@@ -132,9 +132,10 @@ All notable changes to Brenn are documented here.
   stopped the process and the prompt was lost. Now the process stays for the
   rest of that time, does the compaction or handoff with nobody watching, and
   then stops. A message sent in time cancels it. With `context_handoff` the
-  process stays for as long as Brenn keeps asking. The exception is a process on
-  another Claude account than the one the agent should now use: it stops, and the
-  next message starts the conversation on the right account.
+  process stops too if the agent does not follow that one request. A process on
+  another Claude account than the one the agent should now use does not wait for
+  the request at all: it stops, and the next message starts the conversation on
+  the right account.
 - **Fixed: a user who only watches another user's session could act on it.** This
   concerns agents with `single_instance = true`. The watching user was shown the
   open approval requests and could answer them, even with a rule that lasts, as

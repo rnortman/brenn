@@ -28,7 +28,7 @@ chrono-tz = "0.10.4"
 croner = "3.0.1"
 csv = "1.4.0"
 gethostname = "1.1.0"
-graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "15edb99878f38ae9ea96d4ef6f8aca7a04e65708" }
+graf-facts = { git = "https://github.com/rnortman/graf.git", rev = "75a99b138ea3dd5cd020a4aec7aeffe3aa1c7883" }
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.4.0"

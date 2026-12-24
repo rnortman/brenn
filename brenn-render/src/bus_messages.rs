@@ -115,17 +115,41 @@ impl SentMessage {
 }
 
 /// A message that the conversation was given.
-// TODO(correctness-handoff-chat-loses-mqtt-topic): `channel` is the filter subscribed to; the
-// topic of an MQTT message is in the card's `transport`, which is not read.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ReceivedMessage {
     pub(crate) message_id: String,
+    /// For an MQTT message, the filter subscribed to.
     pub(crate) channel: String,
     pub(crate) sender: String,
     pub(crate) publish_ts: DateTime<Utc>,
     pub(crate) body: BodyShown,
     #[serde(default)]
     pub(crate) attachments: AttachmentsShown,
+    #[serde(default)]
+    transport: Option<ReceivedOver>,
+}
+
+/// What is read of a stored [`TransportMeta`]: nothing of any but a received MQTT
+/// message.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct ReceivedOver {
+    #[serde(default)]
+    mqtt: Option<MqttSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct MqttSource {
+    client_slug: String,
+    topic: String,
+}
+
+impl ReceivedMessage {
+    /// The topic an MQTT message was published on, if the channel does not say it.
+    pub(crate) fn other_topic(&self) -> Option<&str> {
+        let source = self.transport.as_ref()?.mqtt.as_ref()?;
+        let address = parsed_address_canonical(&source.client_slug, &source.topic);
+        (address != self.channel).then_some(source.topic.as_str())
+    }
 }
 
 /// The messages in the text of a card, in the order they were given. `None` if it

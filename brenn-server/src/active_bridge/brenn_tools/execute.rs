@@ -319,7 +319,8 @@ pub(super) mod tests {
             vec![
                 ("BatchAssign", CliAccess::ConversationBound),
                 ("BatchReconcile", CliAccess::ConversationBound),
-                ("ContextFacts", CliAccess::ConversationBound),
+                ("ContextFactsEdit", CliAccess::ConversationBound),
+                ("ContextFactsQuery", CliAccess::ConversationBound),
                 ("DisplayFile", CliAccess::ConversationBound),
                 ("ExportUsage", CliAccess::RequiresApproval),
                 ("GitRepoCommitAndPush", CliAccess::RequiresApproval),
