@@ -6818,3 +6818,20 @@ until something clears it.
 Done = no test run leaves a directory behind. Code sites
 (`TODO(tests-leave-temp-dirs-behind)`): the `.keep()` call and the two `std::mem::forget`
 calls.
+
+## `correctness-handoff-chat-loses-mqtt-topic`
+
+The chat that a new session is given after a context handoff heads each received bus
+message with its channel and sender (`push_received` in
+`brenn-render/src/chat_history.rs`). For an MQTT message those are the subscribed filter
+and the client's name. If the filter has a wildcard, the topic the message was published on
+appears nowhere, so the heading `Bus (mqtt:broker:zigbee2mqtt/#, from broker)` over
+`{"state":"ON"}` does not say which device it is about. The session that received the
+message was told: the stored card has the topic in each message's `transport`
+(`MqttTransport::topic` in `brenn-envelope`). `ReceivedMessage` has no field for it, so it
+is dropped when the card is read back.
+
+Done = a received MQTT message in that chat names the topic it was published on, and a test
+covers a message that arrived through a wildcard filter. Code site
+(`TODO(correctness-handoff-chat-loses-mqtt-topic)`): `ReceivedMessage` in
+`brenn-render/src/bus_messages.rs`.

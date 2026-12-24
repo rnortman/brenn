@@ -115,6 +115,8 @@ impl SentMessage {
 }
 
 /// A message that the conversation was given.
+// TODO(correctness-handoff-chat-loses-mqtt-topic): `channel` is the filter subscribed to; the
+// topic of an MQTT message is in the card's `transport`, which is not read.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ReceivedMessage {
     pub(crate) message_id: String,
