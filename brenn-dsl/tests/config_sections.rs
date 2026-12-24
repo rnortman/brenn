@@ -93,6 +93,7 @@ fn a_config_section_carries_its_required_key_and_its_doc() {
 fn a_config_section_writing_no_optional_key_is_accepted() {
     for src in [
         "database { }\n",
+        "context_facts { }\n",
         "logging { }\n",
         "security { }\n",
         "claude_defaults { }\n",

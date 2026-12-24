@@ -178,7 +178,7 @@ pub async fn run_git(clone_path: &Path, args: &[&str]) -> Result<String, GitSubp
     // Label is deferred: the closure is only called when an error is
     // constructed inside `run_prepared`. On the success path (the norm)
     // no `String` is allocated for the label.
-    let subcommand = args.first().copied().unwrap_or("");
+    let subcommand = subcommand(args);
     let mut cmd = Command::new("git");
     cmd.args(&git_args);
     run_prepared(
@@ -188,6 +188,14 @@ pub async fn run_git(clone_path: &Path, args: &[&str]) -> Result<String, GitSubp
         DecodeMode::Strict,
     )
     .await
+}
+
+/// The subcommand in `args`, behind any leading `-c <key>=<value>` pairs.
+fn subcommand<'a>(mut args: &[&'a str]) -> &'a str {
+    while let ["-c", _, rest @ ..] = args {
+        args = rest;
+    }
+    args.first().copied().unwrap_or("")
 }
 
 /// Run a pre-built `tokio::process::Command` with bounded reads, strict-UTF-8
@@ -397,6 +405,24 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, format!("{body}\n")).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn an_error_names_the_subcommand_behind_the_settings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (args, label) in [
+            (&["no-such-command"][..], "git no-such-command"),
+            (
+                &["-c", "a.b=c", "-c", "a.d=e", "no-such-command", "-c", "x"],
+                "git no-such-command",
+            ),
+            (&["-c", "a.b=c"], "git "),
+        ] {
+            match run_git(tmp.path(), args).await {
+                Err(GitSubprocessError::NonZero { label: found, .. }) => assert_eq!(found, label),
+                other => panic!("expected NonZero, got {other:?}"),
+            }
+        }
     }
 
     // ── Test 1: oversize stdout → OutputTooLarge { Stdout } ──────────────────

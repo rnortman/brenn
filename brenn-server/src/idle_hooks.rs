@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use brenn_lib::config::AccessLevel;
 use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
 
@@ -67,12 +68,8 @@ pub trait IdleHook: Send + Sync {
     fn has_pending_work(&self) -> bool;
 }
 
-/// First concrete hook: nudge the LLM about dirty/unpushed managed repos.
-///
-/// Routes through `brenn_git::ops::repo_status` (the same code path the
-/// `GitRepoStatus` MCP tool uses) so the LLM and the hook see identical
-/// data. One-shot via `reminder_sent`: fires once per dirty cycle, clears
-/// when all managed repos go clean.
+/// Nudges the LLM about dirty/unpushed managed repos that it can write. Fires once
+/// per dirty cycle, which ends when all of those repos are clean.
 pub struct DirtyRepoHook {
     pub reminder_sent: AtomicBool,
 }
@@ -133,6 +130,7 @@ impl DirtyRepoHook {
         let futs = bridge
             .mounts
             .iter()
+            .filter(|m| m.access == AccessLevel::ReadWrite)
             .map(|m| brenn_git::ops::repo_status(m, &working_dir));
         let results = futures::future::join_all(futs).await;
 
@@ -310,7 +308,7 @@ async fn invoke_hooks_and_deliver(bridge: &Arc<ActiveBridge>, hooks: &[Arc<dyn I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brenn_lib::config::{AccessLevel, ResolvedMount};
+    use brenn_lib::config::ResolvedMount;
     use git_fixture::{add_bare_origin, git as fixture_git, seed_repo};
     use std::path::Path;
 
@@ -447,6 +445,26 @@ mod tests {
         );
         let beta = &by_slug["beta"];
         assert_eq!(beta["uncommitted"].as_u64(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn dirty_repo_hook_leaves_out_a_read_only_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_repo(dir.path());
+        std::fs::write(dir.path().join("new.txt"), "new").unwrap();
+        let read_write = mount_for(dir.path(), "notes");
+        let read_only = ResolvedMount {
+            access: AccessLevel::ReadOnly,
+            ..mount_for(dir.path(), "facts")
+        };
+
+        let bridge = test_bridge_with_mounts(vec![read_only.clone()]).await;
+        assert_eq!(DirtyRepoHook::new().check(&bridge).await, None);
+
+        let bridge = test_bridge_with_mounts(vec![read_only, read_write]).await;
+        let value = DirtyRepoHook::new().check(&bridge).await.expect("a nudge");
+        let by_slug = value["by_slug"].as_object().unwrap();
+        assert_eq!(by_slug.keys().collect::<Vec<_>>(), ["notes"]);
     }
 
     #[tokio::test]

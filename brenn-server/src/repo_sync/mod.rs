@@ -25,6 +25,8 @@
 mod poller;
 mod reactor;
 #[cfg(test)]
+pub(crate) use reactor::tests as test_ctx;
+#[cfg(test)]
 pub(crate) use reactor::tests::inject_pending;
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +36,7 @@ use std::time::Duration;
 use brenn_db::Db;
 use brenn_git::sync::{CloneInfo, SyncTrigger, SyncTriggerSender};
 use brenn_lib::config::{AccessLevel, AppConfig, RepoDeclRaw, RepoSyncConfig};
+use brenn_messaging::repo_sync_cursor::{self, EnqueueRow};
 use brenn_obs::alerting::AlertDispatcher;
 use indexmap::IndexMap;
 use tokio::sync::{Mutex, mpsc};
@@ -125,7 +128,7 @@ pub struct RepoSyncCtx {
     // in `event_queue` at startup; the drain code reads it from there.
     // Having two copies would create a divergence footgun.
     /// Test-only gate injected before the fan-out loop in
-    /// `run_cycle_for_remote`. Initialized with 0 permits to block the
+    /// `reactor::deliver`. Initialized with 0 permits to block the
     /// fan-out; tests call `add_permits(1)` to unblock. `None` in
     /// production (field is `#[cfg(test)]` so zero runtime cost).
     #[cfg(test)]
@@ -140,12 +143,61 @@ pub struct RepoSyncCtx {
     pub post_lock_release_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
+impl RepoSyncCtx {
+    /// Runs one ordinary cycle on `remote`, as a poll does, but does not wait for the
+    /// delivery to agents, which has no time limit. A panic in the cycle is returned as
+    /// an error. The caller must not hold the lock of `remote`.
+    pub(crate) async fn sync_now(&self, remote: &str) -> Result<(), String> {
+        let ctx = self.clone();
+        let cycle_remote = remote.to_string();
+        let cycle = tokio::spawn(async move {
+            let fan_out = reactor::sync_clones(&ctx, &cycle_remote, "poll", None).await;
+            tokio::spawn(async move { reactor::deliver(&ctx, fan_out).await });
+        });
+        cycle
+            .await
+            .map_err(|error| format!("the sync cycle of {remote} failed: {error}"))
+    }
+
+    /// Keeps Brenn's own commit in the clone `slug` from being reported: moves the
+    /// clone's cursor from `parent` to `commit`. A cursor that is elsewhere stays,
+    /// because then there is another movement to report. The caller holds the lock
+    /// of the clone's remote.
+    pub(crate) async fn pass_over(&self, slug: &str, parent: &str, commit: &str) {
+        let is_at_parent = self
+            .last_notified_head
+            .lock()
+            .expect("last_notified_head mutex poisoned")
+            .get(slug)
+            .is_some_and(|head| head == parent);
+        if !is_at_parent {
+            return;
+        }
+        self.advance_cursor(slug, commit, &[]).await;
+    }
+
+    /// Moves the cursor of the clone `slug` to `head`, and enqueues the `rows` that
+    /// report the movement in the same transaction. The caller holds the lock of the
+    /// clone's remote.
+    async fn advance_cursor(&self, slug: &str, head: &str, rows: &[EnqueueRow<'_>]) {
+        {
+            let mut conn = self.db.lock().await;
+            repo_sync_cursor::upsert_and_enqueue(&mut conn, slug, head, rows);
+        }
+        // The cache only after the commit, so that it is never ahead of the stored
+        // cursor, from which a restart seeds it.
+        self.last_notified_head
+            .lock()
+            .expect("last_notified_head mutex poisoned")
+            .insert(slug.to_string(), head.to_string());
+    }
+}
+
 /// Top-level manager — one per Brenn instance. Owns the spawned task handle.
 pub struct RepoSyncManager {
     pub sender: SyncTriggerSender,
     #[allow(dead_code)] // Held so the task stays alive; not currently awaited.
     pub task: JoinHandle<()>,
-    #[allow(dead_code)] // Retained for tests / observability inspection.
     pub ctx: RepoSyncCtx,
 }
 
@@ -190,13 +242,12 @@ impl RepoSyncManager {
         let remote_to_slugs = build_remote_to_slugs(&clones);
 
         // Seed the in-memory `last_notified_head` cache from persisted
-        // cursors. On cold boot the table is empty and seeding is a no-op,
-        // matching the old "start empty, seed-on-first-cycle" behavior.
+        // cursors. On cold boot the table is empty and seeding is a no-op.
         // After a restart with prior cursor rows, we pick up where we left
         // off and don't fire a false "everything moved" alert storm.
         let seeded_cursor = {
             let conn = db.lock().await;
-            brenn_messaging::repo_sync_cursor::load_all(&conn)
+            repo_sync_cursor::load_all(&conn)
         };
 
         let ctx = RepoSyncCtx {

@@ -1,65 +1,106 @@
-//! The context facts of a conversation. Those Brenn keeps are one bare list per
-//! conversation, in a directory beside the database; an agent's own are read
-//! from a file in its repo.
+//! Reading and editing the context facts of a conversation. Those Brenn keeps are
+//! one bare list per conversation, in a directory beside the database; an agent's
+//! own are in a file in its repo.
 
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::DirBuilder;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use brenn_lib::config::{ContextHandoff, FactsStore};
+use brenn_lib::config::FactsStore;
 use brenn_render::context_facts::FoundList;
 use chrono::NaiveDate;
-use graf_facts::Facts;
-use graf_facts::file::{Applied, FileError};
+use graf_facts::file::FileError;
 use graf_facts::markdown::Document;
+use graf_facts::{Change, Facts};
+use tracing::{error, info, warn};
 
-use crate::confined_open::{ReadRefusal, read_beneath};
+use crate::confined_open::{EditLimits, EditRefusal, ReadRefusal, edit_beneath, read_beneath};
 
-/// Most bytes read of a facts file in an agent's repo.
-const AGENT_FILE_LIMIT: u64 = 256 * 1024;
+/// Most bytes of a facts file, for reading and after an edit.
+const FILE_LIMIT: u64 = 256 * 1024;
+
+/// Longest wait for another program that edits a list in the same directory.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// What a list in a markdown file starts from.
+const EMPTY_BLOCK: &str = "```facts\n```\n";
 
 /// Most faults of a malformed list that are named, so that a file that is no
 /// list does not fill the agent's context, the log and an alert.
 const MAX_FAULTS: usize = 20;
 
-/// The list of `conversation_id` in `dir`.
-pub(crate) fn kept_file(dir: &Path, conversation_id: i64) -> PathBuf {
-    dir.join(format!("{conversation_id}.facts"))
+/// Where the list of one conversation is on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListPlace {
+    /// Trusted, unlike what is in it.
+    root: PathBuf,
+    /// The file beneath `root`. Only plain names.
+    relative: PathBuf,
+    /// Whether Brenn keeps the list, so that `root` is its own directory.
+    kept: bool,
+    markdown: bool,
 }
 
-/// The list of `handoff`, as it is to be shown on `today`. `kept` is the path of
-/// the conversation's list if Brenn keeps it; if that is missing, the list has
-/// no items.
-pub(crate) fn find_list(handoff: &ContextHandoff, kept: &Path, today: NaiveDate) -> FoundList {
-    let bytes = match &handoff.store {
-        FactsStore::Brenn => match std::fs::read(kept) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(source) => {
-                let failure = FileError::Io {
-                    action: "read the file",
-                    source,
-                };
-                return FoundList::Unreadable(failure.to_string());
-            }
-        },
-        FactsStore::AgentFile {
-            host_root,
+impl ListPlace {
+    /// The list of `conversation_id`, which is in `store`. `context_dir` is where
+    /// Brenn keeps lists.
+    pub(crate) fn new(store: &FactsStore, context_dir: &Path, conversation_id: i64) -> Self {
+        let (root, relative) = match store {
+            FactsStore::Brenn => (
+                context_dir.to_path_buf(),
+                PathBuf::from(format!("{conversation_id}.facts")),
+            ),
+            FactsStore::AgentFile {
+                host_root,
+                relative,
+                ..
+            } => (host_root.clone(), relative.clone()),
+        };
+        Self {
+            root,
             relative,
-            ..
-        } => match read_beneath(host_root, relative, AGENT_FILE_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(ReadRefusal::Missing) => return FoundList::Missing,
-            Err(refusal) => return FoundList::Unreadable(refusal.to_string()),
-        },
+            kept: matches!(store, FactsStore::Brenn),
+            markdown: store.is_markdown(),
+        }
+    }
+
+    pub(crate) fn host_path(&self) -> PathBuf {
+        self.root.join(&self.relative)
+    }
+
+    /// Whether `refusal` says only that there is no list yet.
+    fn is_absent(&self, refusal: &ReadRefusal) -> bool {
+        match refusal {
+            ReadRefusal::Missing => true,
+            // Brenn's directory is created with the first list in it. Without the
+            // agent's mount something is wrong.
+            ReadRefusal::Io(error) => self.kept && error.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
+
+/// The list at `place`, as it is to be shown on `today`. One that Brenn keeps has
+/// no items if it is missing.
+pub(crate) fn find_list(place: &ListPlace, target_chars: usize, today: NaiveDate) -> FoundList {
+    let bytes = match read_beneath(&place.root, &place.relative, FILE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(refusal) if place.is_absent(&refusal) => {
+            if !place.kept {
+                return FoundList::Missing;
+            }
+            Vec::new()
+        }
+        Err(refusal) => return FoundList::Unreadable(refusal.to_string()),
     };
-    let facts = match parse_list(&bytes, handoff.store.is_markdown()) {
+    let facts = match parse_list(&bytes, place.markdown) {
         Ok(facts) => facts,
         Err(malformed) => return malformed,
     };
     FoundList::Facts {
-        summary: summary_line(&facts, handoff.target_chars, today),
+        summary: summary_line(&facts, target_chars, today),
         items: item_text(&facts),
     }
 }
@@ -104,37 +145,132 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
     }
 }
 
-/// Applies a batch of edits to a list kept by Brenn, completely or not at all.
-///
-/// Creates the file and its directory if they are missing, readable only by
-/// Brenn's user. They stay, without items, if the batch is then rejected.
-pub(crate) fn apply_kept(file: &Path, ops: &str, today: NaiveDate) -> Result<Applied, FileError> {
-    create_kept(file)?;
-    graf_facts::file::apply(file, None, ops, today)
+/// The result of an edit that was written to the file.
+#[derive(Debug)]
+pub(crate) struct Edited {
+    /// The list as it is now.
+    pub(crate) facts: Facts,
+    /// What the batch did, in batch order.
+    pub(crate) changes: Vec<Change>,
+    pub(crate) created: bool,
 }
 
-fn create_kept(file: &Path) -> Result<(), FileError> {
-    let dir = file.parent().expect("a kept list is in a directory");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|source| FileError::Io {
-            action: "create the directory of the context facts",
-            source,
-        })?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-    {
-        Err(source) if source.kind() != io::ErrorKind::AlreadyExists => Err(FileError::Io {
-            action: "create the context facts",
-            source,
-        }),
-        _ => Ok(()),
+/// Why an edit changed nothing.
+#[derive(Debug)]
+pub(crate) enum EditFailure {
+    /// The list is not at fault; this is why the edit was not made, for the agent.
+    Refused(String),
+    /// The list cannot be used: malformed or unreadable, never the other two.
+    Unusable(FoundList),
+}
+
+/// Applies a batch of edits to the list at `place`, completely or not at all.
+///
+/// Creates the file if it is missing, and its directories, which stay if the batch
+/// is then rejected. Those of a list that Brenn keeps are for Brenn's user only.
+pub(crate) fn edit_list(
+    place: &ListPlace,
+    ops: &str,
+    today: NaiveDate,
+) -> Result<Edited, EditFailure> {
+    let (new_file_mode, new_dir_mode) = if place.kept {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&place.root)
+            .map_err(|error| not_written(place, "create the file's directory", error))?;
+        (0o600, 0o700)
+    } else {
+        (0o644, 0o755)
+    };
+    let limits = EditLimits {
+        bytes: FILE_LIMIT,
+        lock_wait: LOCK_WAIT,
+        new_file_mode,
+        new_dir_mode,
+    };
+    let edited = edit_beneath(&place.root, &place.relative, limits, |old| {
+        edit_bytes(old, place.markdown, ops, today)
+    })
+    .map_err(|refusal| edit_failure(place, refusal))?;
+    if edited.created {
+        info!(file = %place.host_path().display(), "context facts created");
     }
+    Ok(edited)
+}
+
+/// What the agent is told of `refusal`. The list is called unusable only if it is.
+fn edit_failure(place: &ListPlace, refusal: EditRefusal<EditFailure>) -> EditFailure {
+    match refusal {
+        EditRefusal::Edit(failure) => failure,
+        EditRefusal::File(refusal) => {
+            EditFailure::Unusable(FoundList::Unreadable(refusal.to_string()))
+        }
+        EditRefusal::Write { action, source } => not_written(place, action, source),
+        EditRefusal::ResultTooLarge(limit) => EditFailure::Refused(format!(
+            "the file would be larger than {limit} bytes; shorten or delete items"
+        )),
+        EditRefusal::Locked(wait) => {
+            let seconds = wait.as_secs();
+            warn!(
+                file = %place.host_path().display(),
+                seconds,
+                "the directory of the context facts is locked"
+            );
+            EditFailure::Refused(format!(
+                "another program has locked the list's directory for {seconds} seconds; try again"
+            ))
+        }
+    }
+}
+
+fn not_written(place: &ListPlace, action: &str, source: io::Error) -> EditFailure {
+    error!(
+        file = %place.host_path().display(),
+        "the context facts cannot be edited: cannot {action}: {source}"
+    );
+    EditFailure::Refused(format!(
+        "Brenn cannot {action}: {source}\nThe list is as it was. Tell the user what the \
+         problem is, word for word."
+    ))
+}
+
+/// What `ops` makes of a file that holds `old`, or of a new one.
+fn edit_bytes(
+    old: Option<&[u8]>,
+    markdown: bool,
+    ops: &str,
+    today: NaiveDate,
+) -> Result<(Vec<u8>, Edited), EditFailure> {
+    let empty = if markdown { EMPTY_BLOCK } else { "" };
+    let bytes = old.unwrap_or(empty.as_bytes());
+    let list = parse_list(bytes, markdown).map_err(EditFailure::Unusable)?;
+    let (facts, changes) = list
+        .apply(ops, today)
+        .map_err(|errors| EditFailure::Refused(FileError::Rejected(errors).to_string()))?;
+    let text = if markdown {
+        let text = std::str::from_utf8(bytes).expect("parsed above");
+        let document = Document::new(text);
+        let (block, _) = document.choose(None).expect("parsed above");
+        document.replace(block, &facts)
+    } else {
+        facts.render()
+    };
+    match parse_list(text.as_bytes(), markdown) {
+        Ok(written) if written == facts => {}
+        other => panic!("BUG: the edited list would read back as {other:?}, not as {facts:?}"),
+    }
+    let edited = Edited {
+        facts,
+        changes,
+        created: old.is_none(),
+    };
+    Ok((text.into_bytes(), edited))
+}
+
+#[cfg(test)]
+pub(crate) fn kept_file(dir: &Path, conversation_id: i64) -> PathBuf {
+    ListPlace::new(&FactsStore::Brenn, dir, conversation_id).host_path()
 }
 
 /// The size of a list, against its target, and which items are past their
@@ -167,9 +303,8 @@ fn item_text(facts: &Facts) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
+    use crate::test_support::{mode, names};
 
     fn day(text: &str) -> NaiveDate {
         text.parse().unwrap()
@@ -180,50 +315,191 @@ mod tests {
         Facts::default().apply(ops, day("2026-12-01")).unwrap().0
     }
 
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fn kept(dir: &Path) -> ListPlace {
+        ListPlace::new(&FactsStore::Brenn, dir, 7)
     }
 
-    fn found_kept(file: &Path) -> FoundList {
-        let handoff = ContextHandoff::with_defaults(FactsStore::Brenn);
-        find_list(&handoff, file, day("2026-12-22"))
-    }
-
-    #[test]
-    fn a_malformed_list_cannot_be_edited() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = kept_file(dir.path(), 7);
-        std::fs::write(&file, "<<<<<<< HEAD\n").unwrap();
-        assert!(matches!(
-            apply_kept(&file, "+ One", day("2026-12-22")),
-            Err(FileError::Malformed(_))
-        ));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "<<<<<<< HEAD\n");
+    fn in_repo(root: &Path, name: &str) -> ListPlace {
+        let store = FactsStore::AgentFile {
+            host_root: root.to_path_buf(),
+            relative: PathBuf::from(name),
+            agent_path: Path::new("/ws").join(name),
+            read_only: false,
+        };
+        ListPlace::new(&store, Path::new("/nonexistent"), 7)
     }
 
     #[test]
-    fn the_first_edit_creates_a_private_directory_and_file() {
+    fn a_locked_list_is_not_called_unusable() {
+        let place = kept(Path::new("/nonexistent"));
+        let failure = edit_failure(&place, EditRefusal::Locked(LOCK_WAIT));
+        assert!(
+            matches!(
+                &failure,
+                EditFailure::Refused(reason) if reason
+                    == "another program has locked the list's directory for 10 seconds; try again"
+            ),
+            "{failure:?}"
+        );
+    }
+
+    /// A list in every kind of place in `dir`.
+    fn everywhere(dir: &Path) -> [ListPlace; 3] {
+        [
+            kept(&dir.join("kept")),
+            in_repo(dir, "sub/context.facts"),
+            in_repo(dir, "sub/context.md"),
+        ]
+    }
+
+    fn find(place: &ListPlace) -> FoundList {
+        find_list(place, 25000, day("2026-12-22"))
+    }
+
+    fn edit(place: &ListPlace, ops: &str) -> Result<Edited, EditFailure> {
+        edit_list(place, ops, day("2026-12-22"))
+    }
+
+    fn write(place: &ListPlace, content: &str) {
+        std::fs::create_dir_all(place.host_path().parent().unwrap()).unwrap();
+        std::fs::write(place.host_path(), content).unwrap();
+    }
+
+    #[test]
+    fn edits_create_and_then_change_a_list_everywhere() {
         let dir = tempfile::tempdir().unwrap();
-        let file = kept_file(&dir.path().join("facts"), 7);
-        for ops in ["+ One", "+ Two"] {
-            apply_kept(&file, ops, day("2026-12-22")).unwrap();
-            assert_eq!(mode(file.parent().unwrap()), 0o700);
-            assert_eq!(mode(&file), 0o600);
+        for place in everywhere(dir.path()) {
+            let first = edit(&place, "+ One").unwrap();
+            assert!(first.created);
+            let second = edit(&place, "+ Two\n- 1").unwrap();
+            assert!(!second.created);
+            let changes: Vec<String> = second.changes.iter().map(ToString::to_string).collect();
+            assert_eq!(changes, ["+2 1 line: Two", "-1 deleted: One"]);
+            assert_eq!(items(find(&place)), "2 20261222 Two");
+            let text = std::fs::read_to_string(place.host_path()).unwrap();
+            let expected = if place.markdown {
+                format!("```facts\n{}```\n", second.facts.render())
+            } else {
+                second.facts.render()
+            };
+            assert_eq!(text, expected);
         }
-        assert_eq!(items(found_kept(&file)), "1 20261222 One\n2 20261222 Two");
+        assert_eq!(
+            names(&dir.path().join("sub")),
+            ["context.facts", "context.md"]
+        );
     }
 
     #[test]
-    fn a_rejected_batch_leaves_the_file_unchanged() {
+    fn a_kept_list_and_its_directory_are_private() {
         let dir = tempfile::tempdir().unwrap();
-        let file = kept_file(dir.path(), 7);
-        apply_kept(&file, "+ One", day("2026-12-22")).unwrap();
-        let before = std::fs::read_to_string(&file).unwrap();
+        let place = kept(&dir.path().join("facts"));
+        for ops in ["+ One", "+ Two"] {
+            edit(&place, ops).unwrap();
+            assert_eq!(mode(&place.root), 0o700);
+            assert_eq!(mode(&place.host_path()), 0o600);
+        }
+    }
+
+    #[test]
+    fn a_list_in_a_repo_is_as_readable_as_its_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = in_repo(dir.path(), "sub/context.facts");
+        edit(&place, "+ One").unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        std::fs::write(dir.path().join("other/file"), "").unwrap();
+        // The umask of the test cuts both alike.
+        assert_eq!(
+            mode(&dir.path().join("sub")),
+            mode(&dir.path().join("other")) & 0o755
+        );
+        assert_eq!(
+            mode(&place.host_path()),
+            mode(&dir.path().join("other/file")) & 0o644
+        );
+    }
+
+    #[test]
+    fn a_rejected_batch_changes_and_creates_nothing_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        for place in everywhere(dir.path()) {
+            let refused = |ops| match edit(&place, ops) {
+                Err(EditFailure::Refused(problem)) => problem,
+                other => panic!("expected a refusal, got {other:?}"),
+            };
+            assert_eq!(refused("+ Two\n- 9"), "line 2: no item 9");
+            assert!(!place.host_path().exists());
+            edit(&place, "+ One").unwrap();
+            let before = std::fs::read_to_string(place.host_path()).unwrap();
+            refused("+ Two\n- 9");
+            assert_eq!(std::fs::read_to_string(place.host_path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_parsed_is_not_edited_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let newer = "// facts v2. Next ID: 2\nan item of another form\n";
+        for place in everywhere(dir.path()) {
+            for list in ["<<<<<<< HEAD\n", newer] {
+                let content = if place.markdown {
+                    format!("# Notes\n\n```facts\n{list}```\n")
+                } else {
+                    list.to_string()
+                };
+                write(&place, &content);
+                let Err(EditFailure::Unusable(found)) = edit(&place, "+ One") else {
+                    panic!("a malformed list was edited");
+                };
+                assert_eq!(found, find(&place), "the faults are those of reading");
+                assert!(matches!(found, FoundList::Malformed { .. }), "{found:?}");
+                assert_eq!(std::fs::read_to_string(place.host_path()).unwrap(), content);
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_around_a_block_stays_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = in_repo(dir.path(), "context.md");
+        let (before, after) = ("# Notes \r\n\n\ttab\n", "\n```sh\nls\n```\nno newline");
+        write(&place, &format!("{before}```facts\n```\n{after}"));
+        for ops in ["+ One", "+ Two"] {
+            let list = edit(&place, ops).unwrap().facts.render();
+            assert_eq!(
+                std::fs::read_to_string(place.host_path()).unwrap(),
+                format!("{before}```facts\n{list}```\n{after}")
+            );
+        }
+        write(&place, "# Notes\n");
         assert!(matches!(
-            apply_kept(&file, "+ Two\n- 9", day("2026-12-22")),
-            Err(FileError::Rejected(_))
+            edit(&place, "+ One"),
+            Err(EditFailure::Unusable(FoundList::Malformed { .. }))
         ));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn an_edit_that_would_make_the_file_too_large_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = kept(dir.path());
+        let ops = format!("+ {}", "x".repeat(FILE_LIMIT as usize));
+        let Err(EditFailure::Refused(problem)) = edit(&place, &ops) else {
+            panic!("a list over the limit was written");
+        };
+        assert!(problem.contains("shorten or delete items"), "{problem}");
+        assert!(!place.host_path().exists());
+    }
+
+    #[test]
+    fn without_the_agents_mount_nothing_is_read_or_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = in_repo(&dir.path().join("mount"), "context.facts");
+        assert!(matches!(find(&place), FoundList::Unreadable(_)));
+        assert!(matches!(
+            edit(&place, "+ One"),
+            Err(EditFailure::Unusable(FoundList::Unreadable(_)))
+        ));
+        assert!(names(dir.path()).is_empty());
     }
 
     /// What is found of `content` in the agent's file `name`; `None` is no file.
@@ -232,12 +508,7 @@ mod tests {
         if let Some(content) = content {
             std::fs::write(root.path().join(name), content).unwrap();
         }
-        let handoff = ContextHandoff::with_defaults(FactsStore::AgentFile {
-            host_root: root.path().to_path_buf(),
-            relative: PathBuf::from(name),
-            agent_path: Path::new("/ws").join(name),
-        });
-        find_list(&handoff, Path::new("/nonexistent"), day("2026-12-22"))
+        find(&in_repo(root.path(), name))
     }
 
     fn items(found: FoundList) -> String {
@@ -323,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_repo_file_behind_a_symlink_or_too_large_is_not_shown() {
-        let large = vec![b'x'; AGENT_FILE_LIMIT as usize + 1];
+        let large = vec![b'x'; FILE_LIMIT as usize + 1];
         let FoundList::Unreadable(reason) = found_in_repo("context.facts", Some(&large)) else {
             panic!("a file over the limit was read");
         };
@@ -336,45 +607,36 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
-        let handoff = ContextHandoff::with_defaults(FactsStore::AgentFile {
-            host_root: root.path().to_path_buf(),
-            relative: PathBuf::from("link"),
-            agent_path: PathBuf::from("/ws/link"),
-        });
-        let found = find_list(&handoff, Path::new("/nonexistent"), day("2026-12-22"));
+        let found = find(&in_repo(root.path(), "link"));
         assert!(matches!(found, FoundList::Unreadable(_)), "{found:?}");
     }
 
     #[test]
     fn a_kept_list_is_found_in_every_state() {
         let dir = tempfile::tempdir().unwrap();
-        let kept = kept_file(&dir.path().join("facts"), 7);
-        let find = || found_kept(&kept);
-        assert_eq!(items(find()), "", "a missing list has no items");
-        assert!(!kept.parent().unwrap().exists(), "reading creates nothing");
-        std::fs::create_dir(kept.parent().unwrap()).unwrap();
-        std::fs::write(&kept, "").unwrap();
-        assert_eq!(items(find()), "");
-        apply_kept(&kept, "+ One", day("2026-12-22")).unwrap();
-        assert_eq!(items(find()), "1 20261222 One");
-        std::fs::write(&kept, "nonsense\n").unwrap();
-        assert_eq!(faults(find()).1.as_deref(), Some("nonsense\n"));
-        std::fs::remove_file(&kept).unwrap();
-        std::fs::create_dir(&kept).unwrap();
-        assert!(matches!(find(), FoundList::Unreadable(_)));
+        let place = kept(&dir.path().join("facts"));
+        let file = place.host_path();
+        assert_eq!(items(find(&place)), "", "a missing list has no items");
+        assert!(!place.root.exists(), "reading creates nothing");
+        std::fs::create_dir(&place.root).unwrap();
+        assert_eq!(items(find(&place)), "");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(items(find(&place)), "");
+        edit(&place, "+ One").unwrap();
+        assert_eq!(items(find(&place)), "1 20261222 One");
+        std::fs::write(&file, "nonsense\n").unwrap();
+        assert_eq!(faults(find(&place)).1.as_deref(), Some("nonsense\n"));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(find(&place), FoundList::Unreadable(_)));
     }
 
     #[test]
     fn a_found_list_is_measured_against_the_stated_target() {
         let dir = tempfile::tempdir().unwrap();
-        let kept = kept_file(dir.path(), 7);
-        apply_kept(&kept, "+ Open", day("2026-12-22")).unwrap();
-        let handoff = ContextHandoff {
-            target_chars: 5000,
-            chat_history_chars: 1000,
-            store: FactsStore::Brenn,
-        };
-        let FoundList::Facts { summary, .. } = find_list(&handoff, &kept, day("2026-12-22")) else {
+        let place = kept(dir.path());
+        edit(&place, "+ Open").unwrap();
+        let FoundList::Facts { summary, .. } = find_list(&place, 5000, day("2026-12-22")) else {
             panic!("expected facts");
         };
         assert_eq!(summary, "1 item, 16 characters (target 5000)");

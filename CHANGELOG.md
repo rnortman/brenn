@@ -51,15 +51,32 @@ All notable changes to Brenn are documented here.
   sent during the change are held and then answered by the new session. Without
   the block, conversations are compacted as before (`docs/config-dsl.md`,
   *Context handoff*).
-  - **Where the list is.** By default Brenn keeps it beside the database, in
-    `<database path>.context`, and the agent edits it with a new tool,
-    `ContextFacts`. Back that directory up with the database. With `file`, the
-    list is a file in the agent's working directory or one of its mounts; to
-    edit it with `graf facts apply`, the agent needs a graf release newer than
-    0.5.0. An agent without `singleton = true` has many conversations, so its
-    `file` must contain `{conversation}`, which stands for the conversation's id.
-    The first line of a list names the version of its format, `// facts v1.`;
-    Brenn refuses a list without a version, or with one it does not know.
+  - **Where the list is.** The agent always edits it with a new tool,
+    `ContextFacts`, and the first edit creates it. It can be in one of three
+    places:
+    - **In a repo that the agent mounts read-only,** with `file` and a mount with
+      `access = read-only`. We recommend this one: a containerized agent can read
+      the list, its history and its diffs, but cannot damage it. Brenn commits the
+      list and pushes it to the repo's remote, so the user Brenn runs as needs
+      write access there. Agents that serve different users need different repos.
+    - **Kept by Brenn,** beside the database in `<database path>.context`. This is
+      the default. Brenn commits it to a git repository in that directory. Set
+      `remote` in the new `context_facts` section to have the history pushed.
+      Without it, back that directory up with the database: it holds the lists and
+      their history, so losing the disk loses both.
+    - **In a place the agent can write,** its working directory or a mount, with
+      `file`. The agent commits it with its other work.
+  - **When Brenn commits.** After ten minutes without an edit, and at most an hour
+    after one; `commit_idle_secs` and `commit_max_secs` in `context_facts` change
+    this. Brenn never forces a push and never merges. If a commit or push fails
+    four times in a row, it raises a Warning alert. `docs/config-dsl.md` has the
+    setup, how to get an old version back, and how to move a list
+    (*Committing context facts*, *Context handoff*).
+  - **What a list needs.** An agent without `singleton = true` has many
+    conversations, so its `file` must contain `{conversation}`, which stands for
+    the conversation's id. The first line of a list names the version of its
+    format, `// facts v1.`; Brenn refuses a list without a version, or with one it
+    does not know.
   - **The list stays short by what is used.** Each fact carries the date it was
     last used. Before a handoff, Brenn asks the agent to mark the facts it relied
     on in the session, and to shorten or delete first what has gone unused
@@ -146,6 +163,14 @@ All notable changes to Brenn are documented here.
   be sent the same repo-sync notice twice.
 - Fixed: calls of Brenn's own tools no longer log a false warning about a Claude
   Code protocol change.
+- Fixed: a repo that was empty when Brenn cloned it takes in the first commit that
+  somebody else pushes to `main`, if the clone has `main` checked out. Until now
+  every pull of it failed, also after a restart.
+- Fixed: a pull no longer misses what others pushed if the remote has a tag named
+  `main` or the clone has a local branch named `origin/main`. Until now it reported
+  that everything was up to date.
+- Fixed: an agent is no longer reminded of uncommitted or unpushed changes in a
+  repo that it mounts read-only, where it can do nothing about them.
 
 ## [0.48.0] — 2026-12-21
 

@@ -1031,9 +1031,7 @@ pub(crate) fn wrap_system_details(
 mod tests {
     use super::*;
     use crate::context_facts::FoundList;
-    use brenn_lib::config::{
-        CHAT_IS_NOT_FOR_FACTS, ContextHandoff, FactsStore, ITEM_FORMAT, LIST_EXAMPLE,
-    };
+    use brenn_lib::config::{CHAT_IS_NOT_FOR_FACTS, ContextHandoff, FactsStore};
     use brenn_lib::messaging::Urgency;
     use chrono::Utc;
     use uuid::Uuid;
@@ -1413,11 +1411,20 @@ mod tests {
                 host_root: "/srv/ws-alice".into(),
                 relative: name.into(),
                 agent_path: std::path::Path::new("/ws-alice").join(name),
+                read_only: false,
             }),
             list,
             nearly_full: false,
             mid_turn: false,
         }
+    }
+
+    fn read_only(name: &str, list: FoundList) -> FactsToUpdate {
+        let mut facts = in_repo(name, list);
+        if let FactsStore::AgentFile { read_only, .. } = &mut facts.handoff.store {
+            *read_only = true;
+        }
+        facts
     }
 
     fn forty_one_items() -> FoundList {
@@ -1550,17 +1557,16 @@ mod tests {
 
     #[test]
     fn a_reminder_says_how_to_read_the_list_and_does_not_carry_it() {
-        for (facts, read_it) in [
-            (kept(forty_one_items()), "call ContextFacts without `ops`"),
-            (in_repo("context.facts", forty_one_items()), "read the file"),
+        for facts in [
+            kept(forty_one_items()),
+            in_repo("context.facts", forty_one_items()),
         ] {
             let text = render_compaction_reminder(65, Some(&facts)).text;
-            let expected = format!(
-                "Your copy of the list may be out of date: {read_it} first and take every ID from \
-                 it, not from memory. {} Add what is not in it yet",
-                facts.handoff.store.mark_used()
-            );
-            assert!(text.contains(&expected), "{text}");
+            let expected = "Your copy of the list may be out of date: call ContextFacts without \
+                            `ops` first and take every ID from it, not from memory. Mark every \
+                            item you relied on in this session as used, with one ContextFacts \
+                            edit: `! ID...`. Add what is not in it yet";
+            assert!(text.contains(expected), "{text}");
             assert!(!text.contains("One"), "{text}");
             assert!(!text.contains("<brenn-context-facts>"), "{text}");
         }
@@ -1591,21 +1597,14 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_to_update_the_whole_list_asks_for_marks_in_the_form_for_its_store() {
-        let by_tool = "not from memory. Mark every item you relied on in this session as used, \
-                       with one ContextFacts edit: `! ID...`. Add";
-        let by_graf = "not from memory. With graf, mark every item you relied on in this session \
-                       as used, by the edit `! ID...`. Add";
-        for (facts, expected) in [
-            (kept(forty_one_items()), by_tool),
-            (in_repo("context.facts", forty_one_items()), by_graf),
-        ] {
-            let [reminder, idle, hard, request] = handoff_prompts(&facts);
-            for render in [reminder, idle, request] {
-                assert!(render.text.contains(expected), "{}", render.text);
-            }
-            assert!(!hard.text.contains("! ID"), "{}", hard.text);
+    fn a_prompt_to_update_the_whole_list_asks_for_marks() {
+        let expected = "not from memory. Mark every item you relied on in this session as used, \
+                        with one ContextFacts edit: `! ID...`. Add";
+        let [reminder, idle, hard, request] = handoff_prompts(&kept(forty_one_items()));
+        for render in [reminder, idle, request] {
+            assert!(render.text.contains(expected), "{}", render.text);
         }
+        assert!(!hard.text.contains("! ID"), "{}", hard.text);
     }
 
     #[test]
@@ -1688,15 +1687,51 @@ mod tests {
             assert!(text.contains("in the middle of"), "{text}");
             assert!(!text.contains("memory files"), "{text}");
         }
-        for render in handoff_prompts(&in_repo("context.facts", forty_one_items())) {
-            let text = render.text;
-            assert!(
-                text.contains("in the file /ws-alice/context.facts"),
-                "{text}"
-            );
-            assert!(text.contains("`graf facts apply`"), "{text}");
-            assert!(!text.contains("ContextFacts"), "{text}");
-            assert!(!text.contains("/srv"), "{text}");
+    }
+
+    #[test]
+    fn the_prompts_are_the_same_wherever_a_usable_list_is() {
+        for list in [forty_one_items(), no_items()] {
+            for (nearly_full, mid_turn) in [(false, false), (false, true), (true, false)] {
+                let mut kept = kept(list.clone());
+                kept.nearly_full = nearly_full;
+                kept.mid_turn = mid_turn;
+                for mut other in [
+                    in_repo("context.facts", list.clone()),
+                    read_only("context.facts", list.clone()),
+                ] {
+                    other.nearly_full = nearly_full;
+                    other.mid_turn = mid_turn;
+                    for (kept, other) in handoff_prompts(&kept).iter().zip(handoff_prompts(&other))
+                    {
+                        assert_eq!(kept.text, other.text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_handoff_prompt_names_graf_and_all_name_the_tool() {
+        for list in [
+            forty_one_items(),
+            no_items(),
+            FoundList::Missing,
+            malformed(None),
+            unreadable(),
+        ] {
+            for facts in [
+                kept(list.clone()),
+                in_repo("context.facts", list.clone()),
+                in_repo("context.md", list.clone()),
+                read_only("context.facts", list.clone()),
+            ] {
+                for text in handoff_prompts(&facts).map(|render| render.text) {
+                    assert!(!text.contains("graf"), "{text}");
+                    assert!(!text.contains("create the file"), "{text}");
+                    assert!(text.contains("with the ContextFacts tool"), "{text}");
+                }
+            }
         }
     }
 
@@ -1706,13 +1741,8 @@ mod tests {
         for (facts, expected, paragraphs) in [
             (
                 in_repo("context.facts", FoundList::Missing),
-                "create the file, empty, and its directory",
-                3,
-            ),
-            (
-                in_repo("context.md", FoundList::Missing),
-                "create the file, with an empty `facts` block",
-                3,
+                "\n\nThere are no facts yet: the file does not exist, and the first edit creates it.\n",
+                2,
             ),
             (
                 in_repo("context.facts", malformed.clone()),
@@ -1731,38 +1761,6 @@ mod tests {
                 assert!(!render.text.contains("<<<<<<<"), "{}", render.text);
                 assert_eq!(render.rendered_html.matches("<p>").count(), paragraphs);
             }
-        }
-    }
-
-    #[test]
-    fn a_handoff_prompt_says_how_to_write_the_first_item_of_a_file() {
-        let ending = format!(
-            ", not as markdown bullets:\n{LIST_EXAMPLE}\nThe first line holds an ID above every \
-             one used so far. {ITEM_FORMAT}\n</brenn-system-reminder>"
-        );
-        for (name, form) in [
-            ("context.facts", "in this form"),
-            ("context.md", "in this form, inside the `facts` block"),
-        ] {
-            for (list, paragraphs) in [(no_items(), 2), (FoundList::Missing, 3)] {
-                for render in handoff_prompts(&in_repo(name, list.clone())) {
-                    let text = render.text;
-                    assert!(
-                        text.contains("\n\nWith graf, the edit `+ TEXT` adds"),
-                        "{text}"
-                    );
-                    assert!(text.ends_with(&format!("{form}{ending}")), "{text}");
-                    assert_eq!(render.rendered_html.matches("<p>").count(), paragraphs);
-                }
-            }
-            for list in [forty_one_items(), malformed(None), unreadable()] {
-                for render in handoff_prompts(&in_repo(name, list)) {
-                    assert!(!render.text.contains("+ TEXT"), "{}", render.text);
-                }
-            }
-        }
-        for render in handoff_prompts(&kept(no_items())) {
-            assert!(!render.text.contains("+ TEXT"), "{}", render.text);
         }
     }
 

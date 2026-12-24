@@ -47,6 +47,7 @@ use brenn_obs as obs;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+use brenn_server::facts_commit::{Clones, FactsCommitSender};
 use brenn_server::state::AppState;
 
 pub use cc_profile_tool::{run_cc_profile_backfill, run_cc_profile_export};
@@ -1147,6 +1148,18 @@ pub async fn run_server(
         None => (None, None),
     };
 
+    let facts_commit = FactsCommitSender::start(
+        &config.database.context_facts_dir(),
+        &config.context_facts,
+        &apps,
+        Clones {
+            index: repo_sync_result.clones,
+            remote_locks: repo_sync_result.remote_locks,
+            repo_sync: repo_sync_result.ctx,
+        },
+        guard.alert_dispatcher.clone(),
+    );
+
     let state = AppState {
         build_id,
         db,
@@ -1155,6 +1168,7 @@ pub async fn run_server(
         secure_cookies: config.server.secure_cookies,
         log_dir: config.logging.log_dir,
         context_facts_dir: config.database.context_facts_dir(),
+        facts_commit,
         mcp_script_path: spawn_artifacts.mcp_script_path,
         tool_cli_path: spawn_artifacts.tool_cli_path,
         apps: app_table.clone(),

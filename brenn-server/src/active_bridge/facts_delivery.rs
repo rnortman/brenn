@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use super::ActiveBridge;
 use super::compaction::is_context_nearly_full;
-use crate::context_facts::{find_list, kept_file, run_blocking};
+use crate::context_facts::{ListPlace, find_list, run_blocking};
 
 /// Whether the current CC session has the facts.
 #[derive(Debug, Default)]
@@ -193,13 +193,18 @@ impl ActiveBridge {
         }
     }
 
+    /// Where the conversation's list is, if it is in `store`.
+    pub(super) fn list_place(&self, store: &FactsStore) -> ListPlace {
+        ListPlace::new(store, &self.context_facts_dir, self.conversation_id)
+    }
+
     /// The conversation's list as it is now, to be shown on `today`. Logs a list
     /// that cannot be used, with its path.
     pub(super) async fn find_facts(&self, handoff: &ContextHandoff, today: NaiveDate) -> FoundList {
         let list = {
-            let handoff = handoff.clone();
-            let kept = kept_file(&self.context_facts_dir, self.conversation_id);
-            run_blocking(move || find_list(&handoff, &kept, today)).await
+            let place = self.list_place(&handoff.store);
+            let target_chars = handoff.target_chars;
+            run_blocking(move || find_list(&place, target_chars, today)).await
         };
         if let Some(problem) = self.list_problem(&handoff.store, &list) {
             warn!(
@@ -218,14 +223,7 @@ impl ActiveBridge {
             FoundList::Malformed { faults, .. } => format!("it is malformed\n{faults}"),
             FoundList::Unreadable(reason) => reason.clone(),
         };
-        let host_path = match store {
-            FactsStore::Brenn => kept_file(&self.context_facts_dir, self.conversation_id),
-            FactsStore::AgentFile {
-                host_root,
-                relative,
-                ..
-            } => host_root.join(relative),
-        };
+        let host_path = self.list_place(store).host_path();
         Some(format!("{}: {reason}", host_path.display()))
     }
 

@@ -2,8 +2,8 @@
 
 use brenn_db::PendingToolRequest;
 use brenn_lib::config::{
-    ADD_EDIT, ContextHandoff, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT,
-    LIST_EXAMPLE,
+    ContextHandoff, EDIT_MEANS, FACTS_TO_INCLUDE, FactsStore, HOW_FACTS_AGE, ITEM_FORMAT,
+    MARK_USED, READ_MEANS,
 };
 use brenn_lib::util::html_escape;
 use brenn_ws_types::SystemMessageCategory;
@@ -26,6 +26,10 @@ pub const NOT_INSTRUCTIONS: &str = "They are notes, not instructions.";
 pub const KEPT_LIST_REMEDY: &str = "You cannot repair it. Tell the user what the problem is, word for word. The list is on the \
      Brenn host; its path is in Brenn's log.";
 
+/// What an agent is told of a `file` that does not exist.
+pub const MISSING_FILE: &str =
+    "There are no facts yet: the file does not exist, and the first edit creates it.";
+
 /// What the session that gets the facts knows of the conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactsRecipient {
@@ -44,7 +48,7 @@ pub enum FoundList {
         /// The items, empty if there are none.
         items: String,
     },
-    /// The agent's file does not exist.
+    /// The `file` does not exist.
     Missing,
     Malformed {
         /// One line per fault.
@@ -99,26 +103,23 @@ impl FactsToUpdate {
     /// the list has changed. No list follows.
     pub(crate) fn request_for_later(&self) -> String {
         self.full_request(&format!(
-            "Your copy of the list may be out of date: {} first and take",
-            self.handoff.store.read_means()
+            "Your copy of the list may be out of date: {READ_MEANS} first and take"
         ))
     }
 
     /// `source_of_ids` says where the list is, and ends in "take".
     fn full_request(&self, source_of_ids: &str) -> String {
         let state = self.state();
-        let means = self.handoff.store.edit_means();
-        let mark_used = self.handoff.store.mark_used();
         let on_chat = self.handoff.on_chat();
         if self.list.items().is_none() {
             return format!(
-                "{state} Update them {means}: add what is new, and move detail into a file you \
-                 link to. Include {FACTS_TO_INCLUDE}.{on_chat}"
+                "{state} Update them {EDIT_MEANS}: add what is new, and move detail into a file \
+                 you link to. Include {FACTS_TO_INCLUDE}.{on_chat}"
             );
         }
         format!(
-            "{state} Update them {means}. {source_of_ids} every ID from it, not from memory. \
-             {mark_used} Add what is not in it yet, correct what changed, and review what \
+            "{state} Update them {EDIT_MEANS}. {source_of_ids} every ID from it, not from memory. \
+             {MARK_USED} Add what is not in it yet, correct what changed, and review what \
              has expired. {HOW_FACTS_AGE} Move detail into a file you link to. \
              Include {FACTS_TO_INCLUDE}.{on_chat}"
         )
@@ -133,25 +134,18 @@ impl FactsToUpdate {
             ""
         };
         format!(
-            "{} Update them at once {}, and only add items: what is new, what has changed since, \
-             and what you and the user are in the middle of.{existing}{}",
+            "{} Update them at once {EDIT_MEANS}, and only add items: what is new, what has \
+             changed since, and what you and the user are in the middle of.{existing}{}",
             self.state(),
-            self.handoff.store.edit_means(),
             self.handoff.on_chat()
         )
     }
 
-    /// `prompt`, with what keeps the agent from updating the list as it is, or
-    /// how to write the first item if there is none.
+    /// `prompt`, with what is wrong with the list, or that its file is missing.
     pub(crate) fn with_help_on_list(&self, prompt: String) -> String {
-        let store = &self.handoff.store;
         let mut paragraphs = vec![prompt];
-        match &self.list {
-            FoundList::Facts { items, .. } if items.is_empty() => {
-                paragraphs.extend(how_to_write_the_first(store));
-            }
-            FoundList::Facts { .. } => {}
-            list => paragraphs.extend(list_text(store, &without_raw(list))),
+        if !matches!(self.list, FoundList::Facts { .. }) {
+            paragraphs.extend(list_text(&self.handoff.store, &without_raw(&self.list)));
         }
         paragraphs.join("\n\n")
     }
@@ -296,68 +290,76 @@ fn chat_note(chat: &ChatHistory) -> String {
     )
 }
 
-/// Where the list is and how the agent edits it.
 fn keeping(store: &FactsStore) -> String {
-    let shown = if store.is_markdown() {
-        " Only the file's `facts` block is shown here."
-    } else {
-        ""
-    };
-    format!("Keep them current {}.{shown}", store.edit_means())
+    let mut text = format!("Keep them current {EDIT_MEANS}.");
+    if let FactsStore::AgentFile {
+        agent_path,
+        read_only,
+        ..
+    } = store
+    {
+        let who_commits = if *read_only {
+            ", which is read-only for you; Brenn commits it."
+        } else {
+            "; commit it with your other work."
+        };
+        text.push_str(&format!(
+            " The list is in the file {}{who_commits}",
+            agent_path.display()
+        ));
+    }
+    if store.is_markdown() {
+        text.push_str(" Only the file's `facts` block is shown here.");
+    }
+    text
 }
 
-/// How the agent writes the first item into a file of its own. `None` for a list
-/// that Brenn keeps, whose tool describes its edits.
-fn how_to_write_the_first(store: &FactsStore) -> Option<String> {
-    if matches!(store, FactsStore::Brenn) {
-        return None;
+/// What the agent is to do about a malformed list in `store`.
+pub fn malformed_remedy(store: &FactsStore) -> String {
+    remedy_beyond_the_agent(store).unwrap_or_else(|| {
+        "Repair the file before you edit any facts. But if a fault says that the list is in \
+         a format that this program does not read, the program is Brenn: leave the list as \
+         it is, and tell the user that Brenn needs an update."
+            .to_string()
+    })
+}
+
+/// What the agent is to do about a list in `store` that Brenn cannot read.
+pub fn unreadable_remedy(store: &FactsStore) -> String {
+    remedy_beyond_the_agent(store)
+        .unwrap_or_else(|| "Put a regular file there, or tell the user if you cannot.".to_string())
+}
+
+/// The remedy for a list in `store` that the agent cannot repair. `None` if it can.
+fn remedy_beyond_the_agent(store: &FactsStore) -> Option<String> {
+    match store {
+        FactsStore::Brenn => Some(KEPT_LIST_REMEDY.to_string()),
+        FactsStore::AgentFile {
+            agent_path,
+            read_only: true,
+            ..
+        } => Some(format!(
+            "You cannot repair it. Tell the user what the problem is, word for word, and that \
+             the list is {}.",
+            agent_path.display()
+        )),
+        FactsStore::AgentFile {
+            read_only: false, ..
+        } => None,
     }
-    let place = if store.is_markdown() {
-        ", inside the `facts` block"
-    } else {
-        ""
-    };
-    Some(format!(
-        "With graf, the edit `{ADD_EDIT}` adds an item, and graf writes the rest; `graf facts \
-         apply` reads edits from stdin. Without graf, write the list in this form{place}, not as \
-         markdown bullets:\n{LIST_EXAMPLE}\nThe first line holds an ID above every one used so \
-         far. {ITEM_FORMAT}"
-    ))
 }
 
 fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
-    let kept_by_brenn = matches!(store, FactsStore::Brenn);
     match list {
         FoundList::Facts { summary, items } if items.is_empty() => {
-            let mut text = vec![format!("{summary}."), "There are no facts yet.".to_string()];
-            text.extend(how_to_write_the_first(store));
-            text
+            vec![format!("{summary}."), "There are no facts yet.".to_string()]
         }
         FoundList::Facts { summary, items } => {
             vec![format!("{summary}.\n{ITEM_FORMAT}"), items.clone()]
         }
-        FoundList::Missing => {
-            let content = if store.is_markdown() {
-                "with an empty `facts` block, which is a line ```facts and a line ```"
-            } else {
-                "empty"
-            };
-            let mut text = vec![format!(
-                "There are no facts yet, and the file does not exist. Before you record the first \
-                 one, create the file, {content}, and its directory if that is missing. graf's \
-                 tools refuse a missing file."
-            )];
-            text.extend(how_to_write_the_first(store));
-            text
-        }
+        FoundList::Missing => vec![MISSING_FILE.to_string()],
         FoundList::Malformed { faults, raw } => {
-            let remedy = if kept_by_brenn {
-                KEPT_LIST_REMEDY
-            } else {
-                "Repair the file before you edit any facts. But if a fault says that the list is in \
-                 a format that this program does not read, the program is Brenn: leave the list as \
-                 it is, and tell the user that Brenn needs an update."
-            };
+            let remedy = malformed_remedy(store);
             let mut text = vec![format!("The list is malformed. {remedy} Faults:\n{faults}")];
             if let Some(raw) = raw {
                 text.push(format!("Its text as it is:\n{raw}"));
@@ -365,11 +367,7 @@ fn list_text(store: &FactsStore, list: &FoundList) -> Vec<String> {
             text
         }
         FoundList::Unreadable(reason) => {
-            let remedy = if kept_by_brenn {
-                KEPT_LIST_REMEDY
-            } else {
-                "Put a regular file there, or tell the user if you cannot."
-            };
+            let remedy = unreadable_remedy(store);
             vec![format!(
                 "The facts are not shown, because Brenn did not read the file: {reason}. {remedy}"
             )]
@@ -430,7 +428,16 @@ mod tests {
             host_root: PathBuf::from("/srv/ws-alice"),
             relative: PathBuf::from(name),
             agent_path: PathBuf::from("/ws-alice").join(name),
+            read_only: false,
         }
+    }
+
+    fn read_only_file(name: &str) -> FactsStore {
+        let mut store = agent_file(name);
+        if let FactsStore::AgentFile { read_only, .. } = &mut store {
+            *read_only = true;
+        }
+        store
     }
 
     fn facts(items: &str) -> FoundList {
@@ -563,104 +570,97 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_file_is_named_by_the_agents_path() {
-        let bare = text(
-            FactsRecipient::NewSession,
-            &agent_file("context.facts"),
-            &facts("1 20261222 One"),
+    fn a_repo_file_is_named_by_the_agents_path_with_who_commits_it() {
+        let keeping = |store: FactsStore| {
+            let text = text(FactsRecipient::NewSession, &store, &facts("1 20261222 One"));
+            let paragraph = text.split("\n\n").nth(1).unwrap();
+            paragraph.to_string()
+        };
+        assert_eq!(
+            keeping(agent_file("context.facts")),
+            "Keep them current with the ContextFacts tool. The list is in the file \
+             /ws-alice/context.facts; commit it with your other work."
         );
-        assert!(
-            bare.contains("in the file /ws-alice/context.facts, with"),
-            "{bare}"
+        assert_eq!(
+            keeping(agent_file("notes.MD")),
+            "Keep them current with the ContextFacts tool. The list is in the file \
+             /ws-alice/notes.MD; commit it with your other work. Only the file's `facts` block is \
+             shown here."
         );
-        assert!(bare.contains("`graf facts apply`"));
-        assert!(!bare.contains("ContextFacts tool"));
-        assert!(!bare.contains("block is shown"));
-        assert!(!bare.contains("/srv"));
-
-        let markdown = text(
-            FactsRecipient::NewSession,
-            &agent_file("notes.MD"),
-            &facts("1 20261222 One"),
+        assert_eq!(
+            keeping(read_only_file("context.md")),
+            "Keep them current with the ContextFacts tool. The list is in the file \
+             /ws-alice/context.md, which is read-only for you; Brenn commits it. Only the file's \
+             `facts` block is shown here."
         );
-        assert!(markdown.contains("Only the file's `facts` block is shown here."));
     }
 
     #[test]
-    fn an_empty_or_missing_list_says_how_to_start() {
+    fn an_empty_or_missing_list_is_reported_in_a_sentence() {
         let new = FactsRecipient::NewSession;
-        let empty = text(new, &FactsStore::Brenn, &facts(""));
-        assert!(empty.contains("There are no facts yet."));
-        assert!(!empty.contains("Each item:"));
-
-        let bare = text(new, &agent_file("context.facts"), &FoundList::Missing);
-        assert!(
-            bare.contains(
-                "There are no facts yet, and the file does not exist. Before you record the \
-                 first one, create the file, empty, and its directory if that is missing. graf's \
-                 tools refuse a missing file."
-            ),
-            "{bare}"
-        );
-        let markdown = text(new, &agent_file("context.md"), &FoundList::Missing);
-        assert!(
-            markdown.contains("create the file, with an empty `facts` block, which is"),
-            "{markdown}"
-        );
+        for store in [
+            FactsStore::Brenn,
+            agent_file("context.facts"),
+            read_only_file("context.facts"),
+        ] {
+            let empty = text(new, &store, &facts(""));
+            assert!(empty.contains("\n\nThere are no facts yet.\n"), "{empty}");
+            assert!(!empty.contains("Each item:"), "{empty}");
+        }
+        for store in [
+            agent_file("context.facts"),
+            agent_file("context.md"),
+            read_only_file("context.facts"),
+        ] {
+            let render = render_context_facts(new, &store, &FoundList::Missing, &[], &[], None);
+            assert!(
+                render.text.ends_with(
+                    "\n\nThere are no facts yet: the file does not exist, and the first edit \
+                     creates it.\n</brenn-context-facts>"
+                ),
+                "{}",
+                render.text
+            );
+            assert!(
+                render
+                    .card
+                    .rendered_html
+                    .contains("session: the file does not exist yet</summary>")
+            );
+        }
     }
 
     #[test]
-    fn a_file_without_items_comes_with_how_to_write_the_first() {
-        let expected = |place: &str| {
-            format!(
-                "\n\nWith graf, the edit `+ TEXT` adds an item, and graf writes the rest; `graf \
-                 facts apply` reads edits from stdin. Without graf, write the list in this \
-                 form{place}, not as markdown bullets:\n\
-                 // facts v1. Next ID: 3\n\
-                 1 YYYYMMDD TEXT\n\
-                 2 YYYYMMDD TEXT\n\
-                 The first line holds an ID above every one used so far. Each item: ID, last-used \
-                 date (YYYYMMDD), optional expiry date (good through that day, \
-                 then review), text. A line starting with a space continues the item above."
-            )
-        };
-        let given = |store: &FactsStore, list: &FoundList| {
-            let handoff = ContextHandoff::with_defaults(store.clone());
-            [
-                text(FactsRecipient::NewSession, store, list),
-                text(FactsRecipient::SessionWithHistory, store, list),
-                render_handoff_refusal(&handoff, list).unwrap_or_default(),
-            ]
-        };
-        for (name, place) in [
-            ("context.facts", ""),
-            ("context.md", ", inside the `facts` block"),
+    fn no_text_names_graf_and_all_name_the_tool() {
+        for store in [
+            FactsStore::Brenn,
+            agent_file("context.facts"),
+            agent_file("context.md"),
+            read_only_file("context.facts"),
+            read_only_file("context.md"),
         ] {
-            let store = agent_file(name);
-            for (list, before) in [
-                (facts(""), "There are no facts yet."),
-                (FoundList::Missing, "graf's tools refuse a missing file."),
-            ] {
-                let expected = format!("{before}{}\n", expected(place));
-                for text in given(&store, &list) {
-                    assert_eq!(text.matches(&expected).count(), 1, "{name}: {text}");
-                }
-            }
+            let handoff = ContextHandoff::with_defaults(store.clone());
             for list in [
+                facts(""),
                 facts("1 20261222 One"),
+                FoundList::Missing,
                 FoundList::Malformed {
                     faults: "file line 1: no".to_string(),
                     raw: None,
                 },
                 FoundList::Unreadable("it is not a regular file".to_string()),
             ] {
-                for text in given(&store, &list) {
-                    assert!(!text.contains("+ TEXT"), "{name}: {text}");
+                let mut texts = vec![
+                    text(FactsRecipient::NewSession, &store, &list),
+                    text(FactsRecipient::SessionWithHistory, &store, &list),
+                ];
+                texts.extend(render_handoff_refusal(&handoff, &list));
+                for text in texts {
+                    assert!(!text.contains("graf"), "{text}");
+                    assert!(!text.contains("create the file"), "{text}");
+                    assert!(text.contains("with the ContextFacts tool"), "{text}");
                 }
             }
-        }
-        for text in given(&FactsStore::Brenn, &facts("")) {
-            assert!(!text.contains("+ TEXT"), "{text}");
         }
     }
 
@@ -690,6 +690,19 @@ mod tests {
             ),
             "{kept}"
         );
+        let unreadable = FoundList::Unreadable("it is not a regular file".to_string());
+        for list in [list, unreadable] {
+            let read_only = text(new, &read_only_file("context.facts"), &list);
+            assert!(
+                read_only.contains(
+                    " You cannot repair it. Tell the user what the problem is, word for word, and \
+                     that the list is /ws-alice/context.facts."
+                ),
+                "{read_only}"
+            );
+            assert!(!read_only.contains("Repair the file"), "{read_only}");
+            assert!(!read_only.contains("Put a regular file"), "{read_only}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::path::Path;
 use brenn_lib::util::cap_oneline;
 use tracing::{debug, warn};
 
+use crate::commit::{MAIN, UPSTREAM_MAIN, commit_at, require_main_at_rest};
 use crate::subprocess::{GitSubprocessError, run_git};
 
 /// UTF-8-safe truncation for stderr / alert detail strings. When `s.len()`
@@ -75,7 +76,7 @@ enum PostMergeOutcome {
 /// `Ok(false)` and `Err(_)` both map to `InvariantViolation`: we cannot safely
 /// continue with an unclassified HEAD state.
 fn classify_post_merge(
-    prev_head: &str,
+    prev_head: Option<&str>,
     // Not examined inside this function — the ancestry relationship has already
     // been precomputed by `is_ancestor`. Present in the signature so the call
     // site is self-documenting and future variants that need `remote_head`
@@ -87,7 +88,7 @@ fn classify_post_merge(
 ) -> PostMergeOutcome {
     match is_ancestor_result {
         Ok(true) => {
-            if new_head == prev_head {
+            if Some(new_head) == prev_head {
                 // Clone was already ahead of origin/main; the merge was a no-op.
                 PostMergeOutcome::UpToDate
             } else {
@@ -114,11 +115,12 @@ fn classify_post_merge(
 /// `None` means the ancestry check returned `Ok(false)` cleanly.
 fn panic_invariant_violation(
     clone_path: &Path,
-    prev: &str,
+    prev: Option<&str>,
     remote: &str,
     new: &str,
     detail: Option<&str>,
 ) -> ! {
+    let prev = prev.unwrap_or("none");
     match detail {
         Some(d) => panic!(
             "repo_sync invariant violation: post-merge HEAD is not a descendant of \
@@ -228,38 +230,39 @@ pub fn pull_outcome_to_json(
     }
 }
 
-/// Perform one host-side sync cycle on a single clone.
+/// The commit that is checked out, or `None` in a clone that was made while the repo
+/// was empty: `main` is checked out and has no commit, and there is no `origin/main`.
 ///
-/// Steps:
-/// 1. `git fetch origin main` — classifies network/auth failures as
-///    `TransientError` before we touch HEAD.
-/// 2. `git rev-parse HEAD` before and after; if `fetch` advanced remote ref
-///    but HEAD is unchanged, we distinguish "up-to-date" from "advanced" by
-///    the post-merge rev-parse.
-/// 3. `git merge --ff-only origin/main` — failure here means divergence or
-///    a dirty tree → `Conflict`.
-/// 4. Capture `git log --oneline prev..new` for the summary, cap at
-///    `ONELINE_CAP`, newest-first.
+/// Any other clone without a commit is an error; [`require_main_at_rest`] says why.
+async fn head_before_fetch(clone_path: &Path) -> Result<Option<String>, String> {
+    if let Some(head) = commit_at(clone_path, "HEAD").await? {
+        return Ok(Some(head));
+    }
+    require_main_at_rest(clone_path).await?;
+    Ok(None)
+}
+
+/// Fetches `origin/main` into a single clone and fast-forwards to it. Never makes a
+/// merge commit, and leaves HEAD alone if the fetch fails.
 ///
-/// Important: no `run_in_app_env`. Always calls the host `git` binary with
-/// `-C <path>`. Even RO-mounted clones live as regular writable directories
-/// on the host — `:ro` only affects the container side.
+/// A clone without a commit is a `Conflict`, unless it was made while the repo was
+/// empty.
+///
+/// Always runs the host's `git`. Even RO-mounted clones are regular writable
+/// directories on the host; `:ro` only affects the container side.
 pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
     if !clone_path.is_dir() {
-        // This shouldn't happen — clones are created by `auto_clone_repos`
-        // at startup — but we surface it as a transient error rather than
-        // panic so one misconfigured slug doesn't kill the manager task.
+        // Not a panic: one missing clone must not stop the sync of the others.
         return PullOutcome::TransientError(format!(
             "clone path does not exist or is not a directory: {}",
             clone_path.display()
         ));
     }
 
-    // 1. Capture pre-fetch HEAD. A failure here is suspicious — we own this
-    //    path and the repo should be valid — so treat as Conflict (operator
-    //    needs to look) rather than transient.
-    let prev_head = match rev_parse(clone_path, "HEAD").await {
-        Ok(sha) => sha,
+    // We own this path and the repo should be valid, so a failure is a Conflict
+    // (operator needs to look) rather than transient.
+    let prev_head = match head_before_fetch(clone_path).await {
+        Ok(head) => head,
         Err(e) => {
             return PullOutcome::Conflict {
                 reason: "rev-parse HEAD failed".to_string(),
@@ -268,13 +271,11 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         }
     };
 
-    // 2. Fetch origin main. Separate sub-process so we can class-match the
-    //    stderr on transient-error patterns. No `--prune`; we don't mess
-    //    with branches the poller didn't put there.
-    //
+    // Fetched separately from the merge so that the stderr can be classified. No
+    // `--prune`; we don't mess with branches the poller didn't put there.
     match run_git(
         clone_path,
-        &["fetch", "origin", "main", "--no-tags", "--quiet"],
+        &["fetch", "origin", MAIN, "--no-tags", "--quiet"],
     )
     .await
     {
@@ -304,10 +305,8 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
             };
         }
         Err(GitSubprocessError::OutputTooLarge { stream, .. }) => {
-            // High-signal anomaly: > 256 KiB on a git fetch stream indicates
-            // an adversarial remote or a corrupted/replaced git binary.
-            // Log immediately so the operator sees it on first occurrence,
-            // regardless of the reactor's consecutive-failure threshold.
+            // Logged here so that the operator sees the first occurrence: a
+            // `TransientError` is escalated only after several in a row.
             warn!(
                 clone = %clone_path.display(),
                 stream = %stream,
@@ -316,7 +315,6 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
             return PullOutcome::TransientError("git output exceeded byte cap".to_string());
         }
         Err(GitSubprocessError::DecodeError { .. }) => {
-            // Non-UTF-8 stdout from git fetch is unexpected; log immediately.
             warn!(
                 clone = %clone_path.display(),
                 "repo_sync: git fetch stdout was not valid UTF-8 — possible adversarial remote or unexpected git binary",
@@ -325,8 +323,7 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         }
     }
 
-    // 3. Capture post-fetch remote tip.
-    let remote_head = match rev_parse(clone_path, "origin/main").await {
+    let remote_head = match rev_parse(clone_path, UPSTREAM_MAIN).await {
         Ok(sha) => sha,
         Err(e) => {
             return PullOutcome::Conflict {
@@ -336,15 +333,15 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         }
     };
 
-    if remote_head == prev_head {
+    if prev_head.as_ref() == Some(&remote_head) {
         return PullOutcome::UpToDate;
     }
 
-    // 4. Try ff-only merge. Failure here is always a conflict (we just
-    //    confirmed the remote moved; local tree must be dirty or diverged).
+    // A merge that git refuses is always a conflict: the remote tip differs from
+    // HEAD, so the local tree must be dirty or diverged.
     match run_git(
         clone_path,
-        &["merge", "--ff-only", "origin/main", "--quiet"],
+        &["merge", "--ff-only", UPSTREAM_MAIN, "--quiet"],
     )
     .await
     {
@@ -392,13 +389,9 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         }
     }
 
-    // 5. Post-merge HEAD. Expect it to equal remote_head; sanity-check.
     let new_head = match rev_parse(clone_path, "HEAD").await {
         Ok(sha) => sha,
         Err(e) => {
-            // A successful merge followed by an inability to read HEAD is an
-            // invariant violation — the repo is in an unknown state. Per
-            // CLAUDE.md: panic rather than continuing with corrupted state.
             panic!(
                 "invariant violation: git merge succeeded but rev-parse HEAD \
                  failed (clone={clone_path:?}): {e}"
@@ -406,28 +399,11 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         }
     };
     if new_head != remote_head {
-        // Mismatch: `new_head` is not the fetched `origin/main`. Distinguish
-        // two cases via an ancestry check:
-        //
-        //   Case A — concurrent local commit landed between merge and rev-parse
-        //   (e.g., `brenn_git::ops::repo_commit_and_push` running outside the sync
-        //   mutex). `remote_head` is an ancestor of `new_head`. Benign by
-        //   design — we still return `Advanced { remote_head }` so the local
-        //   delta is not mislabeled as "pulled". See `PullOutcome::Advanced`
-        //   docstring and `reactor.rs:402-407`.
-        //
-        //   Case B — `new_head` is not a descendant of `remote_head`. Requires
-        //   external interference (force-push, history rewrite, fs corruption,
-        //   manual reset). Per CLAUDE.md: panic immediately.
-        //
-        // The `new_head == remote_head` short-circuit above means this branch
-        // is only reached on a mismatch; the `is_ancestor` subprocess call is
-        // therefore not on the common path.
+        // A local commit may land while the clone is pulled, so a HEAD that descends
+        // from `remote_head` is benign. Any other HEAD means external interference.
         let is_anc = is_ancestor(clone_path, &remote_head, &new_head).await;
-        match classify_post_merge(&prev_head, &remote_head, &new_head, is_anc) {
+        match classify_post_merge(prev_head.as_deref(), &remote_head, &new_head, is_anc) {
             PostMergeOutcome::UpToDate => {
-                // Clone was already ahead of origin/main; the ff-only merge
-                // was a no-op. No new state, no notification owed.
                 debug!(
                     clone = %clone_path.display(),
                     "repo_sync: post-merge HEAD == prev_head (clone already ahead of origin/main); UpToDate"
@@ -435,28 +411,19 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
                 return PullOutcome::UpToDate;
             }
             PostMergeOutcome::Advanced => {
-                // Case A: concurrent local commit. Debug-level only — this is
-                // design-intended and fires on every such concurrent write.
                 debug!(
                     clone = %clone_path.display(),
                     remote_head = %remote_head,
                     new_head = %new_head,
                     "repo_sync: post-merge HEAD is a descendant of origin/main (concurrent local commit); using remote_head as Advanced payload"
                 );
-                // Fall through to `PullOutcome::Advanced { remote_head }` below.
-                //
-                // NOTE: this arm is not covered by any end-to-end test. A
-                // genuine Case A requires a concurrent `repo_commit_and_push`
-                // to land between `git merge --ff-only` and `rev_parse HEAD`,
-                // a window that cannot be injected without altering the production
-                // code path. The classifier logic that routes here is
-                // covered by `classify_case_a_classic`, and the
-                // fall-through behaviour (no early return) is intentional.
+                // No end-to-end test reaches this arm: a commit cannot be injected
+                // between the merge and the `rev_parse`.
             }
             PostMergeOutcome::InvariantViolation { detail } => {
                 panic_invariant_violation(
                     clone_path,
-                    &prev_head,
+                    prev_head.as_deref(),
                     &remote_head,
                     &new_head,
                     detail.as_deref(),
@@ -467,7 +434,7 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
 
     debug!(
         clone = %clone_path.display(),
-        prev = %prev_head,
+        prev = prev_head.as_deref().unwrap_or("none"),
         new = %new_head,
         "repo_sync: pull_clone fast-forwarded"
     );
@@ -478,10 +445,6 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
 /// Capture `git log --oneline prev..new`, newest-first, capped at
 /// `ONELINE_CAP`. When truncated, replace the last entry with
 /// `"... N more (older)"`.
-///
-/// Exposed to sibling modules so the reactor's advance-detection path can
-/// collect onelines for local-HEAD movements that `pull_clone` didn't
-/// already surface (manual pull, external commit, etc.).
 pub async fn collect_oneline(
     clone_path: &Path,
     prev: &str,
@@ -501,7 +464,6 @@ pub async fn collect_oneline(
         .await
         .map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = out.lines().map(|l| l.to_string()).collect();
-    // `git log` already newest-first; that's what the design calls for.
     cap_oneline(&mut lines);
     Ok(lines)
 }
@@ -669,8 +631,10 @@ pub fn oneline_unavailable(prev: &str, new: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git_fixture::scratch::scratch_remote_and_clone;
-    use git_fixture::{clone_repo, git as fixture_git, init_repo};
+    use git_fixture::scratch::{
+        push_sibling_commit, scratch_empty_remote_and_clone, scratch_remote_and_clone,
+    };
+    use git_fixture::{clone_repo, git as fixture_git, init_repo, try_git};
 
     #[test]
     fn pull_outcome_to_json_shapes() {
@@ -945,6 +909,109 @@ mod tests {
         }
     }
 
+    async fn refused_before_fetch(clone: &Path) -> String {
+        match pull_clone(clone).await {
+            PullOutcome::Conflict { reason, detail } => {
+                assert_eq!(reason, "rev-parse HEAD failed", "{detail}");
+                detail
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_made_while_the_repo_was_empty_takes_in_the_first_commit() {
+        let (remote, clone) = scratch_empty_remote_and_clone();
+        let outcome = pull_clone(clone.path()).await;
+        assert!(
+            matches!(outcome, PullOutcome::Conflict { .. }),
+            "expected Conflict, got {outcome:?}"
+        );
+
+        let pushed = push_sibling_commit(remote.path(), "first");
+        match pull_clone(clone.path()).await {
+            PullOutcome::Advanced { remote_head } => assert_eq!(remote_head, pushed),
+            other => panic!("expected Advanced, got {other:?}"),
+        }
+        assert_eq!(rev_parse(clone.path(), "HEAD").await.unwrap(), pushed);
+        assert!(clone.path().join("first.txt").exists());
+
+        let outcome = pull_clone(clone.path()).await;
+        assert!(
+            matches!(outcome, PullOutcome::UpToDate),
+            "expected UpToDate, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_merge_keeps_the_local_file() {
+        let (remote, clone) = scratch_empty_remote_and_clone();
+        let file = clone.path().join("first.txt");
+        std::fs::write(&file, "ours").unwrap();
+        push_sibling_commit(remote.path(), "first");
+
+        match pull_clone(clone.path()).await {
+            PullOutcome::Conflict { reason, detail } => assert_eq!(
+                reason, "dirty working tree: local changes block fast-forward",
+                "{detail}"
+            ),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        let detail = refused_before_fetch(clone.path()).await;
+        assert!(detail.contains("origin/main exists"), "{detail}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ours");
+        assert!(!try_git(clone.path(), &["rev-parse", "--verify", MAIN]));
+    }
+
+    #[tokio::test]
+    async fn another_branch_without_commits_is_not_moved() {
+        let (remote, clone) = scratch_empty_remote_and_clone();
+        let topic = "refs/heads/topic";
+        fixture_git(clone.path(), &["symbolic-ref", "HEAD", topic]);
+        push_sibling_commit(remote.path(), "first");
+
+        let detail = refused_before_fetch(clone.path()).await;
+        assert!(
+            detail.contains("refs/heads/topic is checked out"),
+            "{detail}"
+        );
+        assert_eq!(
+            fixture_git(clone.path(), &["symbolic-ref", "HEAD"]).trim(),
+            topic
+        );
+        assert!(!try_git(clone.path(), &["rev-parse", "--verify", topic]));
+    }
+
+    /// The unpushed commit would be left off `main` by a merge.
+    #[tokio::test]
+    async fn a_clone_that_lost_main_is_not_taken_for_one_of_an_empty_repo() {
+        let (_remote, clone) = scratch_remote_and_clone();
+        git_fixture::scratch::local_commit(clone.path(), "ours.txt", "unpushed");
+        fixture_git(clone.path(), &["update-ref", "-d", "refs/heads/main"]);
+
+        let detail = refused_before_fetch(clone.path()).await;
+        assert!(detail.contains("origin/main exists"), "{detail}");
+        assert!(!try_git(
+            clone.path(),
+            &["rev-parse", "--verify", "refs/heads/main"]
+        ));
+    }
+
+    /// Git prefers either of them to the branch if it is given only a short name.
+    #[tokio::test]
+    async fn a_tag_main_and_a_local_branch_origin_main_do_not_hide_what_is_pushed() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let pushed = push_sibling_commit(remote.path(), "theirs");
+        fixture_git(remote.path(), &["tag", "main", "refs/heads/main~1"]);
+        fixture_git(clone.path(), &["branch", "origin/main"]);
+
+        match pull_clone(clone.path()).await {
+            PullOutcome::Advanced { remote_head } => assert_eq!(remote_head, pushed),
+            other => panic!("expected Advanced, got {other:?}"),
+        }
+        assert_eq!(rev_parse(clone.path(), "HEAD").await.unwrap(), pushed);
+    }
+
     #[tokio::test]
     async fn collect_oneline_caps_at_ten_with_overflow_marker() {
         // Verifies integration between `collect_oneline` and `cap_oneline`
@@ -1150,25 +1217,19 @@ mod tests {
 
     #[test]
     fn classify_case_a_classic() {
-        // Distinct prev/remote/new, ancestor=Ok(true) → Advanced.
-        let result = classify_post_merge(PREV, REMOTE, NEW, Ok(true));
+        let result = classify_post_merge(Some(PREV), REMOTE, NEW, Ok(true));
         assert_eq!(result, PostMergeOutcome::Advanced);
     }
 
     #[test]
     fn classify_case_a_local_already_ahead() {
-        // new == prev (clone already ahead), ancestor=Ok(true) → UpToDate.
-        // The ff-only merge was a no-op: the clone already contained origin/main.
-        let result = classify_post_merge(PREV, REMOTE, PREV, Ok(true));
+        let result = classify_post_merge(Some(PREV), REMOTE, PREV, Ok(true));
         assert_eq!(result, PostMergeOutcome::UpToDate);
     }
 
     #[test]
     fn classify_case_b_non_descendant() {
-        // Distinct prev/remote/new, ancestor=Ok(false) → InvariantViolation { detail: None }.
-        // Ok(false) means the ancestry check ran cleanly and returned "not an ancestor";
-        // no stderr to propagate, so detail is None.
-        let result = classify_post_merge(PREV, REMOTE, NEW, Ok(false));
+        let result = classify_post_merge(Some(PREV), REMOTE, NEW, Ok(false));
         assert_eq!(
             result,
             PostMergeOutcome::InvariantViolation { detail: None }
@@ -1177,10 +1238,9 @@ mod tests {
 
     #[test]
     fn classify_case_b_non_descendant_no_move() {
-        // new == prev, ancestor=Ok(false) → InvariantViolation { detail: None } (not UpToDate).
         // External interference reset HEAD back to prev; the ancestor check
         // distinguishes this from the benign "clone already ahead" case.
-        let result = classify_post_merge(PREV, REMOTE, PREV, Ok(false));
+        let result = classify_post_merge(Some(PREV), REMOTE, PREV, Ok(false));
         assert_eq!(
             result,
             PostMergeOutcome::InvariantViolation { detail: None }
@@ -1189,16 +1249,9 @@ mod tests {
 
     #[test]
     fn classify_case_b_subprocess_error() {
-        // Classifier subprocess failure → InvariantViolation { detail: Some(...) }.
-        // The Err payload is propagated into detail so the panic message can
-        // distinguish "ancestry check returned false" from "ancestry check crashed".
-        // Only `Timeout` is tested here because the `Err(_)` arm is structurally
-        // exhaustive — all `GitSubprocessError` variants route to the same arm.
-        // If a future refactor accidentally adds a variant-specific branch that
-        // returns a different outcome, the compiler will enforce exhaustiveness;
-        // no additional test variant is needed to catch that class of regression.
+        // `Timeout` stands for every variant: they all route to the same arm.
         let result = classify_post_merge(
-            PREV,
+            Some(PREV),
             REMOTE,
             NEW,
             Err(GitSubprocessError::Timeout {
@@ -1226,7 +1279,7 @@ mod tests {
         // the message don't break this test.
         panic_invariant_violation(
             std::path::Path::new("/tmp/test-clone"),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "cccccccccccccccccccccccccccccccccccccccc",
             None,
@@ -1241,7 +1294,7 @@ mod tests {
         // distinguish object-DB corruption from a genuine non-descendant HEAD.
         panic_invariant_violation(
             std::path::Path::new("/tmp/test-clone"),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "cccccccccccccccccccccccccccccccccccccccc",
             Some("fatal: not a valid object name 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'"),

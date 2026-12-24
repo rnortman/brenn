@@ -91,6 +91,7 @@ use super::claude_profile::{
     default_token_file_name,
 };
 use super::container::{ContainerConfig, default_container_home};
+use super::context_facts::ContextFactsConfig;
 use super::context_handoff::{
     CONVERSATION_PLACEHOLDER, ContextHandoffRaw, has_conversation_placeholder, has_stray_brace,
     is_plain_relative,
@@ -176,6 +177,7 @@ pub fn lower(derived: DerivedConfig) -> Result<BrennConfig, Vec<Diagnostic>> {
     let config = BrennConfig {
         server: sections.server.unwrap_or_default(),
         database: sections.database.unwrap_or_default(),
+        context_facts: sections.context_facts.unwrap_or_default(),
         logging: sections.logging.unwrap_or_default(),
         security: sections.security.unwrap_or_default(),
         alerting: sections.alerting,
@@ -987,6 +989,7 @@ impl<'a> Body<'a> {
 struct Sections {
     server: Option<ServerConfig>,
     database: Option<DatabaseConfig>,
+    context_facts: Option<ContextFactsConfig>,
     logging: Option<LoggingConfig>,
     security: Option<SecurityConfig>,
     alerting: Option<AlertingConfig>,
@@ -1046,6 +1049,7 @@ fn sections(list: &[RSection], errors: &mut Vec<Diagnostic>) -> Sections {
         match kindword {
             "server" => out.server = Some(server(&mut body, errors)),
             "database" => out.database = Some(database(&mut body, errors)),
+            "context_facts" => out.context_facts = Some(context_facts(&mut body, errors)),
             "logging" => out.logging = Some(logging(&mut body, errors)),
             "security" => out.security = Some(security(&mut body, errors)),
             "alerting" => out.alerting = Some(alerting(&mut body, &mut subs, errors)),
@@ -1311,6 +1315,17 @@ fn database(body: &mut Body, errors: &mut Vec<Diagnostic>) -> DatabaseConfig {
     let defaults = DatabaseConfig::default();
     DatabaseConfig {
         path: body.path("path", errors).unwrap_or(defaults.path),
+    }
+}
+
+fn context_facts(body: &mut Body, errors: &mut Vec<Diagnostic>) -> ContextFactsConfig {
+    let defaults = ContextFactsConfig::default();
+    let mut seconds =
+        |key, default| at_least_one(body, key, default, errors).map_or(default, |(secs, _)| secs);
+    ContextFactsConfig {
+        commit_idle_secs: seconds("commit_idle_secs", defaults.commit_idle_secs),
+        commit_max_secs: seconds("commit_max_secs", defaults.commit_max_secs),
+        remote: body.str("remote", errors),
     }
 }
 
@@ -1928,6 +1943,26 @@ fn global_default_noise(body: &mut Body, errors: &mut Vec<Diagnostic>) -> Option
     Some(noise)
 }
 
+/// The integer at `key`, or `default`, with the span to blame for it: its own, or the
+/// block's when it is the default. `None` if the stated value is refused, as a zero is.
+fn at_least_one<T: TryFrom<i64> + PartialEq + From<u8>>(
+    body: &mut Body,
+    key: &'static str,
+    default: T,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<(T, Span)> {
+    let Some(value) = body.take(key) else {
+        return Some((default, body.at.clone()));
+    };
+    let span = value.span().clone();
+    let n = keep(expect_int::<T>(value, key), errors)?;
+    if n == T::from(0) {
+        errors.push(Diagnostic::at(format!("`{key}` must be at least 1"), span));
+        return None;
+    }
+    Some((n, span))
+}
+
 /// The blob store's two bounds, each `defaults`' value when unstated.
 ///
 /// Refuses a zero on either key and a per-blob cap above the budget, which
@@ -1940,22 +1975,13 @@ fn blob_bounds(
     defaults: &MessagingGlobalConfig,
     errors: &mut Vec<Diagnostic>,
 ) -> (u64, u64) {
-    let mut bound = |key: &'static str, default: u64, errors: &mut Vec<Diagnostic>| {
-        let Some(value) = body.take(key) else {
-            return Some((default, body.at.clone()));
-        };
-        let span = value.span().clone();
-        match keep(expect_int::<u64>(value, key), errors) {
-            Some(0) => {
-                errors.push(Diagnostic::at(format!("`{key}` must be at least 1"), span));
-                None
-            }
-            Some(n) => Some((n, span)),
-            None => None,
-        }
-    };
-    let max_blob = bound("max_blob_bytes", defaults.max_blob_bytes, errors);
-    let budget = bound("blob_budget_bytes", defaults.blob_budget_bytes, errors);
+    let max_blob = at_least_one(body, "max_blob_bytes", defaults.max_blob_bytes, errors);
+    let budget = at_least_one(
+        body,
+        "blob_budget_bytes",
+        defaults.blob_budget_bytes,
+        errors,
+    );
     if let (Some((max_blob, max_span)), Some((budget, _))) = (&max_blob, &budget)
         && max_blob > budget
     {
@@ -2768,19 +2794,11 @@ fn context_handoff(
     if let (Some(attr), Some(slug)) = (mount, &mount_slug) {
         let refusal = if file.is_none() {
             Some("`mount` says where `file` is, and this block names no `file`".to_string())
+        } else if !mounts.iter().any(|entry| entry.repo == *slug) {
+            Some(format!("`mount`: this agent has no mount {slug:?}"))
         } else {
-            match mounts.iter().find(|entry| entry.repo == *slug) {
-                None => Some(format!("`mount`: this agent has no mount {slug:?}")),
-                Some(entry) => read_only_refusal("mount", entry),
-            }
+            None
         };
-        errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
-    }
-    if let (Some(attr), None) = (file, mount) {
-        let refusal = mounts
-            .iter()
-            .find(|entry| entry.working_dir)
-            .and_then(|entry| read_only_refusal("file", entry));
         errors.extend(refusal.map(|text| Diagnostic::at(text, attr.value.span().clone())));
     }
     let target = opt_int(target_chars.as_ref(), "target_chars", errors);
@@ -2796,16 +2814,6 @@ fn context_handoff(
         mount: mount_slug,
         target_chars: target,
         chat_history_chars: chat_history,
-    })
-}
-
-fn read_only_refusal(key: &str, mount: &MountConfigRaw) -> Option<String> {
-    (mount.access == AccessLevel::ReadOnly).then(|| {
-        format!(
-            "`{key}`: the agent keeps this file up to date itself, and its mount {:?} is \
-             read-only",
-            mount.repo
-        )
     })
 }
 

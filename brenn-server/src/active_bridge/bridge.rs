@@ -29,6 +29,7 @@ use super::mcp_constants::*;
 use super::permission_sync::PendingPermission;
 use super::registry::ActiveBridges;
 use super::tool_summary::{ApprovalOutcome, HandledToolUse, PendingToolUse};
+use crate::facts_commit::FactsCommitSender;
 
 /// A live CC session shared across WS connections.
 ///
@@ -163,6 +164,8 @@ pub struct ActiveBridge {
     pub(super) idle_hook_secs: u64,
     /// Directory of the context facts Brenn keeps, one file per conversation.
     pub(in crate::active_bridge) context_facts_dir: PathBuf,
+    /// Told of each edit of a list that Brenn commits.
+    pub(in crate::active_bridge) facts_commit: FactsCommitSender,
     /// The agent's `context_handoff` block when this process was spawned, for
     /// this conversation.
     pub(in crate::active_bridge) context_handoff: Option<brenn_lib::config::ContextHandoff>,
@@ -389,6 +392,8 @@ pub struct SpawnContext<'a> {
     pub log_dir: &'a Path,
     /// Directory of the context facts Brenn keeps.
     pub context_facts_dir: &'a Path,
+    /// Told of each edit of a list that Brenn commits.
+    pub facts_commit: FactsCommitSender,
     pub mcp_script_path: &'a Path,
     /// Host path of the `brenn-tool` binary; mounted only into containers.
     pub tool_cli_path: &'a Path,
@@ -504,6 +509,7 @@ impl ActiveBridge {
             resume_session_id,
             log_dir,
             context_facts_dir,
+            facts_commit,
             mcp_script_path,
             tool_cli_path,
             app_config,
@@ -707,6 +713,7 @@ impl ActiveBridge {
             container_spawn: app_config.container_spawn.clone(),
             mounts: app_config.mounts.clone(),
             context_facts_dir: context_facts_dir.to_path_buf(),
+            facts_commit,
             context_handoff,
             facts_delivery: std::sync::Mutex::new(super::facts_delivery::FactsDelivery::starting(
                 facts_due,

@@ -15,6 +15,12 @@ database {
   path = "/var/lib/brenn/brenn.db";
 }
 
+context_facts {
+  remote = "ssh://git@git.example.com/alice/brenn-facts.git";
+  commit_idle_secs = 600;
+  commit_max_secs = 3600;
+}
+
 logging {
   log_dir = "/var/log/brenn";
   console_level = info;

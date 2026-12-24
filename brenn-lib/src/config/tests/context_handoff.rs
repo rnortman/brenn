@@ -103,6 +103,7 @@ fn a_conversations_id_replaces_every_placeholder_in_its_file() {
             host_root: PathBuf::from("/srv/{conversation}"),
             relative: relative.into(),
             agent_path: Path::new("/ws/{conversation}").join(relative),
+            read_only: true,
         })
     };
     for (file, filled) in [
@@ -117,7 +118,6 @@ fn a_conversations_id_replaces_every_placeholder_in_its_file() {
             whole.store.recorded_as(),
             format!("/ws/{{conversation}}/{filled} at /srv/{{conversation}}/{filled}")
         );
-        assert!(whole.store.edit_means().contains(filled));
     }
     let kept = ContextHandoff::with_defaults(FactsStore::Brenn);
     assert_eq!(kept.for_conversation(42), kept);
@@ -136,37 +136,6 @@ fn a_mount_the_agent_does_not_have_is_refused() {
     assert_refused(
         r#"singleton = true; context_handoff { file = "a.facts"; mount = "other"; }"#,
         "no mount \"other\"",
-    );
-}
-
-#[test]
-fn a_read_only_mount_is_refused() {
-    assert_refused(
-        r#"singleton = true; context_handoff { file = "a.facts"; mount = "docs"; }"#,
-        "is read-only",
-    );
-}
-
-/// Without `mount`, the file is beneath the working directory, which can be a
-/// read-only mount too.
-#[test]
-fn a_file_in_a_read_only_working_directory_is_refused() {
-    let refusal = sole_refusal(
-        r#"
-repo_sync { repo_dir = "/srv/repos"; }
-repo docs { remote = "https://example.com/docs.git"; }
-agent Assistant() {
-    singleton = true;
-    mount docs { access = read-only; working_dir = true; }
-    context_handoff { file = "a.facts"; }
-}
-new alice: Assistant();
-"#,
-    );
-    assert!(
-        refusal.message.contains("is read-only"),
-        "{}",
-        refusal.render()
     );
 }
 
@@ -304,6 +273,7 @@ fn a_file_resolves_beneath_the_working_directory_or_its_mount() {
         host_root: dir.path().join(root),
         relative: PathBuf::from("a.facts"),
         agent_path,
+        read_only: false,
     };
     assert_eq!(
         store(None, false),
@@ -321,4 +291,65 @@ fn a_file_resolves_beneath_the_working_directory_or_its_mount() {
         store(Some("notes"), true),
         expected("notes", PathBuf::from("/home/alice/repos/notes/a.facts"))
     );
+}
+
+/// Without `mount`, the file is in the mount that is the working directory.
+#[test]
+fn a_file_in_a_read_only_mount_resolves_as_read_only() {
+    for (docs, block, expected) in [
+        ("", r#"file = "a.facts"; mount = "docs";"#, ("docs", true)),
+        (
+            "",
+            r#"file = "a.facts"; mount = "notes";"#,
+            ("notes", false),
+        ),
+        ("", r#"file = "a.facts";"#, ("notes", false)),
+        (
+            "working_dir = true;",
+            r#"file = "a.facts";"#,
+            ("docs", true),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for repo in ["notes", "docs"] {
+            std::fs::create_dir_all(dir.path().join(repo)).unwrap();
+        }
+        let notes = if docs.is_empty() {
+            "working_dir = true;"
+        } else {
+            ""
+        };
+        let mut config = config_from_dsl(&format!(
+            r#"
+repo notes {{ remote = "https://example.com/notes.git"; }}
+repo docs {{ remote = "https://example.com/docs.git"; }}
+agent Assistant() {{
+    singleton = true;
+    compact_soft_pct = 75;
+    mount notes {{ {notes} }}
+    mount docs {{ access = read-only; {docs} }}
+    context_handoff {{ {block} }}
+}}
+new alice: Assistant();
+"#
+        ));
+        config.server = test_server_config();
+        config.repo_sync = repo_sync_at(dir.path());
+        let resolved = validate_and_resolve(
+            &config,
+            &crate::integration::IntegrationRegistry::new(vec![]),
+            test_runtime_dir(),
+        );
+        let handoff = resolved.apps["alice"].context_handoff.clone().unwrap();
+        let (root, read_only) = expected;
+        assert_eq!(
+            handoff.store,
+            FactsStore::AgentFile {
+                host_root: dir.path().join(root),
+                relative: "a.facts".into(),
+                agent_path: dir.path().join(root).join("a.facts"),
+                read_only,
+            }
+        );
+    }
 }

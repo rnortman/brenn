@@ -29,6 +29,7 @@ use crate::config::claude_profile::{
     AppClaudeProfiles, ClaudeCredentialFile, ClaudeProfileRaw, KeyProfileSettings,
 };
 use crate::config::container::{ContainerConfig, default_container_home};
+use crate::config::context_facts::ContextFactsConfig;
 use crate::config::events::EventsConfig;
 use crate::config::hooks::{PostPullHooksConfig, StartHooksConfig, StartupHooksConfig};
 use crate::config::llm_chat::LlmChatConfig;
@@ -1029,6 +1030,12 @@ automation {
 
 events { delivered_retention_days = 8; }
 
+context_facts {
+    remote = "ssh://git@git.example.com/alice/brenn-facts.git";
+    commit_idle_secs = 601;
+    commit_max_secs = 3601;
+}
+
 wasm { store_size_limit = "128MiB"; }
 
 watchdog {
@@ -1057,6 +1064,11 @@ container cc {
             },
             database: DatabaseConfig {
                 path: PathBuf::from("/var/lib/brenn/alice.db"),
+            },
+            context_facts: ContextFactsConfig {
+                remote: Some("ssh://git@git.example.com/alice/brenn-facts.git".to_string()),
+                commit_idle_secs: 601,
+                commit_max_secs: 3601,
             },
             logging: LoggingConfig {
                 log_dir: PathBuf::from("/var/log/brenn"),
@@ -1385,12 +1397,13 @@ fn a_partial_watchdog_section_keeps_the_defaults_for_the_rest() {
 /// is the tripwire for that: the test below asserts it covers every kindword the
 /// language admits, and lowers all of them, so a kindword added to the
 /// vocabulary is a red test rather than a boot panic.
-const MINIMAL_SECTIONS: [(&str, &str); 21] = [
+const MINIMAL_SECTIONS: [(&str, &str); 22] = [
     (
         "server",
         r#"server { public_url = "https://brenn.example.com"; }"#,
     ),
     ("database", "database { }"),
+    ("context_facts", "context_facts { }"),
     ("logging", "logging { }"),
     ("security", "security { }"),
     ("alerting", "alerting { max_alerts = 5; window_secs = 60; }"),
@@ -1928,7 +1941,7 @@ fn the_empty_bodied_configuration_sections_lower_to_the_defaults() {
         .collect();
     assert_eq!(
         empty_bodied.len(),
-        14,
+        15,
         "empty-bodied rows: {empty_bodied:?}"
     );
     let document: String = empty_bodied
@@ -2159,6 +2172,32 @@ fn a_zero_blob_bound_is_refused_on_the_word() {
             "{}",
             diagnostic.render()
         );
+        assert_eq!(diagnostic.span.text_str(), Some("0"));
+    }
+}
+
+#[test]
+fn the_times_for_committing_facts_default_apart_and_are_never_zero() {
+    let defaults = ContextFactsConfig {
+        remote: None,
+        commit_idle_secs: 600,
+        commit_max_secs: 3600,
+    };
+    assert_eq!(config_from_dsl("").context_facts, defaults);
+
+    // A maximum below the idle time is accepted.
+    let config = config_from_dsl("context_facts { commit_max_secs = 60; }");
+    assert_eq!(
+        config.context_facts,
+        ContextFactsConfig {
+            commit_max_secs: 60,
+            ..defaults
+        }
+    );
+
+    for key in ["commit_idle_secs", "commit_max_secs"] {
+        let diagnostic = refusal(&format!("context_facts {{ {key} = 0; }}"));
+        assert_eq!(diagnostic.message, format!("`{key}` must be at least 1"));
         assert_eq!(diagnostic.span.text_str(), Some("0"));
     }
 }

@@ -323,6 +323,65 @@ messaging { max_body_bytes = 393216; }
 
 `messaging` is a restart section (see [What reload converges](#what-reload-converges)).
 
+#### Committing context facts
+
+The `context_facts` section says when Brenn commits the lists of context facts
+that no agent can commit ([Context handoff](#context-handoff)): those that Brenn
+keeps, and those in a read-only mount. It also says where the history of the
+lists that Brenn keeps is pushed; a list in a mount goes to the remote of its
+repo. Every key is optional, and the lists are committed without the section too:
+
+```
+context_facts {
+  remote = "ssh://git@git.example.com/alice/brenn-facts.git";
+  commit_idle_secs = 600;
+  commit_max_secs = 3600;
+}
+```
+
+- `remote` — the git remote that the history of the kept lists is pushed to, on its
+  branch `main`, with the credentials of the user Brenn runs as. No default:
+  without it, the history is only in the same directory as the lists, and losing
+  the disk loses both. The remote gets the kept lists of every user of the server,
+  so make it private. Never give two Brenn instances the same one.
+- `commit_idle_secs` — commit once no list in the same repo has been edited for
+  this long. Default 600.
+- `commit_max_secs` — commit at the latest this long after an edit, however many
+  follow. Default 3600. Below `commit_idle_secs`, it alone decides.
+
+`0` for either time is refused at load. What is uncommitted when Brenn stops is
+committed some time after the next start, except in a read-only mount if the
+configuration no longer names the file there.
+
+A commit or push that fails is tried again after `commit_idle_secs`, and the
+fourth failure in a row raises one Warning alert with git's message. The lists
+themselves are not affected. Brenn never forces a push and never merges: if the
+remote has commits that the directory or clone lacks, for example because the
+directory was restored from an older copy, merge them there by hand, with
+`git merge` and not `git rebase`, which can discard an edit made meanwhile.
+
+Brenn deletes no list. If it finds that a committed one is gone, it commits that
+and raises a Warning alert with the last commit that has it. Do not rely on this
+alert: Brenn looks only when it commits in that directory or clone, some time
+after an edit of a list there or after a start. If the list has been created again
+by then, nothing is reported.
+
+The history has every version that was committed. To get one back, run this in
+`<database path>.context` or in the clone, as the user Brenn runs as:
+
+```
+git log --oneline --diff-filter=d -- <file>
+git restore --source=<commit> -- <file>
+```
+
+The first command lists the commits to choose from. The second replaces the list
+that is there now, if there is one. Edits that Brenn has not committed yet are then
+lost, so copy the file somewhere else first if you may need them. A session that
+already has the list is not told of this; the next one is given the restored list.
+Brenn commits it after the next edit there or the next start.
+
+`context_facts` is a restart section (see [What reload converges](#what-reload-converges)).
+
 #### Automation limits
 
 The `automation` section bounds the recurring jobs apps create with the
@@ -2560,17 +2619,42 @@ agent HouseHelper {
 
 | Attribute | Meaning |
 |---|---|
-| `file` | The agent's own facts file, relative to its working directory or to `mount`. `{conversation}` in it stands for the conversation's id (below). Without `file`, Brenn keeps the list, and the agent edits it with the `ContextFacts` tool. |
+| `file` | The file with the agent's facts, relative to its working directory or to `mount`. `{conversation}` in it stands for the conversation's id (below). Without `file`, Brenn keeps the list. |
 | `mount` | The repo name of the mount that `file` is in. Only together with `file`. |
 | `target_chars` | The size, in characters, the agent is asked to keep the list under; 25000 if left out. It is reported to the agent and never enforced. The list is sent at the start of each session, and again when Brenn asks the agent to update it. |
 | `chat_history_chars` | How much of the end of the chat a new session is given, in characters, at most; 25000 if left out. `0` switches it off. |
 
-An empty block, `context_handoff {}`, is enough for a list that Brenn keeps.
+Wherever the list is, the agent reads and edits it with the `ContextFacts` tool.
+There are three places for it:
+
+| Place | Configuration | Who commits it |
+|---|---|---|
+| A read-only mount (recommended) | `file`, in a mount with `access = read-only` | Brenn |
+| The working directory, or a mount the agent can write | `file` | the agent |
+| Brenn's own directory | an empty block, `context_handoff {}` | Brenn |
+
+In a read-only mount the agent can read the list with its other tools, search it,
+and look at its history and diffs, but it cannot damage it, because `ContextFacts`
+is its only way to change it:
+
+```
+agent PersonalAssistant {
+  singleton = true;
+  compact_soft_pct = 75;
+  mount ws-alice { working_dir = true; }
+  mount alice-facts { access = read-only; }
+  context_handoff {
+    file = "context.facts";
+    mount = "alice-facts";
+  }
+}
+```
+
 Refused: the block without any `compact_*` setting; `mount` without `file`, or
-naming a mount the agent does not have; a `file` in a read-only mount, or one
-that is not a plain relative path (absolute, or with `.` or `..`); a `file`
-without `{conversation}` unless the agent has `singleton = true`; any other `{`
-or `}` in `file`; and `target_chars = 0`.
+naming a mount the agent does not have; a `file` that is not a plain relative
+path (absolute, or with `.` or `..`); a `file` without `{conversation}` unless
+the agent has `singleton = true`; any other `{` or `}` in `file`; and
+`target_chars = 0`.
 
 **`{conversation}`** can stand anywhere in `file`, also as part of a name, and
 more than once. In an f-string it is written `{{conversation}}`. An agent without
@@ -2636,8 +2720,30 @@ compaction (`autoCompactEnabled`, on by default) is off.
 
 **A list that Brenn keeps** is `<database path>.context/<conversation id>.facts`,
 one for each conversation. The directory has mode 0700 and the file 0600; both
-are created when the agent first edits the list. Back them up together with the
-database. To write or repair a list by hand, find the conversation's id. It is
+are created when the agent first edits the list. Brenn does not use a file there
+that is a symlink, has more than one hard link, or is larger than 256 KiB.
+
+The directory is a git repository, in which Brenn commits the lists some time
+after an edit. With a `remote` in the
+[`context_facts` section](#committing-context-facts) it also pushes them, which
+is their backup. Without one, the lists and their history are in this one
+directory, and losing the disk loses both, so back it up together with the
+database. That section also says what happens if a list is deleted, and how to get
+an old version back.
+
+To restore all lists from the remote, stop Brenn, move away what is left of the
+directory, and clone the remote, all as the user Brenn runs as. Name the branch, or
+the clone can turn out empty:
+
+```
+install -d -m 0700 <database path>.context
+git clone --branch main <remote> <database path>.context
+```
+
+The lists belong to the database that was in use with them, because the files are
+named by its conversation ids.
+
+To write or repair a list by hand, find the conversation's id. It is
 the number at the end of the conversation's address, `/app/<agent>/c/<id>`. For a
 singleton it is the newest one of the user and the agent:
 
@@ -2664,21 +2770,24 @@ EOF
 A session that already has the list is not told of a change made by hand. The
 next session is given the list as it is then.
 
-**A list in the agent's repo** is an ordinary file that the agent edits. Brenn
-only reads it.
+**A list in a repo** is an ordinary file in the agent's working directory or in
+one of its mounts. If the agent can write it, the agent is told to commit it with
+its other work, and Brenn does not commit it.
 
 - A file ending in `.md` or `.markdown` must hold exactly one fenced `facts`
   block, and Brenn uses only that block. Any other file is one bare list.
 - The list starts with `// facts v1.`, and Brenn refuses a list without a version
   or with one it does not know.
-- Brenn tells the agent to edit this file with `graf facts apply`, which needs a
-  graf release newer than 0.5.0 where the agent runs; with an older graf, or
-  none, the agent has to edit the file directly.
-- Brenn does not create the file. While it is missing, the agent is told to
-  create it before it records the first fact. While the list has no items, the
-  agent is told how to write one, with and without graf.
-- Brenn does not read it through a symlink, if it has more than one hard link,
-  or if it is larger than 256 KiB.
+- An agent that has graf, in a release newer than 0.5.0, can also use
+  `graf facts apply` on a file that it can write. The two wait for each other.
+- The first edit creates the file, and its directories if they are missing. Until
+  then the agent and the card in the chat say that the file does not exist. If you
+  expected a list there, check `file`; the answer to the first edit and Brenn's
+  log name the path that was created.
+- Brenn does not read or edit it through a symlink, if it has more than one hard
+  link, or if it is larger than 256 KiB. It does not edit a write-protected file.
+- An edit replaces the file by a new one with the same permission bits. An access
+  control list and a group of its own are lost.
 - With `{conversation}` in `file`, each conversation has a file of its own and
   starts without facts. Without it, which only a singleton may do, all of the
   agent's conversations share one file.
@@ -2686,9 +2795,69 @@ only reads it.
   none. Conversation ids start again with a new database, so two Brenn instances
   that share a repo need different directories.
 
+**A list in a read-only mount** is committed by Brenn some time after an edit, at
+the times that the [`context_facts` section](#committing-context-facts) sets, and
+pushed to `main` of the repo's remote. Brenn commits only the lists, whatever
+else is changed or staged in the clone, and the agent is not told of these
+commits.
+
+To set one up, configure it as in the example above, and follow these steps. If
+the agent has a list already, also see **If you move the list** below.
+
+1. Use a repo whose remote has `main` as its default branch, and give it a first
+   commit. Brenn clones it at the next start and works only on `main`. While the
+   repo is empty, Brenn's pulls fail and raise an alert.
+2. Give the user Brenn runs as write access to the repo. Brenn pushes with that
+   user's credentials, and access that is enough to clone and pull is not enough.
+3. After the first edit, check that the commit has reached the remote; with the
+   default times it is made after ten minutes. Nothing tests the push earlier. Each
+   failure is in Brenn's log, but the alert comes only after the fourth in a row,
+   about 40 minutes after a single edit.
+
+Also:
+
+- Only a container enforces `access = read-only`. An agent without one can write
+  the file all the same.
+- Every agent that mounts the repo can read all of it, with its history. Agents
+  that serve different users need different repos.
+- The repo works best with Brenn as its only writer. Before a commit Brenn pulls
+  what others have pushed, unless `auto_pull` is off for every mount of the repo.
+  If they push at the same moment, or change the list while Brenn has an
+  uncommitted edit, Brenn still commits, but its push is refused until somebody
+  merges in the clone, `<repo_dir>/<repo>`, with `git merge` and not `git rebase`
+  ([why](#committing-context-facts)). If nobody does, the alert of step 3 comes.
+- Leave `main` checked out in the clone. Brenn commits no list while another
+  branch, or none, is checked out, as during a rebase, while a merge, cherry-pick
+  or revert is unfinished, or while `main` has no commit although the clone has
+  `origin/main`; that counts as a failed commit. Brenn pushes the clone's `main`.
+  If another agent mounts the repo read-write, the push takes along what that agent
+  has committed there.
+- The list must not be ignored by a `.gitignore`; Brenn cannot commit it then.
+
 **If you move the list,** by changing `file` or `mount`, or by adding or removing
 `file`, each conversation is given the new list with its next message. Brenn does
-not copy the old one: move the file yourself, or the new list starts empty.
+not copy the old one, and without a copy the new list starts empty. So:
+
+1. Stop Brenn. Do the next two steps as the user it runs as.
+2. If the new place is in a repo that Brenn has not cloned yet, clone it:
+   `git clone <remote> <repo_dir>/<repo>`. Otherwise the copy in the next step keeps
+   Brenn from starting, because the directory then has files but is no clone.
+3. Copy the file to its new place. Do not move it: if the file of a list that Brenn
+   keeps is gone, Brenn reports the list as deleted. It does the same for a list in
+   a read-only mount if you move it while Brenn runs. If only one of the two files
+   ends in `.md` or `.markdown`, copy just the list, with its `//` line: such a file
+   holds it in a fenced `facts` block, and any other file holds nothing else.
+
+   If Brenn is to keep the list, the new place is
+   `<database path>.context/<conversation id>.facts`. Find the id as described under
+   **A list that Brenn keeps**, create the directory with `install -d -m 0700`, and
+   give the file mode 0600.
+4. Change the configuration and start Brenn.
+
+Brenn then no longer commits or pushes the old file in a read-only mount. Look at
+`git status` in that clone, and commit and push yourself what is left there: an
+uncommitted edit, commits that are not pushed, or the deletion if you delete the
+file.
 
 ### Assemblies
 
@@ -3736,7 +3905,7 @@ for any instance.
 
 Everything else needs a restart, and says so. Remotes,
 PWA push, Claude profiles, and the
-`server` / `database` / `logging` / `messaging` / `observability` /
+`server` / `database` / `context_facts` / `logging` / `messaging` / `observability` /
 `surface_description` sections are all compared whole: any difference is a
 refusal naming the section, and for a block array the key that differs
 (`remotes[laptop]`). So is any `oauth_provider` added, removed or changed.

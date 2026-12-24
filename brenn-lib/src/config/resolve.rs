@@ -1542,7 +1542,7 @@ fn resolve_context_handoff(
                 "BUG: app {slug:?}: context_handoff file {file:?} is shared by the \
                  conversations of an app that is not a singleton"
             );
-            let (host_root, visible_root) = match mount {
+            let (host_root, visible_root, mount) = match mount {
                 Some(mount) => {
                     let mount = mounts
                         .iter()
@@ -1553,14 +1553,20 @@ fn resolve_context_handoff(
                     (
                         mount.host_path.as_path(),
                         mount.visible_path(app.container.is_some()),
+                        Some(mount),
                     )
                 }
-                None => (working_dir, container_working_dir.unwrap_or(working_dir)),
+                None => (
+                    working_dir,
+                    container_working_dir.unwrap_or(working_dir),
+                    mounts.iter().find(|resolved| resolved.is_working_dir),
+                ),
             };
             FactsStore::AgentFile {
                 host_root: host_root.to_path_buf(),
                 relative: file.clone(),
                 agent_path: visible_root.join(file),
+                read_only: mount.is_some_and(|mount| mount.access == AccessLevel::ReadOnly),
             }
         }
     };

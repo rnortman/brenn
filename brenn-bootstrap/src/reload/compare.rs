@@ -112,6 +112,7 @@ pub(crate) fn non_convergible_differences(
     let BrennConfig {
         server,
         database,
+        context_facts,
         logging,
         security,
         alerting,
@@ -144,6 +145,7 @@ pub(crate) fn non_convergible_differences(
     let BrennConfig {
         server: b_server,
         database: b_database,
+        context_facts: b_context_facts,
         logging: b_logging,
         security: b_security,
         alerting: b_alerting,
@@ -177,6 +179,7 @@ pub(crate) fn non_convergible_differences(
     let mut out = Vec::new();
     plain("server", server, b_server, &mut out);
     plain("database", database, b_database, &mut out);
+    plain("context_facts", context_facts, b_context_facts, &mut out);
     plain("logging", logging, b_logging, &mut out);
     plain("security", security, b_security, &mut out);
     plain("alerting", alerting, b_alerting, &mut out);
@@ -1312,6 +1315,13 @@ mod tests {
         assert_eq!(
             refusals(&base(), &candidate),
             vec!["server differs: this change needs a restart".to_string()],
+        );
+
+        let mut candidate = base();
+        candidate.context_facts.commit_idle_secs = 60;
+        assert_eq!(
+            refusals(&base(), &candidate),
+            vec!["context_facts differs: this change needs a restart".to_string()],
         );
     }
 

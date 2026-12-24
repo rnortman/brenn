@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[cfg(not(test))]
 use crate::active_bridge::SpawnContext;
 use crate::active_bridge::{ActiveBridge, ActiveBridges};
+use crate::facts_commit::FactsCommitSender;
 use brenn_git::sync::SyncTriggerSender;
 
 /// Notification that a new bridge was spawned for a conversation.
@@ -71,6 +72,9 @@ pub struct AppState {
     /// Directory of the context facts Brenn keeps, one file per conversation.
     #[cfg_attr(test, allow(dead_code))]
     pub context_facts_dir: PathBuf,
+    /// Tells the task that commits context facts of each edit.
+    #[cfg_attr(test, allow(dead_code))]
+    pub facts_commit: FactsCommitSender,
     /// Path to the Brenn DisplayFile MCP stub script (server-global).
     #[cfg_attr(test, allow(dead_code))]
     pub mcp_script_path: PathBuf,
@@ -756,6 +760,7 @@ impl AppState {
                 resume_session_id: resume_id,
                 log_dir: &self.log_dir,
                 context_facts_dir: &self.context_facts_dir,
+                facts_commit: self.facts_commit.clone(),
                 mcp_script_path: &self.mcp_script_path,
                 tool_cli_path: &self.tool_cli_path,
                 app_config,
@@ -953,6 +958,7 @@ impl AppState {
             secure_cookies: false,
             log_dir: std::path::PathBuf::from("logs"),
             context_facts_dir: std::path::PathBuf::from("/nonexistent/brenn.db.context"),
+            facts_commit: FactsCommitSender::unattended(),
             mcp_script_path: std::path::PathBuf::from("noop_mcp.py"),
             tool_cli_path: std::path::PathBuf::from("brenn-tool"),
             apps,

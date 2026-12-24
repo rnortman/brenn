@@ -6,6 +6,8 @@
 //!   timeout, bounded reads, strict-UTF-8 stdout, log-line sanitization.
 //! - [`ops`] — the LLM-facing operations (status, commit-and-push, run) over a
 //!   configured mount.
+//! - [`commit`] — the host-side commits and pushes that Brenn makes on its own
+//!   behalf.
 //! - [`pull`] — the host-side fast-forward pull of a managed clone and the
 //!   classification of its outcome.
 //! - [`repo_clone`] — clone-target selection and startup auto-cloning.
@@ -16,6 +18,7 @@
 //! `brenn_lib` (config types, the oneline cap) plus the alert dispatcher, so a
 //! server edit leaves its tests cached.
 
+pub mod commit;
 pub mod ops;
 pub mod pull;
 pub mod repo_clone;

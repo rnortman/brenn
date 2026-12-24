@@ -95,13 +95,30 @@ async fn run_cycle_for_remote(
     trigger_kind: &'static str,
     acting_conversation_id: Option<i64>,
 ) {
-    // Resolve remote → clones. Unknown remote => ignore. Unknown-remote
-    // webhooks return 204 / info-log; this branch handles
-    // them plus any stale Poll triggers post-config-reload (not supported
-    // today, but future-proof).
+    let fan_out = sync_clones(ctx, remote, trigger_kind, acting_conversation_id).await;
+    deliver(ctx, fan_out).await;
+}
+
+/// What a cycle has left to deliver once the lock of its remote is released.
+pub(super) struct FanOut {
+    pending: Vec<PendingInject>,
+    span: tracing::Span,
+}
+
+/// The part of a cycle under the lock of `remote`: pulls its clones, moves their
+/// cursors and enqueues the notifications. [`deliver`] does the rest.
+pub(super) async fn sync_clones(
+    ctx: &RepoSyncCtx,
+    remote: &str,
+    trigger_kind: &'static str,
+    acting_conversation_id: Option<i64>,
+) -> FanOut {
     let Some(slugs) = ctx.remote_to_slugs.get(remote) else {
         tracing::debug!(remote = %remote, "sync trigger for unknown remote — ignored");
-        return;
+        return FanOut {
+            pending: Vec::new(),
+            span: tracing::Span::none(),
+        };
     };
 
     // Per-remote Mutex. Cycles on distinct remotes run in parallel; cycles
@@ -257,7 +274,7 @@ async fn run_cycle_for_remote(
 
         // Test-only: signal that the lock has been released and there is
         // pending fan-out work. The `!pending.is_empty()` guard mirrors the
-        // `pre_fanout_gate` condition below — the notify fires only when the
+        // `pre_fanout_gate` condition in `deliver` — the notify fires only when the
         // gate will also fire, so a waiting test knows the spawned cycle is
         // about to block at the gate (not on the per-remote lock).
         #[cfg(test)]
@@ -278,7 +295,17 @@ async fn run_cycle_for_remote(
             elapsed_ms = elapsed.as_millis() as u64,
             "repo_sync cycle complete",
         );
+    }
+    .instrument(span.clone())
+    .await;
+    FanOut { pending, span }
+}
 
+/// Injects what `fan_out` has into live conversations. Waits for each agent's process
+/// to read it, without a limit.
+pub(super) async fn deliver(ctx: &RepoSyncCtx, fan_out: FanOut) {
+    let FanOut { pending, span } = fan_out;
+    async {
         // Test-only: if the gate is set and there is actual fan-out work to
         // do, wait for a permit before beginning. This lets tests verify
         // that the per-remote lock is released before fan-out starts, by
@@ -295,17 +322,8 @@ async fn run_cycle_for_remote(
                 .forget();
         }
 
-        // Per-consumer live-inject after lock release. Each entry performs
-        // DB I/O and CC-stdio I/O; these are the operations that no longer
-        // need to hold the per-remote lock. Rows are already committed to
-        // the DB atomically (in `handle_advanced` / `handle_conflict`)
-        // before this point, so a failure here leaves rows pending for the
-        // next cycle or drain-on-wake.
-        //
-        // Hoist the span capture once before the loop; `Span::current()` is
-        // already `span` here (we're inside `.instrument(span)`), and cloning
-        // it per-call is equivalent but wastes an Arc clone + TLS read each
-        // iteration.
+        // The rows are already committed to the DB, so a failure here leaves
+        // them pending for the next cycle or drain-on-wake.
         let cycle_span = tracing::Span::current();
         for p in pending {
             maybe_inject_pending(ctx, p.conversation_id, p.source)
@@ -317,9 +335,8 @@ async fn run_cycle_for_remote(
     .await;
 }
 
-/// A single per-consumer fan-out task accumulated during a lock-held cycle.
-/// After the per-remote guard is released, the caller drains this list
-/// by calling `maybe_inject_pending` for each entry.
+/// A live-inject into one conversation, to be made only after the per-remote
+/// lock is released.
 struct PendingInject {
     conversation_id: i64,
     source: &'static str,
@@ -502,7 +519,7 @@ enum AdvanceOutcome {
 /// at most one cycle at a time touches a given slug's entry.
 ///
 /// `pull_span` is the per-clone `repo_sync::pull` span opened in
-/// `run_cycle_for_remote`; `new_head`, `prev_head`, and `commit_count` are
+/// `sync_clones`; `new_head`, `prev_head`, and `commit_count` are
 /// recorded on it as they become known.
 async fn detect_and_notify_advance(
     ctx: &RepoSyncCtx,
@@ -529,17 +546,7 @@ async fn detect_and_notify_advance(
 
     let Some(prev) = previous else {
         // Cold start for this slug — seed cursor and cache, skip notification.
-        {
-            let mut conn = ctx.db.lock().await;
-            repo_sync_cursor::upsert_and_enqueue(&mut conn, &info.slug, &current_head, &[]);
-        }
-        {
-            let mut map = ctx
-                .last_notified_head
-                .lock()
-                .expect("last_notified_head mutex poisoned");
-            map.insert(info.slug.clone(), current_head);
-        }
+        ctx.advance_cursor(&info.slug, &current_head, &[]).await;
         return (AdvanceOutcome::Seeded, Vec::new());
     };
     pull_span.record("prev_head", prev.as_str());
@@ -589,17 +596,9 @@ async fn detect_and_notify_advance(
     };
     pull_span.record("commit_count", oneline.len() as u64);
 
-    // NOTE: the in-memory cache write lives INSIDE handle_advanced,
-    // AFTER the DB transaction commits. Doing the cache write pre-commit
-    // would silently advance past an un-persisted cursor if the process
-    // restarted between cache-write and commit, losing the notification
-    // across restart.
-    //
-    // Serialization within a process is preserved because the per-remote
-    // Mutex in `run_cycle_for_remote` still guards the whole cycle, so
-    // concurrent triggers on the same remote can't both observe the
-    // pre-advance cursor and double-fire.
-
+    // The caller holds the lock of the remote from before the cursor was read, so
+    // concurrent triggers on the same remote can't both observe the pre-advance
+    // cursor and double-fire.
     let work = handle_advanced(ctx, info, oneline, kind, acting_conversation_id, range_end).await;
     (AdvanceOutcome::Notified, work)
 }
@@ -683,12 +682,8 @@ async fn handle_advanced(
         );
     }
 
-    // Build the per-consumer event rows and commit them atomically with
-    // the cursor upsert. Rows may be empty (acting conversation was the
-    // only consumer, or apps set has no live conversations yet). We still
-    // call `upsert_and_enqueue` so the cursor advances — this preserves
-    // today's behavior where the cursor was written pre-fan-out at the
-    // old reactor.rs site before the empty-targets early-return.
+    // May be empty: the acting conversation was the only consumer, or no consumer
+    // app has a live conversation. The cursor must advance all the same.
     let rows: Vec<EnqueueRow<'_>> = targets
         .iter()
         .map(|(cid, app_slug)| EnqueueRow {
@@ -700,22 +695,7 @@ async fn handle_advanced(
         })
         .collect();
 
-    {
-        let mut conn = ctx.db.lock().await;
-        repo_sync_cursor::upsert_and_enqueue(&mut conn, &info.slug, &range_end, &rows);
-    }
-
-    // Cache write AFTER commit. A restart between commit and this write
-    // is equivalent to a restart after the write: the new process
-    // re-seeds from `repo_sync_cursor` via `load_all`, which reflects
-    // the committed state. No double-notify path.
-    {
-        let mut map = ctx
-            .last_notified_head
-            .lock()
-            .expect("last_notified_head mutex poisoned");
-        map.insert(info.slug.clone(), range_end);
-    }
+    ctx.advance_cursor(&info.slug, &range_end, &rows).await;
 
     // Post-pull hooks: run integration commands for apps that have them.
     // Only fires on Pulled (externally-sourced data), not Local (the app
@@ -761,8 +741,6 @@ async fn handle_advanced(
         }
     }
 
-    // Return fan-out work list. The caller (`run_cycle_for_remote`) will
-    // drain this list after releasing the per-remote lock.
     PendingInject::from_targets(targets, source)
 }
 
@@ -855,8 +833,6 @@ async fn handle_conflict(
         repo_sync_cursor::enqueue_batch(&mut conn, &rows);
     }
 
-    // Return fan-out work list. The caller (`run_cycle_for_remote`) will
-    // drain this list after releasing the per-remote lock.
     PendingInject::from_targets(targets, source)
 }
 
@@ -1006,7 +982,7 @@ async fn consumer_conversations(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     //! Integration-style tests for the reaction pipeline.
     //!
     //! Each test builds a scratch git remote + one or more clones, a
@@ -1026,7 +1002,7 @@ pub(super) mod tests {
 
     /// Build a minimal `RepoSyncCtx` with one clone + one consumer app
     /// using a noop alerter. Returns `(ctx, remote_url)`.
-    fn build_ctx(
+    pub(crate) fn build_ctx(
         db: brenn_db::Db,
         clone_path: PathBuf,
         slug: &str,
@@ -1101,7 +1077,7 @@ pub(super) mod tests {
     /// Set up a user + one conversation for the given app, return conv id.
     /// Uses a unique username per call to avoid collisions when two
     /// conversations of the same app are needed in one test.
-    async fn mk_conv(db: &brenn_db::Db, app_slug: &str) -> i64 {
+    pub(crate) async fn mk_conv(db: &brenn_db::Db, app_slug: &str) -> i64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1132,7 +1108,7 @@ pub(super) mod tests {
     }
 
     /// Count all `repo_sync:*` ingress pushes across every conversation in the DB.
-    async fn total_repo_sync_event_count(db: &brenn_db::Db) -> i64 {
+    pub(crate) async fn total_repo_sync_event_count(db: &brenn_db::Db) -> i64 {
         let conn = db.lock().await;
         conn.query_row(
             "SELECT COUNT(*) FROM messaging_pending_pushes pp \

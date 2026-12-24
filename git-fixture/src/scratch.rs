@@ -33,10 +33,19 @@ pub fn scratch_remote_and_clone() -> (tempfile::TempDir, tempfile::TempDir) {
     (remote, clone)
 }
 
+/// Like `scratch_remote_and_clone`, but the remote has no commit. The clone has
+/// `main` checked out, without a commit, and has no `origin/main`.
+pub fn scratch_empty_remote_and_clone() -> (tempfile::TempDir, tempfile::TempDir) {
+    let remote = tempfile::tempdir().unwrap();
+    init_bare_repo(remote.path());
+    let clone = tempfile::tempdir().unwrap();
+    clone_repo(remote.path(), clone.path());
+    (remote, clone)
+}
+
 /// Same as `scratch_remote_and_clone` but pushes one extra commit from a
 /// sibling clone before returning, so the tracking clone is already behind
-/// `origin/main` by one commit. A subsequent `pull_clone` call on the
-/// tracking clone will fast-forward its HEAD.
+/// `origin/main` by one commit.
 pub fn scratch_remote_and_clone_behind_by_one() -> (tempfile::TempDir, tempfile::TempDir) {
     let (remote, clone) = scratch_remote_and_clone();
     push_sibling_commit(remote.path(), "upstream advance");

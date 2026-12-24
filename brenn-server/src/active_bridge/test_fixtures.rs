@@ -27,6 +27,7 @@ use super::ActiveBridge;
 use super::compaction::CompactionState;
 use super::permission_sync::PendingPermission;
 use super::registry::ActiveBridges;
+use crate::facts_commit::FactsCommitSender;
 
 /// Named-field configuration for `ActiveBridge::inject_for_test_full`.
 ///
@@ -113,6 +114,7 @@ pub(in crate::active_bridge) struct TestBridgeConfig {
     pub spawned_epoch: Option<String>,
     /// Where the bridge keeps context facts. The default does not exist.
     pub context_facts_dir: PathBuf,
+    pub facts_commit: FactsCommitSender,
 }
 
 /// The host of a bridge whose CC process is never replaced.
@@ -167,6 +169,7 @@ impl Default for TestBridgeConfig {
             epoch_reconciler: None,
             spawned_epoch: None,
             context_facts_dir: PathBuf::from("/nonexistent/brenn.db.context"),
+            facts_commit: FactsCommitSender::unattended(),
         }
     }
 }
@@ -633,6 +636,7 @@ impl ActiveBridge {
             epoch_reconciler,
             spawned_epoch,
             context_facts_dir,
+            facts_commit,
         } = cfg;
         // Resolve: None → fresh per-bridge registry; Some → caller-supplied shared registry.
         let active_bridges = active_bridges_opt.unwrap_or_else(ActiveBridges::new);
@@ -714,6 +718,7 @@ impl ActiveBridge {
             mounts,
             idle_hook_secs,
             context_facts_dir,
+            facts_commit,
             context_handoff,
             facts_delivery: std::sync::Mutex::default(),
             not_given: std::sync::Mutex::default(),

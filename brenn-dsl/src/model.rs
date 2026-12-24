@@ -1938,6 +1938,14 @@ vocabulary! {
         opt path: V,
     }
 
+    /// The `context_facts` section: when Brenn commits context facts, and where
+    /// it pushes those it keeps.
+    struct ContextFactsAttrs<V> {
+        opt remote: V,
+        opt commit_idle_secs: V,
+        opt commit_max_secs: V,
+    }
+
     /// The `logging` section. The two levels are token contexts: a level is a
     /// bare word here, and which words name a level is lowering's table.
     struct LoggingAttrs<V> {
@@ -2154,6 +2162,7 @@ kindword_dispatch! {
     context "a document";
     "server" unnamed => Server(ServerAttrs),
     "database" unnamed => Database(DatabaseAttrs),
+    "context_facts" unnamed => ContextFacts(ContextFactsAttrs),
     "logging" unnamed => Logging(LoggingAttrs),
     "security" unnamed => Security(SecurityAttrs),
     "alerting" unnamed => Alerting(AlertingAttrs),

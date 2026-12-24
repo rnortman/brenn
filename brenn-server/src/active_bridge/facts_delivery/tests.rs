@@ -17,7 +17,7 @@ use crate::active_bridge::test_support::{
     type_message, typed_turn,
 };
 use crate::active_bridge::user_send::accept_user_send;
-use crate::context_facts::apply_kept;
+use crate::context_facts::{edit_list, kept_file};
 
 struct Rig {
     bridge: Arc<ActiveBridge>,
@@ -149,8 +149,8 @@ async fn rig_of(dir: &Path, handoff: Option<ContextHandoff>, alerts: AlertDispat
         ..Default::default()
     };
     let (bridge, events, chat, _registry) = test_bridge_with_config(cfg, alerts).await;
-    let kept = kept_file(dir, bridge.conversation_id);
-    apply_kept(&kept, "+ Garage door fixed", "2026-12-22".parse().unwrap()).unwrap();
+    let kept = bridge.list_place(&FactsStore::Brenn);
+    edit_list(&kept, "+ Garage door fixed", "2026-12-22".parse().unwrap()).unwrap();
     let sent = install_recording_session(&bridge).await;
     Rig {
         bridge,
@@ -693,12 +693,21 @@ async fn a_resumed_session_is_given_a_list_that_has_moved_once() {
         host_root: repo.path().to_path_buf(),
         relative: name.into(),
         agent_path: Path::new("/ws-alice").join(name),
+        read_only: false,
+    };
+    let read_only = |name: &str| {
+        let mut store = in_repo(name);
+        if let FactsStore::AgentFile { read_only, .. } = &mut store {
+            *read_only = true;
+        }
+        store
     };
     let other_repo = tempfile::tempdir().unwrap();
     let same_path_elsewhere = FactsStore::AgentFile {
         host_root: other_repo.path().to_path_buf(),
         relative: "a.facts".into(),
         agent_path: "/ws-alice/a.facts".into(),
+        read_only: false,
     };
     let kept = || FactsStore::Brenn;
     for (from, to, expected) in [
@@ -713,8 +722,9 @@ async fn a_resumed_session_is_given_a_list_that_has_moved_once() {
             same_path_elsewhere,
             Some("/ws-alice/a.facts"),
         ),
-        (in_repo("a.facts"), kept(), Some("ContextFacts tool")),
+        (in_repo("a.facts"), kept(), Some("Garage door fixed")),
         (kept(), kept(), None),
+        (in_repo("a.facts"), read_only("a.facts"), None),
         (
             in_repo("{conversation}.facts"),
             in_repo("{conversation}.facts"),

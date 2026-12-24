@@ -12,6 +12,7 @@ fn block(repo: Option<&Path>, name: &str) -> ContextHandoff {
             host_root: repo.to_path_buf(),
             relative: name.into(),
             agent_path: Path::new("/ws-alice").join(name),
+            read_only: false,
         },
     })
 }
@@ -66,8 +67,6 @@ async fn both_are_prompted_and_handed_off_at_once_with_their_own_list_and_chat()
                 "{prompt}"
             );
             assert!(!prompt.contains("{conversation}"), "{prompt}");
-            let path = format!("/ws-alice/context/{}.facts", h.rig.bridge.conversation_id);
-            assert_eq!(prompt.contains(&path), repo.is_some(), "{prompt}");
         }
 
         // Both replacements are being started at the same time.
@@ -91,6 +90,8 @@ async fn both_are_prompted_and_handed_off_at_once_with_their_own_list_and_chat()
             let sent = texts(&mut h.new);
             assert_eq!(sent.len(), 1, "{sent:?}");
             let facts = &sent[0][0];
+            let path = format!("/ws-alice/context/{}.facts", h.rig.bridge.conversation_id);
+            assert_eq!(facts.contains(&path), repo.is_some(), "{facts}");
             assert!(facts.contains(&format!("The fact of {name}")), "{facts}");
             assert!(facts.contains(&format!("typed in {name}")), "{facts}");
             assert!(!facts.contains(&format!("The fact of {other}")), "{facts}");

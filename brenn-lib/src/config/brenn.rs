@@ -10,6 +10,7 @@ use super::app::AppConfigRaw;
 use super::claude_defaults::ClaudeDefaultsConfig;
 use super::claude_profile::ClaudeProfileRaw;
 use super::container::ContainerConfig;
+use super::context_facts::ContextFactsConfig;
 use super::events::EventsConfig;
 use super::logging::LoggingConfig;
 use super::mounts::{Roots, deployment_inputs};
@@ -80,6 +81,9 @@ pub const CC_KNOWN_TOOLS: &[&str] = &[
 pub struct BrennConfig {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
+    /// Committing context facts (the `context_facts` section). Defaults to
+    /// `ContextFactsConfig::default()` when absent.
+    pub context_facts: ContextFactsConfig,
     pub logging: LoggingConfig,
     pub security: SecurityConfig,
     pub alerting: Option<AlertingConfig>,

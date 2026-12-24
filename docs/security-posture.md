@@ -1106,20 +1106,46 @@ chat, into the context of its later sessions.
   instruction. That sentence, the name of a bus message's sender, and the space
   Brenn puts before a quoted line that looks like the start of a turn are hints
   to the model, not a boundary. `chat_history_chars = 0` switches this off.
-- **A list in the agent's repo is one host-side read in a tree the agent
-  controls.** The path comes from the operator's configuration, and the root it
+- **A list in a repo is read and replaced by the host in a tree that an agent can
+  control.** The path comes from the operator's configuration, and the root it
   is beneath is trusted. The file is opened with `openat2` beneath that root,
   with no symlink allowed in any component, and is read only if it is a regular
   file with one hard link and at most 256 KiB (`read_beneath` in
   `brenn-server/src/confined_open.rs`). So the agent cannot have Brenn read
-  another host file into its context by planting a link. Brenn never writes the
-  file. A second path that reads agent-controlled files into a context without
-  this confinement is a finding.
-- **A list in the agent's repo can be read by every conversation of the agent.**
+  another host file into its context by planting a link. An edit with
+  `ContextFacts` goes through `edit_beneath` in the same file. It opens the
+  directory of the list under the same rules, creating missing ones step by step,
+  and from then on uses only that open directory and the bare file name, so a
+  directory swapped during the edit does not lead it elsewhere. It holds the file
+  to the same conditions, and refuses a write-protected one. It writes a new file
+  beside the old one and renames it over that, so it never writes into a file the
+  agent made; the new file keeps the permission bits but no set-user-ID bit. It
+  gives up after 10 seconds if the agent holds the lock on the directory. What it
+  writes is a list in the facts format with, in markdown, the text that was
+  around it. A second path that reads agent-controlled files into a context, or
+  writes into a tree the agent controls, without this confinement is a finding.
+- **A list in a repo can be read by every conversation of the agent, and by every
+  other agent that mounts the repo.**
   With `{conversation}` in `file` each conversation has its own file, but all of
   them are in the same tree. So what one user said in a private conversation can
   reach another user's session. A list that Brenn keeps cannot, for a
   containerized agent.
+- **The history of the lists that Brenn keeps is pushed to a remote if one is
+  configured** (`context_facts { remote = …; }`). Whoever can read that remote
+  can read the lists of every user of the server, and also what was deleted from
+  them, which stays in the history. Without a remote the history is in the same
+  directory as the lists, mode 0700. Brenn runs these git commands on the host
+  with hooks switched off, and commits only the lists themselves.
+- **A list in a read-only mount is committed by git on the host, in the clone.**
+  Brenn commits only the lists, only while `main` is checked out, with hooks
+  switched off, and pushes the clone's `main` to `main` of the remote, with the
+  credentials of its own user and never by force. The push takes along whatever
+  else is committed on the clone's `main`, but no other branch. If another agent
+  mounts the same clone read-write, it controls the clone's `.git/config`, and
+  with that what git runs on the host, as it already does for Brenn's pulls and
+  pushes of any read-write mount. Whoever can read the repo's remote can read the
+  lists and what was deleted from them. Only a container keeps the agent from
+  writing a read-only mount.
 - **A list that Brenn keeps** is in `<database path>.context`, mode 0700, in a
   file named by the conversation's id. The `ContextFacts` tool takes no path and
   reaches only its own conversation's list. A containerized agent cannot reach

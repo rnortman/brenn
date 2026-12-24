@@ -624,6 +624,7 @@ async fn the_call_is_refused_once_a_reload_has_moved_the_list() {
         host_root: "/srv/ws-alice".into(),
         relative: "context.facts".into(),
         agent_path: "/ws-alice/context.facts".into(),
+        read_only: false,
     };
     for table in [app(25000, file), single_app_table("test", |_| {})] {
         reload(table);
@@ -906,6 +907,7 @@ async fn a_list_in_the_agents_repo_carries_a_handoff() {
         host_root: repo.path().to_path_buf(),
         relative: "context.facts".into(),
         agent_path: "/ws-alice/context.facts".into(),
+        read_only: false,
     };
     let mut h = handoff_with(
         Start::Works,
@@ -920,7 +922,10 @@ async fn a_list_in_the_agents_repo_carries_a_handoff() {
     .await;
     let refusal = h.refusal().await.unwrap();
     assert!(refusal.contains("/ws-alice/context.facts"), "{refusal}");
-    assert!(refusal.contains("create the file, empty,"), "{refusal}");
+    assert!(
+        refusal.contains("the file does not exist, and the first edit creates it."),
+        "{refusal}"
+    );
 
     let secret = repo.path().join("secret");
     std::fs::write(
@@ -965,6 +970,7 @@ async fn an_unusable_list_in_the_agents_repo_is_alerted_with_its_path() {
         host_root: repo.path().to_path_buf(),
         relative: "context.facts".into(),
         agent_path: "/ws-alice/context.facts".into(),
+        read_only: false,
     };
     let (bridge, _events, _chat, _bridges) =
         crate::active_bridge::test_support::test_bridge_with_config(

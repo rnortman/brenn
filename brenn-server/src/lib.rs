@@ -20,6 +20,7 @@ mod context_facts;
 pub mod conversation_epoch;
 pub mod db;
 mod dynamic_subscribe;
+pub mod facts_commit;
 mod idle_hooks;
 mod intercept_helpers;
 mod messaging_intercept;

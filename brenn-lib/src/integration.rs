@@ -449,13 +449,7 @@ pub fn core_virtual_tools(app_config: &AppConfig) -> Vec<VirtualToolDef> {
     ));
     tools.extend(device_virtual_tools());
     tools.extend(usage_virtual_tools());
-    if matches!(
-        app_config.context_handoff,
-        Some(crate::config::ContextHandoff {
-            store: crate::config::FactsStore::Brenn,
-            ..
-        })
-    ) {
+    if app_config.context_handoff.is_some() {
         tools.push(context_facts_virtual_tool());
     }
     tools.extend(automation_virtual_tools(mqtt));
@@ -481,10 +475,10 @@ fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> V
                  this call ends, and messages that arrive after the call go to it.\n\n\
                  Only call this at natural break points, not mid-task.",
                 handoff.passed_on(),
-                handoff.store.edit_means(),
+                crate::config::EDIT_MEANS,
                 crate::config::FACTS_TO_INCLUDE,
-                handoff.store.read_means(),
-                handoff.store.mark_used(),
+                crate::config::READ_MEANS,
+                crate::config::MARK_USED,
                 crate::config::HOW_FACTS_AGE,
                 handoff.on_chat()
             ),
@@ -523,16 +517,16 @@ fn request_compaction_tool(handoff: Option<&crate::config::ContextHandoff>) -> V
     }
 }
 
-/// `ContextFacts`, for an agent whose context facts Brenn keeps.
+/// `ContextFacts`, for an agent with `context_handoff`.
 fn context_facts_virtual_tool() -> VirtualToolDef {
     VirtualToolDef {
         name: "ContextFacts".to_string(),
         cli: CliAccess::ConversationBound,
         description: format!(
-            "Read or edit this conversation's context facts: a short list of dated facts that \
-             Brenn keeps for you. Without `ops`, returns the list as it is now. With `ops`, \
-             edits it by item ID, all or nothing. Take every ID from the list, not from memory; \
-             if you last saw it long ago, read it first.\n\n\
+            "Read or edit this conversation's context facts: a short list of dated facts. \
+             Without `ops`, returns the list as it is now. With `ops`, edits it by item ID, all \
+             or nothing. Take every ID from the list, not from memory; if you last saw it long \
+             ago, read it first.\n\n\
              {}\n\n\
              Edits, for `ops`:\n\n{}\n\
              With an expiry date: `+ 20270131 Sam can come on Jan 5`.",
@@ -2909,7 +2903,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Every core and repo virtual tool, conditional ones included: every
-    /// send-enabling capability held, one mount and context facts kept by Brenn.
+    /// send-enabling capability held, one mount and context facts.
     fn every_core_and_repo_virtual_tool() -> Vec<VirtualToolDef> {
         let mut cfg = minimal_app_config_for_tool_test(&[
             AppCapability::MessagingPublish,
@@ -2925,10 +2919,8 @@ mod tests {
             .collect()
     }
 
-    /// An agent with a facts file of its own edits that one, and an agent
-    /// without the block has no list.
     #[test]
-    fn context_facts_is_offered_only_for_a_list_kept_by_brenn() {
+    fn context_facts_is_offered_wherever_the_list_is_and_not_without_one() {
         use crate::config::{ContextHandoff, FactsStore};
         let offered = |store: Option<FactsStore>| {
             let mut cfg = minimal_app_config_for_tool_test(&[]);
@@ -2939,11 +2931,14 @@ mod tests {
         };
         assert!(offered(Some(FactsStore::Brenn)));
         assert!(!offered(None));
-        assert!(!offered(Some(FactsStore::AgentFile {
-            host_root: "/srv/notes".into(),
-            relative: "context.facts".into(),
-            agent_path: "/srv/notes/context.facts".into(),
-        })));
+        for read_only in [false, true] {
+            assert!(offered(Some(FactsStore::AgentFile {
+                host_root: "/srv/notes".into(),
+                relative: "context.facts".into(),
+                agent_path: "/srv/notes/context.facts".into(),
+                read_only,
+            })));
+        }
     }
 
     #[test]
@@ -2952,6 +2947,13 @@ mod tests {
         let (reading, editing) = description
             .split_once("Edits, for `ops`:\n\n")
             .expect("a part on edits");
+        assert!(
+            reading.starts_with(
+                "Read or edit this conversation's context facts: a short list of dated facts. \
+                 Without `ops`,"
+            ),
+            "{reading}"
+        );
         assert!(reading.contains("Take every ID from the list"), "{reading}");
         assert!(reading.contains(crate::config::ITEM_FORMAT), "{reading}");
         assert!(editing.starts_with(graf_facts::EDIT_SYNTAX), "{editing}");
@@ -2971,54 +2973,35 @@ mod tests {
         let plain = tool(None);
         assert!(plain.input_schema["properties"].get("hints").is_some());
         assert!(plain.description.contains("summarized"));
-        for (store, place, read_it, mark) in [
-            (
-                FactsStore::Brenn,
-                "with the ContextFacts tool",
-                "call ContextFacts without `ops` first and take every ID",
-                "not from memory. Mark every item you relied on in this session as used, with one \
-                 ContextFacts edit: `! ID...`. Shorten",
-            ),
-            (
-                FactsStore::AgentFile {
-                    host_root: "/srv/notes".into(),
-                    relative: "context.facts".into(),
-                    agent_path: "/ws/context.facts".into(),
-                },
-                "in the file /ws/context.facts, with `graf_facts_apply`",
-                "read the file first and take every ID",
-                "not from memory. With graf, mark every item you relied on in this session as \
-                 used, by the edit `! ID...`. Shorten",
-            ),
-            (
-                FactsStore::AgentFile {
-                    host_root: "/srv/notes".into(),
-                    relative: "{conversation}.facts".into(),
-                    agent_path: "/ws/{conversation}.facts".into(),
-                },
-                "bring the facts up to date in this conversation's own facts file, whose path you \
-                 were last given with the facts, with `graf_facts_apply`",
-                "read the file first and take every ID",
-                "not from memory. With graf, mark every item you relied on in this session as \
-                 used, by the edit `! ID...`. Shorten",
-            ),
+        let of_kept_list = tool(Some(FactsStore::Brenn));
+        assert!(
+            of_kept_list.input_schema["properties"]
+                .get("hints")
+                .is_none()
+        );
+        for part in [
+            "bring the facts up to date with the ContextFacts tool: include",
+            "call ContextFacts without `ops` first and take every ID",
+            "not from memory. Mark every item you relied on in this session as used, with one \
+             ContextFacts edit: `! ID...`. Shorten",
+            crate::config::HOW_FACTS_AGE,
+            "If Brenn has asked you only to add items, do just that, without reading the list",
         ] {
-            let tool = tool(Some(store));
             assert!(
-                !tool.description.contains("{conversation}"),
+                of_kept_list.description.contains(part),
                 "{}",
-                tool.description
+                of_kept_list.description
             );
-            assert!(tool.input_schema["properties"].get("hints").is_none());
-            for part in [
-                place,
-                read_it,
-                mark,
-                crate::config::HOW_FACTS_AGE,
-                "If Brenn has asked you only to add items, do just that, without reading the list",
-            ] {
-                assert!(tool.description.contains(part), "{}", tool.description);
-            }
+        }
+        for (file, read_only) in [("context.facts", true), ("{conversation}.facts", false)] {
+            let of_file = tool(Some(FactsStore::AgentFile {
+                host_root: "/srv/notes".into(),
+                relative: file.into(),
+                agent_path: std::path::Path::new("/ws").join(file),
+                read_only,
+            }));
+            assert_eq!(of_file.description, of_kept_list.description);
+            assert!(!of_file.description.contains("graf"));
         }
     }
 

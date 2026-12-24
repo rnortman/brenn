@@ -197,6 +197,7 @@ impl WsConnection {
                     resume_session_id,
                     log_dir: &self.state.log_dir,
                     context_facts_dir: &self.state.context_facts_dir,
+                    facts_commit: self.state.facts_commit.clone(),
                     mcp_script_path: &self.state.mcp_script_path,
                     tool_cli_path: &self.state.tool_cli_path,
                     app_config: &app_config,
