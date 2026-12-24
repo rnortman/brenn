@@ -4,6 +4,8 @@ All notable changes to Brenn are documented here.
 
 ## [Unreleased]
 
+## [0.49.0] — 2026-12-24
+
 - **Upgrade note: check the database for malformed messages before you
   upgrade.** Brenn now panics, with a Critical alert, on any stored chat message
   that it cannot read; the browser used to leave some of them out. No version of
