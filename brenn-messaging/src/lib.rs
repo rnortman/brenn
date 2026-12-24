@@ -81,8 +81,8 @@ pub use ingress::{
     REPO_SYNC_KIND_PULLED, REPO_SYNC_KIND_SUMMARY, REPO_SYNC_SOURCE_CONFLICT,
     REPO_SYNC_SOURCE_LOCAL, REPO_SYNC_SOURCE_PREFIX, REPO_SYNC_SOURCE_PULLED,
     REPO_SYNC_SOURCE_SUMMARY, SYNTHETIC_EVENT_ID, assert_delivered_retention_days_valid,
-    collapse_repo_sync, format_event_batch, is_repo_sync_source, repo_sync_staleness_days,
-    set_repo_sync_staleness_days, split_stale_repo_sync,
+    bring_news, collapse_repo_sync, format_event_batch, is_repo_sync_source,
+    repo_sync_staleness_days, set_repo_sync_staleness_days, split_stale_repo_sync,
 };
 pub use live::{GapReason, PrepaidDestination, PrepaidEntry, Replay};
 pub use publish::{

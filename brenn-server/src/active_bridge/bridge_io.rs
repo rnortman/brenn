@@ -365,7 +365,8 @@ impl ActiveBridge {
         rendered: brenn_render::system_message::SystemMessageRender,
         attribute_to_user_id: Option<i64>,
     ) -> Result<(), String> {
-        self.send_rendered(rendered, attribute_to_user_id, WhenHeld::Queue)
+        let prompting = Prompting::of_card(rendered.category);
+        self.send_rendered(rendered, attribute_to_user_id, WhenHeld::Queue, prompting)
             .await
     }
 
@@ -382,8 +383,14 @@ impl ActiveBridge {
         if self.is_holding_messages() {
             return Err("compaction is already in progress".to_string());
         }
-        self.send_rendered(rendered, attribute_to_user_id, WhenHeld::RefuseHolding)
-            .await
+        let prompting = Prompting::of_card(rendered.category);
+        self.send_rendered(
+            rendered,
+            attribute_to_user_id,
+            WhenHeld::RefuseHolding,
+            prompting,
+        )
+        .await
     }
 
     pub(super) async fn send_rendered(
@@ -391,6 +398,7 @@ impl ActiveBridge {
         rendered: brenn_render::system_message::SystemMessageRender,
         attribute_to_user_id: Option<i64>,
         when_held: WhenHeld,
+        prompting: Prompting,
     ) -> Result<(), String> {
         let user_id_for_db = attribute_to_user_id.unwrap_or(self.user_id);
         let payload = serde_json::json!({
@@ -408,6 +416,7 @@ impl ActiveBridge {
             "send_system_message",
             "failed to send system message to CC",
             when_held,
+            prompting,
         )
         .await
     }
@@ -430,6 +439,7 @@ impl ActiveBridge {
         cc_busy_reason: &'static str,
         cc_send_err_prefix: &'static str,
         when_held: WhenHeld,
+        prompting: Prompting,
     ) -> Result<(), String> {
         // 1. Persist and capture the DB seq for live-broadcast dedup.
         let db_seq = {
@@ -468,7 +478,7 @@ impl ActiveBridge {
         let send = UserSend {
             msg: brenn_cc::protocol::user_message(cc_text),
             cc_busy_reason,
-            prompting: Prompting::of_card(category),
+            prompting,
             row_seqs: vec![db_seq],
         };
         let sent = self.write_user_message(send, when_held).await?;

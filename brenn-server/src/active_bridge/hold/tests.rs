@@ -27,7 +27,7 @@ use crate::messaging_router::{DeliveryBinding, WakeRouterImpl};
 
 pub(in crate::active_bridge) struct Rig {
     pub(in crate::active_bridge) bridge: Arc<ActiveBridge>,
-    registry: ActiveBridges,
+    pub(in crate::active_bridge) registry: ActiveBridges,
     pub(in crate::active_bridge) events: mpsc::Sender<SessionEvent>,
     pub(in crate::active_bridge) chat: broadcast::Receiver<WsServerMessage>,
     /// What the process is given that was running from the start.
@@ -64,7 +64,7 @@ async fn release(bridge: &ActiveBridge) -> Result<bool, String> {
     bridge.release_held_messages(session, false).await
 }
 
-async fn set_impetus_pool(bridge: &ActiveBridge, remaining: u32) {
+pub(in crate::active_bridge) async fn set_impetus_pool(bridge: &ActiveBridge, remaining: u32) {
     let conn = bridge.db.lock().await;
     brenn_messaging_store::db::reset_send_budget(&conn, bridge.conversation_id, remaining);
 }
@@ -291,13 +291,17 @@ impl Rig {
 
     /// Stores an ingress event for the conversation.
     pub(in crate::active_bridge) async fn ingress(&self, summary: &str) {
+        self.ingress_from("cron", summary).await;
+    }
+
+    pub(in crate::active_bridge) async fn ingress_from(&self, source: &str, summary: &str) {
         self.bridge
             .messenger()
             .unwrap()
             .submit_ingress(
                 self.bridge.conversation_id,
                 "test",
-                "cron",
+                source,
                 summary,
                 "{}",
                 brenn_lib::messaging::Urgency::Normal,
@@ -312,12 +316,19 @@ impl Rig {
 
     /// Asks every sender whose messages are in a store to deliver.
     pub(in crate::active_bridge) async fn ask_every_store(&self) {
+        self.bridge.deliver_pending_results().await;
+        deliver_conversation_backlog(&self.bridge).await.unwrap();
+        self.route_ingress().await;
+        self.inject_repo_sync().await;
+        drain_pending_events(&self.bridge).await;
+    }
+
+    /// Delivers the waiting ingress events as the sender of each does.
+    pub(in crate::active_bridge) async fn route_ingress(&self) {
         use brenn_lib::messaging::{ParticipantId, SubscriberEntryKind};
         use brenn_messaging::WakeRouter;
 
         let id = self.bridge.conversation_id;
-        self.bridge.deliver_pending_results().await;
-        deliver_conversation_backlog(&self.bridge).await.unwrap();
         let subscriber = ParticipantId::for_conversation(id);
         let events = {
             let conn = self.bridge.db.lock().await;
@@ -332,9 +343,12 @@ impl Rig {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Delivers the waiting repo-sync notices as a sync cycle does.
+    pub(in crate::active_bridge) async fn inject_repo_sync(&self) {
         let (db, bridges) = (self.bridge.db.clone(), self.registry.clone());
-        crate::repo_sync::inject_pending(db, bridges, id).await;
-        drain_pending_events(&self.bridge).await;
+        crate::repo_sync::inject_pending(db, bridges, self.bridge.conversation_id).await;
     }
 
     /// Asserts that CC is given one message with each of `expected`, whose parts
@@ -378,17 +392,7 @@ impl Rig {
         self.answered_card("card").await;
         self.publish("from the bus").await;
         self.ingress("Morning briefing").await;
-        self.bridge
-            .messenger()
-            .unwrap()
-            .submit_ingress(
-                self.bridge.conversation_id,
-                "test",
-                brenn_messaging::REPO_SYNC_SOURCE_PULLED,
-                "repo advanced",
-                "{}",
-                brenn_lib::messaging::Urgency::Normal,
-            )
+        self.ingress_from(brenn_messaging::REPO_SYNC_SOURCE_PULLED, "repo advanced")
             .await;
     }
 

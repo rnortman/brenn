@@ -604,7 +604,8 @@ impl WakeRouter for WakeRouterImpl {
                         return Ok(true);
                     }
                 }
-                delivery.send(rendered).await?;
+                let brings_news = brenn_messaging::bring_news(std::slice::from_ref(event));
+                delivery.send(rendered, brings_news).await?;
                 let conn = bridge.db().lock().await;
                 brenn_messaging_store::db::mark_pending_pushes_delivered(&conn, &[event.id]);
                 Ok(true)

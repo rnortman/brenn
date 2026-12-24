@@ -6,6 +6,7 @@
 //!
 //! Upstream is hard-coded to `origin/main`.
 
+use std::fmt;
 use std::path::Path;
 
 use brenn_lib::util::cap_oneline;
@@ -13,6 +14,11 @@ use tracing::{debug, warn};
 
 use crate::commit::{MAIN, UPSTREAM_MAIN, commit_at, require_main_at_rest};
 use crate::subprocess::{GitSubprocessError, run_git};
+
+/// The last commit that [`pull_clone`] fast-forwarded a clone to, until
+/// [`forget_pulled`] removes it. A ref in the clone, so that whoever reports the
+/// commits finds it, also after a restart.
+const PULLED: &str = "refs/brenn/pulled";
 
 /// UTF-8-safe truncation for stderr / alert detail strings. When `s.len()`
 /// exceeds `max` bytes, cuts at the largest char boundary `<= max - 3` and
@@ -148,17 +154,10 @@ fn panic_invariant_violation(
 pub enum PullOutcome {
     /// No new commits. HEAD unchanged after fetch.
     UpToDate,
-    /// Fast-forward merge succeeded. The commit range is re-derived by
-    /// the reactor's advance-detection path against `last_notified_head`,
-    /// which may span more commits than the one pull that triggered this
-    /// outcome — so pull_clone doesn't carry the oneline list.
-    ///
-    /// Carries the post-fetch `origin/main` SHA. The reactor uses it as
-    /// the range-end for the pulled oneline and as the value stored in
-    /// `last_notified_head`, so a local commit that landed between the
-    /// merge and advance-detection reading HEAD doesn't get mis-labeled
-    /// as pulled. (The remaining `origin/main..HEAD` delta surfaces as
-    /// `local` on the next cycle.)
+    /// Fast-forward merge succeeded. `remote_head` is the post-fetch
+    /// `origin/main` SHA. The range of the pulled commits ends there, not at
+    /// local HEAD, which may already have a local commit on top.
+    /// [`pulled_since`] finds the commit later.
     Advanced { remote_head: String },
     /// Network / unreachable-remote / server-side hiccup. Polling retries
     /// next cycle. Escalation to the operator only fires after several
@@ -170,7 +169,35 @@ pub enum PullOutcome {
     AuthError { reason: String, detail: String },
     /// Non-ff, diverged, dirty tree, or any merge failure. Primary pool
     /// gets notified; RO-only clones alert the operator.
-    Conflict { reason: String, detail: String },
+    Conflict {
+        reason: ConflictReason,
+        detail: String,
+    },
+}
+
+/// Why a pull ended in a [`PullOutcome::Conflict`]. Anything that varies from one
+/// pull to the next belongs in the `detail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConflictReason {
+    HeadUnreadable,
+    FetchFailed,
+    UpstreamUnreadable,
+    Diverged,
+    DirtyTree,
+    MergeFailed,
+}
+
+impl fmt::Display for ConflictReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::HeadUnreadable => "rev-parse HEAD failed",
+            Self::FetchFailed => "fetch failed",
+            Self::UpstreamUnreadable => "rev-parse origin/main failed",
+            Self::Diverged => "non-fast-forward: local diverged from remote",
+            Self::DirtyTree => "dirty working tree: local changes block fast-forward",
+            Self::MergeFailed => "merge --ff-only failed",
+        })
+    }
 }
 
 /// Serialize one clone's `PullOutcome` into its per-repo JSON object and the
@@ -222,7 +249,7 @@ pub fn pull_outcome_to_json(
                 "slug": slug,
                 "ok": false,
                 "error_type": "conflict",
-                "error": reason,
+                "error": reason.to_string(),
                 "detail": detail,
             }),
             None,
@@ -248,6 +275,8 @@ async fn head_before_fetch(clone_path: &Path) -> Result<Option<String>, String> 
 /// A clone without a commit is a `Conflict`, unless it was made while the repo was
 /// empty.
 ///
+/// Records the commit it fast-forwarded to, for [`pulled_since`].
+///
 /// Always runs the host's `git`. Even RO-mounted clones are regular writable
 /// directories on the host; `:ro` only affects the container side.
 pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
@@ -265,7 +294,7 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         Ok(head) => head,
         Err(e) => {
             return PullOutcome::Conflict {
-                reason: "rev-parse HEAD failed".to_string(),
+                reason: ConflictReason::HeadUnreadable,
                 detail: e,
             };
         }
@@ -299,7 +328,7 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
                     PullOutcome::TransientError(truncate_detail(&stderr, 2048))
                 }
                 FetchErrorClass::Other => PullOutcome::Conflict {
-                    reason: "fetch failed".to_string(),
+                    reason: ConflictReason::FetchFailed,
                     detail: truncate_detail(&stderr, 2048),
                 },
             };
@@ -327,7 +356,7 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         Ok(sha) => sha,
         Err(e) => {
             return PullOutcome::Conflict {
-                reason: "rev-parse origin/main failed".to_string(),
+                reason: ConflictReason::UpstreamUnreadable,
                 detail: e,
             };
         }
@@ -361,11 +390,11 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
                 || stderr.contains("not a fast-forward")
                 || stderr.contains("diverged")
             {
-                "non-fast-forward: local diverged from remote".to_string()
+                ConflictReason::Diverged
             } else if stderr.contains("local changes") || stderr.contains("would be overwritten") {
-                "dirty working tree: local changes block fast-forward".to_string()
+                ConflictReason::DirtyTree
             } else {
-                "merge --ff-only failed".to_string()
+                ConflictReason::MergeFailed
             };
             return PullOutcome::Conflict {
                 reason,
@@ -439,7 +468,70 @@ pub async fn pull_clone(clone_path: &Path) -> PullOutcome {
         "repo_sync: pull_clone fast-forwarded"
     );
 
+    if let Err(error) = run_git(clone_path, &["update-ref", PULLED, &remote_head]).await {
+        // The pull itself has succeeded. `pulled_since` cannot find its commits without
+        // the record; `forget_pulled` returns an error while git cannot write one.
+        warn!(
+            clone = %clone_path.display(),
+            remote_head = %remote_head,
+            error = %error,
+            "repo_sync: could not record the pulled commit",
+        );
+    }
+
     PullOutcome::Advanced { remote_head }
+}
+
+/// The last commit that [`pull_clone`] brought into the clone, if it is among those
+/// that `head` has and `prev` does not. An error if git does not know one of the
+/// commits, such as a `prev` that a rewrite has removed.
+pub async fn pulled_since(
+    clone_path: &Path,
+    prev: &str,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let Some(pulled) = commit_at(clone_path, PULLED).await? else {
+        return Ok(None);
+    };
+    let is_in = async |commit: &str| {
+        is_ancestor(clone_path, &pulled, commit)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let is_new = is_in(head).await? && !is_in(prev).await?;
+    Ok(is_new.then_some(pulled))
+}
+
+/// Removes the record of [`pull_clone`] if `head` contains the recorded commit. To be
+/// called once everything up to `head` is reported: if HEAD later leaves the commit
+/// and comes back to it, [`pulled_since`] would take it for a new one.
+///
+/// Also an error if there is no record and git could not write one.
+pub async fn forget_pulled(clone_path: &Path, head: &str) -> Result<(), String> {
+    let recorded = commit_at(clone_path, PULLED).await?;
+    if let Some(pulled) = &recorded {
+        let is_reported = is_ancestor(clone_path, pulled, head).await;
+        if !is_reported.map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+    }
+    // Zeros stand for no ref. Not `update-ref -d`: with zeros as the old value it
+    // deletes whatever is there.
+    let none = "0".repeat(head.len());
+    let expected = recorded.as_deref().unwrap_or(&none);
+    let Err(error) = run_git(clone_path, &["update-ref", PULLED, &none, expected]).await else {
+        return Ok(());
+    };
+    if commit_at(clone_path, PULLED).await? != recorded {
+        // Another pull has recorded its own commit in the meantime.
+        return Ok(());
+    }
+    Err(error.to_string())
+}
+
+/// The commit of `origin/main` that the clone last fetched, if there is one.
+pub async fn fetched_upstream(clone_path: &Path) -> Result<Option<String>, String> {
+    commit_at(clone_path, UPSTREAM_MAIN).await
 }
 
 /// Capture `git log --oneline prev..new`, newest-first, capped at
@@ -632,7 +724,8 @@ pub fn oneline_unavailable(prev: &str, new: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use git_fixture::scratch::{
-        push_sibling_commit, scratch_empty_remote_and_clone, scratch_remote_and_clone,
+        head, local_commit, push_sibling_commit, scratch_empty_remote_and_clone,
+        scratch_remote_and_clone,
     };
     use git_fixture::{clone_repo, git as fixture_git, init_repo, try_git};
 
@@ -699,15 +792,15 @@ mod tests {
             Case {
                 label: "Conflict",
                 outcome: PullOutcome::Conflict {
-                    reason: "CONFLICT (content): Merge conflict in foo.txt".to_string(),
-                    detail: "Automatic merge failed; fix conflicts and then commit.".to_string(),
+                    reason: ConflictReason::Diverged,
+                    detail: "fatal: Not possible to fast-forward, aborting.".to_string(),
                 },
                 expected_json: serde_json::json!({
                     "slug": slug,
                     "ok": false,
                     "error_type": "conflict",
-                    "error": "CONFLICT (content): Merge conflict in foo.txt",
-                    "detail": "Automatic merge failed; fix conflicts and then commit.",
+                    "error": "non-fast-forward: local diverged from remote",
+                    "detail": "fatal: Not possible to fast-forward, aborting.",
                 }),
                 expected_advanced_slug: None,
             },
@@ -767,6 +860,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_clone_records_only_what_it_fast_forwarded_to() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let recorded = async || commit_at(clone.path(), PULLED).await.unwrap();
+        let outcome = pull_clone(clone.path()).await;
+        assert!(matches!(outcome, PullOutcome::UpToDate), "{outcome:?}");
+        assert_eq!(recorded().await, None);
+
+        let first = push_sibling_commit(remote.path(), "first");
+        let outcome = pull_clone(clone.path()).await;
+        assert!(
+            matches!(outcome, PullOutcome::Advanced { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(recorded().await, Some(first.clone()));
+
+        local_commit(clone.path(), "local.txt", "local");
+        let outcome = pull_clone(clone.path()).await;
+        assert!(matches!(outcome, PullOutcome::UpToDate), "{outcome:?}");
+        assert_eq!(recorded().await, Some(first.clone()));
+
+        push_sibling_commit(remote.path(), "second");
+        let outcome = pull_clone(clone.path()).await;
+        assert!(
+            matches!(outcome, PullOutcome::Conflict { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(recorded().await, Some(first));
+    }
+
+    #[tokio::test]
+    async fn pulled_since_is_the_pulled_commit_between_the_two() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let path = clone.path();
+        let start = head(path);
+        local_commit(path, "early.txt", "early");
+        let early = head(path);
+        assert_eq!(pulled_since(path, &start, &early).await, Ok(None));
+        fixture_git(path, &["push", "origin", "main"]);
+
+        let pulled = push_sibling_commit(remote.path(), "theirs");
+        pull_clone(path).await;
+        local_commit(path, "late.txt", "late");
+        let late = head(path);
+        let found = Ok(Some(pulled.clone()));
+        assert_eq!(pulled_since(path, &start, &late).await, found);
+        assert_eq!(pulled_since(path, &start, &pulled).await, found);
+        assert_eq!(pulled_since(path, &pulled, &late).await, Ok(None));
+        assert_eq!(pulled_since(path, &start, &early).await, Ok(None));
+        let unknown = "1".repeat(40);
+        assert!(pulled_since(path, &unknown, &late).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn forget_pulled_keeps_a_commit_that_head_does_not_contain() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let path = clone.path();
+        let recorded = async || commit_at(path, PULLED).await.unwrap();
+        let start = head(path);
+        assert_eq!(forget_pulled(path, &start).await, Ok(()));
+
+        let pulled = push_sibling_commit(remote.path(), "theirs");
+        pull_clone(path).await;
+        assert_eq!(forget_pulled(path, &start).await, Ok(()));
+        assert_eq!(recorded().await, Some(pulled));
+        local_commit(path, "ours.txt", "ours");
+        assert_eq!(forget_pulled(path, &head(path)).await, Ok(()));
+        assert_eq!(recorded().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_cannot_be_recorded_succeeds_and_forget_pulled_fails() {
+        let (remote, clone) = scratch_remote_and_clone();
+        // A ref of this name leaves no room for one below it.
+        fixture_git(clone.path(), &["update-ref", "refs/brenn", "HEAD"]);
+        let pushed = push_sibling_commit(remote.path(), "theirs");
+        match pull_clone(clone.path()).await {
+            PullOutcome::Advanced { remote_head } => assert_eq!(remote_head, pushed),
+            other => panic!("expected Advanced, got {other:?}"),
+        }
+        assert_eq!(head(clone.path()), pushed);
+        assert_eq!(commit_at(clone.path(), PULLED).await, Ok(None));
+        assert!(forget_pulled(clone.path(), &pushed).await.is_err());
+    }
+
+    #[tokio::test]
     async fn collect_oneline_captures_range_newest_first() {
         // Directly exercises the helper the reactor uses for advance-
         // detection's commit summary.
@@ -812,11 +990,8 @@ mod tests {
 
         let outcome = pull_clone(clone.path()).await;
         match outcome {
-            PullOutcome::Conflict { reason, .. } => {
-                assert!(
-                    reason.contains("non-fast-forward") || reason.contains("merge --ff-only"),
-                    "unexpected reason: {reason}"
-                );
+            PullOutcome::Conflict { reason, detail } => {
+                assert_eq!(reason, ConflictReason::Diverged, "{detail}");
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
@@ -900,9 +1075,10 @@ mod tests {
         let outcome = pull_clone(clone.path()).await;
         match outcome {
             PullOutcome::Conflict { reason, detail } => {
-                assert!(
-                    reason.contains("dirty") || reason.contains("local changes"),
-                    "expected dirty-tree reason, got {reason:?}; detail={detail:?}"
+                assert_eq!(reason, ConflictReason::DirtyTree, "{detail}");
+                assert_eq!(
+                    reason.to_string(),
+                    "dirty working tree: local changes block fast-forward"
                 );
             }
             other => panic!("expected Conflict, got {other:?}"),
@@ -912,7 +1088,8 @@ mod tests {
     async fn refused_before_fetch(clone: &Path) -> String {
         match pull_clone(clone).await {
             PullOutcome::Conflict { reason, detail } => {
-                assert_eq!(reason, "rev-parse HEAD failed", "{detail}");
+                assert_eq!(reason, ConflictReason::HeadUnreadable, "{detail}");
+                assert_eq!(reason.to_string(), "rev-parse HEAD failed");
                 detail
             }
             other => panic!("expected Conflict, got {other:?}"),
@@ -951,10 +1128,9 @@ mod tests {
         push_sibling_commit(remote.path(), "first");
 
         match pull_clone(clone.path()).await {
-            PullOutcome::Conflict { reason, detail } => assert_eq!(
-                reason, "dirty working tree: local changes block fast-forward",
-                "{detail}"
-            ),
+            PullOutcome::Conflict { reason, detail } => {
+                assert_eq!(reason, ConflictReason::DirtyTree, "{detail}");
+            }
             other => panic!("expected Conflict, got {other:?}"),
         }
         let detail = refused_before_fetch(clone.path()).await;

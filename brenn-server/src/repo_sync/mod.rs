@@ -14,7 +14,7 @@
 //!                                        host-side pull_clone()
 //!                                        classify PullOutcome
 //!                                        for each consumer conversation:
-//!                                          always enqueue (durable)
+//!                                          enqueue (durable)
 //!                                          if bridge alive: live-inject
 //! ```
 //!
@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brenn_db::Db;
+use brenn_git::pull::ConflictReason;
 use brenn_git::sync::{CloneInfo, SyncTrigger, SyncTriggerSender};
 use brenn_lib::config::{AccessLevel, AppConfig, RepoDeclRaw, RepoSyncConfig};
 use brenn_messaging::repo_sync_cursor::{self, EnqueueRow};
@@ -41,6 +42,7 @@ use brenn_obs::alerting::AlertDispatcher;
 use indexmap::IndexMap;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::active_bridge::ActiveBridges;
@@ -82,6 +84,16 @@ pub struct FailureTracker {
     pub alerted: bool,
 }
 
+/// What conversations were told of the open conflict of one clone.
+#[derive(Debug)]
+pub struct ReportedConflict {
+    /// `origin/main` at the time of the conflict, as last read. `None` if there is
+    /// none or it could not be read yet.
+    pub upstream: Option<String>,
+    /// (reason, conversation id) → when such a notice was last stored.
+    pub told: HashMap<(ConflictReason, i64), Instant>,
+}
+
 /// Shared runtime context for the reaction pipeline. Clone-able (Arcs).
 #[derive(Clone)]
 pub struct RepoSyncCtx {
@@ -109,6 +121,10 @@ pub struct RepoSyncCtx {
     /// fails never has an entry. `std::sync::Mutex` — never held across
     /// awaits.
     pub failure_state: Arc<std::sync::Mutex<PersistentFailureState>>,
+    /// slug → the open conflict that was reported. A clone without one has no
+    /// entry. Read and written under the lock of the clone's remote;
+    /// `std::sync::Mutex` — never held across awaits.
+    pub reported_conflicts: Arc<std::sync::Mutex<HashMap<String, ReportedConflict>>>,
     /// The agent table, for looking up post-pull hook definitions per pull
     /// event — so an agent whose hooks changed at reload runs the new ones.
     pub apps: brenn_lib::config::AppTable,
@@ -259,6 +275,7 @@ impl RepoSyncManager {
             remote_locks,
             last_notified_head: Arc::new(std::sync::Mutex::new(seeded_cursor)),
             failure_state: Arc::new(std::sync::Mutex::new(PersistentFailureState::default())),
+            reported_conflicts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             apps: apps.clone(),
             post_pull_hook_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]

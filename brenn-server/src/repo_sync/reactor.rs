@@ -1,16 +1,18 @@
 //! One-cycle reaction: fetch+classify+notify for a single trigger.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use brenn_messaging::repo_sync_cursor::{self, EnqueueRow};
 use brenn_obs::alerting::AlertSeverity;
 use serde::Serialize;
 use tracing::{Instrument, debug, info, info_span, warn};
 
-use super::RepoSyncCtx;
+use super::{RepoSyncCtx, ReportedConflict};
 use brenn_git::pull::{
-    PullOutcome, collect_oneline, oneline_unavailable, pull_clone, rev_parse, truncate_detail,
+    ConflictReason, PullOutcome, collect_oneline, fetched_upstream, forget_pulled,
+    oneline_unavailable, pull_clone, pulled_since, rev_parse, truncate_detail,
 };
 use brenn_git::subprocess::sanitize_log_line;
 use brenn_git::sync::{CloneInfo, SyncTrigger};
@@ -57,24 +59,14 @@ const AUTH_ESCALATION_THRESHOLD: u32 = 1;
 /// on their own.
 const TRANSIENT_ESCALATION_THRESHOLD: u32 = 4;
 
-/// Run one sync cycle for the given trigger.
-///
-/// Steps:
-/// 1. Identify the remote(s) in scope.
-/// 2. For each remote, acquire its Mutex (serializes cycles on the same
-///    remote across trigger sources).
-/// 3. For each sync-enabled clone of the remote:
-///    - Call `pull_clone` → `PullOutcome` (may advance local HEAD or not).
-///    - Run advance-detection: compare current HEAD to
-///      `last_notified_head[slug]`. Any mismatch synthesizes an
-///      `Advanced` notification — whether the pull did the advance, or
-///      a manual MCP / Bash operation got there first.
-///    - Route notifications:
-///      * HEAD unchanged or cold-start seed: no-op.
-///      * HEAD moved: enqueue `repo_sync:pulled` for every consumer
-///        (minus `acting_conversation_id` if set).
-///      * `Conflict`: enqueue `repo_sync:conflict` for primary-pool
-///        consumers, or fire AlertDispatcher Warning if the clone is RO-only.
+/// How long a conversation is not told again of a conflict that stays open and has
+/// not changed. Each notice costs the agent a turn over its whole context.
+const CONFLICT_REPEAT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Run one sync cycle for the given trigger: pull every sync-enabled clone of its
+/// remote, and notify conversations of conflicts and of every movement of HEAD,
+/// whether this cycle's pull caused it or not. Cycles on the same remote are
+/// serialized.
 pub async fn run_cycle(ctx: RepoSyncCtx, trigger: SyncTrigger) {
     match trigger {
         SyncTrigger::Poll { remote } => {
@@ -140,7 +132,9 @@ pub(super) async fn sync_clones(
         clones_total = slugs.len(),
     );
     let start = Instant::now();
+    // `pulled` and `local` count clones, not commits; one clone can count in both.
     let mut pulled = 0u32;
+    let mut local = 0u32;
     let mut conflicts = 0u32;
     let mut transient_errors = 0u32;
     let mut auth_errors = 0u32;
@@ -165,15 +159,12 @@ pub(super) async fn sync_clones(
                 continue;
             }
 
-            // Per-clone `repo_sync::pull` span. Fields:
-            // `outcome` is recorded below after `pull_clone` returns;
-            // `prev_head` / `new_head` / `commit_count` are recorded by
-            // `detect_and_notify_advance` on the span handed to it.
             let pull_span = info_span!(
                 "repo_sync::pull",
                 slug = %info.slug,
                 outcome = tracing::field::Empty,
-                commit_count = tracing::field::Empty,
+                pulled_commits = tracing::field::Empty,
+                local_commits = tracing::field::Empty,
                 prev_head = tracing::field::Empty,
                 new_head = tracing::field::Empty,
             );
@@ -189,10 +180,12 @@ pub(super) async fn sync_clones(
                     PullOutcome::UpToDate => {
                         up_to_date += 1;
                         reset_failure_trackers(ctx, slug);
+                        forget_conflict(ctx, slug);
                     }
                     PullOutcome::Advanced { .. } => {
                         // Counted via advance-detection below.
                         reset_failure_trackers(ctx, slug);
+                        forget_conflict(ctx, slug);
                     }
                     PullOutcome::TransientError(detail) => {
                         transient_errors += 1;
@@ -213,19 +206,17 @@ pub(super) async fn sync_clones(
                         );
                         handle_auth_error(ctx, info, reason, detail);
                     }
-                    PullOutcome::Conflict { reason, detail } => {
+                    PullOutcome::Conflict { .. } => {
+                        // Reported after advance-detection below.
                         conflicts += 1;
                         reset_failure_trackers(ctx, slug);
-                        pending.extend(handle_conflict(ctx, info, reason, detail).await);
                     }
                 }
 
                 // Advance-detection runs after every pull outcome — even
                 // `TransientError`, since HEAD may have moved locally while
                 // the fetch leg failed (operator committed on disk while the
-                // network was down). `detect_and_notify_advance` records
-                // `prev_head`, `new_head`, and `commit_count` onto
-                // `pull_span`.
+                // network was down).
                 let (advance_outcome, work) = detect_and_notify_advance(
                     ctx,
                     info,
@@ -238,19 +229,30 @@ pub(super) async fn sync_clones(
                 match advance_outcome {
                     AdvanceOutcome::Unchanged => {}
                     AdvanceOutcome::Seeded => seeded += 1,
-                    AdvanceOutcome::Notified => pulled += 1,
+                    AdvanceOutcome::Notified(kinds) => {
+                        for kind in kinds {
+                            match kind {
+                                AdvanceKind::Pulled => pulled += 1,
+                                AdvanceKind::Local => local += 1,
+                            }
+                        }
+                    }
                     AdvanceOutcome::HeadReadFailed(err) => {
                         // rev-parse HEAD failing after pull_clone ran is
-                        // abnormal but not fatal — log and move on. The
-                        // `Conflict` branch above already reports the same
-                        // shape via handle_conflict if this was what caused
-                        // the pull to fail.
+                        // abnormal but not fatal — log and move on.
                         warn!(
                             slug = %slug,
                             error = %err,
                             "repo_sync: advance-detection rev-parse failed — skipping",
                         );
                     }
+                }
+
+                // Stored after the row of commits that were pulled earlier and that
+                // this cycle reports: `collapse_repo_sync` takes a conflict for
+                // settled if a `pulled` row follows it.
+                if let PullOutcome::Conflict { reason, detail } = &outcome {
+                    pending.extend(handle_conflict(ctx, info, *reason, detail).await);
                 }
             }
             .instrument(pull_span.clone())
@@ -286,6 +288,7 @@ pub(super) async fn sync_clones(
 
         info!(
             pulled,
+            local,
             conflicts,
             transient_errors,
             auth_errors,
@@ -401,6 +404,14 @@ fn reset_failure_trackers(ctx: &RepoSyncCtx, slug: &str) {
     state.auth.remove(slug);
 }
 
+/// Called once a pull has succeeded, so that the next conflict is reported at once.
+fn forget_conflict(ctx: &RepoSyncCtx, slug: &str) {
+    ctx.reported_conflicts
+        .lock()
+        .expect("reported_conflicts mutex poisoned")
+        .remove(slug);
+}
+
 /// Increment the relevant per-slug counter, return the new count iff
 /// this cycle just crossed the escalation threshold for a fresh
 /// incident. Shared by both `handle_transient_error` and
@@ -490,28 +501,28 @@ enum AdvanceOutcome {
     /// current HEAD as the baseline and fired no event. Prevents a
     /// one-shot "everything moved" alert storm on restart.
     Seeded,
-    /// HEAD moved; `handle_advanced` was fired.
-    Notified,
+    /// HEAD moved; `handle_advanced` was fired for commits of these kinds.
+    Notified(Vec<AdvanceKind>),
     /// `git rev-parse HEAD` failed. The pull path likely already reported
     /// the underlying problem; we carry a short message for observability.
     HeadReadFailed(String),
 }
 
-/// Compare current local HEAD to `last_notified_head[slug]`. If different
-/// (or missing), synthesize a `repo_sync:pulled` or `repo_sync:local`
-/// notification covering the range and record the "notified" head.
+/// Compare current local HEAD to `last_notified_head[slug]`. If different,
+/// report the whole movement and record current HEAD as the "notified" head.
+/// If there is no entry yet, only record it.
 ///
-/// Classification rule (matches design `repo-sync-false-pulled-summary`):
-/// `"pulled"` iff `PullOutcome::Advanced` produced the movement; otherwise
-/// `"local"`. This is conservative — we only call a commit "pulled" when
-/// this cycle actually did the fetch-merge dance that brought it in.
+/// The movement has up to two parts, each with only its own commits. If
+/// `pull_clone` brought commits in, in this cycle (`PullOutcome::Advanced`) or
+/// before it, as `git-repo-pull` and the pulls at a start do (`pulled_since`),
+/// the movement up to the pulled commit is `repo_sync:pulled`. What is on top of
+/// it, or everything if nothing was pulled, is `repo_sync:local`. If git cannot
+/// tell, because `prev` is gone after a rewrite for example, everything is
+/// `repo_sync:local`.
 ///
-/// For `Advanced`: the range end is the `remote_head` SHA that `pull_clone`
-/// captured post-fetch (threaded through `PullOutcome::Advanced`), not
-/// local HEAD. That way a local commit made between the merge and
-/// advance-detection reading HEAD doesn't get mis-labeled as pulled; the
-/// residual `remote_head..HEAD` delta surfaces as a `"local"` event on
-/// the next cycle.
+/// Both parts belong to one cycle, because callers rely on the cursor being at
+/// HEAD after it (`RepoSyncCtx::pass_over`), and `acting_conversation_id` is
+/// known to this cycle only.
 ///
 /// The `last_notified_head` mutex is only held synchronously for the
 /// read-then-conditionally-write; the git/log + notification fan-out runs
@@ -519,8 +530,8 @@ enum AdvanceOutcome {
 /// at most one cycle at a time touches a given slug's entry.
 ///
 /// `pull_span` is the per-clone `repo_sync::pull` span opened in
-/// `sync_clones`; `new_head`, `prev_head`, and `commit_count` are
-/// recorded on it as they become known.
+/// `sync_clones`; `new_head`, `prev_head`, `pulled_commits` and
+/// `local_commits` are recorded on it as they become known.
 async fn detect_and_notify_advance(
     ctx: &RepoSyncCtx,
     info: &CloneInfo,
@@ -534,6 +545,31 @@ async fn detect_and_notify_advance(
     };
     pull_span.record("new_head", current_head.as_str());
 
+    let result = report_movement(
+        ctx,
+        info,
+        acting_conversation_id,
+        pull_outcome,
+        pull_span,
+        &current_head,
+    )
+    .await;
+    // Also if HEAD has not moved: a pull that only brought it back to the cursor has
+    // recorded commits that were reported before.
+    settle_pulled(ctx, info, &current_head).await;
+    result
+}
+
+/// Reports the movement from the cursor to `current_head`, if any. The cursor is at
+/// `current_head` when it returns, whatever the outcome.
+async fn report_movement(
+    ctx: &RepoSyncCtx,
+    info: &CloneInfo,
+    acting_conversation_id: Option<i64>,
+    pull_outcome: &PullOutcome,
+    pull_span: &tracing::Span,
+    current_head: &str,
+) -> (AdvanceOutcome, Vec<PendingInject>) {
     // Snapshot the previous notification point. Do the `Option` split
     // outside any `await` to avoid holding the std mutex across awaits.
     let previous: Option<String> = {
@@ -545,8 +581,7 @@ async fn detect_and_notify_advance(
     };
 
     let Some(prev) = previous else {
-        // Cold start for this slug — seed cursor and cache, skip notification.
-        ctx.advance_cursor(&info.slug, &current_head, &[]).await;
+        ctx.advance_cursor(&info.slug, current_head, &[]).await;
         return (AdvanceOutcome::Seeded, Vec::new());
     };
     pull_span.record("prev_head", prev.as_str());
@@ -555,29 +590,105 @@ async fn detect_and_notify_advance(
         return (AdvanceOutcome::Unchanged, Vec::new());
     }
 
-    // Classify the movement and determine the range-end SHA to use for
-    // both the oneline collection and `last_notified_head` bookkeeping.
-    //
-    // `Advanced` carries the post-fetch `origin/main` SHA that
-    // `pull_clone` already captured; using it as the range end means a
-    // local commit that landed between the merge and this function
-    // reading HEAD gets picked up as `"local"` on the next cycle rather
-    // than smuggled into `"pulled"`. For all other outcomes the advance
-    // must be local-only, so `HEAD` is the right range end.
-    let (kind, range_end) = match pull_outcome {
-        PullOutcome::Advanced { remote_head } => (AdvanceKind::Pulled, remote_head.clone()),
-        _ => (AdvanceKind::Local, current_head.clone()),
+    let pulled = match pull_outcome {
+        PullOutcome::Advanced { remote_head } => Some(remote_head.clone()),
+        _ => pulled_since(&info.host_path, &prev, current_head)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(
+                    slug = %info.slug,
+                    prev = %prev,
+                    new = %current_head,
+                    error = %sanitize_log_line(&error),
+                    "repo_sync: could not tell whether commits were pulled — calling them local",
+                );
+                None
+            }),
     };
 
-    // HEAD moved. Collect the oneline range. If the range can't be read
-    // (history rewrite, git-log failure, …), fall back to a placeholder —
-    // better to notify with partial data than silently drop.
-    let oneline = match collect_oneline(&info.host_path, &prev, &range_end).await {
+    let mut parts = Vec::new();
+    let mut local_from = prev;
+    if let Some(commit) = pulled {
+        parts.push(read_advance(info, AdvanceKind::Pulled, &local_from, &commit).await);
+        local_from = commit;
+    }
+    if local_from != current_head {
+        parts.push(read_advance(info, AdvanceKind::Local, &local_from, current_head).await);
+    }
+    for part in &parts {
+        let field = match part.kind {
+            AdvanceKind::Pulled => "pulled_commits",
+            AdvanceKind::Local => "local_commits",
+        };
+        pull_span.record(field, part.oneline.len() as u64);
+    }
+
+    // The caller holds the lock of the remote from before the cursor was read, so
+    // concurrent triggers on the same remote can't both observe the pre-advance
+    // cursor and double-fire.
+    let work = handle_advanced(ctx, info, &parts, acting_conversation_id, current_head).await;
+    let kinds = parts.iter().map(|part| part.kind).collect();
+    (AdvanceOutcome::Notified(kinds), work)
+}
+
+/// Ends the record of pulled commits once the cursor is at `head`, so that they are not
+/// reported as pulled again. Only after the cursor has moved: a crash in between leaves
+/// a record too many, not one too few.
+async fn settle_pulled(ctx: &RepoSyncCtx, info: &CloneInfo, head: &str) {
+    let Err(error) = forget_pulled(&info.host_path, head).await else {
+        return;
+    };
+    warn!(
+        slug = %info.slug,
+        error = %sanitize_log_line(&error),
+        "repo_sync: could not update the record of pulled commits",
+    );
+    ctx.alert_dispatcher
+        .with_field("slug", info.slug.clone())
+        .with_field("remote", info.remote.clone())
+        .alert_once_per_process(
+            AlertSeverity::Warning,
+            "repo_sync: cannot record pulled commits".to_string(),
+            &info.slug,
+            format!(
+                "Git could not update the ref refs/brenn/pulled in clone {slug} at {path}. \
+                 While this lasts, commits that a webhook or GitRepoPull brings in can be \
+                 reported as local ones: post-pull hooks do not run for them, and they \
+                 bring no handoff request. A lock file left behind by a git process that \
+                 was killed is one possible cause.\n\nDetail: {detail}",
+                slug = info.slug,
+                path = info.host_path.display(),
+                detail = truncate_detail(&error, 2048),
+            ),
+        );
+}
+
+/// Classification of observed commits: those that Brenn pulled from the remote
+/// (`Pulled`) vs anything else (`Local`). See `detect_and_notify_advance` for the
+/// rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdvanceKind {
+    Pulled,
+    Local,
+}
+
+/// One part of a HEAD movement: commits of one kind, newest first.
+struct Advance {
+    kind: AdvanceKind,
+    oneline: Vec<String>,
+}
+
+/// Reads the commits `from..to`. If they can't be read (history rewrite, git-log
+/// failure, …), a placeholder stands for them: better to notify with partial data
+/// than silently drop.
+async fn read_advance(info: &CloneInfo, kind: AdvanceKind, from: &str, to: &str) -> Advance {
+    let oneline = match collect_oneline(&info.host_path, from, to).await {
         Ok(lines) if !lines.is_empty() => {
             debug!(
                 slug = %info.slug,
-                prev = %prev,
-                new = %range_end,
+                kind = ?kind,
+                prev = %from,
+                new = %to,
                 commits = lines.len(),
                 "repo_sync: advance-detection found HEAD movement",
             );
@@ -586,39 +697,24 @@ async fn detect_and_notify_advance(
         other => {
             warn!(
                 slug = %info.slug,
-                prev = %prev,
-                new = %range_end,
+                kind = ?kind,
+                prev = %from,
+                new = %to,
                 result = ?other,
                 "repo_sync: could not derive oneline for advance — synthesizing placeholder",
             );
-            oneline_unavailable(&prev, &range_end)
+            oneline_unavailable(from, to)
         }
     };
-    pull_span.record("commit_count", oneline.len() as u64);
-
-    // The caller holds the lock of the remote from before the cursor was read, so
-    // concurrent triggers on the same remote can't both observe the pre-advance
-    // cursor and double-fire.
-    let work = handle_advanced(ctx, info, oneline, kind, acting_conversation_id, range_end).await;
-    (AdvanceOutcome::Notified, work)
+    Advance { kind, oneline }
 }
 
-/// Classification of an observed HEAD advance: produced by this cycle's
-/// fetch-merge (`Pulled`) vs anything else (`Local`). See
-/// `detect_and_notify_advance` for the rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdvanceKind {
-    Pulled,
-    Local,
-}
-
-/// Route an observed HEAD advance (from Part A's advance-detection).
+/// Route an observed HEAD movement, and move the cursor to `new_head`, its end.
 ///
-/// `kind` distinguishes `Pulled` (fetched from remote via this cycle's
-/// fetch-merge) from `Local` (HEAD moved locally; not from this cycle's
-/// fetch). The two kinds are enqueued under distinct sources
-/// (`repo_sync:pulled` vs `repo_sync:local`) and payload `kind` fields so
-/// the drain-time collapser and the LLM can distinguish provenance.
+/// The `parts` are enqueued in their order, in one transaction with the cursor.
+/// Each has its own source (`repo_sync:pulled` vs `repo_sync:local`) and payload
+/// `kind` field so the drain-time collapser and the LLM can distinguish
+/// provenance.
 ///
 /// `acting_conversation_id` is the conversation that triggered the cycle
 /// via a `SyncTrigger::Push { .. }` emitted from an MCP git tool. Callers
@@ -626,49 +722,15 @@ enum AdvanceKind {
 /// pass `None`. We filter the acting conversation out of the target list
 /// so the conversation that just invoked `GitRepoPull` /
 /// `GitRepoCommitAndPush` doesn't get a redundant notification for the
-/// change it made itself.
+/// change it made itself. The filter covers all parts: the trigger does not
+/// say which of the two tools it was.
 async fn handle_advanced(
     ctx: &RepoSyncCtx,
     info: &CloneInfo,
-    oneline: Vec<String>,
-    kind: AdvanceKind,
+    parts: &[Advance],
     acting_conversation_id: Option<i64>,
-    range_end: String,
+    new_head: &str,
 ) -> Vec<PendingInject> {
-    let (source, kind_str) = match kind {
-        AdvanceKind::Pulled => (
-            brenn_messaging::REPO_SYNC_SOURCE_PULLED,
-            brenn_messaging::REPO_SYNC_KIND_PULLED,
-        ),
-        AdvanceKind::Local => (
-            brenn_messaging::REPO_SYNC_SOURCE_LOCAL,
-            brenn_messaging::REPO_SYNC_KIND_LOCAL,
-        ),
-    };
-    let n = oneline.len();
-    let advance_event = RepoSyncAdvanceEvent {
-        kind: kind_str,
-        oneline: &oneline,
-        remote: &info.remote,
-        slug: &info.slug,
-    };
-    let payload = serde_json::to_string(&advance_event)
-        .expect("RepoSyncAdvanceEvent serialization is infallible");
-    let summary = match kind {
-        AdvanceKind::Pulled => format!(
-            "repo {} advanced from remote ({} new commit{})",
-            info.slug,
-            n,
-            if n == 1 { "" } else { "s" },
-        ),
-        AdvanceKind::Local => format!(
-            "repo {} advanced locally ({} new commit{})",
-            info.slug,
-            n,
-            if n == 1 { "" } else { "s" },
-        ),
-    };
-
     let mut targets = consumer_conversations(ctx, &info.consumer_apps).await;
     if let Some(acting) = acting_conversation_id {
         targets.retain(|(id, _slug)| *id != acting);
@@ -677,30 +739,35 @@ async fn handle_advanced(
         tracing::debug!(
             slug = %info.slug,
             acting_conversation_id,
-            kind = ?kind,
             "advance: no consumer conversations (after acting-conversation filter) — still advancing cursor",
         );
     }
 
+    let notices: Vec<AdvanceNotice> = parts
+        .iter()
+        .map(|part| AdvanceNotice::new(info, part))
+        .collect();
     // May be empty: the acting conversation was the only consumer, or no consumer
     // app has a live conversation. The cursor must advance all the same.
-    let rows: Vec<EnqueueRow<'_>> = targets
+    let rows: Vec<EnqueueRow<'_>> = notices
         .iter()
-        .map(|(cid, app_slug)| EnqueueRow {
-            conversation_id: *cid,
-            app_slug: app_slug.as_str(),
-            source,
-            summary: &summary,
-            payload: &payload,
+        .flat_map(|notice| {
+            targets.iter().map(|(cid, app_slug)| EnqueueRow {
+                conversation_id: *cid,
+                app_slug: app_slug.as_str(),
+                source: notice.source,
+                summary: &notice.summary,
+                payload: &notice.payload,
+            })
         })
         .collect();
 
-    ctx.advance_cursor(&info.slug, &range_end, &rows).await;
+    ctx.advance_cursor(&info.slug, new_head, &rows).await;
 
     // Post-pull hooks: run integration commands for apps that have them.
     // Only fires on Pulled (externally-sourced data), not Local (the app
     // itself made the change).
-    if kind == AdvanceKind::Pulled {
+    if parts.iter().any(|part| part.kind == AdvanceKind::Pulled) {
         for app_slug in &info.consumer_apps {
             if let Some(app) = ctx.apps.get(app_slug)
                 && (!app.post_pull_hooks.host.is_empty()
@@ -741,7 +808,52 @@ async fn handle_advanced(
         }
     }
 
-    PendingInject::from_targets(targets, source)
+    // One inject takes all pending rows of a conversation, whatever their source.
+    match notices.first() {
+        Some(notice) => PendingInject::from_targets(targets, notice.source),
+        None => Vec::new(),
+    }
+}
+
+/// What the row of one [`Advance`] holds, the same for each conversation.
+struct AdvanceNotice {
+    source: &'static str,
+    summary: String,
+    payload: String,
+}
+
+impl AdvanceNotice {
+    fn new(info: &CloneInfo, part: &Advance) -> Self {
+        let (source, kind, how) = match part.kind {
+            AdvanceKind::Pulled => (
+                brenn_messaging::REPO_SYNC_SOURCE_PULLED,
+                brenn_messaging::REPO_SYNC_KIND_PULLED,
+                "from remote",
+            ),
+            AdvanceKind::Local => (
+                brenn_messaging::REPO_SYNC_SOURCE_LOCAL,
+                brenn_messaging::REPO_SYNC_KIND_LOCAL,
+                "locally",
+            ),
+        };
+        let n = part.oneline.len();
+        let event = RepoSyncAdvanceEvent {
+            kind,
+            oneline: &part.oneline,
+            remote: &info.remote,
+            slug: &info.slug,
+        };
+        Self {
+            source,
+            summary: format!(
+                "repo {} advanced {how} ({n} new commit{})",
+                info.slug,
+                if n == 1 { "" } else { "s" },
+            ),
+            payload: serde_json::to_string(&event)
+                .expect("RepoSyncAdvanceEvent serialization is infallible"),
+        }
+    }
 }
 
 /// Route a pull that failed with a merge-side conflict.
@@ -749,6 +861,11 @@ async fn handle_advanced(
 /// Routing rule:
 /// - `primary_apps` is non-empty (the common case): notify primary-pool
 ///   consumers. They have the write access to investigate and resolve.
+///   A conversation that was told with the same `reason` less than
+///   `CONFLICT_REPEAT_INTERVAL` ago, while `origin/main` was at the same
+///   commit, is left out. The notice may have been dropped unread since; the
+///   next one makes up for that. If `origin/main` cannot be read, it is taken
+///   not to have moved.
 /// - `primary_apps` is empty (RO-only clone): no LLM event — we fire a
 ///   `Warning` alert to the operator via `AlertDispatcher` instead,
 ///   deduped per (slug, reason) for the process lifetime so a recurring
@@ -756,9 +873,10 @@ async fn handle_advanced(
 async fn handle_conflict(
     ctx: &RepoSyncCtx,
     info: &CloneInfo,
-    reason: &str,
+    reason: ConflictReason,
     detail: &str,
 ) -> Vec<PendingInject> {
+    let reason_text = reason.to_string();
     // Log the conflict for grep-based forensics. Truncate to 512 bytes
     // — the full 2KB detail rides the event payload below.
     warn!(
@@ -769,11 +887,10 @@ async fn handle_conflict(
     );
 
     if info.primary_apps.is_empty() {
-        // AlertSeverity::Warning, dedup on (slug, reason).
         ctx.alert_dispatcher
             .with_field("slug", info.slug.clone())
             .with_field("remote", info.remote.clone())
-            .with_field("reason", reason.to_string())
+            .with_field("reason", reason_text.clone())
             .with_field("detail", truncate_detail(detail, 2048))
             .alert_once_per_process(
                 AlertSeverity::Warning,
@@ -793,7 +910,7 @@ async fn handle_conflict(
     let conflict_event = RepoSyncConflictEvent {
         detail,
         kind: brenn_messaging::REPO_SYNC_KIND_CONFLICT,
-        reason,
+        reason: &reason_text,
         remote: &info.remote,
         slug: &info.slug,
     };
@@ -802,7 +919,7 @@ async fn handle_conflict(
     let summary = format!("repo {} pull conflict: {}", info.slug, reason);
     let source = brenn_messaging::REPO_SYNC_SOURCE_CONFLICT;
 
-    let targets = consumer_conversations(ctx, &info.primary_apps).await;
+    let mut targets = consumer_conversations(ctx, &info.primary_apps).await;
     if targets.is_empty() {
         // Primary-pool has no conversations yet (fresh app, never used).
         // Log and move on; when the user first spawns the app, they'll
@@ -814,10 +931,41 @@ async fn handle_conflict(
         return Vec::new();
     }
 
-    // Conflict fan-out goes through the cursor-less `enqueue_batch` variant:
-    // a conflict means no new HEAD to record, so touching the cursor would
-    // be a no-op. Same bug pattern as `handle_advanced`'s partial-fan-out
-    // risk — the whole list of per-consumer INSERTs lands atomically.
+    let fetched = fetched_upstream(&info.host_path).await;
+    let now = tokio::time::Instant::now();
+    let upstream = {
+        let mut reported = ctx
+            .reported_conflicts
+            .lock()
+            .expect("reported_conflicts mutex poisoned");
+        let upstream = fetched.unwrap_or_else(|error| {
+            warn!(
+                slug = %info.slug,
+                error = %sanitize_log_line(&error),
+                "repo_sync: could not read origin/main of a clone in conflict",
+            );
+            reported
+                .get(&info.slug)
+                .and_then(|conflict| conflict.upstream.clone())
+        });
+        reported.retain(|slug, conflict| *slug != info.slug || conflict.upstream == upstream);
+        if let Some(conflict) = reported.get(&info.slug) {
+            targets.retain(|(id, _app_slug)| {
+                conflict
+                    .told
+                    .get(&(reason, *id))
+                    .is_none_or(|told| now.duration_since(*told) >= CONFLICT_REPEAT_INTERVAL)
+            });
+        }
+        upstream
+    };
+    if targets.is_empty() {
+        debug!(slug = %info.slug, "conflict: already reported");
+        return Vec::new();
+    }
+
+    // Enqueued without a cursor: a conflict means no new HEAD to record. The rows
+    // must land atomically.
     let rows: Vec<EnqueueRow<'_>> = targets
         .iter()
         .map(|(cid, app_slug)| EnqueueRow {
@@ -832,6 +980,19 @@ async fn handle_conflict(
         let mut conn = ctx.db.lock().await;
         repo_sync_cursor::enqueue_batch(&mut conn, &rows);
     }
+
+    // Only after the commit: a conversation counts as told once its row is stored.
+    let told = targets.iter().map(|(id, _app_slug)| ((reason, *id), now));
+    ctx.reported_conflicts
+        .lock()
+        .expect("reported_conflicts mutex poisoned")
+        .entry(info.slug.clone())
+        .or_insert_with(|| ReportedConflict {
+            upstream,
+            told: HashMap::new(),
+        })
+        .told
+        .extend(told);
 
     PendingInject::from_targets(targets, source)
 }
@@ -926,7 +1087,7 @@ async fn maybe_inject_pending(ctx: &RepoSyncCtx, conversation_id: i64, source: &
             }
         };
 
-        match delivery.send(rendered).await {
+        match delivery.send(rendered, collapsed.brings_news).await {
             Ok(()) => {
                 // Mark the synthesized summary's subsumed originals delivered,
                 // plus any non-synthesized events the collapser passed through
@@ -1014,6 +1175,11 @@ pub(crate) mod tests {
         (ctx, remote_url)
     }
 
+    /// Runs one whole cycle on `remote`, as a poll does.
+    pub(crate) async fn poll_cycle(ctx: &RepoSyncCtx, remote: &str) {
+        run_cycle_for_remote(ctx, remote, "poll", None).await;
+    }
+
     /// Runs the live inject of the conversation's pending rows.
     pub(crate) async fn inject_pending(
         db: brenn_db::Db,
@@ -1066,6 +1232,7 @@ pub(crate) mod tests {
             failure_state: Arc::new(std::sync::Mutex::new(
                 crate::repo_sync::PersistentFailureState::default(),
             )),
+            reported_conflicts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             apps: brenn_lib::config::AppTable::empty(),
             post_pull_hook_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pre_fanout_gate: None,
@@ -1248,12 +1415,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn advance_detection_labels_local_after_transient_fetch_failure() {
-        // Fetch fails (DNS-bogus remote) → PullOutcome::TransientError;
-        // local HEAD has moved via a manual commit. The classification
-        // rule is "pulled iff PullOutcome::Advanced", so TransientError
-        // (and, by the same code path, AuthError / Conflict) labels the
-        // movement as `local`. A single test covers all three non-Advanced
-        // error branches — they share the `_ => AdvanceKind::Local` arm.
+        // Also covers AuthError and Conflict, which are classified by the same
+        // code path.
         let (_remote, clone) = scratch_remote_and_clone();
         // Point origin at a DNS-failing host so fetch classifies as transient.
         fixture_git(
@@ -1265,10 +1428,6 @@ pub(crate) mod tests {
                 "ssh://git@definitely-nonexistent.example.invalid/none.git",
             ],
         );
-        // Cycle 1 seeds last_notified_head to current-HEAD even though
-        // pull_clone returns TransientError (advance-detection runs after
-        // every outcome). Then we commit, then cycle 2 observes the
-        // movement with outcome=TransientError → labeled local.
         let db = crate::test_support::init_db_memory();
         let conv_id = mk_conv(&db, "appa").await;
         let (ctx, remote_url) =
@@ -1279,7 +1438,6 @@ pub(crate) mod tests {
         run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
         assert_eq!(pending_repo_sync_count(&db, conv_id).await, 0);
 
-        // Now commit locally.
         local_commit(clone.path(), "post-seed.txt", "local after fetch failed");
 
         // Cycle 2: fetch fails again → TransientError. advance-detection
@@ -1325,19 +1483,228 @@ pub(crate) mod tests {
         assert_eq!(events[1].source, brenn_messaging::REPO_SYNC_SOURCE_LOCAL);
     }
 
+    /// `(source, oneline)` of each pending event, the commits by subject only.
+    async fn pending_commits(db: &brenn_db::Db, conv_id: i64) -> Vec<(String, Vec<String>)> {
+        pending_repo_sync_events(db, conv_id)
+            .await
+            .into_iter()
+            .map(|event| {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                let commits = payload["oneline"].as_array().into_iter().flatten();
+                let subjects = commits
+                    .map(|line| {
+                        let (_sha, subject) = line.as_str().unwrap().split_once(' ').unwrap();
+                        subject.to_string()
+                    })
+                    .collect();
+                (event.source, subjects)
+            })
+            .collect()
+    }
+
+    fn row(source: &str, commits: &[&str]) -> (String, Vec<String>) {
+        let commits = commits.iter().map(|commit| commit.to_string()).collect();
+        (source.to_string(), commits)
+    }
+
+    #[tokio::test]
+    async fn commits_pulled_ahead_of_the_cycle_are_pulled_and_those_on_top_local() {
+        let pulled = brenn_messaging::REPO_SYNC_SOURCE_PULLED;
+        let local = brenn_messaging::REPO_SYNC_SOURCE_LOCAL;
+        for commits_on_top in [false, true] {
+            let (remote, clone) = scratch_remote_and_clone();
+            let hook_dir = tempfile::tempdir().unwrap();
+            let marker = hook_dir.path().join("hook_ran");
+            let app = mk_hook_app("appa", hook_dir.path().to_path_buf(), "hook_ran");
+            let db = crate::test_support::init_db_memory();
+            let conv_id = mk_conv(&db, "appa").await;
+            let (ctx, remote_url) =
+                build_ctx_with_hooks(db.clone(), clone.path().to_path_buf(), "src-x", "appa", app);
+            run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+
+            push_sibling_commit(remote.path(), "theirs");
+            let outcome = pull_clone(clone.path()).await;
+            assert!(
+                matches!(outcome, PullOutcome::Advanced { .. }),
+                "{outcome:?}"
+            );
+            let mut expected = vec![row(pulled, &["theirs"])];
+            if commits_on_top {
+                local_commit(clone.path(), "ours.txt", "ours");
+                expected.push(row(local, &["ours"]));
+            }
+            for _ in 0..3 {
+                run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+                assert_eq!(pending_commits(&db, conv_id).await, expected);
+            }
+            assert!(wait_for_marker(&marker, 5000).await, "the hook has run");
+        }
+    }
+
+    #[tokio::test]
+    async fn pulled_commits_are_local_when_head_comes_back_to_them() {
+        let pulled = brenn_messaging::REPO_SYNC_SOURCE_PULLED;
+        let local = brenn_messaging::REPO_SYNC_SOURCE_LOCAL;
+        for (ahead_of_the_cycle, pulled_twice) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (remote, clone) = scratch_remote_and_clone();
+            let db = crate::test_support::init_db_memory();
+            let conv_id = mk_conv(&db, "appa").await;
+            let (ctx, remote_url) =
+                build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+            poll_cycle(&ctx, &remote_url).await;
+
+            push_sibling_commit(remote.path(), "theirs");
+            if ahead_of_the_cycle {
+                pull_clone(clone.path()).await;
+            }
+            poll_cycle(&ctx, &remote_url).await;
+            if pulled_twice {
+                // The pull brings HEAD back to the cursor: nothing to report.
+                fixture_git(clone.path(), &["reset", "--hard", "HEAD~1"]);
+                if ahead_of_the_cycle {
+                    pull_clone(clone.path()).await;
+                }
+                poll_cycle(&ctx, &remote_url).await;
+            }
+            fixture_git(clone.path(), &["checkout", "-b", "topic", "HEAD~1"]);
+            local_commit(clone.path(), "ours.txt", "ours");
+            poll_cycle(&ctx, &remote_url).await;
+            fixture_git(clone.path(), &["checkout", "main"]);
+            poll_cycle(&ctx, &remote_url).await;
+            assert_eq!(
+                pending_commits(&db, conv_id).await,
+                [
+                    row(pulled, &["theirs"]),
+                    row(local, &["ours"]),
+                    row(brenn_messaging::REPO_SYNC_SOURCE_CONFLICT, &[]),
+                    row(local, &["theirs"]),
+                ],
+                "ahead_of_the_cycle: {ahead_of_the_cycle}, pulled_twice: {pulled_twice}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_is_told_once_that_pulled_commits_cannot_be_recorded() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let conv_id = mk_conv(&db, "appa").await;
+        let count = Arc::new(AtomicU32::new(0));
+        let (dispatcher, _handle) =
+            AlertDispatcher::new(CountingAlerter(count.clone()), RateLimiter::new(1024, 60));
+        let (ctx, remote_url, _info) = build_ctx_with_dispatcher(
+            db.clone(),
+            clone.path().to_path_buf(),
+            "src-x",
+            &["appa"],
+            dispatcher,
+        );
+        poll_cycle(&ctx, &remote_url).await;
+        // A ref of this name leaves no room for one below it.
+        fixture_git(clone.path(), &["update-ref", "refs/brenn", "HEAD"]);
+        let mut expected = Vec::new();
+        for message in ["first", "second"] {
+            push_sibling_commit(remote.path(), message);
+            pull_clone(clone.path()).await;
+            poll_cycle(&ctx, &remote_url).await;
+            expected.push(row(brenn_messaging::REPO_SYNC_SOURCE_LOCAL, &[message]));
+            assert_eq!(pending_commits(&db, conv_id).await, expected);
+        }
+        // Would wait for a second alert, if there were one.
+        wait_for_alerts(&count, 2).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn everything_is_local_if_git_cannot_tell_what_was_pulled() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let path = clone.path();
+        let db = crate::test_support::init_db_memory();
+        let conv_id = mk_conv(&db, "appa").await;
+        let (ctx, remote_url) = build_ctx(db.clone(), path.to_path_buf(), "src-x", &["appa"]);
+        poll_cycle(&ctx, &remote_url).await;
+        local_commit(path, "ours.txt", "ours");
+        poll_cycle(&ctx, &remote_url).await;
+
+        let dropped = head(path);
+        fixture_git(path, &["reset", "--hard", "HEAD~1"]);
+        push_sibling_commit(remote.path(), "theirs");
+        pull_clone(path).await;
+        fixture_git(path, &["reflog", "expire", "--expire=now", "--all"]);
+        fixture_git(path, &["gc", "--prune=now", "--quiet"]);
+        let current = head(path);
+        assert!(pulled_since(path, &dropped, &current).await.is_err());
+
+        poll_cycle(&ctx, &remote_url).await;
+        let events = pending_repo_sync_events(&db, conv_id).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].source, brenn_messaging::REPO_SYNC_SOURCE_LOCAL);
+        assert!(
+            events[1].payload.contains("<oneline unavailable>"),
+            "{}",
+            events[1].payload
+        );
+        let cursor = ctx.last_notified_head.lock().unwrap().get("src-x").cloned();
+        assert_eq!(cursor, Some(current));
+    }
+
+    #[tokio::test]
+    async fn an_own_commit_on_top_of_a_pulled_one_is_not_reported_to_its_author() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let author = mk_conv(&db, "appa").await;
+        let other = mk_conv(&db, "appa").await;
+        let (ctx, remote_url) =
+            build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+
+        push_sibling_commit(remote.path(), "theirs");
+        pull_clone(clone.path()).await;
+        local_commit(clone.path(), "ours.txt", "ours");
+        for (trigger_kind, acting) in [("push", Some(author)), ("poll", None)] {
+            run_cycle_for_remote(&ctx, &remote_url, trigger_kind, acting).await;
+            assert_eq!(pending_commits(&db, author).await, []);
+            assert_eq!(
+                pending_commits(&db, other).await,
+                [
+                    row(brenn_messaging::REPO_SYNC_SOURCE_PULLED, &["theirs"]),
+                    row(brenn_messaging::REPO_SYNC_SOURCE_LOCAL, &["ours"]),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_stored_after_the_pulled_commits_of_its_cycle() {
+        let (remote, clone) = scratch_remote_and_clone();
+        let db = crate::test_support::init_db_memory();
+        let conv_id = mk_conv(&db, "appa").await;
+        let (ctx, remote_url) =
+            build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+
+        push_sibling_commit(remote.path(), "theirs");
+        pull_clone(clone.path()).await;
+        local_commit(clone.path(), "ours.txt", "ours");
+        push_sibling_commit(remote.path(), "in the way");
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+        assert_eq!(
+            pending_commits(&db, conv_id).await,
+            [
+                row(brenn_messaging::REPO_SYNC_SOURCE_PULLED, &["theirs"]),
+                row(brenn_messaging::REPO_SYNC_SOURCE_LOCAL, &["ours"]),
+                row(brenn_messaging::REPO_SYNC_SOURCE_CONFLICT, &[]),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn advance_detection_pulled_range_excludes_local_commits() {
-        // Range-constraint mitigation: on PullOutcome::Advanced the
-        // oneline range is `prev..origin/main`, not `prev..HEAD`, and
-        // `last_notified_head` is set to origin/main. A local commit
-        // authored after the merge therefore surfaces as a separate
-        // `local` event on the next cycle, not smuggled into `pulled`.
-        //
-        // The within-cycle race (commit landing between merge and
-        // rev-parse) isn't reproducible in a test, so we verify the
-        // mitigation's observable invariants: (a) the `pulled` oneline
-        // contains only the sibling commit, and (b) `last_notified_head`
-        // equals origin/main after the `pulled` cycle.
+        // The within-cycle race (a local commit landing between merge and
+        // rev-parse) isn't reproducible in a test, so the local commit
+        // comes after the cycle here.
         let (remote, clone) = scratch_remote_and_clone();
         let db = crate::test_support::init_db_memory();
         let conv_id = mk_conv(&db, "appa").await;
@@ -1355,19 +1722,16 @@ pub(crate) mod tests {
         assert_eq!(events[0].source, brenn_messaging::REPO_SYNC_SOURCE_PULLED);
         let payload: serde_json::Value = serde_json::from_str(&events[0].payload).unwrap();
         let oneline = payload["oneline"].as_array().unwrap();
-        // Only the sibling commit — single entry.
         assert_eq!(
             oneline.len(),
             1,
             "pulled oneline should contain only the sibling commit"
         );
-        // last_notified_head must equal origin/main (== sibling_sha), not HEAD.
         {
             let map = ctx.last_notified_head.lock().unwrap();
             assert_eq!(map.get("src-x"), Some(&sibling_sha));
         }
 
-        // Now author a local commit and run another cycle.
         local_commit(clone.path(), "local.txt", "local after pull");
         run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
         let events = pending_repo_sync_events(&db, conv_id).await;
@@ -1768,18 +2132,12 @@ pub(crate) mod tests {
         // restored in rebuild_ctx_from_persisted).
         fixture_git(clone.path(), &["fetch", "origin"]);
         fixture_git(clone.path(), &["reset", "--hard", "origin/main"]);
-        // Prune Y's objects from the local store so `collect_oneline(Y..Z)`
-        // fails with a "bad object" error rather than traversing a stale pack.
-        // This exercises the unreachable-ancestor failure mode, which is the
-        // correct path to test here (a fabricated invalid SHA would test a
-        // different "bad revision" path instead).
+        // Prune Y's objects so that `collect_oneline(Y..Z)` fails with a
+        // "bad object" error. A fabricated SHA would test a different "bad
+        // revision" path instead.
         fixture_git(clone.path(), &["reflog", "expire", "--expire=now", "--all"]);
         fixture_git(clone.path(), &["gc", "--prune=now", "--quiet"]);
 
-        // Run a cycle. `pull_clone` returns UpToDate (local == remote == Z).
-        // `detect_and_notify_advance` sees prev=Y, current=Z, tries
-        // `collect_oneline(Y..Z)` -- fails because Y is not an ancestor of Z
-        // in the rewritten history -- and falls back to `oneline_unavailable`.
         run_cycle_for_remote(&ctx2, &remote_url, "poll", None).await;
 
         let events = pending_repo_sync_events(&db, conv_id).await;
@@ -2065,6 +2423,223 @@ pub(crate) mod tests {
             remote_url.as_str(),
             "conflict event payload remote must match the remote URL",
         );
+    }
+
+    /// A clone that has diverged from its remote, which no cycle has found yet, and
+    /// two conversations of the agent that can resolve it.
+    struct Diverged {
+        remote: tempfile::TempDir,
+        clone: tempfile::TempDir,
+        db: brenn_db::Db,
+        ctx: RepoSyncCtx,
+        remote_url: String,
+        conversations: Vec<i64>,
+    }
+
+    impl Diverged {
+        async fn new() -> Diverged {
+            let (remote, clone) = scratch_remote_and_clone();
+            let db = crate::test_support::init_db_memory();
+            let conversations = vec![mk_conv(&db, "appa").await, mk_conv(&db, "appa").await];
+            let (ctx, remote_url) =
+                build_ctx(db.clone(), clone.path().to_path_buf(), "src-x", &["appa"]);
+            poll_cycle(&ctx, &remote_url).await;
+            push_sibling_commit(remote.path(), "theirs");
+            local_commit(clone.path(), "ours.txt", "ours");
+            Diverged {
+                remote,
+                clone,
+                db,
+                ctx,
+                remote_url,
+                conversations,
+            }
+        }
+
+        /// Runs a cycle and returns how many conflict notices each conversation has
+        /// been sent in all.
+        async fn notices(&self) -> Vec<usize> {
+            poll_cycle(&self.ctx, &self.remote_url).await;
+            let mut counts = Vec::new();
+            for id in &self.conversations {
+                let events = pending_repo_sync_events(&self.db, *id).await;
+                let conflicts = events
+                    .iter()
+                    .filter(|event| event.source == brenn_messaging::REPO_SYNC_SOURCE_CONFLICT);
+                counts.push(conflicts.count());
+            }
+            counts
+        }
+
+        fn git(&self, args: &[&str]) {
+            fixture_git(self.clone.path(), args);
+        }
+    }
+
+    /// Moves the clock ahead. It runs on afterwards, because a paused one jumps to the
+    /// time limit of git while git runs.
+    async fn time_passes(time: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn an_open_conflict_is_reported_once_a_day() {
+        // Longer than the cycles of this test take.
+        let margin = Duration::from_secs(600);
+        let d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        assert_eq!(d.notices().await, [1, 1]);
+        time_passes(CONFLICT_REPEAT_INTERVAL - margin).await;
+        assert_eq!(d.notices().await, [1, 1]);
+        time_passes(margin).await;
+        assert_eq!(d.notices().await, [2, 2]);
+        assert_eq!(d.notices().await, [2, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_was_not_told_of_an_open_conflict_is_told_at_the_next_cycle() {
+        let mut d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        d.conversations.push(mk_conv(&d.db, "appa").await);
+        assert_eq!(d.notices().await, [1, 1, 1]);
+        assert_eq!(d.notices().await, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_reported_again_at_once_when_the_remote_has_moved() {
+        let d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        push_sibling_commit(d.remote.path(), "theirs too");
+        assert_eq!(d.notices().await, [2, 2]);
+        assert_eq!(d.notices().await, [2, 2]);
+    }
+
+    #[tokio::test]
+    async fn each_reason_of_a_conflict_is_reported_once_a_day() {
+        let d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        // Now a file that git would have to overwrite is in the way.
+        d.git(&["reset", "--hard", "HEAD~1"]);
+        std::fs::write(d.clone.path().join("theirs.txt"), "ours").unwrap();
+        assert_eq!(d.notices().await, [2, 2]);
+        assert_eq!(d.notices().await, [2, 2]);
+        d.git(&["add", "."]);
+        d.git(&["commit", "-m", "ours again"]);
+        assert_eq!(d.notices().await, [2, 2]);
+
+        let events = pending_repo_sync_events(&d.db, d.conversations[0]).await;
+        let reasons: Vec<String> = events
+            .iter()
+            .filter(|event| event.source == brenn_messaging::REPO_SYNC_SOURCE_CONFLICT)
+            .map(|event| {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                payload["reason"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert!(reasons[0].starts_with("non-fast-forward"), "{reasons:?}");
+        assert!(reasons[1].starts_with("dirty working tree"), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_that_was_over_is_reported_again_at_once() {
+        for pulled in [false, true] {
+            let d = Diverged::new().await;
+            assert_eq!(d.notices().await, [1, 1]);
+            // Resolved by hand, or by the next pull.
+            let resolved = if pulled { "HEAD~1" } else { "origin/main" };
+            d.git(&["reset", "--hard", resolved]);
+            assert_eq!(d.notices().await, [1, 1]);
+            d.git(&["reset", "--hard", "HEAD~1"]);
+            local_commit(d.clone.path(), "ours.txt", "ours again");
+            assert_eq!(d.notices().await, [2, 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cycle_that_cannot_reach_the_clone_does_not_end_its_conflict() {
+        let d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let away = elsewhere.path().join("clone");
+        std::fs::rename(d.clone.path(), &away).unwrap();
+        assert_eq!(d.notices().await, [1, 1]);
+        std::fs::rename(&away, d.clone.path()).unwrap();
+        assert_eq!(d.notices().await, [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_reported_once_until_a_fetch_succeeds() {
+        let d = Diverged::new().await;
+        d.git(&["reset", "--hard", "HEAD~1"]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let away = elsewhere.path().join("remote");
+        for expected in [1, 2] {
+            std::fs::rename(d.remote.path(), &away).unwrap();
+            assert_eq!(d.notices().await, [expected; 2]);
+            assert_eq!(d.notices().await, [expected; 2]);
+            std::fs::rename(&away, d.remote.path()).unwrap();
+            assert_eq!(d.notices().await, [expected; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_conflicts_of_two_clones_are_reported_independently() {
+        let db = crate::test_support::init_db_memory();
+        let conv_id = mk_conv(&db, "appa").await;
+        let slugs = ["src-x", "src-y"];
+        let repos = slugs.map(|_| scratch_remote_and_clone());
+        let [(mut ctx, url_x), (ctx_y, url_y)] = [0, 1].map(|i| {
+            let path = repos[i].1.path().to_path_buf();
+            build_ctx(db.clone(), path, slugs[i], &["appa"])
+        });
+        Arc::make_mut(&mut ctx.clones).extend((*ctx_y.clones).clone());
+        Arc::make_mut(&mut ctx.remote_to_slugs).extend((*ctx_y.remote_to_slugs).clone());
+        Arc::make_mut(&mut ctx.remote_locks).extend((*ctx_y.remote_locks).clone());
+        let conflicts = async || {
+            for url in [&url_x, &url_y] {
+                poll_cycle(&ctx, url).await;
+            }
+            let events = pending_repo_sync_events(&db, conv_id).await;
+            events
+                .iter()
+                .filter(|event| event.source == brenn_messaging::REPO_SYNC_SOURCE_CONFLICT)
+                .map(|event| {
+                    let payload: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                    payload["slug"].as_str().unwrap().to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(conflicts().await.is_empty());
+
+        for ((remote, clone), slug) in repos.iter().zip(slugs) {
+            // Not the same commit in both: `origin/main` has to differ.
+            push_sibling_commit(remote.path(), slug);
+            local_commit(clone.path(), "ours.txt", "ours");
+        }
+        for _ in 0..2 {
+            assert_eq!(conflicts().await, slugs);
+        }
+        fixture_git(repos[0].1.path(), &["reset", "--hard", "origin/main"]);
+        for _ in 0..2 {
+            assert_eq!(conflicts().await, slugs);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_origin_main_does_not_count_as_moved() {
+        let d = Diverged::new().await;
+        assert_eq!(d.notices().await, [1, 1]);
+        // git now fails in this clone, which is a conflict with another reason.
+        let config = d.clone.path().join(".git/config");
+        let readable = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "[").unwrap();
+        assert!(fetched_upstream(d.clone.path()).await.is_err());
+        assert_eq!(d.notices().await, [2, 2]);
+        assert_eq!(d.notices().await, [2, 2]);
+        std::fs::write(&config, readable).unwrap();
+        assert_eq!(d.notices().await, [2, 2]);
     }
 
     #[tokio::test]
@@ -2423,6 +2998,7 @@ pub(crate) mod tests {
             failure_state: Arc::new(std::sync::Mutex::new(
                 crate::repo_sync::PersistentFailureState::default(),
             )),
+            reported_conflicts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             apps: brenn_lib::config::AppTable::new(Arc::new(apps)),
             post_pull_hook_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pre_fanout_gate: None,
@@ -2918,6 +3494,11 @@ pub(crate) mod tests {
         run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
         let sibling_sha = push_sibling_commit(remote.path(), "external commit");
         run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
+        push_sibling_commit(remote.path(), "another");
+        pull_clone(clone.path()).await;
+        local_commit(clone.path(), "one.txt", "one");
+        local_commit(clone.path(), "two.txt", "two");
+        run_cycle_for_remote(&ctx, &remote_url, "poll", None).await;
 
         let state = fields.0.lock().unwrap();
         let advanced: Vec<&HashMap<String, String>> = state
@@ -2930,8 +3511,12 @@ pub(crate) mod tests {
         assert_eq!(span_fields.get("prev_head"), Some(&seeded_head));
         assert_eq!(span_fields.get("new_head"), Some(&sibling_sha));
         assert_eq!(
-            span_fields.get("commit_count").map(String::as_str),
+            span_fields.get("pulled_commits").map(String::as_str),
             Some("1")
         );
+        assert_eq!(span_fields.get("local_commits"), None);
+        let last = state.closed.last().unwrap();
+        assert_eq!(last.get("pulled_commits").map(String::as_str), Some("1"));
+        assert_eq!(last.get("local_commits").map(String::as_str), Some("2"));
     }
 }

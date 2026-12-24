@@ -765,7 +765,7 @@ async fn a_resumed_session_is_given_a_list_that_has_moved_once() {
 async fn deliver_from_bus(bridge: &ActiveBridge, message: &MessageEnvelope) -> Result<(), String> {
     let card = render_messages_received(std::slice::from_ref(message)).unwrap();
     let delivery = bridge.begin_store_delivery().await.expect("open stores");
-    delivery.send(card).await
+    delivery.send(card, true).await
 }
 
 #[tokio::test]

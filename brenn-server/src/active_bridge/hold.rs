@@ -44,7 +44,8 @@ pub(in crate::active_bridge) enum Prompting {
     /// Brenn's request for a handoff. `at_turn_end`: it is sent at the end of a
     /// turn, before CC is marked idle.
     Request { at_turn_end: bool },
-    /// Another prompt of Brenn's own.
+    /// Another prompt of Brenn's own, or a notice of commits made in the agent's
+    /// own clone of a repo, which are usually its own.
     Other,
     /// Anything else.
     News,
@@ -132,10 +133,20 @@ pub(crate) struct StoreDelivery<'a> {
 
 impl StoreDelivery<'_> {
     /// [`ActiveBridge::send_system_message`] for a message that is in a store:
-    /// `Ok` means that it has been flushed to CC's stdin.
-    pub(crate) async fn send(&self, rendered: SystemMessageRender) -> Result<(), String> {
+    /// `Ok` means that it has been flushed to CC's stdin. `brings_news`: whether
+    /// anything in it can bring the next request for a handoff.
+    pub(crate) async fn send(
+        &self,
+        rendered: SystemMessageRender,
+        brings_news: bool,
+    ) -> Result<(), String> {
+        let prompting = if brings_news {
+            Prompting::News
+        } else {
+            Prompting::Other
+        };
         self.bridge
-            .send_rendered(rendered, None, self.when_held)
+            .send_rendered(rendered, None, self.when_held, prompting)
             .await
     }
 }

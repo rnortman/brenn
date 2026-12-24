@@ -2712,7 +2712,11 @@ With `context_handoff`, Brenn asks again as long as the context is over the soft
 threshold, but only once something new has reached the agent since the last
 request: a message from the user or the bus, an event, an answer to a card, or a
 turn that Claude Code starts by itself, such as one about a finished background
-task. Then the next request comes after `compact_idle_secs`, as the first did.
+task. A notice that commits were made in the agent's own clone of a repo does not
+count, because they are usually its own. Commits that Brenn pulled from the
+remote do count. So does the notice that a clone can no longer be pulled, which
+comes again once a day while that lasts. Then the next request comes after
+`compact_idle_secs`, as the first did.
 While nothing happens, Brenn is silent, because asking again could not change the
 answer. That holds also for a request whose turn failed or was interrupted. After
 the last tab has closed, the process stays for one request, and stops if its turn

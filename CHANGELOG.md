@@ -109,9 +109,10 @@ All notable changes to Brenn are documented here.
     threshold (`compact_soft_*`), Brenn asks the agent to hand off once
     `compact_idle_secs` have passed. It asks again only after something new has
     reached the agent, such as a message or the end of a background task. A
-    request is not repeated in a quiet conversation, even if it failed, for
-    example because a usage limit was reached. After three requests in a row that
-    lead to no new session, Brenn raises one Warning alert.
+    commit made in the agent's own clone of a repo is not something new, because
+    it is usually the agent's. A request is not repeated in a quiet conversation,
+    even if it failed, for example because a usage limit was reached. After three
+    requests in a row that lead to no new session, Brenn raises one Warning alert.
   - **Facts outlast the session that wrote them,** and so does any hostile text
     the agent copied into them from a mail or a web page. Text near the end of
     the chat reaches the next session too, without the agent choosing it: what
@@ -140,6 +141,29 @@ All notable changes to Brenn are documented here.
   another Claude account than the one the agent should now use does not wait for
   the request at all: it stops, and the next message starts the conversation on
   the right account.
+- **Fixed: post-pull hooks also run for commits that a webhook or `GitRepoPull`
+  brings in.** Until now such commits, and those pulled at a start, did not run
+  the hooks (`post_pull_hooks`), and agents were told that the repo had "advanced
+  locally", as if the commits had been made there. They are now treated like
+  commits that a regular poll brings in. When you upgrade, commits that were
+  pulled but not yet reported are still called local, once.
+  - **New Warning alert, "repo_sync: cannot record pulled commits".** Brenn could
+    not update its record of pulled commits in a clone. While that lasts, commits
+    that a webhook or `GitRepoPull` brings in can still be called local, so
+    post-pull hooks do not run for them and they bring no handoff request. The
+    alert comes at most once for each clone until Brenn restarts, and the log has
+    every failure. It can come with nothing wrong, if another git process held a
+    lock briefly. If the log shows more failures, look for a lock file left behind.
+- **Changed: an open conflict in a clone is reported once a day.** Agents were
+  told at every poll, by default every five minutes, that the clone could not be
+  pulled, and each notice cost a turn. Now a conversation is told again after a
+  day, and sooner if the remote moves, the reason changes or Brenn restarts.
+- **Fixed: a summary of repo notices no longer hides a conflict or pulled
+  commits.** When several notices about one repo reached an agent together, it
+  was told only of the last, for example of its own commit but not of the
+  conflict it caused. Now the summary lists pulled commits, local commits and the
+  conflict side by side, and leaves out only a conflict that a later pull has
+  settled.
 - **Fixed: a user who only watches another user's session could act on it.** This
   concerns agents with `single_instance = true`. The watching user was shown the
   open approval requests and could answer them, even with a rule that lasts, as

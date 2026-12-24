@@ -25,6 +25,7 @@ use crate::active_bridge::test_support::{
 use crate::active_bridge::tool_summary::{HandleBrennToolResult, PendingToolUse};
 
 mod leaving;
+mod own_commits;
 mod prompts;
 mod two_conversations;
 

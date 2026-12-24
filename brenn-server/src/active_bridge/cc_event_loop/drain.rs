@@ -16,11 +16,12 @@ use super::super::{ActiveBridge, emit_prerendered_summary};
 /// - **Staleness filter**: `repo_sync:*` events for conversations whose
 ///   `updated_at` is older than `stale_conversation_days` are marked
 ///   delivered immediately without injection. Other event sources are
-///   unaffected. Resume-time sync-manager pokes re-synthesize fresh state.
-/// - **Per-slug collapser**: multiple `repo_sync:pulled`/`:conflict` rows
-///   for the same slug fold into a single synthesized `repo_sync:summary`
-///   entry appended to the batch. The originals get marked delivered
-///   alongside the synthesized batch.
+///   unaffected. A dropped notice of commits does not come again. A conflict
+///   that is still open is reported again once a day has passed since its last
+///   notice.
+/// - **Per-slug collapser**: `repo_sync:*` rows are sent as one summary (see
+///   `collapse_repo_sync`). The originals get marked delivered alongside the
+///   synthesized batch.
 pub(in crate::active_bridge) async fn drain_pending_events(bridge: &ActiveBridge) {
     // Held until this drain has advanced past what it sent: a concurrent
     // backlog delivery would otherwise read the same unseen suffix and send it
@@ -127,7 +128,6 @@ pub(in crate::active_bridge) async fn send_pending_events(
         );
     }
 
-    // Collapse per-slug repo_sync events into a single summary entry.
     let collapsed = brenn_messaging::collapse_repo_sync(kept);
 
     // Pre-render the system-message card (collapsed <details> card in chat
@@ -217,7 +217,8 @@ pub(in crate::active_bridge) async fn send_pending_events(
     // Deliver the batch. If send fails (CC died between init and now),
     // events stay pending — at-least-once semantics. Stale rows stay too,
     // but split_stale_repo_sync is idempotent so the next drain re-filters.
-    if let Err(e) = delivery.send(system_render).await {
+    let brings_news = collapsed.brings_news || !to_inject.is_empty();
+    if let Err(e) = delivery.send(system_render, brings_news).await {
         warn!(
             conversation_id = bridge.conversation_id,
             error = %e,
@@ -314,7 +315,7 @@ pub(crate) async fn deliver_conversation_backlog(bridge: &ActiveBridge) -> Resul
     let mut render = brenn_render::system_message::render_combined_drain(&[], &delivery.messages)
         .expect("non-empty messages: render_combined_drain must produce a render");
     render.messaging_card_html = None;
-    store.send(render).await?;
+    store.send(render, true).await?;
     messenger
         .advance_conversation(bridge.conversation_id, delivery)
         .await;

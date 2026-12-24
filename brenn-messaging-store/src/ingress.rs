@@ -47,9 +47,9 @@ pub const REPO_SYNC_SOURCE_PREFIX: &str = "repo_sync:";
 pub const REPO_SYNC_SOURCE_PULLED: &str = "repo_sync:pulled";
 
 /// Event source for per-cycle local-HEAD-advance notifications. Used when
-/// advance-detection observes that HEAD moved during a cycle but the
-/// movement was NOT produced by this cycle's fetch-merge (so the commits
-/// were authored locally, not fetched from the remote).
+/// advance-detection observes that HEAD moved but no pull of Brenn's brought
+/// the commits in (so they were made in the clone itself, or fetched there by
+/// hand).
 pub const REPO_SYNC_SOURCE_LOCAL: &str = "repo_sync:local";
 
 /// Event source for per-cycle conflict notifications.
@@ -79,6 +79,18 @@ pub const SYNTHETIC_EVENT_ID: i64 = 0;
 /// True when `source` is one of the repo-sync event sources.
 pub fn is_repo_sync_source(source: &str) -> bool {
     source.starts_with(REPO_SYNC_SOURCE_PREFIX)
+}
+
+/// Whether `events` tell the agent anything new, which can bring a further request
+/// for a handoff. Commits made in the agent's own clone do not: they are usually its
+/// own, and may be all that it did in answer to the last request.
+///
+/// TODO(commit-by-other-conversation-brings-no-handoff-request): count a commit that
+/// another conversation made with `GitRepoCommitAndPush`.
+pub fn bring_news(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|event| event.source != REPO_SYNC_SOURCE_LOCAL)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,12 +264,21 @@ pub(crate) struct RepoSyncSummaryPayload<'a> {
 pub struct CollapsedDrain {
     pub events: Vec<Event>,
     pub original_repo_sync_ids: Vec<i64>,
+    /// [`bring_news`] of the events that were collapsed. The summary does not tell:
+    /// its source is the same whatever is in it.
+    pub brings_news: bool,
 }
 
 /// Collapse repo-sync events in `events` into a single synthesized
-/// `repo_sync:summary` entry. See `event_queue::collapse_repo_sync` for full
-/// semantics; this is the canonical implementation moved here.
+/// `repo_sync:summary` entry, appended to the others.
+///
+/// `events` are in the order in which they were stored. For each repo the summary
+/// has the pulled commits, the local commits and the latest conflict side by side.
+/// It leaves out a conflict that a `pulled` row follows, because a pull that
+/// succeeds afterwards has settled it. A `local` row settles nothing. Rows that
+/// cannot be read pass through as they are.
 pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
+    let brings_news = bring_news(&events);
     let mut other: Vec<Event> = Vec::with_capacity(events.len());
     let mut repo_sync: Vec<Event> = Vec::new();
     for e in events {
@@ -272,18 +293,26 @@ pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
         return CollapsedDrain {
             events: other,
             original_repo_sync_ids: Vec::new(),
+            brings_news,
         };
     }
 
-    enum SlugState {
-        Pulled { oneline_newest_first: Vec<String> },
-        Local { oneline_newest_first: Vec<String> },
-        Conflict { reason: String, detail: String },
+    /// What is known of one repo, the commits newest first.
+    #[derive(Default)]
+    struct SlugState {
+        pulled: Option<Vec<String>>,
+        local: Option<Vec<String>>,
+        conflict: Option<(String, String)>,
     }
 
-    let mut slug_order: Vec<String> = Vec::new();
-    let mut per_slug: std::collections::HashMap<String, SlugState> =
-        std::collections::HashMap::new();
+    fn add_commits(commits: &mut Option<Vec<String>>, payload: &serde_json::Value) {
+        let mut oneline = extract_oneline(payload);
+        oneline.extend(commits.take().unwrap_or_default());
+        cap_oneline(&mut oneline);
+        *commits = Some(oneline);
+    }
+
+    let mut per_slug: indexmap::IndexMap<String, SlugState> = indexmap::IndexMap::new();
     let original_ids: Vec<i64> = repo_sync.iter().map(|e| e.id).collect();
     let mut malformed: Vec<Event> = Vec::new();
 
@@ -317,68 +346,27 @@ pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
             continue;
         }
 
-        let existing = per_slug.remove(&slug);
-        let first_seen = existing.is_none();
-
-        match (kind, existing) {
-            (REPO_SYNC_KIND_PULLED, existing) => {
-                let mut oneline = extract_oneline(&payload);
-                if let Some(SlugState::Pulled {
-                    oneline_newest_first: prev,
-                }) = existing
-                {
-                    oneline.extend(prev);
-                }
-                cap_oneline(&mut oneline);
-                if first_seen {
-                    slug_order.push(slug.clone());
-                }
-                per_slug.insert(
-                    slug,
-                    SlugState::Pulled {
-                        oneline_newest_first: oneline,
-                    },
-                );
+        match kind {
+            REPO_SYNC_KIND_PULLED => {
+                let state = per_slug.entry(slug).or_default();
+                add_commits(&mut state.pulled, &payload);
+                state.conflict = None;
             }
-            (REPO_SYNC_KIND_LOCAL, existing) => {
-                let mut oneline = extract_oneline(&payload);
-                if let Some(SlugState::Local {
-                    oneline_newest_first: prev,
-                }) = existing
-                {
-                    oneline.extend(prev);
-                }
-                cap_oneline(&mut oneline);
-                if first_seen {
-                    slug_order.push(slug.clone());
-                }
-                per_slug.insert(
-                    slug,
-                    SlugState::Local {
-                        oneline_newest_first: oneline,
-                    },
-                );
+            REPO_SYNC_KIND_LOCAL => {
+                add_commits(&mut per_slug.entry(slug).or_default().local, &payload);
             }
-            (REPO_SYNC_KIND_CONFLICT, _existing) => {
-                let reason = payload
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(reason missing)")
-                    .to_string();
-                let detail = payload
-                    .get("detail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if first_seen {
-                    slug_order.push(slug.clone());
-                }
-                per_slug.insert(slug, SlugState::Conflict { reason, detail });
+            REPO_SYNC_KIND_CONFLICT => {
+                let text = |key: &str, missing: &str| {
+                    payload
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(missing)
+                        .to_string()
+                };
+                let conflict = (text("reason", "(reason missing)"), text("detail", ""));
+                per_slug.entry(slug).or_default().conflict = Some(conflict);
             }
-            (other_kind, existing) => {
-                if let Some(prev) = existing {
-                    per_slug.insert(slug.clone(), prev);
-                }
+            other_kind => {
                 tracing::warn!(
                     event_id = e.id,
                     kind = %other_kind,
@@ -393,32 +381,25 @@ pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
     let mut pulled: Vec<PulledEntry> = Vec::new();
     let mut local: Vec<LocalEntry> = Vec::new();
     let mut conflicts: Vec<ConflictEntry> = Vec::new();
-    for slug in slug_order {
-        match per_slug.remove(&slug) {
-            Some(SlugState::Pulled {
-                oneline_newest_first,
-            }) => {
-                pulled.push(PulledEntry {
-                    slug,
-                    oneline: oneline_newest_first,
-                });
-            }
-            Some(SlugState::Local {
-                oneline_newest_first,
-            }) => {
-                local.push(LocalEntry {
-                    slug,
-                    oneline: oneline_newest_first,
-                });
-            }
-            Some(SlugState::Conflict { reason, detail }) => {
-                conflicts.push(ConflictEntry {
-                    slug,
-                    reason,
-                    detail,
-                });
-            }
-            None => {}
+    for (slug, state) in per_slug {
+        if let Some(oneline) = state.pulled {
+            pulled.push(PulledEntry {
+                slug: slug.clone(),
+                oneline,
+            });
+        }
+        if let Some(oneline) = state.local {
+            local.push(LocalEntry {
+                slug: slug.clone(),
+                oneline,
+            });
+        }
+        if let Some((reason, detail)) = state.conflict {
+            conflicts.push(ConflictEntry {
+                slug,
+                reason,
+                detail,
+            });
         }
     }
 
@@ -429,6 +410,7 @@ pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
         return CollapsedDrain {
             events,
             original_repo_sync_ids: original_ids,
+            brings_news,
         };
     }
 
@@ -452,6 +434,7 @@ pub fn collapse_repo_sync(events: Vec<Event>) -> CollapsedDrain {
     CollapsedDrain {
         events,
         original_repo_sync_ids: original_ids,
+        brings_news,
     }
 }
 
@@ -754,25 +737,108 @@ mod tests {
         assert_eq!(oneline[2], "bbb second");
     }
 
+    fn commits_of(payload: &serde_json::Value, kind: &str) -> Vec<String> {
+        let entries = payload[kind].as_array().unwrap();
+        assert!(entries.len() <= 1, "{payload}");
+        entries
+            .iter()
+            .flat_map(|entry| {
+                assert_eq!(entry["slug"], "s");
+                extract_oneline(entry)
+            })
+            .collect()
+    }
+
     #[test]
-    fn collapser_pulled_then_conflict_keeps_conflict() {
-        let events = vec![
-            mk_event(
-                1,
-                "repo_sync:pulled",
-                r#"{"kind":"pulled","slug":"life","oneline":["x"]}"#,
-            ),
-            mk_event(
-                2,
-                "repo_sync:conflict",
-                r#"{"kind":"conflict","slug":"life","reason":"div","detail":"d"}"#,
-            ),
-        ];
-        let collapsed = collapse_repo_sync(events);
+    fn collapser_keeps_what_still_holds_side_by_side() {
+        let pulled = (
+            "repo_sync:pulled",
+            r#"{"kind":"pulled","slug":"s","oneline":["theirs"]}"#,
+        );
+        let local = (
+            "repo_sync:local",
+            r#"{"kind":"local","slug":"s","oneline":["ours"]}"#,
+        );
+        let conflict = (
+            "repo_sync:conflict",
+            r#"{"kind":"conflict","slug":"s","reason":"div","detail":"d"}"#,
+        );
+        for (rows, has_conflict) in [
+            (vec![pulled, local], false),
+            (vec![local, pulled], false),
+            (vec![conflict, local], true),
+            (vec![local, conflict], true),
+            (vec![pulled, conflict], true),
+            (vec![pulled, conflict, local], true),
+            (vec![pulled, local, conflict], true),
+            (vec![local, pulled, conflict], true),
+            (vec![conflict, local, pulled], false),
+            (vec![conflict, pulled, local], false),
+            (vec![conflict, pulled, conflict], true),
+        ] {
+            let events = (1..)
+                .zip(&rows)
+                .map(|(id, (source, payload))| mk_event(id, source, payload))
+                .collect();
+            let payload = summary_payload_json(&collapse_repo_sync(events).events);
+            let expected = |row, commit: &str| match rows.contains(&row) {
+                true => vec![commit.to_string()],
+                false => vec![],
+            };
+            assert_eq!(
+                commits_of(&payload, "pulled"),
+                expected(pulled, "theirs"),
+                "{rows:?}"
+            );
+            assert_eq!(
+                commits_of(&payload, "local"),
+                expected(local, "ours"),
+                "{rows:?}"
+            );
+            let conflicts = payload["conflicts"].as_array().unwrap();
+            assert_eq!(conflicts.len(), usize::from(has_conflict), "{rows:?}");
+            if has_conflict {
+                assert_eq!(conflicts[0]["slug"], "s");
+                assert_eq!(conflicts[0]["reason"], "div");
+            }
+        }
+    }
+
+    #[test]
+    fn collapser_keeps_the_latest_conflict() {
+        let conflict = |id, reason| {
+            let payload = serde_json::json!({
+                "kind": "conflict", "slug": "s", "reason": reason, "detail": "d",
+            });
+            mk_event(id, "repo_sync:conflict", &payload.to_string())
+        };
+        let collapsed = collapse_repo_sync(vec![conflict(1, "dirty"), conflict(2, "diverged")]);
         let payload = summary_payload_json(&collapsed.events);
-        assert!(payload["pulled"].as_array().unwrap().is_empty());
-        assert_eq!(payload["conflicts"][0]["slug"], "life");
-        assert_eq!(payload["conflicts"][0]["reason"], "div");
+        let conflicts = payload["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["reason"], "diverged");
+    }
+
+    #[test]
+    fn only_commits_in_the_own_clone_are_no_news() {
+        let news = |sources: &[&str]| {
+            let events: Vec<Event> = (1..)
+                .zip(sources)
+                .map(|(id, source)| mk_event(id, source, "{}"))
+                .collect();
+            let news = bring_news(&events);
+            assert_eq!(collapse_repo_sync(events).brings_news, news);
+            news
+        };
+        let local = REPO_SYNC_SOURCE_LOCAL;
+        assert!(!news(&[]));
+        assert!(!news(&[local]));
+        assert!(!news(&[local, local]));
+        for other in [REPO_SYNC_SOURCE_PULLED, REPO_SYNC_SOURCE_CONFLICT, "cron"] {
+            assert!(news(&[other]), "{other}");
+            assert!(news(&[local, other]), "{other}");
+            assert!(news(&[other, local]), "{other}");
+        }
     }
 
     #[test]
@@ -837,7 +903,8 @@ mod tests {
         let collapsed = collapse_repo_sync(events);
         let payload = summary_payload_json(&collapsed.events);
         assert_eq!(payload["conflicts"][0]["slug"], "first");
-        assert_eq!(payload["pulled"][0]["slug"], "second");
+        assert_eq!(payload["pulled"][0]["slug"], "first");
+        assert_eq!(payload["pulled"][1]["slug"], "second");
     }
 
     #[test]
@@ -880,7 +947,8 @@ mod tests {
         let collapsed = collapse_repo_sync(events);
         let payload = summary_payload_json(&collapsed.events);
         assert_eq!(payload["conflicts"][0]["slug"], "first");
-        assert_eq!(payload["pulled"][0]["slug"], "second");
+        assert_eq!(payload["pulled"][0]["slug"], "first");
+        assert_eq!(payload["pulled"][1]["slug"], "second");
         assert!(
             collapsed
                 .events
@@ -934,95 +1002,6 @@ mod tests {
         assert_eq!(local.len(), 2);
         assert_eq!(local[0]["slug"], "slug-a");
         assert_eq!(local[1]["slug"], "slug-b");
-    }
-
-    #[test]
-    fn collapse_repo_sync_local_and_pulled_coexist_per_slug_latest_wins() {
-        let events = vec![
-            mk_event(
-                1,
-                "repo_sync:pulled",
-                r#"{"kind":"pulled","slug":"s","oneline":["from-remote"]}"#,
-            ),
-            mk_event(
-                2,
-                "repo_sync:local",
-                r#"{"kind":"local","slug":"s","oneline":["local-commit"]}"#,
-            ),
-        ];
-        let collapsed = collapse_repo_sync(events);
-        let payload = summary_payload_json(&collapsed.events);
-        assert!(payload["pulled"].as_array().unwrap().is_empty());
-        let local = payload["local"].as_array().unwrap();
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0]["slug"], "s");
-        let oneline = local[0]["oneline"].as_array().unwrap();
-        assert_eq!(oneline.len(), 1);
-        assert_eq!(oneline[0], "local-commit");
-
-        let events = vec![
-            mk_event(
-                1,
-                "repo_sync:local",
-                r#"{"kind":"local","slug":"s","oneline":["local-commit"]}"#,
-            ),
-            mk_event(
-                2,
-                "repo_sync:pulled",
-                r#"{"kind":"pulled","slug":"s","oneline":["from-remote"]}"#,
-            ),
-        ];
-        let collapsed = collapse_repo_sync(events);
-        let payload = summary_payload_json(&collapsed.events);
-        assert!(payload["local"].as_array().unwrap().is_empty());
-        let pulled = payload["pulled"].as_array().unwrap();
-        assert_eq!(pulled.len(), 1);
-        assert_eq!(pulled[0]["slug"], "s");
-        let oneline = pulled[0]["oneline"].as_array().unwrap();
-        assert_eq!(oneline.len(), 1);
-        assert_eq!(oneline[0], "from-remote");
-    }
-
-    #[test]
-    fn collapse_repo_sync_local_and_conflict_latest_wins() {
-        let events = vec![
-            mk_event(
-                1,
-                "repo_sync:local",
-                r#"{"kind":"local","slug":"s","oneline":["local-commit"]}"#,
-            ),
-            mk_event(
-                2,
-                "repo_sync:conflict",
-                r#"{"kind":"conflict","slug":"s","reason":"div","detail":"d"}"#,
-            ),
-        ];
-        let collapsed = collapse_repo_sync(events);
-        let payload = summary_payload_json(&collapsed.events);
-        assert!(payload["local"].as_array().unwrap().is_empty());
-        let conflicts = payload["conflicts"].as_array().unwrap();
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0]["slug"], "s");
-    }
-
-    #[test]
-    fn collapser_conflict_then_local_keeps_local() {
-        let events = vec![
-            mk_event(
-                1,
-                "repo_sync:conflict",
-                r#"{"kind":"conflict","slug":"life","reason":"old","detail":"d"}"#,
-            ),
-            mk_event(
-                2,
-                "repo_sync:local",
-                r#"{"kind":"local","slug":"life","oneline":["new"]}"#,
-            ),
-        ];
-        let collapsed = collapse_repo_sync(events);
-        let payload = summary_payload_json(&collapsed.events);
-        assert!(payload["conflicts"].as_array().unwrap().is_empty());
-        assert_eq!(payload["local"][0]["slug"], "life");
     }
 
     #[test]

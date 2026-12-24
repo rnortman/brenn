@@ -285,19 +285,20 @@ both calls are answered by later steps, so that activation has ended before the
 first of them returns. The same reading does not cover the last call: a
 provider's completion reaches the waiter from inside the provider's activation,
 so the final `read` call returns while that activation may still be running,
-and nothing waits for it to end before `evict_everything_and_reap`. What that
-activation holds then, and whether this is the cause, was not checked. Other
-holders at the reap were not examined. The assertion is in
-`assert_nothing_outlives`, which four other tests call. `make check` is the
-pre-commit gate, and a test that fails there at random teaches
+and nothing waits for it to end before `evict_everything_and_reap`. What may
+still be held then is in the sighting of a 20-byte blob below; whether this is
+the cause was not checked. Other holders at the reap were not examined. The
+assertion is in `assert_nothing_outlives`, which four other tests call. `make
+check` is the pre-commit gate, and a test that fails there at random teaches
 retry-until-green; and usage not zero after a reap, in a test about a blob
 surviving a restart, may be a blob that really outlives its holders. Done = the
 cause is found, both of usage not zero and of a blob file left on disk at zero
-usage (the last sighting below), and for each either the tests wait for what
-they depend on or, if a blob or its file can outlive the reap, that defect is
-fixed, with the tests passing reliably under the full parallel `make check`; a
-retry is not a fix. Code site (`TODO(blob-restart-test-flaky-under-load)`): the
-two assertions in `assert_nothing_outlives`.
+usage (the sighting of a file on disk below), and for each either the tests wait
+for what they depend on or, if a blob or its file can outlive the reap, that
+defect is fixed, with the tests passing reliably under the full parallel `make
+check`; a retry is not a fix. Code site
+(`TODO(blob-restart-test-flaky-under-load)`): the two assertions in
+`assert_nothing_outlives`.
 
 A third sighting, in a `make check` on the same stack, on top of `13baad4c`,
 of a change that touches no blob code (the one MQTT matcher type and match
@@ -339,6 +340,24 @@ lock, so a check in between sees zero usage and a file. The 2-byte blob of
 `complete_late` is such a blob, and may be let go that late. This is from
 reading the code and was not reproduced, and it does not rule out a file that
 stays.
+
+The test named first in this entry has failed once more, at the usage
+assertion. This was a pre-commit `make check` on top of `4a794289`, of a change
+that touches no blob code (which commits repo sync reports as pulled): the
+usage read `BlobUsage { sealed: 1, unsealed: 0, charged_bytes: 20 }` where zero
+is expected. The test alone then passed 20 of 20 runs with that change, and the
+retried `make check` passed with nothing changed. This is the first size known
+for this test. The document it stores, `b"survives the restart"`, is 20 bytes
+long, and the only other blob it makes has 2, so the blob left over looks like
+that document. One holder at the reap could be the pending record of the last
+call, `read`, which is handed the document: `deliver`
+(`brenn-tool-registry/src/provided.rs`) sends the answer to the waiter before
+it drops the record and the record's holds, so the test can evict and reap in
+between. The guest is not a holder then, because it closes its handle before it
+answers. A reap passes over a held blob, and a durable blob whose last hold goes
+after that stays until the next reap. If this is the cause, the blob is
+reclaimed late and not lost track of. All of this is from reading the code and
+was not reproduced, and other holders were not ruled out.
 
 ## `blob-unlink-already-gone-panic`
 
@@ -504,6 +523,47 @@ the automation schedule's time zones. Choose a replacement (the advisory names
 stored and wire timestamp formats. Done = neither crate is in `Cargo.lock` or
 `brenn-wasm/components/Cargo.lock`, and both `ignore` entries are gone from
 `deny.toml`.
+
+## `commit-by-other-conversation-brings-no-handoff-request`
+
+With `context_handoff`, a notice that commits were made in an agent's own
+clone (`repo_sync:local`) does not count as something new, so it brings no
+further request for a handoff (`bring_news` in
+`brenn-messaging-store/src/ingress.rs`). The rule is meant for the agent's own
+commits, but it also covers commits made in that clone by another of its
+conversations, by another agent with the same clone, or by a person by hand.
+
+To do: count such a commit as new where Brenn knows that another conversation
+made it. That is the case for `GitRepoCommitAndPush`. After a successful push
+it sends a sync trigger with its conversation
+(`brenn-server/src/active_bridge/brenn_tools/git.rs`), and the cycle leaves
+that conversation out, so every conversation that still gets the notice is
+another one. The trigger alone is not enough:
+
+- It names the remote, not the clone or the commit. The cycle covers all clones
+  of the remote, and the movement it finds can also hold commits that the
+  recipient made in a shell.
+- `GitRepoPull` sends the same trigger, and local commits found in its cycle need
+  not be the work of the conversation it names.
+- If the push fails there is no trigger, and a poll can report the commit before
+  the trigger is handled.
+
+So the tool has to hand over which commit it made in which clone. The stored
+notice has to carry the difference, because `bring_news` sees only the stored
+row, and the agent's text must not show it.
+
+One effect to expect: two conversations on one clone that are both over the
+threshold, and both answer each request with such a commit, then keep each other
+being asked, as two agents that push to one remote already can.
+
+Not part of this: commits from a shell or by hand. Git does not say which
+conversation made them, so they go on not counting. The same holds for a commit
+through `GitRepoRun`, which passes on any git command and does not look at what
+it did.
+
+Done when a commit that one conversation makes with `GitRepoCommitAndPush`
+brings the next request to another conversation on the same clone, and a test
+shows it.
 
 ## `component-ingress-port-depths-inherited`
 

@@ -557,6 +557,26 @@ async fn another_movement_before_brenns_commit_is_still_reported() {
 }
 
 #[tokio::test]
+async fn brenns_commit_is_passed_over_on_top_of_unreported_pulled_and_local_commits() {
+    let shared = Shared::new();
+    mk_conv(&shared.db, "alice").await;
+    let remote = shared.repo_sync.clones["facts"].remote.clone();
+    shared.repo_sync.sync_now(&remote).await.unwrap();
+
+    push_sibling_commit(shared.remote.path(), "theirs");
+    brenn_git::pull::pull_clone(shared.path()).await;
+    git_fixture::scratch::local_commit(shared.path(), "ours.txt", "ours");
+    shared.write("a.facts", "one\n");
+    shared.commit(&["a.facts"], true).await.unwrap();
+    assert_eq!(shared.committed(), ["a.facts"]);
+    assert_eq!(shared.cursor(), Some(tip_of(shared.path())));
+
+    assert_eq!(total_repo_sync_event_count(&shared.db).await, 2);
+    shared.repo_sync.sync_now(&remote).await.unwrap();
+    assert_eq!(total_repo_sync_event_count(&shared.db).await, 2);
+}
+
+#[tokio::test]
 async fn only_the_lists_of_the_agents_are_committed_in_a_clone() {
     let shared = Shared::new();
     for name in [
