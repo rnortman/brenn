@@ -6,6 +6,7 @@
 use std::num::NonZeroU32;
 
 use brenn_envelope::grants::AppCapability;
+use brenn_lib::mqtt::config::parsed_address_canonical;
 use brenn_lib::mqtt::{MqttLifetime, MqttPublishOptions};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -22,8 +23,8 @@ use super::{MessageEnvelope, Messenger, MqttExpiry, MqttPublishTransport, Transp
 /// Outcome of `Messenger::cancel`.
 #[derive(Debug)]
 pub enum CancelResult {
-    /// The parked message was withdrawn.
-    Ok { message_id: Uuid },
+    /// The parked message was withdrawn; returns it as it stood.
+    Ok { envelope: Box<MessageEnvelope> },
     /// No `messaging_messages` row with that UUID.
     UnknownMessage,
     /// Message exists but the `sender` string does not match the caller.
@@ -55,8 +56,7 @@ pub struct EditFields {
 /// Outcome of `Messenger::edit`.
 #[derive(Debug)]
 pub enum EditResult {
-    /// Edit applied; returns the updated envelope, boxed so the other
-    /// variants do not carry its size.
+    /// Edit applied; returns the updated envelope.
     Ok { envelope: Box<MessageEnvelope> },
     /// No `messaging_messages` row with that UUID.
     UnknownMessage,
@@ -97,16 +97,14 @@ impl Messenger {
     /// `messaging_messages` row to look up, so it answers `UnknownMessage`.
     /// `edit` and `list_pending` have the same scope.
     pub async fn cancel(&self, sender_app_slug: &str, message_uuid: Uuid) -> CancelResult {
-        // 1. Resolve sender string.
         let sender = match self.resolve_sender(sender_app_slug) {
             Some(s) => s,
             None => return CancelResult::MissingSender,
         };
 
-        // 2. Auth + status check + DELETE under a single lock acquisition so the
-        //    lookup and the DELETE are linearizable (no TOCTOU gap for a delivery
-        //    task to slip between them).
-        {
+        // One lock acquisition covers the lookup, the read and the DELETE, so no
+        // delivery task can slip between them.
+        let envelope = {
             let conn = self.db.lock().await;
             let lk = match db::lookup_message_for_authorship(&conn, message_uuid) {
                 None => return CancelResult::UnknownMessage,
@@ -118,6 +116,9 @@ impl Messenger {
             if !lk.parked {
                 return CancelResult::AlreadyDelivered;
             }
+            let envelope = db::load_envelope_by_uuid(&conn, message_uuid).unwrap_or_else(|| {
+                panic!("messaging: message {message_uuid} vanished under one lock acquisition")
+            });
             // Withdrawing the row is the whole of the cancel: its `deliver_after`
             // is the only thing keeping it out of retention, so a row left behind
             // would enter retention at its release time and deliver exactly what
@@ -131,18 +132,19 @@ impl Messenger {
                 "messaging: parked message {message_uuid} vanished between the lookup and the \
                  withdrawal under one lock acquisition"
             );
-        }
+            envelope
+        };
 
-        // 3. The withdrawn row's blobs: the delete released its references, and
-        //    the reap takes the lock released above.
+        // The delete released the row's blob references. The reap takes the lock
+        // released above.
         self.reap_blobs().await;
 
-        // 4. Kick the dispatcher — the cancel may have been the earliest parked
-        //    message in the release timer.
+        // The cancelled message may have been the earliest parked one in the
+        // release timer.
         self.dispatch_kick();
 
         CancelResult::Ok {
-            message_id: message_uuid,
+            envelope: Box::new(envelope),
         }
     }
 
@@ -222,7 +224,7 @@ impl Messenger {
                         field: "delivery_deadline",
                     };
                 }
-                let address = format!("mqtt:{}:{}", stored.client_slug, stored.topic);
+                let address = parsed_address_canonical(&stored.client_slug, &stored.topic);
                 // A payload carried as an attachment is not replaceable, and any
                 // stated body, the empty one included, would replace the
                 // Content Type it is published under.
@@ -725,7 +727,6 @@ mod tests {
         let future = Utc::now() + chrono::Duration::seconds(3600);
         let mid = publish_one(&m, "hello", Some(future)).await;
 
-        // Capture the single dispatcher kick notify.
         let kick = m.dispatch_kick_notify.clone();
 
         // notified() future must be set up BEFORE cancel triggers it.
@@ -737,10 +738,37 @@ mod tests {
             "expected Ok, got {result:?}"
         );
 
-        // Kick fired.
         tokio::time::timeout(std::time::Duration::from_millis(100), kick_notified)
             .await
             .expect("dispatch_kick not fired");
+    }
+
+    #[tokio::test]
+    async fn cancel_returns_the_message_as_it_stood() {
+        let (m, _, _, _, _) = build_messenger(0).await;
+        let release_at = whole_seconds_from_now(3600);
+        let mid = publish_one(&m, "first", Some(release_at)).await;
+        let edited = m
+            .edit(
+                "pa-bob",
+                mid,
+                EditFields {
+                    body: Some(crate::MessageBody::text("second")),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(edited, EditResult::Ok { .. }), "{edited:?}");
+
+        match m.cancel("pa-bob", mid).await {
+            CancelResult::Ok { envelope } => {
+                assert_eq!(envelope.message_id, mid);
+                assert_eq!(envelope.channel, canonical_address("pa-alice"));
+                assert_eq!(envelope.body.as_text(), Some("second"));
+                assert_eq!(envelope.deliver_after, Some(release_at));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 
     /// The withdrawal releases the parked row's blob references and the cancel

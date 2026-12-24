@@ -413,6 +413,7 @@ async fn execute_send(
                 deliver_after: None,
                 attachments: Default::default(),
                 reached_no_device: delivered == 0,
+                change: None,
             };
             bridge.record_bus_sent(&sent).await;
             outcome_ok(&PwaPushSendOk {
@@ -1563,6 +1564,7 @@ mod tests {
             deliver_after: None,
             attachments: Default::default(),
             reached_no_device,
+            change: None,
         });
         assert_eq!(sent_messages(&bridge).await, expected);
     }

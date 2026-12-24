@@ -686,6 +686,7 @@ fn sent(address: &str, body: &str) -> SentMessage {
         deliver_after: None,
         attachments: Default::default(),
         reached_no_device: false,
+        change: None,
     }
 }
 
@@ -891,6 +892,181 @@ fn the_heading_of_a_sent_message_says_what_became_of_it() {
         ]
         .map(|turn| format!("2026-12-23 09:00 You {turn}"));
         assert_eq!(chat.turns(AMPLE), expected.join("\n\n"));
+    });
+}
+
+fn scheduled(id: &str, body: &str, due: &str, change: Option<SentChange>) -> SentMessage {
+    SentMessage {
+        message_id: id.to_string(),
+        deliver_after: Some(time(&format!("2026-12-24T{due}"))),
+        change,
+        ..sent("brenn:household", body)
+    }
+}
+
+const EDITED: Option<SentChange> = Some(SentChange::Edited);
+const CANCELLED: Option<SentChange> = Some(SentChange::Cancelled);
+
+#[test]
+fn an_edit_is_a_turn_of_its_own_and_marks_the_original() {
+    with_chat(|chat| {
+        chat.user("2026-12-23T09:14", "Remind everyone at eight.");
+        chat.sent(
+            "2026-12-23T09:14",
+            &scheduled("m", "The plumber comes today.", "08:00", None),
+        );
+        chat.you("2026-12-23T09:15", "Scheduled for 08:00.");
+        chat.user("2026-12-23T09:20", "Make it nine, and say which one.");
+        chat.sent(
+            "2026-12-23T09:20",
+            &scheduled("m", "The plumber for the boiler comes.", "09:00", EDITED),
+        );
+        assert_eq!(
+            chat.turns(AMPLE),
+            "2026-12-23 09:14 User: Remind everyone at eight.\n\n\
+             2026-12-23 09:14 You (to brenn:household, for 2026-12-24 08:00, edited later): \
+             The plumber comes today.\n\n\
+             2026-12-23 09:15 You: Scheduled for 08:00.\n\n\
+             2026-12-23 09:20 User: Make it nine, and say which one.\n\n\
+             2026-12-23 09:20 You (to brenn:household, for 2026-12-24 09:00, edited version): \
+             The plumber for the boiler comes."
+        );
+    });
+}
+
+#[test]
+fn each_version_is_marked_with_the_newest_change_after_it() {
+    let turns_with = |changes: &[Option<SentChange>]| {
+        let mut turns = String::new();
+        with_chat(|chat| {
+            for (i, change) in changes.iter().enumerate() {
+                let message = scheduled("m", &format!("text {i}"), "08:00", *change);
+                chat.sent(&format!("2026-12-23T09:0{i}"), &message);
+            }
+            turns = chat.turns(AMPLE);
+        });
+        turns
+    };
+    let expected = |marks: &[&str]| {
+        let turns: Vec<String> = marks
+            .iter()
+            .enumerate()
+            .map(|(i, marks)| {
+                format!(
+                    "2026-12-23 09:0{i} You (to brenn:household, for 2026-12-24 08:00, {marks}): \
+                     text {i}"
+                )
+            })
+            .collect();
+        turns.join("\n\n")
+    };
+    assert_eq!(
+        turns_with(&[None, CANCELLED]),
+        expected(&[
+            "cancelled later, never delivered",
+            "cancelled, never delivered"
+        ])
+    );
+    assert_eq!(
+        turns_with(&[None, EDITED, EDITED]),
+        expected(&[
+            "edited later",
+            "edited version, edited later",
+            "edited version"
+        ])
+    );
+    assert_eq!(
+        turns_with(&[None, EDITED, CANCELLED]),
+        expected(&[
+            "cancelled later, never delivered",
+            "edited version, cancelled later, never delivered",
+            "cancelled, never delivered"
+        ])
+    );
+}
+
+#[test]
+fn a_change_is_shown_without_its_original() {
+    with_chat(|chat| {
+        chat.sent("2026-12-23T09:00", &scheduled("m", "one", "08:00", None));
+        chat.mark(SESSION_CLEARED);
+        chat.sent("2026-12-23T09:01", &scheduled("m", "two", "08:00", EDITED));
+        chat.sent(
+            "2026-12-23T09:02",
+            &scheduled("elsewhere", "three", "08:00", CANCELLED),
+        );
+        assert_eq!(
+            chat.turns(AMPLE),
+            "2026-12-23 09:01 You (to brenn:household, for 2026-12-24 08:00, edited version): \
+             two\n\n\
+             2026-12-23 09:02 You (to brenn:household, for 2026-12-24 08:00, cancelled, never \
+             delivered): three"
+        );
+    });
+}
+
+#[test]
+fn an_edit_to_deliver_at_once_has_no_time() {
+    with_chat(|chat| {
+        let at = "2026-12-23T09:00";
+        let at_once = SentMessage {
+            deliver_after: Some(time(at)),
+            change: EDITED,
+            ..sent("brenn:household", "now")
+        };
+        chat.sent(at, &at_once);
+        assert_eq!(
+            chat.turns(AMPLE),
+            "2026-12-23 09:00 You (to brenn:household, edited version): now"
+        );
+    });
+}
+
+#[test]
+fn a_change_marks_only_the_message_it_was_made_to() {
+    with_chat(|chat| {
+        chat.sent("2026-12-23T09:00", &scheduled("a", "one", "08:00", None));
+        chat.sent("2026-12-23T09:01", &scheduled("b", "two", "08:00", None));
+        chat.sent(
+            "2026-12-23T09:02",
+            &scheduled("a", "one", "08:00", CANCELLED),
+        );
+        let turns = chat.turns(AMPLE);
+        assert!(
+            turns.contains(
+                "09:00 You (to brenn:household, for 2026-12-24 08:00, cancelled later, never \
+                 delivered): one"
+            ),
+            "{turns}"
+        );
+        assert!(
+            turns.contains("09:01 You (to brenn:household, for 2026-12-24 08:00): two"),
+            "{turns}"
+        );
+    });
+}
+
+#[test]
+fn an_edited_message_that_came_back_is_shown_as_sent_and_as_received() {
+    with_chat(|chat| {
+        let back = received("2026-12-23T09:03", "two");
+        let id = back.message_id.to_string();
+        let version = |body: &str, change| SentMessage {
+            message_id: id.clone(),
+            change,
+            ..sent("ephemeral:kitchen-heard", body)
+        };
+        chat.sent("2026-12-23T09:00", &version("one", None));
+        chat.sent("2026-12-23T09:01", &version("two", EDITED));
+        chat.card("2026-12-23T09:03", &[], &[back]);
+        assert_eq!(
+            chat.turns(AMPLE),
+            format!(
+                "2026-12-23 09:00 You (to ephemeral:kitchen-heard, edited later): one\n\n\
+                 2026-12-23 09:01 You (to ephemeral:kitchen-heard, edited version): two\n\n\
+                 2026-12-23 09:03 {HEARD} two"
+            )
+        );
     });
 }
 

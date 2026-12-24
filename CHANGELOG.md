@@ -93,7 +93,11 @@ All notable changes to Brenn are documented here.
     channels and those it sent, push notifications and MQTT included. They count
     toward the same limit. Of a long one only the start is passed on, 2000
     characters by default (`bus_message_chars`), and the agent is told to record
-    what matters in the rest as a fact. Other tool calls are left out.
+    what matters in the rest as a fact. If the agent edited or cancelled a
+    message it had scheduled, the chat shows the change and marks the original,
+    so the new session does not take an old version for what goes out. A change
+    made in another conversation of the agent is not shown. Other tool calls are
+    left out.
   - **Nothing is forced, but Brenn keeps asking.** The new session starts only
     when the agent asks for it, and not while the list is empty or background
     tasks run. Until then, while the context is over the soft threshold

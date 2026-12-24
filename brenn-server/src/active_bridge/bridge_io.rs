@@ -529,8 +529,8 @@ impl ActiveBridge {
         });
     }
 
-    /// Records a message that the agent sent on the bus and Brenn accepted, for the
-    /// chat that a new session is given.
+    /// Records a message that the agent sent on the bus and Brenn accepted, or a
+    /// change of one, for the chat that a new session is given.
     pub(crate) async fn record_bus_sent(&self, sent: &SentMessage) {
         let payload = serde_json::to_string(sent).expect("a sent message must serialize");
         let conn = self.db.lock().await;

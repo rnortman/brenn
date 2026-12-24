@@ -995,7 +995,8 @@ pub fn get_artifact_messages(conn: &Connection, conversation_id: i64) -> Vec<Mes
 /// said before it is not given to a later CC session.
 pub const SESSION_CLEARED: &str = "session_cleared";
 
-/// `msg_type` of the row that records a message the agent sent on the bus.
+/// `msg_type` of the row that records a message the agent sent on the bus, or an
+/// edit or a cancel of one it had scheduled.
 pub const BUS_SENT: &str = "bus_sent";
 
 /// Get up to `limit` rows before `before_seq` from which the chat between the user

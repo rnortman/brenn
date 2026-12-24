@@ -2778,7 +2778,7 @@ async fn a_cancelled_mqtt_publish_is_never_released() {
             .unwrap_or_else(|r| panic!("{label}: {r:?}"));
         let result = f.m.cancel(APP, committed.message_id).await;
         assert!(
-            matches!(result, CancelResult::Ok { message_id } if message_id == committed.message_id),
+            matches!(&result, CancelResult::Ok { envelope } if envelope.message_id == committed.message_id),
             "{label}: {result:?}"
         );
         assert_eq!(f.parked_home_count().await, 0, "{label}");

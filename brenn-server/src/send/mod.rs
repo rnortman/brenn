@@ -250,6 +250,7 @@ pub(crate) async fn publish(
                     deliver_after,
                     attachments: attachments_shown,
                     reached_no_device: false,
+                    change: None,
                 })
                 .await;
             answer::committed(

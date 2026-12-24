@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use brenn_lib::messaging::{Attachments, MessageBody};
+use brenn_lib::messaging::{Attachments, MessageBody, MessageEnvelope, TransportMeta};
+use brenn_lib::mqtt::config::parsed_address_canonical;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -59,8 +60,16 @@ pub fn attachments_shown(attachments: &Attachments) -> AttachmentsShown {
         .collect()
 }
 
-/// A message that the agent sent and Brenn accepted: the payload of a
-/// [`brenn_db::conversation::BUS_SENT`] row.
+/// What the agent did to a scheduled message before it was due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentChange {
+    Edited,
+    Cancelled,
+}
+
+/// A message that the agent sent and Brenn accepted, or a later change of one: the
+/// payload of a [`brenn_db::conversation::BUS_SENT`] row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentMessage {
     pub message_id: String,
@@ -76,6 +85,33 @@ pub struct SentMessage {
     /// Whether it is a push that no device received.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reached_no_device: bool,
+    /// `None` for the send itself. With a change, the other fields are the whole
+    /// message as an edit left it, or as it was when it was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<SentChange>,
+}
+
+impl SentMessage {
+    /// The record of `change`, made to the scheduled message `envelope`.
+    pub fn changed(envelope: &MessageEnvelope, change: SentChange) -> Self {
+        let address = match &envelope.transport {
+            // Its channel is internal; the agent sent it to the topic.
+            Some(TransportMeta::MqttPublish(publish)) => {
+                parsed_address_canonical(&publish.client_slug, &publish.topic)
+            }
+            _ => envelope.channel.clone(),
+        };
+        Self {
+            message_id: envelope.message_id.to_string(),
+            address,
+            title: None,
+            body: (&envelope.body).into(),
+            deliver_after: envelope.deliver_after,
+            attachments: attachments_shown(&envelope.attachments),
+            reached_no_device: false,
+            change: Some(change),
+        }
+    }
 }
 
 /// A message that the conversation was given.
@@ -101,4 +137,87 @@ pub(crate) fn received_messages(
     let (_, section) = card_text.split_once(&format!("<{MESSAGES_TAG}>\n"))?;
     let (json, _) = section.split_once(&format!("\n</{MESSAGES_TAG}>"))?;
     Some(serde_json::from_str(json))
+}
+
+#[cfg(test)]
+mod tests {
+    use brenn_lib::messaging::{AttachmentName, BlobId, BlobRef, MqttExpiry, MqttPublishTransport};
+    use brenn_messaging::testutils::fixture_envelope;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_change_has_the_whole_message() {
+        let due = DateTime::from_timestamp(1_800_000_000, 0);
+        let photo = BlobRef {
+            id: BlobId::new("5f0c".repeat(8)),
+            size: 48213,
+            content_type: "image/jpeg".into(),
+        };
+        let envelope = MessageEnvelope {
+            deliver_after: due,
+            attachments: Attachments::from_map(
+                [(AttachmentName::new("photo").unwrap(), photo)].into(),
+            ),
+            ..fixture_envelope("brenn:household", "", "dinner".into())
+        };
+        let photo_shown = AttachmentShown {
+            size: 48213,
+            content_type: "image/jpeg".to_string(),
+        };
+        assert_eq!(
+            SentMessage::changed(&envelope, SentChange::Edited),
+            SentMessage {
+                message_id: envelope.message_id.to_string(),
+                address: "brenn:household".to_string(),
+                title: None,
+                body: BodyShown::Text("dinner".to_string()),
+                deliver_after: due,
+                attachments: [("photo".to_string(), photo_shown)].into(),
+                reached_no_device: false,
+                change: Some(SentChange::Edited),
+            }
+        );
+    }
+
+    #[test]
+    fn a_changed_mqtt_publish_has_its_topic_for_address() {
+        let publish = MqttPublishTransport {
+            client_slug: "home".to_string(),
+            topic: "cam/snapshot".to_string(),
+            qos: 1,
+            retain: false,
+            content_type: Some("image/png".to_string()),
+            expires: MqttExpiry::Never,
+            status_to: None,
+            response_topic: None,
+        };
+        let envelope = MessageEnvelope {
+            transport: Some(TransportMeta::MqttPublish(publish)),
+            ..fixture_envelope(
+                "brenn:egress/mqtt/home",
+                "",
+                MessageBody::from_parts(Some("image/png"), &[0xff, 0xd8]).unwrap(),
+            )
+        };
+        let sent = SentMessage::changed(&envelope, SentChange::Cancelled);
+        assert_eq!(sent.address, "mqtt:home:cam/snapshot");
+        assert_eq!(
+            sent.body,
+            BodyShown::NotText {
+                content_type: "image/png".to_string(),
+                size: 2,
+            }
+        );
+        assert_eq!(sent.change, Some(SentChange::Cancelled));
+    }
+
+    #[test]
+    fn a_stored_row_without_a_change_is_a_send() {
+        let row = json!({ "message_id": "m", "address": "brenn:x", "body": "hi" });
+        let sent: SentMessage = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(sent.change, None);
+        assert_eq!(serde_json::to_value(&sent).unwrap(), row);
+    }
 }

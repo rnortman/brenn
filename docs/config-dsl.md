@@ -2681,6 +2681,10 @@ Code are left out. So are the agent's answers to Brenn's requests for a handoff
 when several come in a row, with no message from a user or the bus between them:
 only the newest answer is given, so that ignored requests do not push the
 conversation out. Messages sent before Brenn kept a record of them are missing.
+When the agent edits or cancels a message it scheduled, the change is given as a
+turn of its own, with the whole message, and the original is marked as edited or
+cancelled later. A change made in another conversation of the agent, or before
+Brenn kept a record of changes, is not shown.
 If all this is longer than `chat_history_chars`, the oldest turns are dropped, and the oldest one that
 still fits in part keeps its end. The chat does not reach back past a `/clear`
 that Claude Code acted on, which it does only if messages reach it without a

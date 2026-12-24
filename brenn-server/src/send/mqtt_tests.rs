@@ -11,12 +11,15 @@ use serde_json::json;
 
 use super::*;
 use crate::active_bridge::test_fixtures::BrennStatusChannels;
-use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req, send_budget_row};
+use crate::active_bridge::test_support::{
+    post_tool_use_req, pre_tool_use_req, send_budget_row, sent_messages,
+};
 use crate::messaging_intercept::{
     MessagingHandled, brenn_channel_denied_msg, execute_messaging_tool, try_handle_messaging_tool,
 };
 use crate::test_support::mqtt::register_test_client;
 use brenn_lib::mqtt::address::parse_topic_name;
+use brenn_render::bus_messages::SentChange;
 use brenn_render::tools::mqtt::MCP_MQTT_SEND_TOOL;
 
 /// The rows committed to `client`'s egress channel, oldest first.
@@ -1131,11 +1134,8 @@ async fn messaging(bridge: &ActiveBridge, tool: &str, input: serde_json::Value) 
         .expect("a messaging tool")
 }
 
-/// A future `deliver_after` commits the call parked: the answer carries its
-/// message id, nothing is retained, and the app — holding only the MQTT
-/// publish grant — finds it with BrennPendingList, edits its body with
-/// BrennMessageEdit (which refuses an `urgency` and a reply topic on another
-/// client), and withdraws it with BrennMessageCancel.
+/// The app holds only the MQTT publish grant, which is enough to list, edit and
+/// cancel its own parked publish.
 #[tokio::test]
 async fn a_deferred_call_parks_and_is_listed_edited_and_cancelled() {
     use brenn_render::tools::messaging::{
@@ -1245,6 +1245,24 @@ async fn a_deferred_call_parks_and_is_listed_edited_and_cancelled() {
     };
     assert_eq!(listed["messages"], json!([]));
     assert!(committed(&bridge, "home").await.is_empty());
+
+    let recorded: Vec<_> = sent_messages(&bridge)
+        .await
+        .into_iter()
+        .map(|sent| (sent.address, sent.body, sent.change))
+        .collect();
+    let version = |body: &str, change| {
+        let address = "mqtt:home:cmd/light".to_string();
+        (address, BodyShown::Text(body.to_string()), change)
+    };
+    assert_eq!(
+        recorded,
+        [
+            version("on", None),
+            version("off", Some(SentChange::Edited)),
+            version("off", Some(SentChange::Cancelled)),
+        ]
+    );
 }
 
 /// A past `deliver_after` publishes at once.

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::bus_messages::{
-    AttachmentsShown, BodyShown, ReceivedMessage, SentMessage, received_messages,
+    AttachmentsShown, BodyShown, ReceivedMessage, SentChange, SentMessage, received_messages,
 };
 use crate::history::{UserRow, parse_content_blocks, parse_user_row};
 use crate::system_message::wrap_cc_text;
@@ -64,6 +64,8 @@ pub struct ChatHistoryReader {
     /// The ids of the received bus messages met so far, those that CC is still to
     /// be given included.
     received: HashSet<String>,
+    /// The newest change of each sent message met so far, by message id.
+    changes: HashMap<String, SentChange>,
     /// Finished turns, newest first.
     turns: Vec<Turn>,
     /// Length of `turns` as text.
@@ -198,6 +200,7 @@ impl ChatHistoryReader {
             limit_chars: handoff.chat_history_chars,
             bus_message_chars: handoff.bus_message_chars,
             received: HashSet::new(),
+            changes: HashMap::new(),
             turns: Vec::new(),
             chars: 0,
             reply: Vec::new(),
@@ -377,13 +380,32 @@ impl ChatHistoryReader {
         }
     }
 
-    fn sent_turn(&self, at: DateTime<Utc>, sent: &SentMessage) -> Turn {
+    /// The turn of a sent message or of a change of one. To be called for the newest
+    /// first, because each is marked with what happened to the message after it.
+    fn sent_turn(&mut self, at: DateTime<Utc>, sent: &SentMessage) -> Turn {
         let mut about = format!("to {}", sent.address);
         if let Some(deliver_after) = sent.deliver_after.filter(|due| *due > at) {
             about.push_str(&format!(", for {}", local_time(deliver_after, self.zone)));
         }
         if sent.reached_no_device {
             about.push_str(", reached no device");
+        }
+        match sent.change {
+            None => {}
+            Some(SentChange::Edited) => about.push_str(", edited version"),
+            Some(SentChange::Cancelled) => about.push_str(", cancelled, never delivered"),
+        }
+        if sent.change != Some(SentChange::Cancelled) {
+            match self.changes.get(&sent.message_id) {
+                None => {}
+                Some(SentChange::Edited) => about.push_str(", edited later"),
+                Some(SentChange::Cancelled) => about.push_str(", cancelled later, never delivered"),
+            }
+        }
+        if let Some(change) = sent.change {
+            self.changes
+                .entry(sent.message_id.clone())
+                .or_insert(change);
         }
         let body = bus_body(
             sent.title.as_deref(),

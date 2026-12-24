@@ -32,6 +32,7 @@ use crate::intercept_helpers::{
     PostCard, answer_post_tool_use, outcome_err, outcome_ok, outcome_rejection,
 };
 use crate::send::{self, args::Door};
+use brenn_render::bus_messages::{SentChange, SentMessage};
 use brenn_render::tools::messaging::{
     MCP_MESSAGE_CANCEL_TOOL, MCP_MESSAGE_EDIT_TOOL, MCP_MESSAGE_LIST_CHANNELS_TOOL,
     MCP_MESSAGE_PENDING_LIST_TOOL, MCP_MESSAGE_QUERY_CHANNEL_TOOL, MCP_MESSAGE_SEND_TOOL,
@@ -40,7 +41,7 @@ use brenn_render::tools::messaging::{
 use brenn_render::tools::mqtt::MCP_MQTT_SEND_TOOL;
 
 // ---------------------------------------------------------------------------
-// Typed tool-response structs (C2)
+// Typed tool-response structs
 // ---------------------------------------------------------------------------
 
 /// Response for `MessageChannelList`.
@@ -656,11 +657,16 @@ async fn execute_cancel(
         return missing_messenger();
     };
     match messenger.cancel(&bridge.app_slug, message_uuid).await {
-        CancelResult::Ok { message_id } => outcome_ok(&BrennMessageCancelOk {
-            cancelled: true,
-            message_id: message_id.to_string(),
-            ok: true,
-        }),
+        CancelResult::Ok { envelope } => {
+            bridge
+                .record_bus_sent(&SentMessage::changed(&envelope, SentChange::Cancelled))
+                .await;
+            outcome_ok(&BrennMessageCancelOk {
+                cancelled: true,
+                message_id: envelope.message_id.to_string(),
+                ok: true,
+            })
+        }
         CancelResult::UnknownMessage => outcome_err(Cow::Owned(format!(
             "{} {message_uuid}",
             brenn_lib::integration::UNKNOWN_MESSAGE_ERR
@@ -779,6 +785,9 @@ async fn execute_edit(
     let result = messenger.edit(&bridge.app_slug, message_uuid, fields).await;
     match result {
         EditResult::Ok { envelope } => {
+            bridge
+                .record_bus_sent(&SentMessage::changed(&envelope, SentChange::Edited))
+                .await;
             messenger.note_conversation_read(bridge.conversation_id, [&*envelope]);
             edit_ok_outcome(&envelope)
         }
@@ -1214,8 +1223,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req};
+    use crate::active_bridge::test_support::{post_tool_use_req, pre_tool_use_req, sent_messages};
     use crate::intercept_helpers::is_noop_tool_response;
+    use brenn_render::bus_messages::BodyShown;
 
     /// The `format!("Security: {event_type}")` title `signal_publish_denial`
     /// derives for `EphemeralPublishDenied`. Pinned here to lock the exact
@@ -3279,8 +3289,144 @@ mod tests {
         }
     }
 
+    async fn run_ok(
+        bridge: &crate::active_bridge::ActiveBridge,
+        tool: &str,
+        input: serde_json::Value,
+    ) -> serde_json::Value {
+        match execute_messaging_tool(bridge, tool, &input).await {
+            Some(ToolOutcome::Ok(answer)) => answer,
+            other => panic!("{tool}: expected success, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_and_a_cancel_are_recorded_where_they_were_made() {
+        let first = crate::active_bridge::ActiveBridge::test_new_with_combined_services().await;
+        let messenger = first.messenger().expect("a messenger").clone();
+        let second = crate::active_bridge::ActiveBridge::test_new_with_messenger(messenger).await;
+        assert_ne!(first.conversation_id, second.conversation_id);
+
+        let due: DateTime<Utc> = "2099-01-01T08:00:00Z".parse().unwrap();
+        let later: DateTime<Utc> = "2099-01-01T09:00:00Z".parse().unwrap();
+        let answer = run_ok(
+            &first,
+            MCP_MESSAGE_SEND_TOOL,
+            json!({ "to": "brenn:test-channel", "body": "one", "deliver_after": due }),
+        )
+        .await;
+        let id = answer["message_id"].as_str().expect("a message id");
+        run_ok(
+            &first,
+            MCP_MESSAGE_EDIT_TOOL,
+            json!({ "message_id": id, "body": "two" }),
+        )
+        .await;
+        run_ok(
+            &second,
+            MCP_MESSAGE_EDIT_TOOL,
+            json!({ "message_id": id, "deliver_after": later }),
+        )
+        .await;
+        let answer = run_ok(
+            &second,
+            MCP_MESSAGE_CANCEL_TOOL,
+            json!({ "message_id": id }),
+        )
+        .await;
+        assert_eq!(
+            answer,
+            json!({ "cancelled": true, "message_id": id, "ok": true })
+        );
+
+        let version = |body: &str, deliver_after, change| SentMessage {
+            message_id: id.to_string(),
+            address: "brenn:test-channel".to_string(),
+            title: None,
+            body: BodyShown::Text(body.to_string()),
+            deliver_after: Some(deliver_after),
+            attachments: Default::default(),
+            reached_no_device: false,
+            change,
+        };
+        assert_eq!(
+            sent_messages(&first).await,
+            [
+                version("one", due, None),
+                version("two", due, Some(SentChange::Edited)),
+            ]
+        );
+        assert_eq!(
+            sent_messages(&second).await,
+            [
+                version("two", later, Some(SentChange::Edited)),
+                version("two", later, Some(SentChange::Cancelled)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_to_deliver_at_once_is_not_passed_on_as_scheduled() {
+        use brenn_lib::config::{ContextHandoff, FactsStore};
+        use brenn_render::chat_history::ChatHistoryReader;
+
+        let bridge = crate::active_bridge::ActiveBridge::test_new_with_combined_services().await;
+        let answer = run_ok(
+            &bridge,
+            MCP_MESSAGE_SEND_TOOL,
+            json!({ "to": "brenn:test-channel", "body": "one", "deliver_after": far_future() }),
+        )
+        .await;
+        run_ok(
+            &bridge,
+            MCP_MESSAGE_EDIT_TOOL,
+            json!({ "message_id": answer["message_id"], "deliver_after": null }),
+        )
+        .await;
+
+        let conn = bridge.db().lock().await;
+        let mut reader = ChatHistoryReader::new(
+            &conn,
+            bridge.conversation_id,
+            &ContextHandoff::with_defaults(FactsStore::Brenn),
+            Default::default(),
+            false,
+        );
+        while reader.read_page(&conn) {}
+        let text = reader.finish().expect("a chat").text;
+        assert!(
+            text.contains("You (to brenn:test-channel, edited version): one"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_edit_or_cancel_is_not_recorded() {
+        let bridge = crate::active_bridge::ActiveBridge::test_new_with_combined_services().await;
+        let delivered = publish_retained(&bridge, "already out").await;
+        let unknown = uuid::Uuid::new_v4().to_string();
+        for id in [delivered, unknown] {
+            for (tool, input) in [
+                (
+                    MCP_MESSAGE_EDIT_TOOL,
+                    json!({ "message_id": id, "body": "x" }),
+                ),
+                (MCP_MESSAGE_CANCEL_TOOL, json!({ "message_id": id })),
+            ] {
+                let outcome = execute_messaging_tool(&bridge, tool, &input).await;
+                assert!(
+                    matches!(outcome, Some(ToolOutcome::Err(_))),
+                    "{tool}: {outcome:?}"
+                );
+            }
+        }
+        let recorded = sent_messages(&bridge).await;
+        assert_eq!(recorded.len(), 1, "only the send: {recorded:?}");
+        assert_eq!(recorded[0].change, None);
+    }
+
     // -----------------------------------------------------------------------
-    // Wire-shape regression guards for C2 typed structs
+    // Wire-shape regression guards for the typed structs
     // -----------------------------------------------------------------------
 
     /// `BrennMessageCancelOk` must serialize byte-identically to the source `json!`.
